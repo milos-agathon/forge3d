@@ -7,29 +7,23 @@ pub fn load_exr<P: AsRef<Path>>(path: P) -> RenderResult<HdrImage> {
     use exr::prelude::{read_first_flat_layer_from_file, FlatSamples};
 
     let path = path.as_ref();
-    let image = read_first_flat_layer_from_file(path).map_err(|e| {
-        RenderError::io(format!(
-            "Failed to read EXR file '{}': {}",
-            path.display(),
-            e
-        ))
-    })?;
+    let image = read_first_flat_layer_from_file(path).map_err(format_error!(block e => RenderError::io;
+        "Failed to read EXR file '{}': {}",
+        path.display(),
+        e
+    ))?;
 
     let width = image.layer_data.size.width();
     let height = image.layer_data.size.height();
-    if width == 0 || height == 0 {
-        return Err(RenderError::upload(format!(
-            "EXR file '{}' dimensions cannot be zero",
-            path.display()
-        )));
-    }
-    if width > u32::MAX as usize || height > u32::MAX as usize {
-        return Err(RenderError::upload(format!(
+    reject_if! {
+        via RenderError::upload;
+        width == 0 || height == 0 => format!("EXR file '{}' dimensions cannot be zero", path.display()),
+        width > u32::MAX as usize || height > u32::MAX as usize => format!(
             "EXR image '{}' dimensions {}x{} exceed supported u32 range",
             path.display(),
             width,
             height
-        )));
+        ),
     }
     let pixel_count = width.checked_mul(height).ok_or_else(|| {
         RenderError::upload(format!(
@@ -69,14 +63,13 @@ pub fn load_exr<P: AsRef<Path>>(path: P) -> RenderResult<HdrImage> {
             )))
         }
     };
-    if r.len() != pixel_count || g.len() != pixel_count || b.len() != pixel_count {
-        return Err(RenderError::upload(format!(
+    reject_if!(r.len() != pixel_count || g.len() != pixel_count || b.len() != pixel_count =>
+        RenderError::upload(format!(
             "EXR file '{}' channel sample counts do not match {}x{} dimensions",
             path.display(),
             width,
             height
         )));
-    }
 
     let data_len = pixel_count.checked_mul(3).ok_or_else(|| {
         RenderError::upload(format!(
@@ -103,8 +96,7 @@ pub fn load_exr<P: AsRef<Path>>(path: P) -> RenderResult<HdrImage> {
 pub fn load_exr<P: AsRef<Path>>(path: P) -> RenderResult<HdrImage> {
     let _ = path.as_ref();
     Err(RenderError::upload(
-        "EXR environment decoding requires the 'images' feature, which was disabled in this build"
-            .to_string(),
+        "EXR environment decoding requires the 'images' feature, which was disabled in this build",
     ))
 }
 

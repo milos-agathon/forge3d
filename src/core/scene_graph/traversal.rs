@@ -46,9 +46,7 @@ impl SceneGraph {
     ) -> RenderResult<bool> {
         let mut current = Some(parent_id);
         while let Some(current_id) = current {
-            if current_id == child_id {
-                return Ok(true);
-            }
+            return_if!(current_id == child_id => Ok(true));
             current = self.nodes.get(&current_id).and_then(|node| node.parent);
         }
         Ok(false)
@@ -58,9 +56,7 @@ impl SceneGraph {
         if let Some(node) = self.nodes.get_mut(&node_id) {
             node.mark_world_dirty();
             let children = node.children.clone();
-            for child_id in children {
-                self.mark_descendants_dirty(child_id)?;
-            }
+            try_each!(child_id in children => self.mark_descendants_dirty(child_id));
         }
         Ok(())
     }
@@ -113,25 +109,17 @@ impl SceneGraph {
             }
         };
 
-        if !visible {
-            return Ok(());
-        }
+        return_if!(!visible => Ok(()));
 
-        if let Some(node) = self.nodes.get(&node_id) {
+        apply_if!(let Some(node) = self.nodes.get(&node_id) =>
             visitor
-                .enter_node(node, &world_matrix)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-        }
+            .enter_node(node, &world_matrix)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?);
 
-        for child_id in children {
-            self.traverse_node(child_id, visitor)?;
-        }
+        try_each!(child_id in children => self.traverse_node(child_id, visitor));
 
-        if let Some(node) = self.nodes.get(&node_id) {
-            visitor
-                .exit_node(node)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-        }
+        apply_if!(let Some(node) = self.nodes.get(&node_id) =>
+            visitor.exit_node(node).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?);
 
         Ok(())
     }

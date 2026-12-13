@@ -2,6 +2,7 @@
 //!
 //! Centralizes channel naming and validation for EXR write paths.
 
+use crate::core::error::OrError as _;
 use anyhow::{ensure, Context, Result};
 use exr::prelude::*;
 use std::path::Path;
@@ -13,122 +14,57 @@ pub struct ExrChannelData {
     pub quantize_linearly: bool,
 }
 
-#[derive(Debug)]
-struct ChannelSpec {
-    name: String,
-    quantize_linearly: bool,
-}
-
-fn channel_specs(prefix: &str, channel_count: usize) -> Result<Vec<ChannelSpec>> {
+fn named_channels<const N: usize>(
+    prefix: &str,
+    planes: [Vec<f32>; N],
+) -> Result<Vec<ExrChannelData>> {
     let prefix = prefix.trim();
     ensure!(!prefix.is_empty(), "EXR channel prefix must be non-empty");
-
-    match channel_count {
-        1 => {
-            let name = if prefix.eq_ignore_ascii_case("depth") {
-                format!("{prefix}.Z")
-            } else {
-                prefix.to_string()
-            };
-            Ok(vec![ChannelSpec {
-                name,
-                quantize_linearly: true,
-            }])
-        }
-        3 => {
-            let (suffixes, linear) = if prefix.eq_ignore_ascii_case("normal") {
-                (["X", "Y", "Z"], true)
-            } else {
-                (["R", "G", "B"], false)
-            };
-            Ok(suffixes
-                .iter()
-                .map(|suffix| ChannelSpec {
-                    name: format!("{prefix}.{suffix}"),
-                    quantize_linearly: linear,
-                })
-                .collect())
-        }
-        4 => {
-            let suffixes = ["R", "G", "B", "A"];
-            Ok(suffixes
-                .iter()
-                .map(|suffix| ChannelSpec {
-                    name: format!("{prefix}.{suffix}"),
-                    quantize_linearly: *suffix == "A",
-                })
-                .collect())
-        }
-        _ => anyhow::bail!("unsupported EXR channel count: {}", channel_count),
-    }
+    let components: &[(&str, bool)] = match N {
+        1 if prefix.eq_ignore_ascii_case("depth") => &[("Z", true)],
+        1 => &[("", true)],
+        3 if prefix.eq_ignore_ascii_case("normal") => &[("X", true), ("Y", true), ("Z", true)],
+        3 => &[("R", false), ("G", false), ("B", false)],
+        4 => &[("R", false), ("G", false), ("B", false), ("A", true)],
+        _ => anyhow::bail!("unsupported EXR channel count: {}", N),
+    };
+    Ok(crate::util::map_collect(
+        components.iter().zip(planes),
+        |(&(suffix, quantize_linearly), data)| ExrChannelData {
+            name: select_value!(suffix.is_empty() =>
+                prefix.to_owned(); otherwise format!("{prefix}.{suffix}")),
+            data,
+            quantize_linearly,
+        },
+    ))
 }
 
 fn pixel_count(width: u32, height: u32) -> Result<usize> {
-    (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| anyhow::anyhow!("image dimensions overflow"))
+    (width as usize).checked_mul(height as usize).or_failure("image dimensions overflow")
 }
 
-fn split_rgba(
+fn split_channels<const N: usize>(data: &[f32], stride: usize, pixels: usize) -> [Vec<f32>; N] {
+    let mut planes = std::array::from_fn(|_| Vec::with_capacity(pixels));
+    for pixel in data.chunks_exact(stride) {
+        push_each! { plane, for (plane, &value) in planes.iter_mut().zip(pixel) => value }
+    }
+    planes
+}
+
+pub(crate) fn rgba_channels<const N: usize>(
+    prefix: &str,
     data: &[f32],
-    expected_pixels: usize,
-) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+) -> Result<Vec<ExrChannelData>> {
+    let pixels = data.len() / 4;
     ensure!(
-        data.len() == expected_pixels * 4,
-        "expected RGBA buffer with {} floats, got {}",
-        expected_pixels * 4,
-        data.len()
+        data.len() == pixels * 4,
+        "expected RGBA buffer for EXR export"
     );
-    let mut r = Vec::with_capacity(expected_pixels);
-    let mut g = Vec::with_capacity(expected_pixels);
-    let mut b = Vec::with_capacity(expected_pixels);
-    let mut a = Vec::with_capacity(expected_pixels);
-    for px in data.chunks_exact(4) {
-        r.push(px[0]);
-        g.push(px[1]);
-        b.push(px[2]);
-        a.push(px[3]);
-    }
-    Ok((r, g, b, a))
+    named_channels(prefix, split_channels::<N>(data, 4, pixels))
 }
 
-fn split_rgb_from_rgba(
-    data: &[f32],
-    expected_pixels: usize,
-) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-    ensure!(
-        data.len() == expected_pixels * 4,
-        "expected RGBA buffer with {} floats, got {}",
-        expected_pixels * 4,
-        data.len()
-    );
-    let mut r = Vec::with_capacity(expected_pixels);
-    let mut g = Vec::with_capacity(expected_pixels);
-    let mut b = Vec::with_capacity(expected_pixels);
-    for px in data.chunks_exact(4) {
-        r.push(px[0]);
-        g.push(px[1]);
-        b.push(px[2]);
-    }
-    Ok((r, g, b))
-}
-
-fn split_rgb(data: &[f32], expected_pixels: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-    ensure!(
-        data.len() == expected_pixels * 3,
-        "expected RGB buffer with {} floats, got {}",
-        expected_pixels * 3,
-        data.len()
-    );
-    let mut r = Vec::with_capacity(expected_pixels);
-    let mut g = Vec::with_capacity(expected_pixels);
-    let mut b = Vec::with_capacity(expected_pixels);
-    for px in data.chunks_exact(3) {
-        r.push(px[0]);
-        g.push(px[1]);
-        b.push(px[2]);
-    }
-    Ok((r, g, b))
+pub(crate) fn scalar_channels(prefix: &str, data: &[f32]) -> Result<Vec<ExrChannelData>> {
+    named_channels(prefix, [data.to_vec()])
 }
 
 fn to_any_channel(
@@ -163,9 +99,7 @@ pub fn write_exr_f32_channels(
 
     let expected_pixels = pixel_count(width, height)?;
     let mut list = SmallVec::<[AnyChannel<FlatSamples>; 4]>::new();
-    for channel in channels {
-        list.push(to_any_channel(channel, expected_pixels)?);
-    }
+    push_each! { list, for channel in channels => to_any_channel(channel, expected_pixels)? }
 
     let channels = AnyChannels::sort(list);
     let image = Image::from_channels((width as usize, height as usize), channels);
@@ -176,6 +110,26 @@ pub fn write_exr_f32_channels(
     Ok(())
 }
 
+fn write_interleaved<const N: usize>(
+    path: &Path,
+    width: u32,
+    height: u32,
+    data: &[f32],
+    prefix: &str,
+    stride: usize,
+) -> Result<()> {
+    let pixels = pixel_count(width, height)?;
+    let expected = pixels * stride;
+    let format = if stride == 4 { "RGBA" } else { "RGB" };
+    ensure!(
+        data.len() == expected,
+        "expected {format} buffer with {expected} floats, got {}",
+        data.len()
+    );
+    let channels = named_channels(prefix, split_channels::<N>(data, stride, pixels))?;
+    write_exr_f32_channels(path, width, height, channels)
+}
+
 pub fn write_exr_rgba_f32(
     path: &Path,
     width: u32,
@@ -183,32 +137,7 @@ pub fn write_exr_rgba_f32(
     data: &[f32],
     prefix: &str,
 ) -> Result<()> {
-    let expected_pixels = pixel_count(width, height)?;
-    let (r, g, b, a) = split_rgba(data, expected_pixels)?;
-    let specs = channel_specs(prefix, 4)?;
-    let channels = vec![
-        ExrChannelData {
-            name: specs[0].name.clone(),
-            data: r,
-            quantize_linearly: specs[0].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[1].name.clone(),
-            data: g,
-            quantize_linearly: specs[1].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[2].name.clone(),
-            data: b,
-            quantize_linearly: specs[2].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[3].name.clone(),
-            data: a,
-            quantize_linearly: specs[3].quantize_linearly,
-        },
-    ];
-    write_exr_f32_channels(path, width, height, channels)
+    write_interleaved::<4>(path, width, height, data, prefix, 4)
 }
 
 pub fn write_exr_rgb_f32_from_rgba(
@@ -218,27 +147,7 @@ pub fn write_exr_rgb_f32_from_rgba(
     data: &[f32],
     prefix: &str,
 ) -> Result<()> {
-    let expected_pixels = pixel_count(width, height)?;
-    let (r, g, b) = split_rgb_from_rgba(data, expected_pixels)?;
-    let specs = channel_specs(prefix, 3)?;
-    let channels = vec![
-        ExrChannelData {
-            name: specs[0].name.clone(),
-            data: r,
-            quantize_linearly: specs[0].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[1].name.clone(),
-            data: g,
-            quantize_linearly: specs[1].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[2].name.clone(),
-            data: b,
-            quantize_linearly: specs[2].quantize_linearly,
-        },
-    ];
-    write_exr_f32_channels(path, width, height, channels)
+    write_interleaved::<3>(path, width, height, data, prefix, 4)
 }
 
 pub fn write_exr_rgb_f32(
@@ -248,27 +157,7 @@ pub fn write_exr_rgb_f32(
     data: &[f32],
     prefix: &str,
 ) -> Result<()> {
-    let expected_pixels = pixel_count(width, height)?;
-    let (r, g, b) = split_rgb(data, expected_pixels)?;
-    let specs = channel_specs(prefix, 3)?;
-    let channels = vec![
-        ExrChannelData {
-            name: specs[0].name.clone(),
-            data: r,
-            quantize_linearly: specs[0].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[1].name.clone(),
-            data: g,
-            quantize_linearly: specs[1].quantize_linearly,
-        },
-        ExrChannelData {
-            name: specs[2].name.clone(),
-            data: b,
-            quantize_linearly: specs[2].quantize_linearly,
-        },
-    ];
-    write_exr_f32_channels(path, width, height, channels)
+    write_interleaved::<3>(path, width, height, data, prefix, 3)
 }
 
 pub fn write_exr_scalar_f32(
@@ -285,11 +174,6 @@ pub fn write_exr_scalar_f32(
         expected_pixels,
         data.len()
     );
-    let specs = channel_specs(prefix, 1)?;
-    let channels = vec![ExrChannelData {
-        name: specs[0].name.clone(),
-        data: data.to_vec(),
-        quantize_linearly: specs[0].quantize_linearly,
-    }];
+    let channels = scalar_channels(prefix, data)?;
     write_exr_f32_channels(path, width, height, channels)
 }

@@ -1,7 +1,8 @@
 //! Narrow PyO3 boundary for the canonical NEPHELE medium.
 
+use crate::core::error::{OrError as _, runtime_error};
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -83,10 +84,7 @@ fn sphere_transport(
         let exit = sphere_exit_distance(point, direction, radius);
         let (collision, _) = crate::media::delta_track_counted(
             context,
-            Ray {
-                origin: point,
-                direction,
-            },
+            Ray::new(point, direction),
             exit,
             0,
             SampleIdentity {
@@ -95,16 +93,11 @@ fn sphere_transport(
             },
         )?;
         let Some(collision) = collision else {
-            return Ok(if collision_count == 0 {
-                SphereOutcome::Transmitted
-            } else {
-                SphereOutcome::ScatteredOut
-            });
+            return Ok(select_value!(collision_count == 0 =>
+                SphereOutcome::Transmitted; otherwise SphereOutcome::ScatteredOut));
         };
         point = collision.position;
-        if bounce_identity.uniform(3) >= albedo {
-            return Ok(SphereOutcome::Absorbed);
-        }
+        return_if!(bounce_identity.uniform(3) >= albedo => Ok(SphereOutcome::Absorbed));
         direction = medium
             .phase()
             .sample(
@@ -113,7 +106,7 @@ fn sphere_transport(
             )?
             .direction;
         collision_count = collision_count.checked_add(1).ok_or_else(|| {
-            crate::media::MediaError::InvalidTransport("sphere bounce identity overflowed".into())
+            crate::media::MediaError::transport("sphere bounce identity overflowed")
         })?;
     }
 }
@@ -126,12 +119,10 @@ pub struct PyMedium {
 }
 
 impl PyMedium {
-    pub(crate) fn medium(&self) -> &Medium {
-        &self.medium
-    }
+    field_getters! {
+        pub(crate) fn medium(&self) -> &Medium = &medium;
 
-    pub(crate) fn version_value(&self) -> u64 {
-        self.version
+        pub(crate) fn version_value(&self) -> u64 = version;
     }
 }
 
@@ -173,9 +164,7 @@ impl PyMedium {
     ) -> PyResult<Self> {
         let shape = density.shape();
         let dimensions = [shape[2] as u32, shape[1] as u32, shape[0] as u32];
-        let values = density
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("density must be a contiguous float32 array"))?
+        let values = density.as_slice().or_value_error("density must be a contiguous float32 array")?
             .to_vec();
         let field = Grid3D::new(
             SpatialTransform {
@@ -255,18 +244,12 @@ impl PyMedium {
 
     #[getter]
     fn identity(&self) -> PyResult<String> {
-        let identity = self.medium.identity(self.version)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-        Ok(identity
-            .digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        let identity = self.medium.identity(self.version).map_err(runtime_error)?;
+        Ok(crate::core::provenance::to_hex(&identity.digest))
     }
 
     fn to_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let value = serde_json::to_string(&self.medium)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let value = serde_json::to_string(&self.medium).map_err(runtime_error)?;
         let result = py.import_bound("json")?.call_method1("loads", (value,))?;
         result.set_item("version", self.version)?;
         Ok(result.into())
@@ -317,8 +300,7 @@ fn render_volumetric_reference(
         MajorantGrid::construct(medium.medium(), medium.version_value()).map_err(media_error)?;
     let context = TrackingContext::new(medium.medium().clone(), majorant).map_err(media_error)?;
     let orbit = camera
-        .get_item("terrain_camera")?
-        .ok_or_else(|| PyValueError::new_err("camera.terrain_camera is required"))?;
+        .get_item("terrain_camera")?.or_value_error("camera.terrain_camera is required")?;
     let orbit = orbit.downcast::<PyDict>()?;
     let get_orbit = |key: &str| -> PyResult<Bound<'_, PyAny>> {
         orbit.get_item(key)?.ok_or_else(|| {
@@ -331,14 +313,10 @@ fn render_volumetric_reference(
     let phi_deg = get_orbit("phi_deg")?.extract::<f32>()?;
     let theta_deg = get_orbit("theta_deg")?.extract::<f32>()?;
     let mode = get_orbit("mode")?.extract::<String>()?;
-    if !crate::terrain::is_yup_camera_mode(&mode) {
-        return Err(PyValueError::new_err(
-            "reference terrain camera requires the authoritative mesh:yup frame",
-        ));
-    }
+    reject_if!(!crate::terrain::is_yup_camera_mode(&mode) =>
+        PyValueError::new_err("reference terrain camera requires the authoritative mesh:yup frame"));
     let fov_y_deg = camera
-        .get_item("fov_y")?
-        .ok_or_else(|| PyValueError::new_err("camera.fov_y is required"))?
+        .get_item("fov_y")?.or_value_error("camera.fov_y is required")?
         .extract::<f32>()?;
     let dem = heightmap.as_array();
     let full_viewport = match full_viewport {
@@ -352,11 +330,9 @@ fn render_volumetric_reference(
     };
     let crop_origin = match crop {
         Some(values) if values.len() == 4 => {
-            if values[2] != width || values[3] != height {
-                return Err(PyValueError::new_err(
-                    "crop width and height must match the requested output width and height",
-                ));
-            }
+            reject_if!(values[2] != width || values[3] != height => PyValueError::new_err(
+                "crop width and height must match the requested output width and height",
+            ));
             [values[0], values[1]]
         }
         Some(_) => {
@@ -377,16 +353,10 @@ fn render_volumetric_reference(
         clip.1,
     );
     let forward = (target - eye).normalize();
-    let right = glam::Vec3::new(
-        camera_view.x_axis.x,
-        camera_view.y_axis.x,
-        camera_view.z_axis.x,
-    );
-    let camera_up = glam::Vec3::new(
-        camera_view.x_axis.y,
-        camera_view.y_axis.y,
-        camera_view.z_axis.y,
-    );
+    repeat_calls! { bind [function glam::Vec3::new];
+        right => (camera_view.x_axis.x, camera_view.y_axis.x, camera_view.z_axis.x),
+        camera_up => (camera_view.x_axis.y, camera_view.y_axis.y, camera_view.z_axis.y),
+    };
     let desc = crate::path_tracing::hybrid_compute::TerrainReferenceDesc {
         heights: dem.iter().copied().collect(),
         dem_width: dem.shape()[1] as u32,
@@ -481,65 +451,38 @@ fn render_volumetric_reference(
     camera_contract.set_item("fov_y", fov_y_deg)?;
     dict.set_item("camera_contract", camera_contract)?;
     let shape = [height as usize, width as usize, 3];
-    dict.set_item(
-        "beauty",
-        PyArray1::from_vec_bound(py, output.beauty).reshape(shape)?,
-    )?;
-    dict.set_item(
-        "transmittance",
-        PyArray1::from_vec_bound(py, output.transmittance).reshape(shape)?,
-    )?;
-    dict.set_item(
-        "in_scatter",
-        PyArray1::from_vec_bound(py, output.in_scatter).reshape(shape)?,
-    )?;
-    dict.set_item(
-        "cloud_shadow",
-        PyArray1::from_vec_bound(py, output.cloud_shadow).reshape(shape)?,
-    )?;
-    dict.set_item(
-        "optical_depth",
-        PyArray1::from_vec_bound(py, output.optical_depth).reshape(shape)?,
-    )?;
-    dict.set_item(
-        "terrain_slice",
-        PyArray1::from_vec_bound(py, output.terrain_slice)
+    set_dict_fields!(dict; items
+        "beauty" => PyArray1::from_vec_bound(py, output.beauty).reshape(shape)?,
+        "transmittance" => PyArray1::from_vec_bound(py, output.transmittance).reshape(shape)?,
+        "in_scatter" => PyArray1::from_vec_bound(py, output.in_scatter).reshape(shape)?,
+        "cloud_shadow" => PyArray1::from_vec_bound(py, output.cloud_shadow).reshape(shape)?,
+        "optical_depth" => PyArray1::from_vec_bound(py, output.optical_depth).reshape(shape)?,
+        "terrain_slice" => PyArray1::from_vec_bound(py, output.terrain_slice)
             .reshape([height as usize, width as usize])?,
-    )?;
-    dict.set_item(
-        "terrain_hit",
-        PyArray1::from_vec_bound(py, output.terrain_hit)
+        "terrain_hit" => PyArray1::from_vec_bound(py, output.terrain_hit)
             .reshape([height as usize, width as usize])?,
-    )?;
-    dict.set_item(
-        "media_lighting_visibility",
-        PyArray1::from_vec_bound(py, output.media_lighting_visibility)
+        "media_lighting_visibility" =>
+            PyArray1::from_vec_bound(py, output.media_lighting_visibility)
             .reshape([height as usize, width as usize])?,
-    )?;
+    );
     let diagnostics = PyDict::new_bound(py);
-    let majorant_proof = serde_json::to_string(&output.majorant_proof)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    diagnostics.set_item(
-        "majorant_proof",
-        py.import_bound("json")?
+    let majorant_proof = serde_json::to_string(&output.majorant_proof).map_err(runtime_error)?;
+    set_dict_fields!(diagnostics; items
+        "majorant_proof" => py.import_bound("json")?
             .call_method1("loads", (majorant_proof,))?,
-    )?;
-    diagnostics.set_item("majorant_valid", true)?;
-    diagnostics.set_item("sample_count", output.sample_count)?;
-    diagnostics.set_item("step_count", output.step_count)?;
-    diagnostics.set_item("temporal_history_decision", "not_applicable")?;
-    diagnostics.set_item(
-        "temporal_history_reason",
-        "independent reference samples do not reuse temporal history",
-    )?;
+        "majorant_valid" => true,
+    );
+    set_dict_fields!(diagnostics, output; sample_count, step_count);
+    set_dict_fields!(diagnostics; items
+        "temporal_history_decision" => "not_applicable",
+        "temporal_history_reason" => "independent reference samples do not reuse temporal history",
+    );
     diagnostics.set_item("host_visible_bytes", output.host_visible_bytes)?;
     diagnostics.set_item("froxel_device_local_bytes", 0u64)?;
     diagnostics.set_item("density_device_local_bytes", 0u64)?;
     diagnostics.set_item("majorant_device_local_bytes", 0u64)?;
     diagnostics.set_item("staging_readback_bytes", 0u64)?;
-    diagnostics.set_item("adapter", output.adapter)?;
-    diagnostics.set_item("backend", output.backend)?;
-    diagnostics.set_item("driver", output.driver)?;
+    set_dict_fields!(diagnostics, output; adapter, backend, driver);
     diagnostics.set_item("source_revision", env!("FORGE3D_GIT_SHA_FULL"))?;
     diagnostics.set_item("executed_multi_scatter", output.executed_multi_scatter)?;
     diagnostics.set_item("single_scatter_luminance", py.None())?;
@@ -565,20 +508,14 @@ fn nephele_physical_samples(
     gate1_sample_count: usize,
     gate2_sample_count: usize,
 ) -> PyResult<PyObject> {
-    if gate1_sample_count != GATE1_RATIO_SAMPLE_COUNT {
-        return Err(PyValueError::new_err(
+    reject_if! {
+        via PyValueError::new_err;
+        gate1_sample_count != GATE1_RATIO_SAMPLE_COUNT =>
             "NEPHELE Gate 1 requires exactly 1,000,000 samples",
-        ));
-    }
-    if gate2_sample_count != GATE2_SPHERE_SAMPLE_COUNT {
-        return Err(PyValueError::new_err(
+        gate2_sample_count != GATE2_SPHERE_SAMPLE_COUNT =>
             "NEPHELE Gate 2 requires exactly 10,000,000 samples per ensemble",
-        ));
-    }
-    if !homogeneous_distance.is_finite() || homogeneous_distance <= 0.0 {
-        return Err(PyValueError::new_err(
+        !homogeneous_distance.is_finite() || homogeneous_distance <= 0.0 =>
             "homogeneous slab distance must be finite and positive",
-        ));
     }
     let homogeneous_majorant =
         MajorantGrid::construct(homogeneous.medium(), homogeneous.version_value())
@@ -602,23 +539,22 @@ fn nephele_physical_samples(
     };
     let distance = bounds.max[2] - bounds.min[2];
     let sigma_t = homogeneous.medium().sigma_t().components()[0];
-    if sigma_t <= 0.0
-        || homogeneous
-            .medium()
-            .sigma_t()
-            .components()
-            .iter()
-            .any(|value| *value != sigma_t)
-        || homogeneous
-            .medium()
-            .sigma_s()
-            .components()
-            .iter()
-            .any(|value| *value < 0.0)
-    {
-        return Err(PyValueError::new_err(
+    reject_if! {
+        sigma_t <= 0.0
+            || homogeneous
+                .medium()
+                .sigma_t()
+                .components()
+                .iter()
+                .any(|value| *value != sigma_t)
+            || homogeneous
+                .medium()
+                .sigma_s()
+                .components()
+                .iter()
+                .any(|value| *value < 0.0) => PyValueError::new_err(
             "physical slab requires a positive spectrally homogeneous extinction",
-        ));
+        ),
     }
     let albedo = homogeneous.medium().sigma_s().components()[0] / sigma_t;
     let mut homogeneous_values = Vec::with_capacity(gate1_sample_count);
@@ -628,10 +564,7 @@ fn nephele_physical_samples(
     let mut transmitted = Vec::with_capacity(gate2_sample_count);
     let mut scattered_out = Vec::with_capacity(gate2_sample_count);
     let mut absorbed = Vec::with_capacity(gate2_sample_count);
-    let ray = Ray {
-        origin: [0.0; 3],
-        direction: [1.0, 0.0, 0.0],
-    };
+    let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0]);
     for sample in 0..gate1_sample_count as u64 {
         let homogeneous_identity = SampleIdentity {
             frame: 0x4e45_5048_1001,
@@ -697,15 +630,12 @@ fn nephele_physical_samples(
             let throughput =
                 Rgb::new([albedo; 3], "single-scatter slab albedo").map_err(media_error)?;
             for trial in 0..4u64 {
-                if let Some(scale) = russian_roulette(
+                apply_if!(let Some(scale) = russian_roulette(
                     throughput,
                     homogeneous_identity.uniform(0x2000 + trial),
                     0.0,
                 )
-                .map_err(media_error)?
-                {
-                    roulette_contribution += f64::from(albedo * scale) * 0.25;
-                }
+                .map_err(media_error)? => roulette_contribution += f64::from(albedo * scale) * 0.25);
             }
         }
         rr_on.push(roulette_contribution);
@@ -728,26 +658,20 @@ fn nephele_physical_samples(
         );
     }
     let result = PyDict::new_bound(py);
-    result.set_item(
-        "homogeneous_ratio",
-        PyArray1::from_vec_bound(py, homogeneous_values),
-    )?;
-    result.set_item(
-        "heterogeneous_ratio",
-        PyArray1::from_vec_bound(py, heterogeneous_values),
-    )?;
+    set_dict_fields!(result; items
+        "homogeneous_ratio" => PyArray1::from_vec_bound(py, homogeneous_values),
+        "heterogeneous_ratio" => PyArray1::from_vec_bound(py, heterogeneous_values),
+    );
     result.set_item("rr_on", PyArray1::from_vec_bound(py, rr_on))?;
     result.set_item("rr_off", PyArray1::from_vec_bound(py, rr_off))?;
     result.set_item("transmitted", PyArray1::from_vec_bound(py, transmitted))?;
     result.set_item("scattered_out", PyArray1::from_vec_bound(py, scattered_out))?;
     result.set_item("absorbed", PyArray1::from_vec_bound(py, absorbed))?;
-    result.set_item("gate1_sample_count", gate1_sample_count)?;
-    result.set_item("gate2_sample_count", gate2_sample_count)?;
-    result.set_item("source_revision", env!("FORGE3D_GIT_SHA_FULL"))?;
-    result.set_item(
-        "implementation",
-        "canonical-ratio-delta-roulette-and-analog-sphere-v2",
-    )?;
+    set_dict_fields!(result; gate1_sample_count, gate2_sample_count);
+    set_dict_fields!(result; items
+        "source_revision" => env!("FORGE3D_GIT_SHA_FULL"),
+        "implementation" => "canonical-ratio-delta-roulette-and-analog-sphere-v2",
+    );
     Ok(result.into())
 }
 

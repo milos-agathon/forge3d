@@ -1,5 +1,12 @@
 //! Authoritative CPU resolve shared by the adjudication render paths.
 
+/// Apply the sRGB transfer curve without clamping the linear input.
+#[inline]
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
+    select_value!(c <= 0.003_130_8 =>
+        12.92 * c; otherwise 1.055 * c.powf(1.0 / 2.4) - 0.055)
+}
+
 /// Resolve a linear HDR RGBA buffer (f32, RGBA interleaved) to sRGB-encoded RGBA8.
 ///
 /// AUTHORITATIVE TONEMAP OPERATOR: Reinhard with pre-exposure, `x / (1 + x)` with
@@ -9,19 +16,12 @@
 /// matched signals (tonemap parity by construction). Output is encoded with the
 /// piecewise IEC 61966-2-1 sRGB curve; alpha is forced to 255.
 pub fn resolve_reference_hdr_to_rgba8(hdr_rgba: &[f32], exposure: f32) -> Vec<u8> {
-    fn srgb_encode(c: f32) -> f32 {
-        if c <= 0.003_130_8 {
-            12.92 * c
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
-        }
-    }
     let mut out = Vec::with_capacity(hdr_rgba.len());
     for px in hdr_rgba.chunks_exact(4) {
         for &c in &px[..3] {
             let x = c.max(0.0) * exposure;
             let t = x / (1.0 + x);
-            let s = srgb_encode(t).clamp(0.0, 1.0);
+            let s = linear_to_srgb(t).clamp(0.0, 1.0);
             out.push((s * 255.0 + 0.5) as u8);
         }
         out.push(255u8);

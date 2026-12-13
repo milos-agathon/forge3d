@@ -1,5 +1,6 @@
 //! Unbiased heterogeneous-media reference kernel shared by terrain reference callers.
 
+use crate::core::error::OrError as _;
 use super::model::normalize;
 use super::{
     delta_track_counted, power_heuristic, ratio_track, russian_roulette, DirectionalSun,
@@ -50,12 +51,10 @@ pub struct ReferenceTransportConfig {
 
 impl ReferenceTransportConfig {
     fn validate(self) -> Result<(), MediaError> {
-        if !self.roulette_minimum_probability.is_finite()
-            || !(0.0..=1.0).contains(&self.roulette_minimum_probability)
-        {
-            return Err(MediaError::InvalidTransport(
-                "roulette minimum must be a finite probability".into(),
-            ));
+        reject_if! {
+            !self.roulette_minimum_probability.is_finite()
+                || !(0.0..=1.0).contains(&self.roulette_minimum_probability) =>
+                MediaError::transport("roulette minimum must be a finite probability"),
         }
         Ok(())
     }
@@ -166,9 +165,8 @@ fn trace_reference_core<S: ReferenceScene>(
     config.validate()?;
     let mut ray = Ray {
         origin: camera_ray.origin,
-        direction: normalize(camera_ray.direction).ok_or_else(|| {
-            MediaError::InvalidTransport("camera direction must be finite and nonzero".into())
-        })?,
+        direction: normalize(camera_ray.direction)
+            .or_message(MediaError::InvalidTransport, "camera direction must be finite and nonzero")?,
     };
     let mut throughput = std::array::from_fn::<_, 3, _>(|c| {
         if channel.is_none_or(|selected| selected == c) {
@@ -189,9 +187,7 @@ fn trace_reference_core<S: ReferenceScene>(
         let geometry_reach = scene.geometry_reach(ray)?;
         validate_distance(geometry_reach)?;
         let surface = scene.intersect(ray, geometry_reach)?;
-        if let Some(hit) = surface {
-            validate_surface_hit(hit, geometry_reach)?;
-        }
+        apply_if!(let Some(hit) = surface => validate_surface_hit(hit, geometry_reach)?);
         let geometry_distance = surface.map_or(geometry_reach, |hit| hit.distance);
         let interval = validated_medium_interval(scene, ray, geometry_distance)?;
         let (collision, weights, steps) = if let Some(interval) = interval {
@@ -228,15 +224,10 @@ fn trace_reference_core<S: ReferenceScene>(
                     throughput[c] = 0.0;
                 }
             }
-            if throughput == [0.0; 3] {
-                break;
-            }
+            break_if!(throughput == [0.0; 3]);
 
             let to_sun = sun.direction_to_sun;
-            let sun_ray = Ray {
-                origin: collision.position,
-                direction: to_sun,
-            };
+            let sun_ray = Ray::new(collision.position, to_sun);
             let sun_distance = scene.geometry_reach(sun_ray)?;
             validate_distance(sun_distance)?;
             if !scene.occluded(sun_ray, sun_distance)? {
@@ -268,10 +259,7 @@ fn trace_reference_core<S: ReferenceScene>(
                 bounce_id.uniform(12),
                 bounce_id.uniform(13),
             ])?;
-            let env_ray = Ray {
-                origin: collision.position,
-                direction: env.direction,
-            };
+            let env_ray = Ray::new(collision.position, env.direction);
             let env_distance = scene.geometry_reach(env_ray)?;
             validate_distance(env_distance)?;
             if !scene.occluded(env_ray, env_distance)? {
@@ -309,23 +297,17 @@ fn trace_reference_core<S: ReferenceScene>(
                 *value *= phase.value / phase.pdf;
             }
             previous_continuation_pdf = Some(phase.pdf);
-            ray = Ray {
-                origin: collision.position,
-                direction: phase.direction,
-            };
+            ray = Ray::new(collision.position, phase.direction);
         } else if let Some(hit) = surface {
             surface_count += 1;
             let albedo = hit.albedo.components();
             let normal = normalize(hit.normal).ok_or_else(|| {
-                MediaError::InvalidTransport("surface normal must be finite and nonzero".into())
+                MediaError::transport("surface normal must be finite and nonzero")
             })?;
             let to_sun = sun.direction_to_sun;
             let cosine = dot(normal, to_sun).max(0.0);
             if cosine > 0.0 {
-                let sun_ray = Ray {
-                    origin: hit.position,
-                    direction: to_sun,
-                };
+                let sun_ray = Ray::new(hit.position, to_sun);
                 let sun_distance = scene.geometry_reach(sun_ray)?;
                 validate_distance(sun_distance)?;
                 if !scene.occluded(sun_ray, sun_distance)? {
@@ -359,10 +341,7 @@ fn trace_reference_core<S: ReferenceScene>(
             ])?;
             let cos_l = dot(normal, env.direction).max(0.0);
             if cos_l > 0.0 {
-                let env_ray = Ray {
-                    origin: hit.position,
-                    direction: env.direction,
-                };
+                let env_ray = Ray::new(hit.position, env.direction);
                 let reach = scene.geometry_reach(env_ray)?;
                 validate_distance(reach)?;
                 if !scene.occluded(env_ray, reach)? {
@@ -396,17 +375,11 @@ fn trace_reference_core<S: ReferenceScene>(
             }
             previous_continuation_pdf =
                 Some(dot(normal, direction).max(0.0) / std::f32::consts::PI);
-            ray = Ray {
-                origin: hit.position,
-                direction,
-            };
+            ray = Ray::new(hit.position, direction);
         } else {
             let env = environment.radiance(ray.direction).components();
-            let weight = if let Some(phase_pdf) = previous_continuation_pdf {
-                power_heuristic(phase_pdf, environment.pdf(ray.direction))?.0
-            } else {
-                1.0
-            };
+            let weight = select_value!(let Some(phase_pdf) = previous_continuation_pdf =>
+                power_heuristic(phase_pdf, environment.pdf(ray.direction))?.0; otherwise 1.0);
             for c in 0..3 {
                 radiance[c] += throughput[c] * env[c] * weight;
             }
@@ -415,30 +388,26 @@ fn trace_reference_core<S: ReferenceScene>(
 
         if bounce >= config.roulette_start_bounce {
             let rgb = Rgb::new(throughput, "reference throughput")?;
-            let Some(scale) = russian_roulette(
-                rgb,
-                bounce_id.uniform(40),
-                config.roulette_minimum_probability,
-            )?
-            else {
-                break;
-            };
+            let_or! {
+                Some(scale) = russian_roulette(
+                    rgb,
+                    bounce_id.uniform(40),
+                    config.roulette_minimum_probability,
+                )? => break,
+            }
             for value in &mut throughput {
                 *value *= scale;
             }
         }
-        if throughput
-            .iter()
-            .chain(radiance.iter())
-            .any(|value| !value.is_finite() || *value < 0.0)
-        {
-            return Err(MediaError::InvalidTransport(
-                "reference path produced non-finite or negative transport".into(),
-            ));
+        reject_if! {
+            throughput
+                .iter()
+                .chain(radiance.iter())
+                .any(|value| !value.is_finite() || *value < 0.0) =>
+                    MediaError::transport("reference path produced non-finite or negative transport"),
         }
-        bounce = bounce.checked_add(1).ok_or_else(|| {
-            MediaError::InvalidTransport("reference bounce identity overflowed".into())
-        })?;
+        bounce = bounce.checked_add(1)
+            .or_message(MediaError::InvalidTransport, "reference bounce identity overflowed")?;
     }
 
     Ok(ReferenceRgbTransportSample {
@@ -454,20 +423,17 @@ fn exact_ternary(mut random_bits: impl FnMut() -> u64) -> usize {
         let bits = random_bits();
         // 0..u64::MAX contains u64::MAX values, exactly divisible by three.
         // Rejecting the sole remaining value makes modulo reduction unbiased.
-        if bits != u64::MAX {
-            return (bits % 3) as usize;
-        }
+        return_if!(bits != u64::MAX => (bits % 3) as usize);
     }
 }
 
 fn validate_distance(distance: f32) -> Result<(), MediaError> {
-    if distance.is_finite() && distance >= 0.0 {
-        Ok(())
-    } else {
-        Err(MediaError::InvalidTransport(
+    result_if!(
+        distance.is_finite() && distance >= 0.0 => (),
+        MediaError::InvalidTransport(
             "scene segment distances must be finite and non-negative".into(),
-        ))
-    }
+        ),
+    )
 }
 
 fn validated_medium_interval<S: ReferenceScene>(
@@ -475,31 +441,20 @@ fn validated_medium_interval<S: ReferenceScene>(
     ray: Ray,
     maximum_distance: f32,
 ) -> Result<Option<ReferenceMediumInterval>, MediaError> {
-    let Some(interval) = scene.medium_interval(ray, maximum_distance)? else {
-        return Ok(None);
-    };
-    if !interval.start.is_finite()
-        || !interval.end.is_finite()
-        || interval.start < 0.0
-        || interval.end < interval.start
-        || interval.end > maximum_distance
-    {
-        return Err(MediaError::InvalidTransport(
-            "scene returned an invalid medium interval".into(),
-        ));
+    let_or!(Some(interval) = scene.medium_interval(ray, maximum_distance)? => return Ok(None));
+    reject_if! {
+        !interval.start.is_finite()
+            || !interval.end.is_finite()
+            || interval.start < 0.0
+            || interval.end < interval.start
+            || interval.end > maximum_distance =>
+                MediaError::transport("scene returned an invalid medium interval"),
     }
     Ok((interval.end > interval.start).then_some(interval))
 }
 
 fn shifted_ray(ray: Ray, distance: f32) -> Ray {
-    Ray {
-        origin: [
-            ray.origin[0] + ray.direction[0] * distance,
-            ray.origin[1] + ray.direction[1] * distance,
-            ray.origin[2] + ray.direction[2] * distance,
-        ],
-        direction: ray.direction,
-    }
+    Ray::new(ray.at(distance), ray.direction)
 }
 
 fn reference_transmittance<S: ReferenceScene>(
@@ -521,19 +476,17 @@ fn reference_transmittance<S: ReferenceScene>(
 }
 
 fn validate_surface_hit(hit: ReferenceSurfaceHit, maximum_distance: f32) -> Result<(), MediaError> {
-    if !hit.distance.is_finite()
-        || hit.distance < 0.0
-        || hit.distance > maximum_distance
-        || hit
-            .position
-            .iter()
-            .chain(&hit.normal)
-            .any(|value| !value.is_finite())
-        || normalize(hit.normal).is_none()
-    {
-        return Err(MediaError::InvalidTransport(
-            "reference scene returned an invalid surface hit".into(),
-        ));
+    reject_if! {
+        !hit.distance.is_finite()
+            || hit.distance < 0.0
+            || hit.distance > maximum_distance
+            || hit
+                .position
+                .iter()
+                .chain(&hit.normal)
+                .any(|value| !value.is_finite())
+            || normalize(hit.normal).is_none() =>
+                MediaError::transport("reference scene returned an invalid surface hit"),
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 use crate::cli::gi_types::GiVizMode;
-use crate::core::resource_tracker::{tracked_create_buffer_init, tracked_create_texture};
+use crate::core::gpu_types::{dispatch_single_group, draw_fullscreen, RenderPassExt as _};
+use crate::core::resource_tracker::{tracked_updatable_uniform_buffer, tracked_texture_2d};
 use crate::core::screen_space_effects::ScreenSpaceEffectsManager;
 use crate::viewer::viewer_enums::VizMode;
 use crate::viewer::Viewer;
@@ -12,6 +13,7 @@ impl Viewer {
         zv: &wgpu::TextureView,
         target_view: &wgpu::TextureView,
     ) {
+        use crate::core::gpu_types::{descriptor, color_attachment};
         // If SSR is enabled, compute the pre-tonemap lighting now so SSR can sample it
         if gi.is_enabled(crate::core::screen_space_effects::ScreenSpaceEffect::SSR) {
             // Build lighting into lit_output_view
@@ -23,17 +25,13 @@ impl Viewer {
             let gx = (self.config.width + 7) / 8;
             let gy = (self.config.height + 7) / 8;
             {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("viewer.lit.compute.pre_ssr"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.lit_pipeline);
-                cpass.set_bind_group(0, &bg, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
+                let mut cpass = encoder
+                    .begin_compute_pass(&descriptor::compute_pass("viewer.lit.compute.pre_ssr"));
+                dispatch_single_group(&mut cpass, &self.lit.pipeline, &bg, [gx, gy, 1]);
             }
             // Provide SSR with the lit buffer as scene color
             let lit_view_for_ssr = self
-                .lit_output
+                .lit.output.texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
             gi.set_ssr_scene_color_view(lit_view_for_ssr);
         }
@@ -45,7 +43,7 @@ impl Viewer {
         let _ = gi.execute(&self.device, encoder, None, None);
 
         // Composite the material GBuffer to the swapchain
-        if let Some(comp_pl) = self.comp_pipeline.as_ref() {
+        if let Some(comp_pl) = self.geometry.comp_pipeline.as_ref() {
             // Select source texture based on viz_mode
             // If Lit, compute into lit_output first
             if matches!(self.viz_mode, VizMode::Lit) {
@@ -57,13 +55,9 @@ impl Viewer {
                 let gx = (self.config.width + 7) / 8;
                 let gy = (self.config.height + 7) / 8;
                 {
-                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("viewer.lit.compute"),
-                        timestamp_writes: None,
-                    });
-                    cpass.set_pipeline(&self.lit_pipeline);
-                    cpass.set_bind_group(0, &bg, &[]);
-                    cpass.dispatch_workgroups(gx, gy, 1);
+                    let mut cpass =
+                        encoder.begin_compute_pass(&descriptor::compute_pass("viewer.lit.compute"));
+                    dispatch_single_group(&mut cpass, &self.lit.pipeline, &bg, [gx, gy, 1]);
                 }
             }
 
@@ -81,7 +75,7 @@ impl Viewer {
                         &self.device,
                         encoder,
                         &self.queue,
-                        &self.lit_output_view,
+                        &self.lit.output.view,
                         &gi.gbuffer().velocity_view,
                         &gi.gbuffer().depth_view,
                     )
@@ -120,7 +114,7 @@ impl Viewer {
                             (0u32, &gi.gbuffer().material_view)
                         }
                     }
-                    GiVizMode::Composite => (0u32, &self.gi_debug_view),
+                    GiVizMode::Composite => (0u32, &self.gi_targets.gi_debug.view),
                     GiVizMode::Ao => {
                         if let Some(v) = gi.ao_resolved_view() {
                             (3u32, v)
@@ -139,7 +133,7 @@ impl Viewer {
                         if let Some(v) = gi.ssr_final_view() {
                             (0u32, v)
                         } else {
-                            (0u32, &self.lit_output_view)
+                            (0u32, &self.lit.output.view)
                         }
                     }
                 },
@@ -150,10 +144,10 @@ impl Viewer {
                             // execute has swapped the freshly written history into the read slot.
                             (0u32, taa.history_view())
                         } else {
-                            (0u32, &self.lit_output_view)
+                            (0u32, &self.lit.output.view)
                         }
                     } else {
-                        (0u32, &self.lit_output_view)
+                        (0u32, &self.lit.output.view)
                     }
                 }
             };
@@ -169,27 +163,23 @@ impl Viewer {
                     .write_buffer(ub, 0, bytemuck::cast_slice(&params));
                 ub
             } else {
-                let ub = match tracked_create_buffer_init(
-                    &self.device,
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("viewer.comp.uniform"),
-                        contents: bytemuck::cast_slice(&params),
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    },
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
+                let ub = value_or!(
+                    tracked_updatable_uniform_buffer(
+                        &self.device,
+                        "viewer.comp.uniform",
+                        bytemuck::cast_slice(&params),
+                    ), b, e => {
                         eprintln!("[viewer] failed to allocate comp uniform: {e}");
                         return;
-                    }
-                };
+                    },
+                );
                 self.comp_uniform = Some(ub);
                 self.comp_uniform.as_ref().unwrap()
             };
             let fog_view = if self.fog_enabled {
-                &self.fog_output_view
+                &self.fog_resources.fog_output.view
             } else {
-                &self.fog_zero_view
+                &self.fog_resources.fog_zero_view
             };
             let Some(comp_key) = self.ensure_composite_bind_group(
                 &gi.gbuffer().depth_view,
@@ -204,23 +194,14 @@ impl Viewer {
                 let comp_bg = comp_bind_group_cache
                     .get(&comp_key)
                     .expect("composite bind group cache populated");
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer.comp.pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                pass.set_pipeline(comp_pl);
-                pass.set_bind_group(0, comp_bg, &[]);
-                pass.draw(0..3, 0..1);
+                let mut pass = encoder.color_pass(
+                    "viewer.comp.pass",
+                    &[Some(color_attachment(
+                        target_view,
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    ))],
+                );
+                draw_fullscreen(&mut pass, comp_pl, comp_bg);
             }
 
             // If a snapshot is requested, render the composite to an offscreen texture too
@@ -232,49 +213,29 @@ impl Viewer {
                 let snap_w = self.config.width;
                 let snap_h = self.config.height;
 
-                let snap_tex = match tracked_create_texture(
-                    &self.device,
-                    &wgpu::TextureDescriptor {
-                        label: Some("viewer.snapshot.offscreen"),
-                        size: wgpu::Extent3d {
-                            width: snap_w,
-                            height: snap_h,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: self.config.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    },
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
+                let snap_tex = value_or!(
+                    tracked_texture_2d(
+                        &self.device,
+                        "viewer.snapshot.offscreen",
+                        snap_w,
+                        snap_h,
+                        self.config.format,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    ), t, e => {
                         eprintln!("[viewer] failed to allocate snapshot texture: {e}");
                         return;
-                    }
-                };
+                    },
+                );
                 let snap_view = snap_tex.create_view(&wgpu::TextureViewDescriptor::default());
                 {
-                    let mut pass_snap = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("viewer.comp.pass.snapshot"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &snap_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    pass_snap.set_pipeline(comp_pl);
-                    pass_snap.set_bind_group(0, &comp_bg, &[]);
-                    pass_snap.draw(0..3, 0..1);
+                    let mut pass_snap = encoder.color_pass(
+                        "viewer.comp.pass.snapshot",
+                        &[Some(color_attachment(
+                            &snap_view,
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        ))],
+                    );
+                    draw_fullscreen(&mut pass_snap, comp_pl, &comp_bg);
                 }
                 self.pending_snapshot_tex = Some(snap_tex);
             }

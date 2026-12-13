@@ -11,31 +11,27 @@ use crate::geometry::overlay::{
 use crate::gis::error::{GisError, GisResult};
 
 use super::model::{
-    Coord, Geometry, BACKEND_UNAVAILABLE, EMPTY_GEOMETRY, INVALID_GEOMETRY,
-    UNSUPPORTED_GEOMETRY_TYPE,
+    Coord, Geometry, GeometryParts, BACKEND_UNAVAILABLE, EMPTY_GEOMETRY, UNSUPPORTED_GEOMETRY_TYPE,
 };
 
 pub(super) use super::topology_buffer::buffer_topology;
 pub(super) use super::topology_simplify::simplify_topology;
 
 pub(crate) fn require_topology_backend(operation: &str) -> GisResult<()> {
-    if operation == "buffer_geometry" && !cfg!(feature = "geos-topology") {
-        return Err(GisError::BackendUnavailable(format!(
-            "{BACKEND_UNAVAILABLE}: geos-topology feature required for buffer_geometry"
-        )));
-    }
-    if operation == "make_valid" {
-        return Err(GisError::BackendUnavailable(format!(
-            "{BACKEND_UNAVAILABLE}: make_valid is not implemented"
-        )));
-    }
-    Ok(())
+    let reason = match operation {
+        "buffer_geometry" if !cfg!(feature = "geos-topology") => {
+            "geos-topology feature required for buffer_geometry"
+        }
+        "make_valid" => "make_valid is not implemented",
+        _ => return Ok(()),
+    };
+    Err(GisError::BackendUnavailable(format!(
+        "{BACKEND_UNAVAILABLE}: {reason}"
+    )))
 }
 
 fn ring_to_overlay(ring: &[Coord]) -> Vec<Point> {
-    ring.iter()
-        .map(|coord| Point::new(coord.x, coord.y))
-        .collect()
+    crate::util::map_collect(ring.iter(), |coord| Point::new(coord.x, coord.y))
 }
 
 fn polygon_to_overlay(rings: &[Vec<Coord>]) -> GisResult<Polygon> {
@@ -44,58 +40,40 @@ fn polygon_to_overlay(rings: &[Vec<Coord>]) -> GisResult<Polygon> {
         .ok_or_else(|| GisError::InvalidGeometry(format!("{EMPTY_GEOMETRY}: Polygon is empty")))?;
     Ok(Polygon {
         exterior: ring_to_overlay(exterior),
-        holes: rings[1..]
-            .iter()
-            .map(|ring| ring_to_overlay(ring))
-            .collect(),
+        holes: crate::util::map_collect(rings[1..].iter(), |ring| ring_to_overlay(ring)),
     })
 }
 
 fn polygonal_to_overlay(geometry: &Geometry, operation: &str) -> GisResult<MultiPolygon> {
-    match geometry {
-        Geometry::Empty => Ok(MultiPolygon::default()),
-        Geometry::Polygon(rings) => Ok(MultiPolygon(vec![polygon_to_overlay(rings)?])),
-        Geometry::MultiPolygon(polygons) => polygons
+    match geometry.parts() {
+        GeometryParts::Empty => Ok(MultiPolygon::default()),
+        GeometryParts::Polygons(polygons) => polygons
             .iter()
             .map(|rings| polygon_to_overlay(rings))
             .collect::<GisResult<Vec<_>>>()
             .map(MultiPolygon),
-        other => Err(GisError::InvalidGeometry(format!(
+        _ => Err(GisError::InvalidGeometry(format!(
             "{UNSUPPORTED_GEOMETRY_TYPE}: {operation} supports Polygon and MultiPolygon, got {}",
-            other.geometry_type()
+            geometry.geometry_type()
         ))),
     }
 }
 
 fn ring_from_overlay(ring: &[Point]) -> Vec<Coord> {
-    ring.iter()
-        .map(|point| Coord {
-            x: point.x,
-            y: point.y,
-        })
-        .collect()
+    crate::util::map_collect(ring.iter(), |point| Coord {
+        x: point.x,
+        y: point.y,
+    })
 }
 
 fn polygonal_from_overlay(value: MultiPolygon) -> Geometry {
-    let mut polygons = value
-        .0
-        .into_iter()
-        .map(|polygon| {
-            std::iter::once(ring_from_overlay(&polygon.exterior))
-                .chain(polygon.holes.iter().map(|hole| ring_from_overlay(hole)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    if polygons.is_empty() {
-        Geometry::Empty
-    } else if polygons.len() == 1 {
-        match polygons.pop() {
-            Some(polygon) => Geometry::Polygon(polygon),
-            None => Geometry::Empty,
-        }
-    } else {
-        Geometry::MultiPolygon(polygons)
-    }
+    let polygons = crate::util::map_vec(value.0.into_iter(), |polygon| {
+        std::iter::once(ring_from_overlay(&polygon.exterior))
+            .chain(polygon.holes.iter().map(|hole| ring_from_overlay(hole)))
+            .collect::<Vec<_>>()
+    });
+    select_value!(polygons.is_empty() =>
+        Geometry::Empty; otherwise Geometry::from_polygons(polygons))
 }
 
 fn exact_overlay(
@@ -108,15 +86,11 @@ fn exact_overlay(
     let right = polygonal_to_overlay(right, operation_name)?;
     overlay(&left, &right, operation)
         .map(|result| polygonal_from_overlay(result.geometry))
-        .map_err(|error| {
-            GisError::InvalidGeometry(format!("{INVALID_GEOMETRY}: {operation_name}: {error}"))
-        })
+        .map_err(|error| GisError::invalid_geometry(format_args!("{operation_name}: {error}")))
 }
 
 pub(super) fn union_polygonal(geometries: &[Geometry]) -> GisResult<Geometry> {
-    let Some(first) = geometries.first() else {
-        return Ok(Geometry::Empty);
-    };
+    let_or!(Some(first) = geometries.first() => return Ok(Geometry::Empty));
     let mut output = first.clone();
     // Validate a singleton too; otherwise an unsupported geometry could pass
     // through without reaching the overlay adapter.

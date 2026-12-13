@@ -1,17 +1,16 @@
+use crate::core::gpu_types::{DeviceSetup as _, texture_usage, QueueUpload as _};
 #[cfg(feature = "enable-gpu-instancing")]
 use super::core::TERRAIN_DEPTH_FORMAT;
 use super::*;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture,
-};
+use crate::core::resource_tracker::{tracked_single_level_texture, StorageBufferUsage};
+use wgpu::{Adapter, Device, Queue};
 
 impl TerrainScene {
     /// Internal constructor used by Python and (later) the viewer.
-    pub fn new(
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-        adapter: Arc<wgpu::Adapter>,
-    ) -> Result<Self> {
+    pub fn new(device: Arc<Device>, queue: Arc<Queue>, adapter: Arc<Adapter>) -> Result<Self> {
+        use crate::core::gpu_types::{descriptor, extent_2d};
+        #[cfg(feature = "enable-globe")]
+        use crate::core::{gpu_types::layout, resource_tracker::tracked_empty_uniform_buffer};
         let allocation_owner = crate::core::resource_tracker::AllocationOwner::new();
         let _allocation_scope = allocation_owner.activate();
         let height_page_table_fallback_buffer = {
@@ -24,133 +23,65 @@ impl TerrainScene {
         let blit_bind_group_layout = base_layouts.blit_bind_group_layout;
 
         let base_resources = create_base_init_resources(device.as_ref(), queue.as_ref())?;
-        let sampler_linear = base_resources.sampler_linear;
-        let height_curve_lut_sampler = base_resources.height_curve_lut_sampler;
+        bind_fields!(base_resources; sampler_linear, height_curve_lut_sampler);
         let atmosphere_resources =
             create_atmosphere_init_resources(device.as_ref(), queue.as_ref())?;
-        let sky_bind_group_layout0 = atmosphere_resources.sky_bind_group_layout0;
-        let sky_bind_group_layout1 = atmosphere_resources.sky_bind_group_layout1;
-        let sky_pipeline = atmosphere_resources.sky_pipeline;
-        let aether_sky_bind_group_layout2 = atmosphere_resources.aether_sky_bind_group_layout2;
-        let aether_sky_pipeline = atmosphere_resources.aether_sky_pipeline;
-        let atmosphere_lut_cache = atmosphere_resources.atmosphere_lut_cache;
-        let sky_fallback_texture = atmosphere_resources.sky_fallback_texture;
-        let sky_fallback_view = atmosphere_resources.sky_fallback_view;
+        bind_fields!(atmosphere_resources;
+            sky_bind_group_layout0, sky_bind_group_layout1, sky_pipeline,
+            aether_sky_bind_group_layout2, aether_sky_pipeline, atmosphere_lut_cache,
+            sky_fallback_texture, sky_fallback_view,
+        );
         let atmosphere_scattering_fallback_texture =
             atmosphere_resources.scattering_fallback_texture;
         let atmosphere_scattering_fallback_view = atmosphere_resources.scattering_fallback_view;
-        let height_curve_identity_texture = base_resources.height_curve_identity_texture;
-        let height_curve_identity_view = base_resources.height_curve_identity_view;
-        let water_mask_fallback_texture = base_resources.water_mask_fallback_texture;
-        let water_mask_fallback_view = base_resources.water_mask_fallback_view;
-        let detail_normal_fallback_view = base_resources.detail_normal_fallback_view;
-        let detail_normal_sampler = base_resources.detail_normal_sampler;
+        bind_fields!(base_resources;
+            height_curve_identity_texture, height_curve_identity_view, water_mask_fallback_texture,
+            water_mask_fallback_view, detail_normal_fallback_view, detail_normal_sampler,
+        );
         let categorical_fallback_texture =
             crate::terrain::categorical_raster::create_id_texture(&device, 1, 1, 1)?;
         let categorical_fallback_view =
-            categorical_fallback_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            categorical_fallback_texture.default_view();
 
         let heightfield_resources =
             create_heightfield_init_resources(device.as_ref(), queue.as_ref())?;
-        let ao_debug_sampler = heightfield_resources.ao_debug_sampler;
-        let ao_debug_fallback_texture = heightfield_resources.ao_debug_fallback_texture;
-        let ao_debug_fallback_view = heightfield_resources.ao_debug_fallback_view;
-        let height_ao_fallback_view = heightfield_resources.height_ao_fallback_view;
-        let height_ao_sampler = heightfield_resources.height_ao_sampler;
-        let height_ao_compute_pipeline = heightfield_resources.height_ao_compute_pipeline;
-        let height_ao_bind_group_layout = heightfield_resources.height_ao_bind_group_layout;
-        let height_ao_uniform_buffer = heightfield_resources.height_ao_uniform_buffer;
-        let sun_vis_fallback_view = heightfield_resources.sun_vis_fallback_view;
-        let sun_vis_sampler = heightfield_resources.sun_vis_sampler;
-        let sun_vis_compute_pipeline = heightfield_resources.sun_vis_compute_pipeline;
-        let sun_vis_bind_group_layout = heightfield_resources.sun_vis_bind_group_layout;
-        let sun_vis_uniform_buffer = heightfield_resources.sun_vis_uniform_buffer;
-
         let light_buffer = LightBuffer::new(&device)?;
-        let color_format = if crate::core::gpu::deterministic_mode() {
-            wgpu::TextureFormat::Rgba16Float
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
+        let color_format = select_value!(crate::core::gpu::deterministic_mode() =>
+            wgpu::TextureFormat::Rgba16Float; otherwise wgpu::TextureFormat::Rgba8Unorm);
         let light_buffer_layout = light_buffer.bind_group_layout();
 
         let shadow_bind_group_layout = Self::create_shadow_bind_group_layout(device.as_ref());
 
         let fog_bind_group_layout = Self::create_fog_bind_group_layout(device.as_ref());
-        let fog_uniform_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.fog.uniform_buffer"),
-                contents: bytemuck::bytes_of(&FogUniforms::disabled()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+        let fog_uniform_buffer = device
+            .tracked_updatable_uniform("terrain.fog.uniform_buffer", &FogUniforms::disabled())?;
+        let media_light_transmittance_fallback_texture = tracked_single_level_texture(
+            &device, "nephele.media.light_transmittance.fallback", extent_2d(1, 1),
+            wgpu::TextureDimension::D3, wgpu::TextureFormat::Rgba16Float, texture_usage::SAMPLED_UPLOAD,
         )?;
-        let media_light_transmittance_fallback_texture = tracked_create_texture(
-            &device,
-            &wgpu::TextureDescriptor {
-                label: Some("nephele.media.light_transmittance.fallback"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &media_light_transmittance_fallback_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        queue.write_image_2d(
+            &media_light_transmittance_fallback_texture,
             bytemuck::cast_slice(&[half::f16::ONE.to_bits(); 4]),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
+            8, 1, 1,
         );
-        let media_light_transmittance_fallback_view = media_light_transmittance_fallback_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let media_light_transmittance_fallback_view = media_light_transmittance_fallback_texture.default_view();
 
         let water_reflection_bind_group_layout =
             Self::create_water_reflection_bind_group_layout(device.as_ref());
         let water_reflection_resources =
             create_water_reflection_init_resources(device.as_ref(), queue.as_ref(), color_format)?;
-        let water_reflection_uniform_buffer =
-            water_reflection_resources.water_reflection_uniform_buffer;
-        let water_reflection_texture = water_reflection_resources.water_reflection_texture;
-        let water_reflection_view = water_reflection_resources.water_reflection_view;
-        let water_reflection_sampler = water_reflection_resources.water_reflection_sampler;
-        let water_reflection_depth_texture =
-            water_reflection_resources.water_reflection_depth_texture;
-        let water_reflection_depth_view = water_reflection_resources.water_reflection_depth_view;
-        let water_reflection_size = water_reflection_resources.water_reflection_size;
-        let water_reflection_fallback_view =
-            water_reflection_resources.water_reflection_fallback_view;
+        bind_fields!(water_reflection_resources;
+            water_reflection_uniform_buffer, water_reflection_texture, water_reflection_view,
+            water_reflection_sampler, water_reflection_depth_texture, water_reflection_depth_view,
+            water_reflection_size, water_reflection_fallback_view,
+        );
 
         let material_layer_bind_group_layout =
             Self::create_material_layer_bind_group_layout(device.as_ref());
         let visibility_resolve_bind_group_layout =
             Self::create_visibility_resolve_bind_group_layout(device.as_ref());
-        let material_layer_uniform_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.material_layer.uniform_buffer"),
-                contents: bytemuck::bytes_of(&MaterialLayerUniforms::disabled()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+        let material_layer_uniform_buffer = device.tracked_updatable_uniform(
+            "terrain.material_layer.uniform_buffer", &MaterialLayerUniforms::disabled(),
         )?;
 
         // VT fallback resources
@@ -180,288 +111,132 @@ impl TerrainScene {
         let mut vt_atlas_fallback_views = Vec::with_capacity(fallback_specs.len());
         for (index, (format, data)) in fallback_specs.into_iter().enumerate() {
             let side = if format.is_compressed() { 4 } else { 1 };
-            let texture = tracked_create_texture(
-                &device,
-                &wgpu::TextureDescriptor {
-                    label: Some("vt_atlas_fallback"),
-                    size: wgpu::Extent3d {
-                        width: side,
-                        height: side,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-            )?;
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("vt_atlas_fallback_view"),
-                format: Some(format),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                ..Default::default()
-            });
+            let texture = device.tracked_sampled_upload("vt_atlas_fallback", [side, side], format)?;
+            let view = texture.create_view(&crate::core::gpu_types::descriptor::formatted_2d_view(
+                "vt_atlas_fallback_view", format,
+            ));
             queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+                texture.as_image_copy(),
                 &data,
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(if format.is_compressed() { 16 } else { 4 }),
-                    rows_per_image: Some(if format.is_compressed() {
-                        side / 4
-                    } else {
-                        side
-                    }),
-                },
-                wgpu::Extent3d {
-                    width: side,
-                    height: side,
-                    depth_or_array_layers: 1,
-                },
+                descriptor::image_data_layout(
+                    if format.is_compressed() { 16 } else { 4 },
+                    select_value!(format.is_compressed() => side / 4; otherwise side),
+                ),
+                extent_2d(side, side),
             );
             debug_assert_eq!(index, vt_atlas_fallback_textures.len());
             vt_atlas_fallback_textures.push(texture);
             vt_atlas_fallback_views.push(view);
         }
 
-        let vt_page_table_fallback_texture = tracked_create_texture(
-            &device,
-            &wgpu::TextureDescriptor {
-                label: Some("vt_page_table_fallback"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: super::core::MATERIAL_LAYER_CAPACITY as u32,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-
-        let vt_page_table_fallback_view =
-            vt_page_table_fallback_texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("vt_page_table_fallback_view"),
-                format: Some(wgpu::TextureFormat::Rgba32Float),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(super::core::MATERIAL_LAYER_CAPACITY as u32),
-                ..Default::default()
-            });
-
-        let vt_page_table_fallback_data = vec![0u8; 16 * super::core::MATERIAL_LAYER_CAPACITY];
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &vt_page_table_fallback_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &vt_page_table_fallback_data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(16),
-                rows_per_image: Some(1),
-            },
+        let vt_page_table_fallback_texture = tracked_single_level_texture(
+            &device, "vt_page_table_fallback",
             wgpu::Extent3d {
                 width: 1,
                 height: 1,
                 depth_or_array_layers: super::core::MATERIAL_LAYER_CAPACITY as u32,
             },
+            wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba32Float, texture_usage::SAMPLED_UPLOAD,
+        )?;
+
+        let vt_page_table_fallback_view =
+            vt_page_table_fallback_texture.create_view(&crate::core::gpu_types::descriptor::single_mip_array_view(
+                "vt_page_table_fallback_view",
+                wgpu::TextureFormat::Rgba32Float,
+                super::core::MATERIAL_LAYER_CAPACITY as u32,
+            ));
+
+        let vt_page_table_fallback_data = vec![0u8; 16 * super::core::MATERIAL_LAYER_CAPACITY];
+        queue.write_image(
+            &vt_page_table_fallback_texture, &vt_page_table_fallback_data,
+            16,
+            crate::core::texture_layout::extent_3d(1, 1, super::core::MATERIAL_LAYER_CAPACITY as u32),
         );
 
-        let vt_uniform_buffer = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("vt_uniforms"),
-                // Must cover TerrainVTUniformsGpu (3x vec4<u32> config + 3x
-                // 2x-vec4<u32> per-family records + the bounded-feedback
-                // config3 vec4<u32> = 160 bytes). `vt_uniform_buffer_covers_gpu_struct`
-                // in virtual_texture.rs fails if this drifts.
-                size: crate::terrain::renderer::virtual_texture::VT_UNIFORM_BUFFER_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        // Must cover TerrainVTUniformsGpu (3x vec4<u32> config + 3x
+        // 2x-vec4<u32> per-family records + the bounded-feedback
+        // config3 vec4<u32> = 160 bytes). `vt_uniform_buffer_covers_gpu_struct`
+        // in virtual_texture.rs fails if this drifts.
+        let vt_uniform_buffer = device.tracked_uniform_upload(
+            "vt_uniforms", crate::terrain::renderer::virtual_texture::VT_UNIFORM_BUFFER_BYTES,
         )?;
 
-        let vt_fallback_uniform_buffer = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("vt_fallback_colors"),
-                size: 256,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let vt_fallback_uniform_buffer = device.tracked_uniform_upload("vt_fallback_colors", 256)?;
 
-        let vt_feedback_fallback_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("vt_feedback_fallback"),
-                contents: bytemuck::cast_slice(&[0u32; 4]),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
-        let vt_frame_counters_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.vt.frame_counters"),
-                contents: bytemuck::cast_slice(&[0u32; 4]),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            },
-        )?;
+        let vt_feedback_fallback_buffer = StorageBufferUsage::NO_COPY
+            .initialize(&device, "vt_feedback_fallback", bytemuck::cast_slice(&[0u32; 4]))?;
+        let vt_frame_counters_buffer = StorageBufferUsage::COPY_SRC_DST
+            .initialize(&device, "terrain.vt.frame_counters", bytemuck::cast_slice(&[0u32; 4]))?;
 
-        let vt_atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("vt_atlas_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            min_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Nearest),
-            ..Default::default()
-        });
-        let probe_grid_uniform_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.probes.grid_uniform_buffer"),
-                contents: bytemuck::bytes_of(
-                    &crate::terrain::probes::ProbeGridUniformsGpu::disabled(),
-                ),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+        let vt_atlas_sampler = device.deterministic_sampler(
+            "vt_atlas_sampler", wgpu::FilterMode::Linear, wgpu::FilterMode::Nearest,
+        );
+        let probe_grid_uniform_buffer = device.tracked_updatable_uniform(
+            "terrain.probes.grid_uniform_buffer",
+            &crate::terrain::probes::ProbeGridUniformsGpu::disabled(),
         )?;
         let probe_ssbo_init = [crate::terrain::probes::GpuProbeData::zeroed()];
-        let probe_ssbo = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.probes.ssbo"),
-                contents: bytemuck::cast_slice(&probe_ssbo_init),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let probe_ssbo = StorageBufferUsage::COPY_DST
+            .initialize(&device, "terrain.probes.ssbo", bytemuck::cast_slice(&probe_ssbo_init))?;
         let probe_grid_uniform_alloc_bytes =
             std::mem::size_of::<crate::terrain::probes::ProbeGridUniformsGpu>() as u64;
         let probe_ssbo_alloc_bytes =
             std::mem::size_of::<crate::terrain::probes::GpuProbeData>() as u64;
-        let reflection_probe_grid_uniform_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.reflection_probes.grid_uniform_buffer"),
-                contents: bytemuck::bytes_of(
-                    &crate::terrain::probes::ReflectionProbeGridUniformsGpu::disabled(),
-                ),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+        let reflection_probe_grid_uniform_buffer = device.tracked_updatable_uniform(
+            "terrain.reflection_probes.grid_uniform_buffer",
+            &crate::terrain::probes::ReflectionProbeGridUniformsGpu::disabled(),
         )?;
         let reflection_probe_grid_uniform_alloc_bytes =
             std::mem::size_of::<crate::terrain::probes::ReflectionProbeGridUniformsGpu>() as u64;
-        let reflection_probe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain.reflection_probes.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            min_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            ..Default::default()
-        });
-        let reflection_probe_fallback_texture = tracked_create_texture(
-            &device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.reflection_probes.fallback_texture"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 6,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let reflection_probe_sampler = device.deterministic_sampler(
+            "terrain.reflection_probes.sampler", wgpu::FilterMode::Linear, wgpu::FilterMode::Linear,
+        );
+        let reflection_probe_fallback_texture = tracked_single_level_texture(
+            &device, "terrain.reflection_probes.fallback_texture",
+            crate::core::texture_layout::extent_3d(1, 1, 6), wgpu::TextureDimension::D2,
+            wgpu::TextureFormat::Rgba16Float, texture_usage::SAMPLED_UPLOAD,
         )?;
         let reflection_probe_fallback_zeroes = [0u16; 4 * 6];
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &reflection_probe_fallback_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        queue.write_image(
+            &reflection_probe_fallback_texture,
             bytemuck::cast_slice(&reflection_probe_fallback_zeroes),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 6,
-            },
+            8, crate::core::texture_layout::extent_3d(1, 1, 6),
         );
         let reflection_probe_fallback_view =
-            reflection_probe_fallback_texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("terrain.reflection_probes.fallback_view"),
-                format: Some(wgpu::TextureFormat::Rgba16Float),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(6),
-            });
+            reflection_probe_fallback_texture.create_view(&crate::core::gpu_types::descriptor::single_mip_array_view(
+                "terrain.reflection_probes.fallback_view",
+                wgpu::TextureFormat::Rgba16Float,
+                6,
+            ));
         let reflection_probe_view =
-            reflection_probe_fallback_texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("terrain.reflection_probes.active_view"),
-                format: Some(wgpu::TextureFormat::Rgba16Float),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(6),
-            });
+            reflection_probe_fallback_texture.create_view(&crate::core::gpu_types::descriptor::single_mip_array_view(
+                "terrain.reflection_probes.active_view",
+                wgpu::TextureFormat::Rgba16Float,
+                6,
+            ));
 
         // A DX12 forward variant depends on the DEM and frame settings. Select
         // it on the first draw, as we already do for clipmap geometry.
         let eager_forward = !super::pipeline_cache::needs_fxc_specialization(&adapter);
-        let make_forward = || Self::create_render_pipeline(
+        let make_forward = || Self::create_forward_pipeline(
             device.as_ref(),
-            &bind_group_layout,
-            light_buffer_layout,
-            &ibl_bind_group_layout,
-            &shadow_bind_group_layout,
-            &fog_bind_group_layout,
-            &water_reflection_bind_group_layout,
-            &material_layer_bind_group_layout,
+            [
+                &bind_group_layout,
+                light_buffer_layout,
+                &ibl_bind_group_layout,
+                &shadow_bind_group_layout,
+                &fog_bind_group_layout,
+                &water_reflection_bind_group_layout,
+                &material_layer_bind_group_layout,
+            ],
             color_format,
             1,
-            super::pipeline_cache::ForwardShader::General,
+            super::pipeline_cache::ForwardGeometry::Grid(super::pipeline_cache::ForwardShader::General),
         );
         let pipeline = eager_forward.then(make_forward).transpose()?;
         let clipmap_pipeline = None;
         let water_reflection_pipeline = once_cell::sync::OnceCell::new();
-        if eager_forward {
-            water_reflection_pipeline.get_or_try_init(make_forward)?;
-        }
+        apply_if!(eager_forward => water_reflection_pipeline.get_or_try_init(make_forward)?);
 
         let blit_pipeline =
             Self::create_blit_pipeline(device.as_ref(), &blit_bind_group_layout, color_format, 1);
@@ -495,48 +270,21 @@ impl TerrainScene {
             media_tonemap_sampler,
             media_tonemap_lut_sampler,
         ) = Self::create_media_tonemap_pipeline(device.as_ref(), color_format);
-        let media_tonemap_identity_lut = tracked_create_texture(
-            device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some("nephele.media.tonemap.identity_lut"),
-                size: wgpu::Extent3d {
-                    width: 2,
-                    height: 2,
-                    depth_or_array_layers: 2,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let media_tonemap_identity_lut = tracked_single_level_texture(
+            device.as_ref(), "nephele.media.tonemap.identity_lut",
+            record_fields!(wgpu::Extent3d; (value 2; width, height, depth_or_array_layers)),
+            wgpu::TextureDimension::D3, wgpu::TextureFormat::Rgba8Unorm, texture_usage::SAMPLED_UPLOAD,
         )?;
         let identity_lut: [u8; 32] = [
             0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 0, 0, 255, 255, 255, 0,
             255, 255, 0, 255, 255, 255, 255, 255, 255, 255,
         ];
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &media_tonemap_identity_lut,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &identity_lut,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(2),
-            },
-            wgpu::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 2,
-            },
+        queue.write_image(
+            &media_tonemap_identity_lut, &identity_lut,
+            8, record_fields!(wgpu::Extent3d; (value 2; width, height, depth_or_array_layers)),
         );
         let media_tonemap_identity_lut_view =
-            media_tonemap_identity_lut.create_view(&wgpu::TextureViewDescriptor::default());
+            media_tonemap_identity_lut.default_view();
         let offline_compute = Self::create_offline_compute_resources(device.as_ref());
 
         #[cfg(feature = "enable-gpu-instancing")]
@@ -574,45 +322,12 @@ impl TerrainScene {
         let orbis_globe_background_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("orbis.globe.background.layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
+                entries: &layout::uniform_fragment_texture_sampler(wgpu::ShaderStages::FRAGMENT),
             });
         #[cfg(feature = "enable-globe")]
-        let orbis_globe_background_uniform = tracked_create_buffer(
+        let orbis_globe_background_uniform = tracked_empty_uniform_buffer::<super::orbis_globe_background::OrbisGlobeUniforms>(
             &device,
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.globe.background.uniform"),
-                size: std::mem::size_of::<super::orbis_globe_background::OrbisGlobeUniforms>()
-                    as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "orbis.globe.background.uniform",
         )?;
         #[cfg(feature = "enable-globe")]
         let (orbis_earth_texture, orbis_earth_view) =
@@ -624,16 +339,9 @@ impl TerrainScene {
                 &[9, 24, 31, 255],
             )?;
         #[cfg(feature = "enable-globe")]
-        let orbis_earth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("orbis.globe.earth-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let orbis_earth_sampler = device.create_sampler(
+            &descriptor::longitude_sampler("orbis.globe.earth-sampler"),
+        );
         #[cfg(feature = "enable-globe")]
         let orbis_globe_background_bind_group =
             super::orbis_globe_background::create_orbis_globe_background_bind_group(
@@ -651,62 +359,20 @@ impl TerrainScene {
         // These allocation labels were originally generated from call sites. They are
         // part of signed certificates, so preserve them independently of source layout.
         use crate::core::resource_tracker::register_texture_labeled;
-        let tracked_scene_textures = vec![
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:669",
-                1,
-                1,
-                wgpu::TextureFormat::Rgba8Unorm,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:670",
-                256,
-                1,
-                wgpu::TextureFormat::R32Float,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:671",
-                1,
-                1,
-                wgpu::TextureFormat::R8Unorm,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:672",
-                1,
-                1,
-                wgpu::TextureFormat::R32Float,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:673",
-                512,
-                512,
-                color_format,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:674",
-                512,
-                512,
+        let tracked_scene_textures = repeat_calls! { vec using [function register_texture_labeled];
+            ("src/terrain/renderer/constructor.rs:669", 1, 1, wgpu::TextureFormat::Rgba8Unorm),
+            ("src/terrain/renderer/constructor.rs:670", 256, 1, wgpu::TextureFormat::R32Float),
+            ("src/terrain/renderer/constructor.rs:671", 1, 1, wgpu::TextureFormat::R8Unorm),
+            ("src/terrain/renderer/constructor.rs:672", 1, 1, wgpu::TextureFormat::R32Float),
+            ("src/terrain/renderer/constructor.rs:673", 512, 512, color_format),
+            (
+                "src/terrain/renderer/constructor.rs:674", 512, 512,
                 wgpu::TextureFormat::Depth32Float,
             ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:679",
-                1,
-                1,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:684",
-                1,
-                1,
-                wgpu::TextureFormat::Rgba32Float,
-            ),
-            register_texture_labeled(
-                "src/terrain/renderer/constructor.rs:685",
-                1,
-                1,
-                wgpu::TextureFormat::Rgba16Float,
-            ),
-        ];
+            ("src/terrain/renderer/constructor.rs:679", 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb),
+            ("src/terrain/renderer/constructor.rs:684", 1, 1, wgpu::TextureFormat::Rgba32Float),
+            ("src/terrain/renderer/constructor.rs:685", 1, 1, wgpu::TextureFormat::Rgba16Float),
+        };
 
         let pipeline_cache = PipelineCache {
             sample_count: 1,
@@ -761,33 +427,15 @@ impl TerrainScene {
             height_curve_identity_view,
             _water_mask_fallback_texture: water_mask_fallback_texture,
             water_mask_fallback_view,
-            _ao_debug_fallback_texture: ao_debug_fallback_texture,
-            ao_debug_fallback_view,
-            ao_debug_sampler,
             ao_debug_view: None,
             coarse_ao: None,
             detail_normal_fallback_view,
             _categorical_fallback_texture: categorical_fallback_texture,
             categorical_fallback_view,
             detail_normal_sampler,
-            height_ao_fallback_view,
-            height_ao_sampler,
-            sun_vis_fallback_view,
-            sun_vis_sampler,
-            height_ao_compute_pipeline,
-            height_ao_bind_group_layout,
-            height_ao_uniform_buffer,
-            height_ao_texture: Mutex::new(None),
-            height_ao_storage_view: Mutex::new(None),
-            height_ao_sample_view: Mutex::new(None),
-            height_ao_size: Mutex::new((0, 0)),
-            sun_vis_compute_pipeline,
-            sun_vis_bind_group_layout,
-            sun_vis_uniform_buffer,
-            sun_vis_texture: Mutex::new(None),
-            sun_vis_storage_view: Mutex::new(None),
-            sun_vis_sample_view: Mutex::new(None),
-            sun_vis_size: Mutex::new((0, 0)),
+            heightfield_resources,
+            height_ao_output: Default::default(),
+            sun_vis_output: Default::default(),
             height_curve_lut_sampler,
             color_format,
             light_buffer: Arc::new(Mutex::new(light_buffer)),
@@ -856,12 +504,6 @@ impl TerrainScene {
             #[cfg(feature = "enable-renderer-config")]
             config: Arc::new(Mutex::new(crate::render::params::RendererConfig::default())),
             aov_pipeline: Mutex::new(None),
-            aov_pipeline_sample_count: Mutex::new(1),
-            aov_pipeline_color_format: Mutex::new(color_format),
-            aov_pipeline_output_mask: Mutex::new(0),
-            aov_pipeline_source_id: Mutex::new(false),
-            aov_pipeline_categorical_history: Mutex::new(false),
-            aov_pipeline_clipmap: Mutex::new(false),
             #[cfg(feature = "enable-globe")]
             orbis_coverage_pipeline: Mutex::new(None),
             #[cfg(feature = "enable-globe")]
@@ -923,12 +565,27 @@ impl TerrainScene {
         })
     }
 
-    pub(in crate::terrain::renderer) fn map_filter_mode(
-        mode: FilterModeNative,
-    ) -> wgpu::FilterMode {
-        match mode {
+    pub(in crate::terrain::renderer) fn blit_sampler(
+        &self,
+        sampling: &crate::terrain::render_params::SamplingSettingsNative,
+        label: &str,
+    ) -> wgpu::Sampler {
+        let filter = |mode| crate::core::gpu::deterministic_filter_mode(match mode {
             FilterModeNative::Linear => wgpu::FilterMode::Linear,
             FilterModeNative::Nearest => wgpu::FilterMode::Nearest,
-        }
+        });
+        self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(label),
+            // Framebuffer edges cannot wrap like repeating material textures.
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter(sampling.mag_filter),
+            min_filter: filter(sampling.min_filter),
+            mipmap_filter: filter(sampling.mip_filter),
+            anisotropy_clamp: select_value!(crate::core::gpu::deterministic_mode() =>
+                1; otherwise sampling.anisotropy as u16),
+            ..Default::default()
+        })
     }
 }

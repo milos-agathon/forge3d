@@ -137,7 +137,7 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
     viewer.ensure_geom_bind_group().unwrap();
     viewer.queue.write_texture(
         wgpu::ImageCopyTexture {
-            texture: viewer.albedo_texture.as_ref().unwrap(),
+            texture: viewer.geometry.albedo_texture.as_ref().unwrap(),
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -195,15 +195,15 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
         .replace(Some(viewer.device.create_bind_group(
             &wgpu::BindGroupDescriptor {
                 label: Some("viewer.resize.test.sky.present"),
-                layout: &viewer.sky_present_bind_group_layout,
+                layout: &viewer.sky_resources.sky_present_bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&viewer.sky_output_view),
+                        resource: wgpu::BindingResource::TextureView(&viewer.sky_resources.sky.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&viewer.sky_present_sampler),
+                        resource: wgpu::BindingResource::Sampler(&viewer.sky_resources.sky_present_sampler),
                     },
                 ],
             },
@@ -464,7 +464,7 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
     let gi_data = crate::core::hdr::read_hdr_texture(
         &viewer.device,
         &viewer.queue,
-        &viewer.gi_output_hdr,
+        &viewer.gi_targets.gi_output.texture,
         320,
         240,
         TextureFormat::Rgba16Float,
@@ -489,7 +489,7 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
     let fog_data = crate::core::hdr::read_hdr_texture(
         &viewer.device,
         &viewer.queue,
-        &viewer.fog_output,
+        &viewer.fog_resources.fog_output.texture,
         320,
         240,
         TextureFormat::Rgba16Float,
@@ -586,7 +586,7 @@ fn render_checked(viewer: &mut Viewer) {
             gi.ao_resolved_view().unwrap(),
             gi.ssgi_output_for_display_view().unwrap(),
             gi.ssr_final_view().unwrap(),
-            &viewer.gi_debug_view,
+            &viewer.gi_targets.gi_debug.view,
         )
         .unwrap();
     viewer.queue.submit(Some(encoder.finish()));
@@ -598,18 +598,18 @@ fn render_checked(viewer: &mut Viewer) {
 #[cfg(windows)]
 fn allocation_ids(viewer: &Viewer) -> Vec<u64> {
     let mut ids = vec![
-        viewer.lit_output.ledger_id(),
-        viewer.gi_baseline_hdr.ledger_id(),
-        viewer.gi_baseline_diffuse_hdr.ledger_id(),
-        viewer.gi_baseline_spec_hdr.ledger_id(),
-        viewer.gi_output_hdr.ledger_id(),
-        viewer.gi_debug.ledger_id(),
-        viewer.sky_output.ledger_id(),
-        viewer.fog_output.ledger_id(),
-        viewer.fog_history.ledger_id(),
-        viewer.fog_output_half.ledger_id(),
-        viewer.fog_history_half.ledger_id(),
-        viewer.z_texture.as_ref().unwrap().ledger_id(),
+        viewer.lit.output.texture.ledger_id(),
+        viewer.gi_targets.gi_baseline.texture.ledger_id(),
+        viewer.gi_targets.gi_diffuse.texture.ledger_id(),
+        viewer.gi_targets.gi_specular.texture.ledger_id(),
+        viewer.gi_targets.gi_output.texture.ledger_id(),
+        viewer.gi_targets.gi_debug.texture.ledger_id(),
+        viewer.sky_resources.sky.texture.ledger_id(),
+        viewer.fog_resources.fog_output.texture.ledger_id(),
+        viewer.fog_resources.fog_history.texture.ledger_id(),
+        viewer.fog_resources.fog_output_half.texture.ledger_id(),
+        viewer.fog_resources.fog_history_half.texture.ledger_id(),
+        viewer.geometry.z_texture.as_ref().unwrap().ledger_id(),
     ];
     let gi = viewer.gi.as_ref().unwrap();
     ids.extend(
@@ -630,18 +630,18 @@ fn allocation_ids(viewer: &Viewer) -> Vec<u64> {
 #[cfg(windows)]
 fn assert_dimensions(viewer: &Viewer, width: u32, height: u32) {
     for (kind, texture) in [
-        (TargetKind::Lit, &viewer.lit_output),
-        (TargetKind::GiBaseline, &viewer.gi_baseline_hdr),
-        (TargetKind::GiDiffuse, &viewer.gi_baseline_diffuse_hdr),
-        (TargetKind::GiSpecular, &viewer.gi_baseline_spec_hdr),
-        (TargetKind::GiOutput, &viewer.gi_output_hdr),
-        (TargetKind::GiDebug, &viewer.gi_debug),
-        (TargetKind::Sky, &viewer.sky_output),
-        (TargetKind::Depth, viewer.z_texture.as_ref().unwrap()),
-        (TargetKind::FogOutput, &viewer.fog_output),
-        (TargetKind::FogHistory, &viewer.fog_history),
-        (TargetKind::FogOutputHalf, &viewer.fog_output_half),
-        (TargetKind::FogHistoryHalf, &viewer.fog_history_half),
+        (TargetKind::Lit, &viewer.lit.output.texture),
+        (TargetKind::GiBaseline, &viewer.gi_targets.gi_baseline.texture),
+        (TargetKind::GiDiffuse, &viewer.gi_targets.gi_diffuse.texture),
+        (TargetKind::GiSpecular, &viewer.gi_targets.gi_specular.texture),
+        (TargetKind::GiOutput, &viewer.gi_targets.gi_output.texture),
+        (TargetKind::GiDebug, &viewer.gi_targets.gi_debug.texture),
+        (TargetKind::Sky, &viewer.sky_resources.sky.texture),
+        (TargetKind::Depth, viewer.geometry.z_texture.as_ref().unwrap()),
+        (TargetKind::FogOutput, &viewer.fog_resources.fog_output.texture),
+        (TargetKind::FogHistory, &viewer.fog_resources.fog_history.texture),
+        (TargetKind::FogOutputHalf, &viewer.fog_resources.fog_output_half.texture),
+        (TargetKind::FogHistoryHalf, &viewer.fog_resources.fog_history_half.texture),
     ] {
         let (format, usage, half) = expected_contract(kind);
         let expected = if half {

@@ -13,10 +13,9 @@
 //! helper remains in the module for shader-contract coverage. `terrain_visbuffer_resolve.wgsl`
 //! is the compute pass that reads those counters back, not the resolve itself.
 
-use crate::core::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use crate::core::gpu_types::{DeviceSetup as _, EncoderCopies as _};
+use crate::core::error::{RenderError, RenderResult, OrError as _};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer, TrackedTexture};
 use crate::terrain::masked_height::{sample_height_bilinear, MaskedPyramid};
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Mutex, OnceLock};
@@ -79,11 +78,7 @@ impl CpuVisibilityOracle {
                 // change primitive identity at grazing clipmap cameras.
                 let height = if let Some(levels) = &pyramid {
                     let h = levels.morph(vertex.uv, vertex.morph_data);
-                    if h.is_finite() {
-                        h
-                    } else {
-                        levels.floor
-                    }
+                    select_value!(h.is_finite() => h; otherwise levels.floor)
                 } else {
                     sample_clipmap_height(heightmap, height_dims, vertex)
                 };
@@ -97,11 +92,10 @@ impl CpuVisibilityOracle {
             })
             .collect::<Vec<_>>();
         let (eye, view, proj) = super::TerrainScene::build_camera_matrices(params);
-        let tile_indices = tiles
-            .iter()
-            .enumerate()
-            .map(|(index, tile)| (tile.tile_id, index))
-            .collect::<std::collections::HashMap<_, _>>();
+        let tile_indices = crate::util::map_collect::<_, _, std::collections::HashMap<_, _>>(
+            tiles.iter().enumerate(),
+            |(index, tile)| (tile.tile_id, index),
+        );
         let mut indices = Vec::new();
         let mut identities = Vec::new();
         let mut lod_comparison = serde_json::Value::Null;
@@ -110,10 +104,8 @@ impl CpuVisibilityOracle {
             // clipmap once with the fallback instance (tile=0, lod=0).
             // Mirror that draw literally; applying CPU LOD selection here
             // would compare against geometry the GPU did not submit.
-            let fallback_indices = clipmap
-                .indices
-                .get(..fallback_index_count as usize)
-                .ok_or_else(|| anyhow::anyhow!("clipmap fallback draw exceeds its index buffer"))?;
+            let fallback_indices = clipmap.indices.get(..fallback_index_count as usize)
+                .or_failure("clipmap fallback draw exceeds its index buffer")?;
             for (primitive, triangle) in fallback_indices.chunks_exact(3).enumerate() {
                 indices.push([triangle[0], triangle[1], triangle[2]]);
                 identities.push((0, primitive as u32 & 0xffff));
@@ -131,14 +123,10 @@ impl CpuVisibilityOracle {
             )
             .visible_tiles;
             if let Some(submitted) = submitted_tiles {
-                let mut gpu_set = submitted
-                    .iter()
-                    .map(|tile| (tile.tile_id, tile.selected_lod))
-                    .collect::<Vec<_>>();
-                let mut cpu_set = cpu_tiles
-                    .iter()
-                    .map(|tile| (tile.tile_id, tile.selected_lod))
-                    .collect::<Vec<_>>();
+                let mut gpu_set =
+                    crate::util::map_vec(submitted.iter(), |tile| (tile.tile_id, tile.selected_lod));
+                let mut cpu_set =
+                    crate::util::map_vec(cpu_tiles.iter(), |tile| (tile.tile_id, tile.selected_lod));
                 gpu_set.sort_unstable();
                 cpu_set.sort_unstable();
                 lod_comparison = serde_json::json!({
@@ -152,14 +140,10 @@ impl CpuVisibilityOracle {
                     cpu_tiles
                 });
             for visible in selected_tiles {
-                let Some(&tile_index) = tile_indices.get(&visible.tile_id) else {
-                    continue;
-                };
+                let_or!(Some(&tile_index) = tile_indices.get(&visible.tile_id) => continue);
                 let template_index =
                     tile_index * variant_count as usize + visible.selected_lod as usize;
-                let Some(template) = templates.get(template_index) else {
-                    continue;
-                };
+                let_or!(Some(template) = templates.get(template_index) => continue);
                 let source = &clipmap.indices[template.first_index as usize
                     ..(template.first_index + template.index_count) as usize];
                 for (primitive, triangle) in source.chunks_exact(3).enumerate() {
@@ -229,9 +213,7 @@ impl CpuVisibilityOracle {
             // The clipped mesh is entirely within synthetic distances [1, 2].
             // Keep BVH pruning conservative instead of rounding the precise
             // depth comparison back to f32 at the far plane.
-            if !ray_aabb(ray, node.aabb_min, node.aabb_max, 2.0) {
-                continue;
-            }
+            continue_if!(!ray_aabb(ray, node.aabb_min, node.aabb_max, 2.0));
             if node.is_leaf() {
                 for offset in 0..node.right {
                     let reordered = *self.bvh.tri_indices.get((node.left + offset) as usize)?;
@@ -258,8 +240,7 @@ impl CpuVisibilityOracle {
                     }
                 }
             } else {
-                stack.push(node.right);
-                stack.push(node.left);
+                push_each!(stack; node.right, node.left);
             }
         }
         identity
@@ -292,8 +273,7 @@ impl CpuVisibilityOracle {
                     }
                 }
             } else {
-                stack.push(node.right);
-                stack.push(node.left);
+                push_each!(stack; node.right, node.left);
             }
         }
         identity
@@ -313,30 +293,19 @@ fn sample_clipmap_height(
         coarse_texels / dims.1.saturating_sub(1).max(1) as f32,
     ];
     let coarse_cell = [uv[0] / coarse_step[0], uv[1] / coarse_step[1]];
-    let coarse_base = [
-        coarse_cell[0].floor() * coarse_step[0],
-        coarse_cell[1].floor() * coarse_step[1],
-    ];
+    let coarse_base = [0, 1].map(|i| coarse_cell[i].floor() * coarse_step[i]);
     let coarse_t = [coarse_cell[0].fract(), coarse_cell[1].fract()];
-    let h00 = sample_height_bilinear(data, dims, coarse_base);
-    let h10 = sample_height_bilinear(
-        data,
-        dims,
-        [coarse_base[0] + coarse_step[0], coarse_base[1]],
-    );
-    let h01 = sample_height_bilinear(
-        data,
-        dims,
-        [coarse_base[0], coarse_base[1] + coarse_step[1]],
-    );
-    let h11 = sample_height_bilinear(
-        data,
-        dims,
-        [
-            coarse_base[0] + coarse_step[0],
-            coarse_base[1] + coarse_step[1],
-        ],
-    );
+    repeat_calls! { bind [function sample_height_bilinear; before (data, dims)];
+        h00 => (coarse_base),
+        h10 => ([coarse_base[0] + coarse_step[0], coarse_base[1]]),
+        h01 => ([coarse_base[0], coarse_base[1] + coarse_step[1]]),
+        h11 => (
+            [
+                coarse_base[0] + coarse_step[0],
+                coarse_base[1] + coarse_step[1],
+            ],
+        ),
+    };
     let coarse_top = h00 + (h10 - h00) * coarse_t[0];
     let coarse_bottom = h01 + (h11 - h01) * coarse_t[0];
     let coarse = coarse_top + (coarse_bottom - coarse_top) * coarse_t[1];
@@ -424,9 +393,7 @@ fn build_clipped_raster_mesh(
         let polygon = clip_webgpu_polygon(clip);
         for fan in 1..polygon.len().saturating_sub(1) {
             let clip_triangle = [polygon[0], polygon[fan], polygon[fan + 1]];
-            if clip_triangle.iter().any(|(vertex, _)| vertex.w <= 0.0) {
-                continue;
-            }
+            continue_if!(clip_triangle.iter().any(|(vertex, _)| vertex.w <= 0.0));
             let mut raster = [[0.0; 3]; 3];
             for (slot, (vertex, _)) in raster.iter_mut().zip(clip_triangle) {
                 let ndc = vertex.truncate() / vertex.w;
@@ -440,13 +407,10 @@ fn build_clipped_raster_mesh(
             }
             let area = (raster[1][0] - raster[0][0]) * (raster[2][1] - raster[0][1])
                 - (raster[1][1] - raster[0][1]) * (raster[2][0] - raster[0][0]);
-            if area == 0.0 {
-                continue;
-            }
+            continue_if!(area == 0.0);
             let base = vertices.len() as u32;
-            if let Some((_, triangles)) = coverage.as_mut() {
-                triangles.push(clip_triangle.map(|(vertex, uv)| uv.extend(1.0) / vertex.w));
-            }
+            apply_if!(let Some((_, triangles)) = coverage.as_mut() =>
+                triangles.push(clip_triangle.map(|(vertex, uv)| uv.extend(1.0) / vertex.w)));
             vertices.extend(raster);
             indices.push([base, base + 1, base + 2]);
             // Clipping may split one source primitive into several raster
@@ -501,9 +465,7 @@ fn clip_polygon_against_plane(
     polygon: &[ClipVertex],
     distance: fn(glam::Vec4) -> f32,
 ) -> Vec<ClipVertex> {
-    let Some(&last) = polygon.last() else {
-        return Vec::new();
-    };
+    let_or!(Some(&last) = polygon.last() => return Vec::new());
     let mut output = Vec::with_capacity(polygon.len() + 1);
     let mut previous = last;
     let mut previous_distance = distance(previous.0);
@@ -522,9 +484,7 @@ fn clip_polygon_against_plane(
                 ));
             }
         }
-        if current_inside {
-            output.push(current);
-        }
+        apply_if!(current_inside => output.push(current));
         previous = current;
         previous_distance = current_distance;
         previous_inside = current_inside;
@@ -539,14 +499,10 @@ fn ray_aabb(ray: &crate::picking::Ray, min: [f32; 3], max: [f32; 3], limit: f32)
         let inv = 1.0 / ray.direction[axis];
         let mut a = (min[axis] - ray.origin[axis]) * inv;
         let mut b = (max[axis] - ray.origin[axis]) * inv;
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
+        apply_if!(a > b => std::mem::swap(&mut a, &mut b));
         near = near.max(a);
         far = far.min(b);
-        if near > far {
-            return false;
-        }
+        return_if!(near > far => false);
     }
     true
 }
@@ -595,13 +551,9 @@ fn raster_top_left_covers(
         i64::from(pixel.1) * 256 + 128,
     );
     let signed_area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
-    if signed_area == 0.0 {
-        return false;
-    }
+    return_if!(signed_area == 0.0 => false);
     // Normalize to positive area in the framebuffer's Y-down coordinates.
-    if signed_area < 0.0 {
-        std::mem::swap(&mut v1, &mut v2);
-    }
+    apply_if!(signed_area < 0.0 => std::mem::swap(&mut v1, &mut v2));
     let p = |v: [f32; 3]| ((v[0] * SCALE).round() as i64, (v[1] * SCALE).round() as i64);
     let a = p(v0);
     let b = p(v1);
@@ -634,17 +586,13 @@ fn raster_sample_at_pixel(
     v2: [f32; 3],
     pixel: (u32, u32),
 ) -> Option<(f64, [f64; 3])> {
-    if !raster_top_left_covers(v0, v1, v2, pixel) {
-        return None;
-    }
+    return_if!(!raster_top_left_covers(v0, v1, v2, pixel) => None);
     let point = glam::dvec2(f64::from(pixel.0) + 0.5, f64::from(pixel.1) + 0.5);
     let a = glam::dvec2(f64::from(v0[0]), f64::from(v0[1]));
     let b = glam::dvec2(f64::from(v1[0]), f64::from(v1[1]));
     let c = glam::dvec2(f64::from(v2[0]), f64::from(v2[1]));
     let area = (b - a).perp_dot(c - a);
-    if area == 0.0 {
-        return None;
-    }
+    return_if!(area == 0.0 => None);
     let w0 = (b - point).perp_dot(c - point) / area;
     let w1 = (c - point).perp_dot(a - point) / area;
     // Interpolate a depth plane relative to one vertex. Constant depth must
@@ -944,123 +892,44 @@ impl TerrainVisibilityBuffer {
         height: u32,
         frame_counters: &wgpu::Buffer,
     ) -> RenderResult<Self> {
+        use crate::core::gpu_types::{binding, layout};
         let width = width.max(1);
         let height = height.max(1);
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.visibility.ids"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Uint,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        let texture = device.tracked_sampled_readback_target(
+            "terrain.visibility.ids", [width, height], wgpu::TextureFormat::R32Uint,
         )?;
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let stats_buffer = tracked_create_buffer(
+        let view = texture.default_view();
+        let stats_buffer = StorageBufferUsage::COPY_SRC_DST.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.visibility.stats"),
-                size: std::mem::size_of::<VisibilityCounters>() as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "terrain.visibility.stats",
+            std::mem::size_of::<VisibilityCounters>() as u64,
         )?;
-        let stats_readback = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.visibility.stats_readback"),
-                size: std::mem::size_of::<VisibilityCounters>() as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        let stats_readback = device.tracked_readback(
+            "terrain.visibility.stats_readback", std::mem::size_of::<VisibilityCounters>() as u64,
         )?;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain.visibility.stats.layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let stats_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.visibility.stats.bind_group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: stats_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: frame_counters.as_entire_binding(),
-                },
-            ],
-        });
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "terrain_visbuffer_resolve",
-            include_str!("../../shaders/terrain_visbuffer_resolve.wgsl"),
+        let layout = device.bind_group_layout("terrain.visibility.stats.layout", &[
+            layout::uint_texture_2d(0, wgpu::ShaderStages::COMPUTE),
+            layout::compute::storage(1, false),
+            layout::compute::storage(2, true),
+        ]);
+        let stats_bind_group = device.bind_group("terrain.visibility.stats.bind_group", &layout, &[
+            binding::texture(0, &view),
+            binding::resource(1, stats_buffer.as_entire_binding()),
+            binding::resource(2, frame_counters.as_entire_binding()),
+        ]);
+        let shader = device.registered_shader(
+            "terrain_visbuffer_resolve", include_str!("../../shaders/terrain_visbuffer_resolve.wgsl"),
         );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain.visibility.stats.pipeline_layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.layout_for("terrain.visibility.stats.pipeline_layout", &layout);
         let stats_pipeline = crate::core::shader_registry::with_error_scope(
             device,
             "terrain.visibility.stats.pipeline",
             || {
-                crate::core::shader_registry::create_compute_pipeline_scoped(
-                    device,
-                    &wgpu::ComputePipelineDescriptor {
-                        label: Some("terrain.visibility.stats.pipeline"),
-                        layout: Some(&pipeline_layout),
-                        module: &shader,
-                        entry_point: "cs_main",
-                    },
+                device.compute_entry(
+                    "terrain.visibility.stats.pipeline",
+                    &pipeline_layout,
+                    &shader,
+                    "cs_main",
                 )
             },
         );
@@ -1081,48 +950,36 @@ impl TerrainVisibilityBuffer {
         self.width == width.max(1) && self.height == height.max(1)
     }
 
-    pub fn view(&self) -> &wgpu::TextureView {
-        &self.view
-    }
+    field_getters! {
+        pub fn view(&self) -> &wgpu::TextureView = &view;
 
-    pub fn texture(&self) -> &wgpu::Texture {
-        &self._texture
+        pub fn texture(&self) -> &wgpu::Texture = &_texture;
     }
 
     pub fn stage_stats(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        use crate::core::gpu_types::descriptor;
         encoder.clear_buffer(&self.stats_buffer, 0, None);
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("terrain.visibility.stats.pass"),
-                timestamp_writes: None,
-            });
+            let mut pass = encoder
+                .begin_compute_pass(&descriptor::compute_pass("terrain.visibility.stats.pass"));
             crate::core::shader_registry::record_shader_use("terrain_visbuffer_resolve");
             pass.set_pipeline(&self.stats_pipeline);
             pass.set_bind_group(0, &self.stats_bind_group, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }
-        encoder.copy_buffer_to_buffer(
-            &self.stats_buffer,
-            0,
-            &self.stats_readback,
-            0,
+        encoder.copy_buffer_prefix(
+            &self.stats_buffer, &self.stats_readback,
             std::mem::size_of::<VisibilityCounters>() as u64,
         );
         self.staged = true;
     }
 
     pub fn finish_frame(&mut self, device: &wgpu::Device) -> RenderResult<VisibilityStats> {
-        if !self.staged {
-            return Ok(VisibilityStats::default());
-        }
+        return_if!(!self.staged => Ok(VisibilityStats::default()));
         let slice = self.stats_readback.slice(..);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).ok();
-        });
+        let receiver = crate::core::gpu::map_read_oneshot(&slice);
         crate::core::gpu::wait_for_device_idle(&device);
-        pollster::block_on(receiver.receive())
-            .ok_or_else(|| RenderError::render("visibility stats callback dropped"))?
+        pollster::block_on(receiver.receive()).or_render_error("visibility stats callback dropped")?
             .map_err(|error| {
                 RenderError::render(format!("visibility stats map failed: {error}"))
             })?;
@@ -1131,21 +988,28 @@ impl TerrainVisibilityBuffer {
         drop(mapped);
         self.stats_readback.unmap();
         self.staged = false;
-        Ok(VisibilityStats {
-            visible_pixels: counters.visible_pixels,
-            feedback_records: counters.feedback_records,
-            visibility_feedback_records: 0,
-            forward_feedback_records: 0,
-            material_invocations: counters.material_invocations,
-            background_pixels: counters.background_pixels,
-            fallback_texels: counters.fallback_texels,
-            forward_material_invocations: counters.forward_material_invocations,
+        Ok(record_fields! { VisibilityStats;
+            (from counters; visible_pixels, feedback_records)
+            (fields
+                visibility_feedback_records: 0,
+                forward_feedback_records: 0,
+            )
+            (from counters; material_invocations, background_pixels, fallback_texels, forward_material_invocations)
         })
     }
 }
 
 #[cfg(feature = "extension-module")]
 impl super::TerrainScene {
+    pub(super) fn lock_visibility_buffer(
+        &self,
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, Option<TerrainVisibilityBuffer>>> {
+        super::lock_resource(
+            &self.visibility_buffer,
+            "terrain visibility buffer mutex poisoned",
+        )
+    }
+
     /// ORBIS descent frames must remain submission-only. Visibility counters
     /// are diagnostic data that the descent does not consume, so staging them
     /// would only force the blocking `finish_frame` readback below.
@@ -1160,6 +1024,7 @@ impl super::TerrainScene {
     pub(super) fn create_visibility_resolve_bind_group_layout(
         device: &wgpu::Device,
     ) -> wgpu::BindGroupLayout {
+        use crate::core::gpu_types::layout;
         // The runtime resolve entry point is `fs_visibility_geometry`. It only
         // reads the visibility ID texture from group 7; vertices, indices,
         // templates, meta, and sampled depth belong exclusively to the static
@@ -1167,49 +1032,29 @@ impl super::TerrainScene {
         // geometry bind group: binding the live depth attachment as a sampled
         // texture in this same depth-equal pass is a WebGPU usage conflict,
         // even on backends that prune unused entry-point resources.
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain.visibility.geometry_resolve.layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        })
+        device.bind_group_layout("terrain.visibility.geometry_resolve.layout", &[layout::sampled_texture(
+            0,
+            wgpu::ShaderStages::FRAGMENT,
+            wgpu::TextureViewDimension::D2,
+            wgpu::TextureSampleType::Uint,
+        )])
     }
 
     pub(super) fn visibility_resolve_bind_group(&self) -> anyhow::Result<wgpu::BindGroup> {
-        let visibility = self
-            .visibility_buffer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain visibility buffer mutex poisoned"))?;
-        let buffer = visibility
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("terrain visibility buffer not initialized"))?;
-        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.visibility.geometry_resolve.bind_group"),
-            layout: &self.visibility_resolve_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(buffer.view()),
-            }],
-        }))
+        let visibility = self.lock_visibility_buffer()?;
+        let buffer = visibility.as_ref().or_failure("terrain visibility buffer not initialized")?;
+        Ok(self.device.bind_group(
+            "terrain.visibility.geometry_resolve.bind_group", &self.visibility_resolve_bind_group_layout,
+            &[crate::core::gpu_types::binding::texture(0, buffer.view())],
+        ))
     }
 
     pub(super) fn ensure_visibility_buffer(&self, width: u32, height: u32) -> anyhow::Result<()> {
-        let mut visibility = self
-            .visibility_buffer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain visibility buffer mutex poisoned"))?;
-        if visibility
-            .as_ref()
-            .is_none_or(|buffer| !buffer.matches(width, height))
-        {
-            *visibility = Some(
+        let mut visibility = self.lock_visibility_buffer()?;
+        apply_if! {
+            visibility
+                .as_ref()
+                .is_none_or(|buffer| !buffer.matches(width, height)) => *visibility = Some(
                 TerrainVisibilityBuffer::new(
                     self.device.as_ref(),
                     width,
@@ -1217,7 +1062,7 @@ impl super::TerrainScene {
                     &self.vt_frame_counters_buffer,
                 )
                 .map_err(anyhow::Error::msg)?,
-            );
+            ),
         }
         Ok(())
     }
@@ -1226,22 +1071,14 @@ impl super::TerrainScene {
         &self,
         encoder: &mut wgpu::CommandEncoder,
     ) -> anyhow::Result<()> {
-        let mut visibility = self
-            .visibility_buffer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain visibility buffer mutex poisoned"))?;
-        let buffer = visibility
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("terrain visibility buffer not initialized"))?;
+        let mut visibility = self.lock_visibility_buffer()?;
+        let buffer = visibility.as_mut().or_failure("terrain visibility buffer not initialized")?;
         buffer.stage_stats(encoder);
         Ok(())
     }
 
     pub(super) fn finish_visibility_frame(&self) -> anyhow::Result<VisibilityStats> {
-        let mut visibility = self
-            .visibility_buffer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain visibility buffer mutex poisoned"))?;
+        let mut visibility = self.lock_visibility_buffer()?;
         let Some(buffer) = visibility.as_mut() else {
             let stats = VisibilityStats::default();
             publish_stats(stats);
@@ -1258,13 +1095,8 @@ impl super::TerrainScene {
         &self,
         pixels: &[(u32, u32)],
     ) -> anyhow::Result<Vec<Option<(u32, u32)>>> {
-        let visibility = self
-            .visibility_buffer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain visibility buffer mutex poisoned"))?;
-        let buffer = visibility
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no completed visibility render is available"))?;
+        let visibility = self.lock_visibility_buffer()?;
+        let buffer = visibility.as_ref().or_failure("no completed visibility render is available")?;
         let picking =
             crate::picking::UnifiedPickingSystem::new(self.device.clone(), self.queue.clone());
         picking
@@ -1277,13 +1109,8 @@ impl super::TerrainScene {
         pixels: &[(u32, u32)],
     ) -> anyhow::Result<Vec<Option<(u32, u32)>>> {
         self.resolve_pending_cpu_visibility_oracle()?;
-        let oracle = self
-            .cpu_visibility_oracle
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain CPU visibility oracle mutex poisoned"))?;
-        let oracle = oracle
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no CPU BVH visibility oracle is available"))?;
+        let oracle = lock_scene_resource!(self, cpu_visibility_oracle)?;
+        let oracle = oracle.as_ref().or_failure("no CPU BVH visibility oracle is available")?;
         Ok(oracle.pick(pixels))
     }
 
@@ -1291,13 +1118,8 @@ impl super::TerrainScene {
     /// No visibility attachment, depth image, or GPU vertex output is read.
     pub(super) fn visibility_cpu_frame(&self) -> anyhow::Result<String> {
         self.resolve_pending_cpu_visibility_oracle()?;
-        let oracle = self
-            .cpu_visibility_oracle
-            .lock()
-            .map_err(|_| anyhow::anyhow!("terrain CPU visibility oracle mutex poisoned"))?;
-        let oracle = oracle
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no CPU BVH visibility oracle is available"))?;
+        let oracle = lock_scene_resource!(self, cpu_visibility_oracle)?;
+        let oracle = oracle.as_ref().or_failure("no CPU BVH visibility oracle is available")?;
         Ok(serde_json::to_string(&serde_json::json!({
             "vertices": oracle.mesh.vertices,
             "indices": oracle.mesh.indices,

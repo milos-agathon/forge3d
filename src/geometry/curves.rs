@@ -9,9 +9,7 @@ fn safe_normal_from_tangent(t: Vec3, hint_up: Vec3) -> (Vec3, Vec3) {
     if n.length_squared() < 1e-6 {
         // choose another hint
         n = Vec3::Y.cross(t);
-        if n.length_squared() < 1e-6 {
-            n = Vec3::X.cross(t);
-        }
+        apply_if!(n.length_squared() < 1e-6 => n = Vec3::X.cross(t))
     }
     n = n.normalize();
     let b = t.cross(n).normalize();
@@ -21,34 +19,18 @@ fn safe_normal_from_tangent(t: Vec3, hint_up: Vec3) -> (Vec3, Vec3) {
 fn join_side_vector(i: usize, path: &[[f32; 3]], up: Vec3, style: &str, miter_limit: f32) -> Vec3 {
     let n = path.len();
     // Compute side vectors for prev and next segments
-    let p_im1 = if i > 0 {
-        Vec3::from(path[i - 1])
-    } else {
-        Vec3::from(path[i])
-    };
+    let p_im1 = select_value!(i > 0 => Vec3::from(path[i - 1]); otherwise Vec3::from(path[i]));
     let p_i = Vec3::from(path[i]);
-    let p_ip1 = if i + 1 < n {
-        Vec3::from(path[i + 1])
-    } else {
-        Vec3::from(path[i])
-    };
+    let p_ip1 = select_value!(i + 1 < n => Vec3::from(path[i + 1]); otherwise Vec3::from(path[i]));
     let t_prev = (p_i - p_im1).normalize_or_zero();
     let t_next = (p_ip1 - p_i).normalize_or_zero();
     // Side vectors from frames (use in-plane normals to offset ribbon width)
     let (n_prev, _) = safe_normal_from_tangent(
-        if t_prev.length_squared() > 0.0 {
-            t_prev
-        } else {
-            t_next
-        },
+        select_value!(t_prev.length_squared() > 0.0 => t_prev; otherwise t_next),
         up,
     );
     let (n_next, _) = safe_normal_from_tangent(
-        if t_next.length_squared() > 0.0 {
-            t_next
-        } else {
-            t_prev
-        },
+        select_value!(t_next.length_squared() > 0.0 => t_next; otherwise t_prev),
         up,
     );
     let s = (n_prev + n_next).normalize_or_zero();
@@ -75,6 +57,18 @@ fn join_side_vector(i: usize, path: &[[f32; 3]], up: Vec3, style: &str, miter_li
     }
 }
 
+fn path_uv_lengths(path: &[[f32; 3]]) -> (Vec<f32>, f32) {
+    // Precompute cumulative length for UVs
+    let mut lengths = vec![0.0f32; path.len()];
+    for i in 1..path.len() {
+        let a = Vec3::from(path[i - 1]);
+        let b = Vec3::from(path[i]);
+        lengths[i] = lengths[i - 1] + (b - a).length();
+    }
+    let total_len = lengths.last().copied().unwrap_or(1.0).max(1e-8);
+    (lengths, total_len)
+}
+
 pub fn generate_ribbon(
     path: &[[f32; 3]],
     width_start: f32,
@@ -84,17 +78,8 @@ pub fn generate_ribbon(
     join_styles: Option<&[u8]>, // 0=miter,1=bevel,2=round per vertex
 ) -> MeshBuffers {
     let mut mesh = MeshBuffers::new();
-    if path.len() < 2 {
-        return mesh;
-    }
-    // Precompute cumulative length for UVs
-    let mut lengths = vec![0.0f32; path.len()];
-    for i in 1..path.len() {
-        let a = Vec3::from(path[i - 1]);
-        let b = Vec3::from(path[i]);
-        lengths[i] = lengths[i - 1] + (b - a).length();
-    }
-    let total_len = lengths.last().copied().unwrap_or(1.0).max(1e-8);
+    return_if!(path.len() < 2 => mesh);
+    let (lengths, total_len) = path_uv_lengths(path);
 
     let up = Vec3::Z;
     // Two verts per point
@@ -144,8 +129,7 @@ pub fn generate_ribbon(
         let a1 = a0 + 1;
         let b0 = a0 + 2;
         let b1 = a0 + 3;
-        mesh.indices.extend_from_slice(&[a0, b0, b1]);
-        mesh.indices.extend_from_slice(&[a0, b1, a1]);
+        extend_slices!(mesh.indices; &[a0, b0, b1], &[a0, b1, a1]);
     }
 
     mesh
@@ -159,68 +143,43 @@ pub fn generate_tube(
     cap_ends: bool,
 ) -> MeshBuffers {
     let mut mesh = MeshBuffers::new();
-    if path.len() < 2 || radial_segments < 3 {
-        return mesh;
-    }
+    return_if!(path.len() < 2 || radial_segments < 3 => mesh);
     let rs = radial_segments as usize;
 
-    // Build frames and cumulative length
-    let mut tangents: Vec<Vec3> = Vec::with_capacity(path.len());
-    let mut frames_n: Vec<Vec3> = Vec::with_capacity(path.len());
-    let mut frames_b: Vec<Vec3> = Vec::with_capacity(path.len());
-    let mut lengths = vec![0.0f32; path.len()];
-    for i in 0..path.len() {
-        let p = Vec3::from(path[i]);
-        let t = if i + 1 < path.len() {
-            (Vec3::from(path[i + 1]) - p).normalize_or_zero()
-        } else {
-            (p - Vec3::from(path[i - 1])).normalize_or_zero()
-        };
-        tangents.push(t);
-        if i > 0 {
-            lengths[i] = lengths[i - 1] + (Vec3::from(path[i]) - Vec3::from(path[i - 1])).length();
-        }
-    }
-    let total_len = lengths.last().copied().unwrap_or(1.0).max(1e-8);
+    let (lengths, total_len) = path_uv_lengths(path);
+    let last = path.len() - 1;
 
     // Initial frame
     let up = Vec3::Z;
-    let (mut n_prev, mut b_prev) = safe_normal_from_tangent(tangents[0], up);
-    frames_n.push(n_prev);
-    frames_b.push(b_prev);
+    let first_tangent = (Vec3::from(path[1]) - Vec3::from(path[0])).normalize_or_zero();
+    let mut previous_tangent = first_tangent;
+    let (mut normal, mut bitangent) = safe_normal_from_tangent(first_tangent, up);
 
-    // Parallel transport
-    for i in 1..path.len() {
-        let t_prev = tangents[i - 1];
-        let t = tangents[i];
-        // project previous normal onto plane orthogonal to current tangent
-        let n_proj = (n_prev - t * n_prev.dot(t)).normalize_or_zero();
-        if n_proj.length_squared() < 1e-6 {
-            let (n_alt, b_alt) = safe_normal_from_tangent(t, up);
-            n_prev = n_alt;
-            b_prev = b_alt;
-        } else {
-            n_prev = n_proj;
-            b_prev = t.cross(n_prev).normalize_or_zero();
-            if b_prev.length_squared() < 1e-6 {
-                b_prev = t_prev.cross(n_prev).normalize_or_zero();
-            }
-        }
-        frames_n.push(n_prev);
-        frames_b.push(b_prev);
-    }
-
-    // Generate rings
-    let mut ring_base_index: Vec<u32> = Vec::with_capacity(path.len());
-    for i in 0..path.len() {
-        let center = Vec3::from(path[i]);
+    // Generate rings while parallel-transporting the frame.
+    for (i, &point) in path.iter().enumerate() {
+        let center = Vec3::from(point);
         let alpha = (i as f32) / ((path.len() - 1) as f32);
         let radius = radius_start * (1.0 - alpha) + radius_end * alpha;
-        let base = mesh.positions.len() as u32;
-        ring_base_index.push(base);
+        if i > 0 {
+            let tangent = select_value! {
+                i < last => (Vec3::from(path[i + 1]) - center).normalize_or_zero();
+                otherwise (center - Vec3::from(path[i - 1])).normalize_or_zero(),
+            };
+            // Project the previous normal onto the plane orthogonal to the current tangent.
+            let projected = (normal - tangent * normal.dot(tangent)).normalize_or_zero();
+            if projected.length_squared() < 1e-6 {
+                (normal, bitangent) = safe_normal_from_tangent(tangent, up);
+            } else {
+                normal = projected;
+                bitangent = tangent.cross(normal).normalize_or_zero();
+                apply_if!(bitangent.length_squared() < 1e-6 =>
+                    bitangent = previous_tangent.cross(normal).normalize_or_zero());
+            }
+            previous_tangent = tangent;
+        }
         for s in 0..rs {
             let phi = (s as f32) / (rs as f32) * std::f32::consts::TAU;
-            let dir = frames_n[i] * phi.cos() + frames_b[i] * phi.sin();
+            let dir = normal * phi.cos() + bitangent * phi.sin();
             let pos = center + dir * radius;
             mesh.positions.push(pos.into());
             mesh.normals.push(dir.normalize().into());
@@ -230,10 +189,11 @@ pub fn generate_tube(
         }
     }
 
-    // Connect rings
-    for i in 0..(path.len() - 1) {
-        let a = ring_base_index[i] as usize;
-        let b = ring_base_index[i + 1] as usize;
+    // Connect rings. Vertex indices retain their u32 representation.
+    let ring_base = |ring: usize| (ring * rs) as u32 as usize;
+    for i in 0..last {
+        let a = ring_base(i);
+        let b = ring_base(i + 1);
         for s in 0..rs {
             let s0 = s;
             let s1 = (s + 1) % rs;
@@ -241,40 +201,26 @@ pub fn generate_tube(
             let a1 = (a + s1) as u32;
             let b0 = (b + s0) as u32;
             let b1 = (b + s1) as u32;
-            mesh.indices.extend_from_slice(&[a0, b0, b1]);
-            mesh.indices.extend_from_slice(&[a0, b1, a1]);
+            extend_slices!(mesh.indices; &[a0, b0, b1], &[a0, b1, a1]);
         }
     }
 
-    // Caps
     if cap_ends {
-        // start cap
-        let base_start = ring_base_index[0] as usize;
-        let center_start = mesh.positions.len() as u32;
-        let center_pos = Vec3::from(path[0]);
-        let t0 = tangents[0];
-        mesh.positions.push(center_pos.into());
-        mesh.normals.push((-t0).into());
-        mesh.uvs.push([0.0, 0.0]);
-        for s in 0..rs {
-            let s1 = (s + 1) % rs;
-            let v0 = (base_start + s) as u32;
-            let v1 = (base_start + s1) as u32;
-            mesh.indices.extend_from_slice(&[center_start, v1, v0]);
-        }
-        // end cap
-        let base_end = ring_base_index[ring_base_index.len() - 1] as usize;
-        let center_end = mesh.positions.len() as u32;
-        let center_pos_e = Vec3::from(path[path.len() - 1]);
-        let t1 = tangents[tangents.len() - 1];
-        mesh.positions.push(center_pos_e.into());
-        mesh.normals.push(t1.into());
-        mesh.uvs.push([1.0, 1.0]);
-        for s in 0..rs {
-            let s1 = (s + 1) % rs;
-            let v0 = (base_end + s) as u32;
-            let v1 = (base_end + s1) as u32;
-            mesh.indices.extend_from_slice(&[center_end, v0, v1]);
+        // The start and end caps have opposite winding.
+        for (ring, normal, uv, order) in [
+            (0, -first_tangent, [0.0, 0.0], [1, 0]),
+            (last, previous_tangent, [1.0, 1.0], [0, 1]),
+        ] {
+            let base = ring_base(ring);
+            let center = mesh.positions.len() as u32;
+            mesh.positions.push(path[ring]);
+            mesh.normals.push(normal.into());
+            mesh.uvs.push(uv);
+            for s in 0..rs {
+                let edge = [(base + s) as u32, (base + (s + 1) % rs) as u32];
+                mesh.indices
+                    .extend_from_slice(&[center, edge[order[0]], edge[order[1]]]);
+            }
         }
     }
 

@@ -1,28 +1,25 @@
 use wgpu::TextureFormat;
 
-/// Unique identifier for a virtual texture tile
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TileId {
-    pub x: u32,
-    pub y: u32,
-    pub mip_level: u32,
+crate::core::record_with_constructor! {
+    /// Unique identifier for a virtual texture tile
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct TileId {
+        pub x: u32,
+        pub y: u32,
+        pub mip_level: u32,
+    }
+    pub fn new(fields);
 }
 
 impl TileId {
-    pub fn new(x: u32, y: u32, mip_level: u32) -> Self {
-        Self { x, y, mip_level }
-    }
-
     pub fn parent(&self) -> Option<Self> {
-        if self.mip_level > 0 {
-            Some(Self {
+        option_if!(
+            self.mip_level > 0 => Self {
                 x: self.x / 2,
                 y: self.y / 2,
                 mip_level: self.mip_level - 1,
-            })
-        } else {
-            None
-        }
+            },
+        )
     }
 
     pub fn children(&self) -> [Self; 4] {
@@ -30,28 +27,12 @@ impl TileId {
         let child_y = self.y * 2;
         let child_mip = self.mip_level + 1;
 
-        [
-            Self {
-                x: child_x,
-                y: child_y,
-                mip_level: child_mip,
-            },
-            Self {
-                x: child_x + 1,
-                y: child_y,
-                mip_level: child_mip,
-            },
-            Self {
-                x: child_x,
-                y: child_y + 1,
-                mip_level: child_mip,
-            },
-            Self {
-                x: child_x + 1,
-                y: child_y + 1,
-                mip_level: child_mip,
-            },
-        ]
+        repeat_calls! { array using [record Self; fields (x, y) after (mip_level: child_mip)];
+            (child_x, child_y),
+            (child_x + 1, child_y),
+            (child_x, child_y + 1),
+            (child_x + 1, child_y + 1),
+        }
     }
 }
 

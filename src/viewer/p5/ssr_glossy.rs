@@ -4,19 +4,13 @@
 
 use anyhow::{bail, Context};
 use half::f16;
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
 
-use crate::core::screen_space_effects::{ScreenSpaceEffect as SSE, SsrStats};
+use crate::core::screen_space_effects::{ScreenSpaceEffectsManager, SsrStats};
 use crate::p5::meta::{self as p5_meta, build_ssr_meta, SsrMetaInput};
-use crate::p5::ssr::{self, SsrScenePreset};
-use crate::p5::ssr_analysis;
-use crate::renderer::readback::read_texture_tight;
-use crate::util::image_write;
+use crate::{p5::{ssr, ssr_analysis}, renderer::readback::read_texture_tight, util::image_write};
 
-use super::super::viewer_render_helpers::render_view_to_rgba8_ex;
-use super::super::Viewer;
-use super::ssr_helpers::{delta_e_lab, mean_abs_diff, srgb_triplet_to_linear};
+use super::{super::Viewer, ssr_helpers::{delta_e_lab, mean_abs_diff, srgb_triplet_to_linear}};
 
 impl Viewer {
     pub(crate) fn capture_p53_ssr_glossy(&mut self) -> anyhow::Result<()> {
@@ -24,22 +18,11 @@ impl Viewer {
         let out_dir = Path::new("reports/p5");
         fs::create_dir_all(out_dir)?;
 
-        if !self.ssr_scene_loaded {
-            self.apply_ssr_scene_preset()?;
-        }
+        apply_if!(!self.ssr_scene_loaded => self.apply_ssr_scene_preset()?);
 
         let mut ssr_stats = SsrStats::new();
 
-        {
-            if let Some(ref mut gi_mgr) = self.gi {
-                if !gi_mgr.is_enabled(SSE::SSR) {
-                    gi_mgr.enable_effect(&self.device, SSE::SSR)?;
-                }
-            } else {
-                bail!("GI manager not available");
-            }
-            self.sync_ssr_params_to_gi();
-        }
+        self.prepare_ssr_capture()?;
 
         let capture_w = self.config.width.max(1);
         let capture_h = self.config.height.max(1);
@@ -50,8 +33,7 @@ impl Viewer {
 
         if original_ssr_enable != self.ssr_params.ssr_enable {
             self.ssr_params.set_enabled(original_ssr_enable);
-            self.sync_ssr_params_to_gi();
-            self.reexecute_gi(None)?;
+            self.reexecute_ssr_capture(None)?;
         }
 
         let ssr_path = out_dir.join(ssr::DEFAULT_OUTPUT_NAME);
@@ -107,39 +89,27 @@ impl Viewer {
     ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
         let far = self.viz_depth_max_override.unwrap_or(self.view_config.zfar);
         let out_dir = Path::new("reports/p5");
+        let capture_view = |viewer: &Self,
+                            gi: &ScreenSpaceEffectsManager,
+                            view: &wgpu::TextureView| {
+            viewer.capture_composite_view(
+                view,
+                &gi.gbuffer().depth_view,
+                (capture_w, capture_h),
+                far,
+                0,
+            )
+        };
 
         self.ssr_params.set_enabled(false);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(None)?;
+        self.reexecute_ssr_capture(None)?;
         let reference_bytes = {
             let gi = self.gi.as_ref().context("GI manager not available")?;
-            self.with_comp_pipeline(|comp_pl, comp_bgl| {
-                let fog_view = if self.fog_enabled {
-                    &self.fog_output_view
-                } else {
-                    &self.fog_zero_view
-                };
-                render_view_to_rgba8_ex(super::super::viewer_render_helpers::RenderViewArgs {
-                    device: &self.device,
-                    queue: &self.queue,
-                    comp_pl,
-                    comp_bgl,
-                    sky_view: &self.sky_output_view,
-                    depth_view: &gi.gbuffer().depth_view,
-                    fog_view,
-                    surface_format: self.config.format,
-                    width: capture_w,
-                    height: capture_h,
-                    far,
-                    src_view: &gi.gbuffer().material_view,
-                    mode: 0,
-                })
-            })?
+            capture_view(self, gi, &gi.gbuffer().material_view)?
         };
 
         self.ssr_params.set_enabled(true);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(Some(ssr_stats))?;
+        self.reexecute_ssr_capture(Some(ssr_stats))?;
         if let Some(ref mut gi_mgr) = self.gi {
             gi_mgr
                 .collect_ssr_stats(&self.device, &self.queue, ssr_stats)
@@ -151,47 +121,20 @@ impl Viewer {
         // Capture debug images
         {
             let gi = self.gi.as_ref().context("GI manager not available")?;
-            let capture_view = |slf: &Self,
-                                view: &wgpu::TextureView,
-                                label: &str|
-             -> anyhow::Result<()> {
-                let bytes = slf.with_comp_pipeline(|comp_pl, comp_bgl| {
-                    let fog_view = if slf.fog_enabled {
-                        &slf.fog_output_view
-                    } else {
-                        &slf.fog_zero_view
-                    };
-                    render_view_to_rgba8_ex(super::super::viewer_render_helpers::RenderViewArgs {
-                        device: &slf.device,
-                        queue: &slf.queue,
-                        comp_pl,
-                        comp_bgl,
-                        sky_view: &slf.sky_output_view,
-                        depth_view: &gi.gbuffer().depth_view,
-                        fog_view,
-                        surface_format: slf.config.format,
-                        width: capture_w,
-                        height: capture_h,
-                        far,
-                        src_view: view,
-                        mode: 0,
-                    })
-                })?;
+            let write_debug = |view: &wgpu::TextureView, label: &str| {
+                let bytes = capture_view(self, gi, view)?;
                 image_write::write_png_rgba8_small(
                     &out_dir.join(label),
                     &bytes,
                     capture_w,
                     capture_h,
-                )?;
-                Ok(())
+                )
             };
-            capture_view(self, &self.lit_output_view, "p5_ssr_glossy_lit.png")?;
-            if let Some(view) = gi.ssr_spec_view() {
-                capture_view(self, view, "p5_ssr_glossy_spec.png")?;
-            }
-            if let Some(view) = gi.ssr_final_view() {
-                capture_view(self, view, "p5_ssr_glossy_final.png")?;
-            }
+            write_debug(&self.lit.output.view, "p5_ssr_glossy_lit.png")?;
+            apply_if!(let Some(view) = gi.ssr_spec_view() =>
+                write_debug(view, "p5_ssr_glossy_spec.png")?);
+            apply_if!(let Some(view) = gi.ssr_final_view() =>
+                write_debug(view, "p5_ssr_glossy_final.png")?);
         }
 
         let ssr_bytes = {
@@ -199,28 +142,7 @@ impl Viewer {
             let ssr_view = gi
                 .material_with_ssr_view()
                 .unwrap_or(&gi.gbuffer().material_view);
-            self.with_comp_pipeline(|comp_pl, comp_bgl| {
-                let fog_view = if self.fog_enabled {
-                    &self.fog_output_view
-                } else {
-                    &self.fog_zero_view
-                };
-                render_view_to_rgba8_ex(super::super::viewer_render_helpers::RenderViewArgs {
-                    device: &self.device,
-                    queue: &self.queue,
-                    comp_pl,
-                    comp_bgl,
-                    sky_view: &self.sky_output_view,
-                    depth_view: &gi.gbuffer().depth_view,
-                    fog_view,
-                    surface_format: self.config.format,
-                    width: capture_w,
-                    height: capture_h,
-                    far,
-                    src_view: ssr_view,
-                    mode: 0,
-                })
-            })?
+            capture_view(self, gi, ssr_view)?
         };
         Ok((reference_bytes, ssr_bytes))
     }
@@ -241,14 +163,8 @@ impl Viewer {
                 stripe_contrast_reference = Some(summary.reference);
             }
             Err(err) => {
-                eprintln!(
-                    "[P5.3] analyze_stripe_contrast failed ({}); falling back",
-                    err
-                );
-                let preset = match self.ssr_scene_preset.clone() {
-                    Some(p) => p,
-                    None => SsrScenePreset::load_or_default("assets/p5/p5_ssr_scene.json")?,
-                };
+                eprintln!("[P5.3] analyze_stripe_contrast failed ({err}); falling back");
+                let preset = self.ssr_scene_preset_or_default()?;
                 let bands = crate::p5::ssr_analysis::analyze_single_image_contrast(
                     &preset, ssr_bytes, capture_w, capture_h,
                 );
@@ -294,29 +210,21 @@ impl Viewer {
                     let hit_mask = f16::from_le_bytes([hb[6], hb[7]]).to_f32();
                     if hit_mask < 0.5 {
                         let sb = &ssr_lin_bytes[i * 8..i * 8 + 8];
-                        let r = f16::from_le_bytes([sb[0], sb[1]]).to_f32();
-                        let g = f16::from_le_bytes([sb[2], sb[3]]).to_f32();
-                        let b = f16::from_le_bytes([sb[4], sb[5]]).to_f32();
+                        let [r, g, b] = crate::viewer::image_analysis::decode_rgba16_rgb(sb, 0);
                         let local_min = r.min(g).min(b);
-                        if local_min < min_rgb_miss {
-                            min_rgb_miss = local_min;
-                        }
+                        apply_if!(local_min < min_rgb_miss => min_rgb_miss = local_min);
                         let idx8 = i * 4;
                         if idx8 + 3 < ssr_bytes.len() && idx8 + 3 < reference_bytes.len() {
                             let ssr_rgb = srgb_triplet_to_linear(&ssr_bytes[idx8..idx8 + 3]);
                             let ref_rgb = srgb_triplet_to_linear(&reference_bytes[idx8..idx8 + 3]);
                             let de = delta_e_lab(ssr_rgb, ref_rgb);
-                            if de > max_delta_e_miss {
-                                max_delta_e_miss = de;
-                            }
+                            apply_if!(de > max_delta_e_miss => max_delta_e_miss = de)
                         }
                     }
                 }
             }
         }
-        if !min_rgb_miss.is_finite() {
-            min_rgb_miss = 0.0;
-        }
+        apply_if!(!min_rgb_miss.is_finite() => min_rgb_miss = 0.0);
         Ok((min_rgb_miss, max_delta_e_miss))
     }
 }

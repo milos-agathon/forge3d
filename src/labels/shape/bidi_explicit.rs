@@ -30,16 +30,12 @@ pub(super) fn paragraph_level(classes: &[BidiClass]) -> u8 {
 }
 
 pub(super) fn resolve_explicit(classes: &[BidiClass], paragraph_level: u8) -> Vec<Unit> {
-    let mut units: Vec<_> = classes
-        .iter()
-        .copied()
-        .map(|class| Unit {
-            original: class,
-            class,
-            level: paragraph_level,
-            removed: removed_by_x9(class),
-        })
-        .collect();
+    let mut units: Vec<_> = crate::util::map_collect(classes.iter().copied(), |class| Unit {
+        original: class,
+        class,
+        level: paragraph_level,
+        removed: removed_by_x9(class),
+    });
     let mut stack = vec![Status {
         level: paragraph_level,
         override_class: None,
@@ -61,9 +57,7 @@ pub(super) fn resolve_explicit(classes: &[BidiClass], paragraph_level: u8) -> Ve
             | BidiClass::Fsi => {
                 units[index].level = current.level;
                 let isolate = matches!(class, BidiClass::Rli | BidiClass::Lri | BidiClass::Fsi);
-                if isolate {
-                    apply_override(&mut units[index], current.override_class);
-                }
+                apply_if!(isolate => apply_override(&mut units[index], current.override_class));
                 let rtl = class == BidiClass::Rli
                     || matches!(class, BidiClass::Rle | BidiClass::Rlo)
                     || class == BidiClass::Fsi && first_strong_is_rtl(classes, index + 1);
@@ -80,11 +74,8 @@ pub(super) fn resolve_explicit(classes: &[BidiClass], paragraph_level: u8) -> Ve
                         },
                         isolate,
                     });
-                    if isolate {
-                        valid_isolates += 1;
-                    } else {
-                        units[index].level = new_level;
-                    }
+                    apply_if!(isolate =>
+                        valid_isolates += 1; otherwise units[index].level = new_level);
                 } else if isolate {
                     overflow_isolates += 1;
                 } else if overflow_isolates == 0 {
@@ -116,9 +107,8 @@ pub(super) fn resolve_explicit(classes: &[BidiClass], paragraph_level: u8) -> Ve
             BidiClass::B => {}
             _ => {
                 units[index].level = current.level;
-                if class != BidiClass::Bn {
-                    apply_override(&mut units[index], current.override_class);
-                }
+                apply_if!(class != BidiClass::Bn =>
+                    apply_override(&mut units[index], current.override_class));
             }
         }
     }
@@ -141,18 +131,12 @@ fn first_strong_is_rtl(classes: &[BidiClass], start: usize) -> bool {
 }
 
 fn next_level(level: u8, rtl: bool) -> Option<u8> {
-    let next = if rtl {
-        (level + 1) | 1
-    } else {
-        (level + 2) & !1
-    };
+    let next = select_value!(rtl => (level + 1) | 1; otherwise (level + 2) & !1);
     (next <= 125).then_some(next)
 }
 
 fn apply_override(unit: &mut Unit, override_class: Option<BidiClass>) {
-    if let Some(class) = override_class {
-        unit.class = class;
-    }
+    apply_if!(let Some(class) = override_class => unit.class = class)
 }
 
 pub(super) fn removed_by_x9(class: BidiClass) -> bool {

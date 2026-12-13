@@ -1,16 +1,14 @@
-use super::super::{CsmRenderer, CsmUniforms, MomentGenerationPass, ShadowBlurPass};
-use super::budget;
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
+use crate::core::gpu_types::descriptor::single_mip_array_view;
+use super::{super::{CsmRenderer, CsmUniforms, MomentGenerationPass, ShadowBlurPass}, budget};
 use super::types::*;
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::{error::RenderResult, resource_tracker::TrackedTexture};
 use crate::lighting::types::ShadowTechnique;
 use glam::{Mat4, Vec3};
 use std::num::NonZeroU64;
 use wgpu::{
-    AddressMode, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType,
-    BufferBindingType, Device, Extent3d, FilterMode, Queue, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, TextureAspect, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension,
+    BindGroupLayout, Device, Queue, Sampler, SamplerBindingType, ShaderStages, TextureDimension,
+    TextureFormat, TextureViewDimension,
 };
 
 /// Runtime controller that keeps the CSM atlas and technique uniforms in sync.
@@ -39,23 +37,11 @@ impl ShadowManager {
 
         let renderer = CsmRenderer::new(device, config.csm.clone())?;
 
-        let moment_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("shadow_moment_sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            compare: None,
-            ..Default::default()
-        });
+        let moment_sampler = device.linear_sampler("shadow_moment_sampler", wgpu::FilterMode::Nearest);
 
-        let fallback_moment_texture = if requires_moments {
-            None
-        } else {
-            Some(Self::create_fallback_moment_texture(device)?)
-        };
+        let fallback_moment_texture = option_if!(
+            unless requires_moments => Self::create_fallback_moment_texture(device)?,
+        );
 
         let memory_bytes = budget::estimate_memory_bytes(
             config.csm.shadow_map_size,
@@ -64,17 +50,11 @@ impl ShadowManager {
         )?;
 
         // Create moment generation and blur passes if needed
-        let moment_pass = if requires_moments {
-            Some(MomentGenerationPass::new(device)?)
-        } else {
-            None
-        };
+        let moment_pass = option_if!(requires_moments => MomentGenerationPass::new(device)?);
 
-        let blur_pass = if super::super::requires_moment_blur(config.technique) {
-            Some(ShadowBlurPass::new(device)?)
-        } else {
-            None
-        };
+        let blur_pass = option_if!(
+            super::super::requires_moment_blur(config.technique) => ShadowBlurPass::new(device)?,
+        );
 
         let mut manager = Self {
             config,
@@ -111,24 +91,20 @@ impl ShadowManager {
         &mut self.renderer
     }
 
-    /// Depth sampler used for comparisons.
-    pub fn shadow_sampler(&self) -> &Sampler {
-        &self.renderer.shadow_sampler
+    field_getters! {
+        /// Depth sampler used for comparisons.
+        pub fn shadow_sampler(&self) -> &Sampler = &renderer.shadow_sampler;
+
+        /// Sampler used for moment-based filtering (also bound for fallbacks).
+        pub fn moment_sampler(&self) -> &Sampler = &moment_sampler;
     }
 
-    /// Sampler used for moment-based filtering (also bound for fallbacks).
-    pub fn moment_sampler(&self) -> &Sampler {
-        &self.moment_sampler
-    }
+    field_getters! {
+        /// Get shadow map resolution (P3-12)
+        pub fn shadow_map_size(&self) -> u32 = config.csm.shadow_map_size;
 
-    /// Get shadow map resolution (P3-12)
-    pub fn shadow_map_size(&self) -> u32 {
-        self.config.csm.shadow_map_size
-    }
-
-    /// Get cascade count (P3-12)
-    pub fn cascade_count(&self) -> u32 {
-        self.config.csm.cascade_count
+        /// Get cascade count (P3-12)
+        pub fn cascade_count(&self) -> u32 = config.csm.cascade_count;
     }
 
     /// Get debug info string for logging (P3-12)
@@ -189,55 +165,19 @@ impl ShadowManager {
 
     /// Create a bind group layout that matches the active shadow technique.
     pub fn create_bind_group_layout(&self, device: &Device) -> BindGroupLayout {
+        use crate::core::gpu_types::layout;
         let entries = [
-            BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<CsmUniforms>() as u64),
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 1,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Depth,
-                    view_dimension: TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 2,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Sampler(SamplerBindingType::Comparison),
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 3,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Float { filterable: true },
-                    view_dimension: TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 4,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                count: None,
-            },
+            gpu_layout::uniform_with_size(
+                0, ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                NonZeroU64::new(std::mem::size_of::<CsmUniforms>() as u64),
+            ),
+            layout::depth_texture(1, ShaderStages::FRAGMENT, TextureViewDimension::D2Array),
+            layout::sampler(2, ShaderStages::FRAGMENT, SamplerBindingType::Comparison),
+            layout::filterable_texture(3, ShaderStages::FRAGMENT, TextureViewDimension::D2Array),
+            layout::filtering_sampler(4, ShaderStages::FRAGMENT),
         ];
 
-        device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("shadow_manager_bind_group_layout"),
-            entries: &entries,
-        })
+        device.bind_group_layout("shadow_manager_bind_group_layout", &entries)
     }
 
     /// Depth atlas view covering all cascades.
@@ -251,30 +191,22 @@ impl ShadowManager {
             view
         } else if let Some(ref texture) = self.fallback_moment_texture {
             let layer_count = self.config.csm.cascade_count.max(1).min(4);
-            texture.create_view(&TextureViewDescriptor {
-                label: Some("shadow_moment_fallback_view"),
-                format: Some(TextureFormat::Rgba16Float),
-                dimension: Some(TextureViewDimension::D2Array),
-                aspect: TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(layer_count),
-                ..Default::default()
-            })
+            texture.create_view(&single_mip_array_view(
+                "shadow_moment_fallback_view",
+                TextureFormat::Rgba16Float,
+                layer_count,
+            ))
         } else {
             self.renderer.shadow_texture_view()
         }
     }
 
-    /// Active technique enumeration.
-    pub fn technique(&self) -> ShadowTechnique {
-        self.config.technique
-    }
+    field_getters! {
+        /// Active technique enumeration.
+        pub fn technique(&self) -> ShadowTechnique = config.technique;
 
-    /// Total GPU memory currently consumed by the atlas.
-    pub fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
+        /// Total GPU memory currently consumed by the atlas.
+        pub fn memory_bytes(&self) -> u64 = memory_bytes;
     }
 
     /// Update cascades with latest camera/light state and refresh technique parameters.
@@ -310,19 +242,11 @@ impl ShadowManager {
         encoder: &mut wgpu::CommandEncoder,
     ) -> RenderResult<()> {
         // Only execute if technique requires moments
-        if !self.requires_moments {
-            return Ok(());
-        }
+        return_if!(!self.requires_moments => Ok(()));
 
-        let moment_pass = match &mut self.moment_pass {
-            Some(pass) => pass,
-            None => return Ok(()),
-        };
+        let moment_pass = value_or!(&mut self.moment_pass, pass => return Ok(()));
 
-        let moment_texture = match &self.renderer.evsm_maps {
-            Some(tex) => tex,
-            None => return Ok(()),
-        };
+        let moment_texture = value_or!(&self.renderer.evsm_maps, tex => return Ok(()));
 
         // Prepare bind group
         moment_pass.prepare_textures_checked(
@@ -343,7 +267,7 @@ impl ShadowManager {
         )?;
 
         // Apply Gaussian blur to all moment techniques.
-        if let Some(blur_pass) = &mut self.blur_pass {
+        apply_if!(let Some(blur_pass) = &mut self.blur_pass =>
             blur_pass.execute(
                 device,
                 queue,
@@ -354,8 +278,7 @@ impl ShadowManager {
                 self.config.blur_kernel_radius,
                 self.config.technique,
                 self.config.csm.evsm_positive_exp,
-            )?;
-        }
+            )?);
 
         Ok(())
     }
@@ -375,17 +298,12 @@ impl ShadowManager {
         self.renderer.uniforms.technique = self.config.technique.as_u32();
         self.renderer.uniforms.technique_flags =
             Self::compute_flags(self.config.technique, self.requires_moments);
-        self.renderer.uniforms.technique_params = [
-            self.config.pcss_blocker_radius,
-            self.config.pcss_filter_radius,
-            self.config.moment_bias,
-            self.config.light_size,
-        ];
+        self.renderer.uniforms.technique_params = field_values!(self.config;
+            pcss_blocker_radius, pcss_filter_radius, moment_bias, light_size,
+        );
         self.renderer.uniforms.technique_reserved = [0.0; 4];
 
-        if matches!(self.config.technique, ShadowTechnique::PCSS) {
-            self.clamp_pcss_radii();
-        }
+        apply_if!(matches!(self.config.technique, ShadowTechnique::PCSS) => self.clamp_pcss_radii())
     }
 
     fn clamp_pcss_radii(&mut self) {
@@ -401,32 +319,18 @@ impl ShadowManager {
 
     fn compute_flags(technique: ShadowTechnique, requires_moments: bool) -> u32 {
         let mut flags = 0u32;
-        if requires_moments {
-            flags |= 0b01;
-        }
-        if matches!(technique, ShadowTechnique::PCSS) {
-            flags |= 0b10;
+        apply_if! {
+            requires_moments => flags |= 0b01,
+            matches!(technique, ShadowTechnique::PCSS) => flags |= 0b10,
         }
         flags
     }
 
     fn create_fallback_moment_texture(device: &Device) -> RenderResult<TrackedTexture> {
-        tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("shadow_moment_fallback"),
-                size: Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 4,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        device.tracked_sampled_texture(
+            "shadow_moment_fallback",
+            (crate::core::texture_layout::extent_3d(1, 1, 4), TextureDimension::D2),
+            TextureFormat::Rgba16Float,
         )
     }
 }

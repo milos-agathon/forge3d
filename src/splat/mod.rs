@@ -17,8 +17,7 @@ pub mod load;
 pub mod stream;
 pub mod surfel;
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle};
+use crate::core::{error::RenderError, resource_tracker::{tracked_host_allocation, ResourceHandle}};
 
 pub use load::{load_gaussian_splats, save_gaussian_splats};
 
@@ -121,60 +120,42 @@ impl GaussianSplatCloud {
             )));
         }
         if let Some(rest) = &sh_rest {
-            if rest.degree == 0 || rest.degree > 3 {
-                return Err(RenderError::Upload(format!(
+            reject_if! {
+                via RenderError::Upload;
+                rest.degree == 0 || rest.degree > 3 => format!(
                     "splat SH degree must be 1..=3 when higher bands are present, got {}",
                     rest.degree
-                )));
-            }
-            if rest.coeffs.len() != n * rest.per_splat() {
-                return Err(RenderError::Upload(format!(
+                ),
+                rest.coeffs.len() != n * rest.per_splat() => format!(
                     "splat SH band length {} does not match {n} splats x {} coefficients",
                     rest.coeffs.len(),
                     rest.per_splat()
-                )));
-            }
-            if rest.coeffs.iter().flatten().any(|v| !v.is_finite()) {
-                return Err(RenderError::Upload(
+                ),
+                rest.coeffs.iter().flatten().any(|v| !v.is_finite()) =>
                     "splat SH bands contain non-finite coefficients".into(),
-                ));
             }
         }
         for i in 0..n {
-            if positions[i].iter().any(|v| !v.is_finite()) {
-                return Err(RenderError::Upload(format!(
-                    "splat {i} has a non-finite position"
-                )));
-            }
-            if scales[i].iter().any(|v| !(v.is_finite() && *v > 0.0)) {
-                return Err(RenderError::Upload(format!(
-                    "splat {i} has a non-positive or non-finite scale {:?}",
-                    scales[i]
-                )));
+            reject_if! {
+                via RenderError::Upload;
+                positions[i].iter().any(|v| !v.is_finite()) =>
+                    format!("splat {i} has a non-finite position"),
+                scales[i].iter().any(|v| !(v.is_finite() && *v > 0.0)) =>
+                    format!("splat {i} has a non-positive or non-finite scale {:?}", scales[i]),
             }
             let q = rotations[i];
             let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-            if !(norm.is_finite() && norm > 1e-12) {
-                return Err(RenderError::Upload(format!(
-                    "splat {i} has a degenerate rotation quaternion {q:?}"
-                )));
-            }
+            reject_if!(!(norm.is_finite() && norm > 1e-12) =>
+                RenderError::Upload(format!("splat {i} has a degenerate rotation quaternion {q:?}")));
             rotations[i] = [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm];
-            if !(opacities[i].is_finite() && (0.0..=1.0).contains(&opacities[i])) {
-                return Err(RenderError::Upload(format!(
-                    "splat {i} opacity {} is outside [0, 1]",
-                    opacities[i]
-                )));
-            }
-            if sh0[i].iter().any(|v| !v.is_finite()) {
-                return Err(RenderError::Upload(format!(
-                    "splat {i} has a non-finite DC colour"
-                )));
+            reject_if! {
+                via RenderError::Upload;
+                !(opacities[i].is_finite() && (0.0..=1.0).contains(&opacities[i])) =>
+                    format!("splat {i} opacity {} is outside [0, 1]", opacities[i]),
+                sh0[i].iter().any(|v| !v.is_finite()) => format!("splat {i} has a non-finite DC colour"),
             }
         }
-        let inv_cov = (0..n)
-            .map(|i| inverse_covariance(scales[i], rotations[i]))
-            .collect::<Vec<_>>();
+        let inv_cov = crate::util::map_vec(0..n, |i| inverse_covariance(scales[i], rotations[i]));
         let rest_bytes = sh_rest.as_ref().map_or(0, |rest| rest.coeffs.len() * 12);
         let bytes = n * Self::BYTES_PER_SPLAT + rest_bytes;
         let tracker = tracked_host_allocation(bytes as u64, "splat-cloud-soa")?;
@@ -194,12 +175,10 @@ impl GaussianSplatCloud {
     /// rotation, opacity, DC colour and the packed inverse covariance.
     pub const BYTES_PER_SPLAT: usize = 12 + 12 + 16 + 4 + 12 + 24;
 
-    pub fn len(&self) -> usize {
-        self.positions.len()
-    }
+    delegate_methods! {
+        pub fn len(&self) -> usize => positions.len;
 
-    pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
+        pub fn is_empty(&self) -> bool => positions.is_empty;
     }
 
     /// Stored SH degree (0 when only the DC term is present).
@@ -231,9 +210,7 @@ impl GaussianSplatCloud {
 
     /// World-space bounds of the 3-sigma ellipsoids (the per-splat proxies).
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
-        if self.is_empty() {
-            return None;
-        }
+        return_if!(self.is_empty() => None);
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for i in 0..self.len() {
@@ -277,17 +254,13 @@ impl GaussianSplatCloud {
         rotation: [f32; 4],
         translation: [f32; 3],
     ) -> Result<(), RenderError> {
-        if !(scale.is_finite() && scale > 0.0) {
-            return Err(RenderError::Upload(format!(
-                "splat similarity scale must be finite and > 0, got {scale}"
-            )));
-        }
+        reject_if!(!(scale.is_finite() && scale > 0.0) =>
+            RenderError::Upload(format!("splat similarity scale must be finite and > 0, got {scale}")));
         let norm = rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if !(norm.is_finite() && norm > 1e-12) || translation.iter().any(|v| !v.is_finite()) {
-            return Err(RenderError::Upload(
-                "splat similarity rotation/translation must be finite and non-degenerate".into(),
+        reject_if!(!(norm.is_finite() && norm > 1e-12) || translation.iter().any(|v| !v.is_finite()) =>
+            RenderError::upload(
+                "splat similarity rotation/translation must be finite and non-degenerate",
             ));
-        }
         let q = rotation.map(|v| v / norm);
         let m = quat_to_mat3(q);
         for i in 0..self.len() {

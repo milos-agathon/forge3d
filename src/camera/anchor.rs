@@ -40,8 +40,7 @@
 
 use glam::{DVec3, Mat4, Vec3};
 
-use crate::core::dd::DDVec3;
-use crate::geo::units::{Coord, CoordOffset, CrsTag, EpochTag, Unreferenced};
+use crate::{core::dd::DDVec3, geo::units::{Coord, CoordOffset, CrsTag, EpochTag, Unreferenced}};
 
 /// An f64 world-space origin that render-space f32 values are measured from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,11 +49,7 @@ pub struct Anchor {
     anchor_epsilon: f64,
 }
 
-impl Default for Anchor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(Anchor => new());
 
 impl Anchor {
     /// Default rebase threshold: 1 km. At that offset an f32 relative
@@ -84,12 +79,10 @@ impl Anchor {
         Self::with_epsilon(anchor_epsilon)
     }
 
-    pub fn origin(&self) -> DVec3 {
-        self.origin
-    }
+    field_getters! {
+        pub fn origin(&self) -> DVec3 = origin;
 
-    pub fn anchor_epsilon(&self) -> f64 {
-        self.anchor_epsilon
+        pub fn anchor_epsilon(&self) -> f64 = anchor_epsilon;
     }
 
     /// Rebase the anchor onto the camera eye when it has drifted more than
@@ -98,9 +91,7 @@ impl Anchor {
     pub fn rebase_if_needed(&mut self, eye: DVec3) -> bool {
         // A non-finite camera position is an upstream bug; never poison the
         // f64 anchor origin with it (that would silently NaN every offset).
-        if !eye.is_finite() {
-            return false;
-        }
+        return_if!(!eye.is_finite() => false);
         if (eye - self.origin).length() > self.anchor_epsilon {
             self.origin = eye;
             true

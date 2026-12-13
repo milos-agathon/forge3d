@@ -1,6 +1,7 @@
 //! Octree data structures for point cloud LOD
 
-use glam::{DMat4, DVec3};
+use glam::{BVec3, DMat4, DVec3};
+use std::collections::HashMap;
 
 /// Octree node key (Morton code style: D-X-Y-Z)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -13,12 +14,7 @@ pub struct OctreeKey {
 
 impl OctreeKey {
     pub fn root() -> Self {
-        Self {
-            depth: 0,
-            x: 0,
-            y: 0,
-            z: 0,
-        }
+        Self::new(0, 0, 0, 0)
     }
 
     pub fn new(depth: u32, x: u32, y: u32, z: u32) -> Self {
@@ -30,19 +26,12 @@ impl OctreeKey {
         let cx = (self.x << 1) | ((octant & 1) as u32);
         let cy = (self.y << 1) | (((octant >> 1) & 1) as u32);
         let cz = (self.z << 1) | (((octant >> 2) & 1) as u32);
-        Self {
-            depth: self.depth + 1,
-            x: cx,
-            y: cy,
-            z: cz,
-        }
+        Self::new(self.depth + 1, cx, cy, cz)
     }
 
     /// Get parent key
     pub fn parent(&self) -> Option<Self> {
-        if self.depth == 0 {
-            return None;
-        }
+        return_if!(self.depth == 0 => None);
         Some(Self {
             depth: self.depth - 1,
             x: self.x >> 1,
@@ -58,31 +47,24 @@ impl OctreeKey {
 
     /// Parse from string
     pub fn from_str(s: &str) -> Option<Self> {
-        let parts: Vec<&str> = s.split('-').collect();
-        if parts.len() != 4 {
-            return None;
-        }
-        Some(Self {
-            depth: parts[0].parse().ok()?,
-            x: parts[1].parse().ok()?,
-            y: parts[2].parse().ok()?,
-            z: parts[3].parse().ok()?,
-        })
+        let mut parts = s.split('-');
+        let mut next = || parts.next()?.parse().ok();
+        let key = Self::new(next()?, next()?, next()?, next()?);
+        parts.next().is_none().then_some(key)
     }
 }
 
-/// Axis-aligned bounding box for octree nodes
-#[derive(Debug, Clone, Copy)]
-pub struct OctreeBounds {
-    pub min: DVec3,
-    pub max: DVec3,
+crate::core::record_with_constructor! {
+    /// Axis-aligned bounding box for octree nodes
+    #[derive(Debug, Clone, Copy)]
+    pub struct OctreeBounds {
+        pub min: DVec3,
+        pub max: DVec3,
+    }
+    pub fn new(fields);
 }
 
 impl OctreeBounds {
-    pub fn new(min: DVec3, max: DVec3) -> Self {
-        Self { min, max }
-    }
-
     pub fn center(&self) -> DVec3 {
         (self.min + self.max) * 0.5
     }
@@ -98,41 +80,23 @@ impl OctreeBounds {
     /// Get bounds for child octant
     pub fn child_bounds(&self, octant: u8) -> Self {
         let center = self.center();
-        let min = DVec3::new(
-            if octant & 1 == 0 {
-                self.min.x
-            } else {
-                center.x
-            },
-            if octant & 2 == 0 {
-                self.min.y
-            } else {
-                center.y
-            },
-            if octant & 4 == 0 {
-                self.min.z
-            } else {
-                center.z
-            },
-        );
-        let max = DVec3::new(
-            if octant & 1 == 0 {
-                center.x
-            } else {
-                self.max.x
-            },
-            if octant & 2 == 0 {
-                center.y
-            } else {
-                self.max.y
-            },
-            if octant & 4 == 0 {
-                center.z
-            } else {
-                self.max.z
-            },
-        );
-        Self { min, max }
+        let upper = BVec3::new(octant & 1 != 0, octant & 2 != 0, octant & 4 != 0);
+        Self {
+            min: DVec3::select(upper, center, self.min),
+            max: DVec3::select(upper, self.max, center),
+        }
+    }
+
+    pub(super) fn for_key(self, key: &OctreeKey) -> OctreeBounds {
+        let mut bounds = self;
+        for d in 0..key.depth {
+            let shift = key.depth - d - 1;
+            let octant = (((key.x >> shift) & 1)
+                | (((key.y >> shift) & 1) << 1)
+                | (((key.z >> shift) & 1) << 2)) as u8;
+            bounds = bounds.child_bounds(octant);
+        }
+        bounds
     }
 
     pub fn contains_point(&self, p: DVec3) -> bool {
@@ -148,9 +112,7 @@ impl OctreeBounds {
         let center = self.center();
         let radius = self.radius();
         let clip = *view_proj * center.extend(1.0);
-        if clip.w <= 0.0 {
-            return radius > clip.z.abs();
-        }
+        return_if!(clip.w <= 0.0 => radius > clip.z.abs());
         let ndc = clip.truncate() / clip.w;
         let margin = radius / clip.w;
         ndc.x.abs() <= 1.0 + margin && ndc.y.abs() <= 1.0 + margin && ndc.z >= -margin
@@ -179,6 +141,14 @@ impl OctreeNode {
         }
     }
 
+    pub(super) fn with_children<T>(mut self, hierarchy: &HashMap<OctreeKey, T>) -> Self {
+        for octant in 0..8 {
+            let child = self.key.child(octant);
+            apply_if!(hierarchy.contains_key(&child) => self.children.push(child))
+        }
+        self
+    }
+
     pub fn has_children(&self) -> bool {
         !self.children.is_empty()
     }
@@ -186,4 +156,23 @@ impl OctreeNode {
     pub fn is_leaf(&self) -> bool {
         self.children.is_empty()
     }
+}
+
+/// Enumerate occupied octants in order and attach each child's occupied descendants.
+pub(super) fn child_nodes<T>(
+    key: &OctreeKey,
+    root_bounds: OctreeBounds,
+    hierarchy: &HashMap<OctreeKey, T>,
+    point_count: impl Fn(&T) -> u64,
+) -> Vec<OctreeNode> {
+    let mut children = Vec::new();
+    for octant in 0..8 {
+        let child = key.child(octant);
+        if let Some(entry) = hierarchy.get(&child) {
+            let bounds = root_bounds.for_key(&child);
+            let node = OctreeNode::new(child, bounds, point_count(entry));
+            children.push(node.with_children(hierarchy));
+        }
+    }
+    children
 }

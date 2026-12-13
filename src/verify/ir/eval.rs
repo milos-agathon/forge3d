@@ -10,24 +10,12 @@ impl Evaluator<'_> {
             Expression::Literal(Literal::AbstractFloat(value)) => {
                 Value::Float(Interval::constant(*value as f32))
             }
-            Expression::Literal(Literal::U32(value)) => Value::Int {
-                lo: *value as i64,
-                hi: *value as i64,
-            },
-            Expression::Literal(Literal::I32(value)) => Value::Int {
-                lo: *value as i64,
-                hi: *value as i64,
-            },
-            Expression::Literal(Literal::Bool(value)) => Value::Bool {
-                can_false: !*value,
-                can_true: *value,
-            },
+            Expression::Literal(Literal::U32(value)) => Value::integer(*value as i64),
+            Expression::Literal(Literal::I32(value)) => Value::integer(*value as i64),
+            Expression::Literal(Literal::Bool(value)) => Value::boolean(*value),
             Expression::ZeroValue(ty) => Value::zero(self.module, *ty),
             Expression::Compose { components, .. } => Value::Composite(
-                components
-                    .iter()
-                    .map(|handle| self.eval_const(*handle))
-                    .collect(),
+                crate::util::map_collect(components.iter(), |handle| self.eval_const(*handle)),
             ),
             Expression::Splat { size, value } => self.eval_const(*value).splat(*size),
             Expression::Constant(constant) => {

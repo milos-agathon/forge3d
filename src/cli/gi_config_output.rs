@@ -27,96 +27,12 @@ impl GiCliConfig {
             }
         }
 
-        // SSAO-related parameters
-        if let Some(v) = self.ssao.radius {
-            cmds.push(format!(":ssao-radius {}", format_float(v)));
-        }
-        if let Some(v) = self.ssao.intensity {
-            cmds.push(format!(":ssao-intensity {}", format_float(v)));
-        }
-        if let Some(ref t) = self.ssao.technique {
-            cmds.push(format!(":ssao-technique {}", t));
-        }
-        if let Some(b) = self.ssao.composite_enabled {
-            cmds.push(format!(":ssao-composite {}", format_bool_word(b)));
-        }
-        if let Some(v) = self.ssao.composite_mul {
-            cmds.push(format!(":ssao-mul {}", format_float(v)));
-        }
-        if let Some(v) = self.ssao.bias {
-            cmds.push(format!(":ssao-bias {}", format_float(v)));
-        }
-        if let Some(v) = self.ssao.samples {
-            cmds.push(format!(":ssao-samples {}", v));
-        }
-        if let Some(v) = self.ssao.directions {
-            cmds.push(format!(":ssao-directions {}", v));
-        }
-        if let Some(v) = self.ssao.temporal_alpha {
-            let val = format_float(v);
-            cmds.push(format!(":ssao-temporal-alpha {}", val));
-            cmds.push(format!(":ao-temporal-alpha {}", val));
-        }
-        if let Some(b) = self.ssao.temporal_enabled {
-            cmds.push(format!(":ssao-temporal {}", format_bool_word(b)));
-        }
-        if let Some(b) = self.ssao.blur_enabled {
-            cmds.push(format!(":ao-blur {}", format_bool_word(b)));
-        }
+        self.write_effect_params(EffectParamsOutput::Commands(&mut cmds));
 
-        // SSGI-related parameters
-        if let Some(v) = self.ssgi.steps {
-            cmds.push(format!(":ssgi-steps {}", v));
-        }
-        if let Some(v) = self.ssgi.radius {
-            cmds.push(format!(":ssgi-radius {}", format_float(v)));
-        }
-        if let Some(b) = self.ssgi.half_res {
-            cmds.push(format!(":ssgi-half {}", format_bool_word(b)));
-        }
-        if let Some(v) = self.ssgi.temporal_alpha {
-            cmds.push(format!(":ssgi-temporal-alpha {}", format_float(v)));
-        }
-        if let Some(b) = self.ssgi.temporal_enabled {
-            cmds.push(format!(":ssgi-temporal {}", format_bool_word(b)));
-        }
-        if let Some(b) = self.ssgi.edges {
-            cmds.push(format!(":ssgi-edges {}", format_bool_word(b)));
-        }
-        if let Some(v) = self.ssgi.upsample_sigma_depth {
-            cmds.push(format!(":ssgi-upsample-sigma-depth {}", format_float(v)));
-        }
-        if let Some(v) = self.ssgi.upsample_sigma_normal {
-            cmds.push(format!(":ssgi-upsample-sigma-normal {}", format_float(v)));
-        }
+        apply_if! {
+            let Some(seed) = self.gi_seed => cmds.push(format!(":gi-seed {}", seed)),
 
-        // SSR-related parameters
-        if let Some(b) = self.ssr.enable {
-            cmds.push(format!(":gi ssr {}", format_bool_word(b)));
-        }
-        if let Some(v) = self.ssr.max_steps {
-            cmds.push(format!(":ssr-max-steps {}", v));
-        }
-        if let Some(v) = self.ssr.thickness {
-            cmds.push(format!(":ssr-thickness {}", format_float(v)));
-        }
-
-        if let Some(v) = self.ao_weight {
-            cmds.push(format!(":ao-weight {}", format_float(v)));
-        }
-        if let Some(v) = self.ssgi_weight {
-            cmds.push(format!(":ssgi-weight {}", format_float(v)));
-        }
-        if let Some(v) = self.ssr_weight {
-            cmds.push(format!(":ssr-weight {}", format_float(v)));
-        }
-
-        if let Some(seed) = self.gi_seed {
-            cmds.push(format!(":gi-seed {}", seed));
-        }
-
-        if let Some(mode) = self.gi_viz {
-            cmds.push(format!(":viz gi {}", mode.as_str()));
+            let Some(mode) = self.gi_viz => cmds.push(format!(":viz gi {}", mode.as_str())),
         }
 
         cmds
@@ -137,15 +53,7 @@ impl GiCliConfig {
                 }
             }
         }
-        push_ssao_params(&mut parts, &self.ssao);
-        push_ssgi_params(&mut parts, &self.ssgi);
-        push_ssr_params(&mut parts, &self.ssr);
-        push_weights(
-            &mut parts,
-            self.ao_weight,
-            self.ssgi_weight,
-            self.ssr_weight,
-        );
+        self.write_effect_params(EffectParamsOutput::Flags(&mut parts));
         if let Some(mode) = self.gi_viz {
             parts.push("--viz-gi".to_string());
             parts.push(mode.as_str().to_string());
@@ -156,113 +64,69 @@ impl GiCliConfig {
         }
         parts.join(" ")
     }
-}
 
-fn push_ssao_params(parts: &mut Vec<String>, ssao: &super::gi_params::SsaoCliParams) {
-    if let Some(v) = ssao.radius {
-        parts.push("--ssao-radius".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(v) = ssao.intensity {
-        parts.push("--ssao-intensity".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(ref t) = ssao.technique {
-        parts.push("--ssao-technique".to_string());
-        parts.push(t.clone());
-    }
-    if let Some(b) = ssao.composite_enabled {
-        parts.push("--ssao-composite".to_string());
-        parts.push(format_bool_word(b).to_string());
-    }
-    if let Some(v) = ssao.composite_mul {
-        parts.push("--ssao-mul".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(v) = ssao.bias {
-        parts.push("--ssao-bias".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(v) = ssao.samples {
-        parts.push("--ssao-samples".to_string());
-        parts.push(v.to_string());
-    }
-    if let Some(v) = ssao.directions {
-        parts.push("--ssao-directions".to_string());
-        parts.push(v.to_string());
-    }
-    if let Some(v) = ssao.temporal_alpha {
-        parts.push("--ssao-temporal-alpha".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(b) = ssao.blur_enabled {
-        parts.push("--ao-blur".to_string());
-        parts.push(format_bool_word(b).to_string());
-    }
-}
+    fn write_effect_params(&self, mut out: EffectParamsOutput<'_>) {
+        let ssao = &self.ssao;
+        out.float("ssao-radius", ssao.radius);
+        out.float("ssao-intensity", ssao.intensity);
+        out.push("ssao-technique", ssao.technique.as_deref());
+        out.toggle("ssao-composite", ssao.composite_enabled);
+        out.float("ssao-mul", ssao.composite_mul);
+        out.float("ssao-bias", ssao.bias);
+        out.push("ssao-samples", ssao.samples);
+        out.push("ssao-directions", ssao.directions);
+        let alpha = ssao.temporal_alpha.map(format_float);
+        out.push("ssao-temporal-alpha", alpha.as_deref());
+        if matches!(out, EffectParamsOutput::Commands(_)) {
+            out.push("ao-temporal-alpha", alpha.as_deref());
+            out.toggle("ssao-temporal", ssao.temporal_enabled);
+        }
+        out.toggle("ao-blur", ssao.blur_enabled);
 
-fn push_ssgi_params(parts: &mut Vec<String>, ssgi: &super::gi_params::SsgiCliParams) {
-    if let Some(v) = ssgi.steps {
-        parts.push("--ssgi-steps".to_string());
-        parts.push(v.to_string());
-    }
-    if let Some(v) = ssgi.radius {
-        parts.push("--ssgi-radius".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(b) = ssgi.half_res {
-        parts.push("--ssgi-half".to_string());
-        parts.push(format_bool_word(b).to_string());
-    }
-    if let Some(v) = ssgi.temporal_alpha {
-        parts.push("--ssgi-temporal-alpha".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(b) = ssgi.edges {
-        parts.push("--ssgi-edges".to_string());
-        parts.push(format_bool_word(b).to_string());
-    }
-    if let Some(v) = ssgi.upsample_sigma_depth {
-        parts.push("--ssgi-upsample-sigma-depth".to_string());
-        parts.push(format_float(v));
-    }
-    if let Some(v) = ssgi.upsample_sigma_normal {
-        parts.push("--ssgi-upsample-sigma-normal".to_string());
-        parts.push(format_float(v));
+        let ssgi = &self.ssgi;
+        out.push("ssgi-steps", ssgi.steps);
+        out.float("ssgi-radius", ssgi.radius);
+        out.toggle("ssgi-half", ssgi.half_res);
+        out.float("ssgi-temporal-alpha", ssgi.temporal_alpha);
+        apply_if!(matches!(out, EffectParamsOutput::Commands(_)) =>
+            out.toggle("ssgi-temporal", ssgi.temporal_enabled));
+        out.toggle("ssgi-edges", ssgi.edges);
+        out.float("ssgi-upsample-sigma-depth", ssgi.upsample_sigma_depth);
+        out.float("ssgi-upsample-sigma-normal", ssgi.upsample_sigma_normal);
+
+        let enable_name = match out {
+            EffectParamsOutput::Commands(_) => "gi ssr",
+            EffectParamsOutput::Flags(_) => "ssr-enable",
+        };
+        out.toggle(enable_name, self.ssr.enable);
+        out.push("ssr-max-steps", self.ssr.max_steps);
+        out.float("ssr-thickness", self.ssr.thickness);
+        out.float("ao-weight", self.ao_weight);
+        out.float("ssgi-weight", self.ssgi_weight);
+        out.float("ssr-weight", self.ssr_weight);
     }
 }
 
-fn push_ssr_params(parts: &mut Vec<String>, ssr: &super::gi_params::SsrCliParams) {
-    if let Some(b) = ssr.enable {
-        parts.push("--ssr-enable".to_string());
-        parts.push(format_bool_word(b).to_string());
-    }
-    if let Some(v) = ssr.max_steps {
-        parts.push("--ssr-max-steps".to_string());
-        parts.push(v.to_string());
-    }
-    if let Some(v) = ssr.thickness {
-        parts.push("--ssr-thickness".to_string());
-        parts.push(format_float(v));
-    }
+enum EffectParamsOutput<'a> {
+    Commands(&'a mut Vec<String>),
+    Flags(&'a mut Vec<String>),
 }
 
-fn push_weights(
-    parts: &mut Vec<String>,
-    ao_weight: Option<f32>,
-    ssgi_weight: Option<f32>,
-    ssr_weight: Option<f32>,
-) {
-    if let Some(v) = ao_weight {
-        parts.push("--ao-weight".to_string());
-        parts.push(format_float(v));
+impl EffectParamsOutput<'_> {
+    fn push(&mut self, name: &str, value: Option<impl std::fmt::Display>) {
+        if let Some(value) = value {
+            match self {
+                Self::Commands(out) => out.push(format!(":{name} {value}")),
+                Self::Flags(out) => out.push(format!("--{name} {value}")),
+            }
+        }
     }
-    if let Some(v) = ssgi_weight {
-        parts.push("--ssgi-weight".to_string());
-        parts.push(format_float(v));
+
+    fn float(&mut self, name: &str, value: Option<f32>) {
+        self.push(name, value.map(format_float));
     }
-    if let Some(v) = ssr_weight {
-        parts.push("--ssr-weight".to_string());
-        parts.push(format_float(v));
+
+    fn toggle(&mut self, name: &str, value: Option<bool>) {
+        self.push(name, value.map(format_bool_word));
     }
 }

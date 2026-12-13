@@ -1,17 +1,18 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::types::{GroundPlaneMode, GroundPlaneParams, GroundPlaneUniforms};
 use glam::{Mat4, Vec3};
 use wgpu::{
-    vertex_attr_array, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, BufferAddress, BufferBindingType,
-    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CompareFunction, DepthBiasState,
-    DepthStencilState, Device, Face, FragmentState, FrontFace, MultisampleState,
-    PipelineLayoutDescriptor, PolygonMode, PrimitiveState, PrimitiveTopology, Queue,
+    vertex_attr_array, BindGroup, BindGroupLayout,
+    BufferAddress, BufferUsages, CompareFunction, DepthBiasState,
+    DepthStencilState, Device, Face, FragmentState, MultisampleState, PrimitiveState, Queue,
     RenderPipeline, RenderPipelineDescriptor, ShaderStages, StencilState, TextureFormat,
-    VertexBufferLayout, VertexState, VertexStepMode,
+    VertexBufferLayout, VertexStepMode,
 };
 
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use crate::core::resource_tracker::{
+    tracked_create_buffer_from_bytes, tracked_empty_uniform_buffer, TrackedBuffer,
+};
 
 /// Main ground plane rendering system
 pub struct GroundPlaneRenderer {
@@ -43,58 +44,34 @@ impl GroundPlaneRenderer {
         depth_format: Option<TextureFormat>,
         sample_count: u32,
     ) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         let params = GroundPlaneParams::default();
         let uniforms = GroundPlaneUniforms::default();
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<GroundPlaneUniforms>(
             device,
-            &BufferDescriptor {
-                label: Some("ground_plane_uniform_buffer"),
-                size: std::mem::size_of::<GroundPlaneUniforms>() as wgpu::BufferAddress,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "ground_plane_uniform_buffer",
         )?;
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("ground_plane_bind_group_layout"),
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        let bind_group_layout = device.bind_group_layout(
+            "ground_plane_bind_group_layout", &[layout::uniform(0, ShaderStages::VERTEX_FRAGMENT)],
+        );
 
         // Create bind group
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("ground_plane_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
+        let bind_group = device.bind_buffers(
+            "ground_plane_bind_group", &bind_group_layout,
+            [(0, &uniform_buffer)],
+        );
 
         // Create shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "ground_plane_shader",
-            include_str!("../../shaders/ground_plane.wgsl"),
+        let shader = device.registered_shader(
+            "ground_plane_shader", include_str!("../../shaders/ground_plane.wgsl"),
         );
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("ground_plane_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.layout_for("ground_plane_pipeline_layout", &bind_group_layout);
 
         // Vertex buffer layout
         let vertex_buffer_layout = VertexBufferLayout {
@@ -109,19 +86,10 @@ impl GroundPlaneRenderer {
             &RenderPipelineDescriptor {
                 label: Some("ground_plane_render_pipeline"),
                 layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[vertex_buffer_layout],
-                },
+                vertex: descriptor::vertex_stage(&shader, "vs_main", &[vertex_buffer_layout]),
                 primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: FrontFace::Ccw,
                     cull_mode: Some(Face::Back),
-                    unclipped_depth: false,
-                    polygon_mode: PolygonMode::Fill,
-                    conservative: false,
+                    ..Default::default()
                 },
                 depth_stencil: depth_format.map(|format| DepthStencilState {
                     format,
@@ -132,28 +100,15 @@ impl GroundPlaneRenderer {
                 }),
                 multisample: MultisampleState {
                     count: sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
+                    ..Default::default()
                 },
                 fragment: Some(FragmentState {
                     module: &shader,
                     entry_point: "fs_main",
-                    targets: &[Some(ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: ColorWrites::ALL,
-                    })],
+                    targets: &[Some(descriptor::blended_color_target(
+                        color_format,
+                        wgpu::BlendState::ALPHA_BLENDING,
+                    ))],
                 }),
                 multiview: None,
             },
@@ -198,35 +153,18 @@ impl GroundPlaneRenderer {
             2, 3, 0, // Second triangle
         ];
 
-        let vertex_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("ground_plane_vertex_buffer"),
-                size: (vertices.len() * std::mem::size_of::<f32>()) as wgpu::BufferAddress,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                mapped_at_creation: true,
-            },
-        )?;
-        vertex_buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(vertices));
-        vertex_buffer.unmap();
-
-        let index_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("ground_plane_index_buffer"),
-                size: (indices.len() * std::mem::size_of::<u16>()) as wgpu::BufferAddress,
-                usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
-                mapped_at_creation: true,
-            },
-        )?;
-        index_buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(indices));
-        index_buffer.unmap();
+        repeat_calls! { bind [function tracked_create_buffer_from_bytes; before (device) then (?)];
+            vertex_buffer => (
+                "ground_plane_vertex_buffer",
+                bytemuck::cast_slice(vertices),
+                BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            ),
+            index_buffer => (
+                "ground_plane_index_buffer",
+                bytemuck::cast_slice(indices),
+                BufferUsages::INDEX | BufferUsages::COPY_DST,
+            ),
+        };
 
         Ok((vertex_buffer, index_buffer, indices.len() as u32))
     }
@@ -301,10 +239,9 @@ impl GroundPlaneRenderer {
         grid_fade_distance: f32,
         grid_fade_power: f32,
     ) {
-        self.params.fade_distance = fade_distance;
-        self.params.fade_power = fade_power;
-        self.params.grid_fade_distance = grid_fade_distance;
-        self.params.grid_fade_power = grid_fade_power;
+        assign_fields!(self.params; locals =>
+            fade_distance, fade_power, grid_fade_distance, grid_fade_power,
+        );
         self.update_uniforms();
     }
 
@@ -342,28 +279,17 @@ impl GroundPlaneRenderer {
 
     /// Upload uniforms to GPU
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     /// Get current ground plane parameters for external access
     pub fn get_params(&self) -> (f32, f32, f32, f32) {
-        (
-            self.params.height,
-            self.params.major_spacing,
-            self.params.minor_spacing,
-            self.params.z_bias,
-        )
+        field_values!(tuple self.params; height, major_spacing, minor_spacing, z_bias)
     }
 
     /// Render the ground plane to the current render pass
     pub fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
-        if !self.is_enabled() {
-            return;
-        }
+        return_if!(!self.is_enabled());
 
         // Set pipeline and bind group
         render_pass.set_pipeline(&self.ground_pipeline);

@@ -121,9 +121,7 @@ def _unpremultiply(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
 def _blend_rgb(source: np.ndarray, destination: np.ndarray, operation: str) -> np.ndarray:
     if operation == "multiply":
         return destination * source
-    if operation == "screen":
-        return destination + source - destination * source
-    return source
+    return destination + source - destination * source if operation == "screen" else source
 
 
 def over_with_blend(source: RgbaLayer, destination: RgbaLayer, operation: str, color_space: str) -> RgbaLayer:

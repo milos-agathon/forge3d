@@ -2,8 +2,7 @@
 // SSR scene building utilities for the interactive viewer
 // RELEVANT FILES: src/p5/ssr.rs
 
-use crate::geometry::{generate_plane, generate_sphere};
-use crate::p5::ssr::SsrScenePreset;
+use crate::{geometry::{generate_plane, generate_sphere}, p5::ssr::SsrScenePreset};
 use glam::{Mat4, Vec3};
 
 use super::viewer_types::SceneMesh;
@@ -14,11 +13,7 @@ pub fn build_ssr_albedo_texture(preset: &SsrScenePreset, size: u32) -> Vec<u8> {
     let mut pixels = vec![0u8; (dim * dim * 4) as usize];
 
     let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
+        [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
     };
 
     let to_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
@@ -65,11 +60,7 @@ pub fn build_ssr_albedo_texture(preset: &SsrScenePreset, size: u32) -> Vec<u8> {
                     pixels[idx + 2] as f32 / 255.0,
                 ];
                 let inv = 1.0 - alpha;
-                let mixed = [
-                    dst[0] * inv + glow[0] * alpha,
-                    dst[1] * inv + glow[1] * alpha,
-                    dst[2] * inv + glow[2] * alpha,
-                ];
+                let mixed = [0, 1, 2].map(|i| dst[i] * inv + glow[i] * alpha);
                 pixels[idx] = to_u8(mixed[0]);
                 pixels[idx + 1] = to_u8(mixed[1]);
                 pixels[idx + 2] = to_u8(mixed[2]);

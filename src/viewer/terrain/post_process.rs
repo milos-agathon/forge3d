@@ -1,10 +1,13 @@
 // src/viewer/terrain/post_process.rs
 // Full-screen post-process pass for lens effects (distortion, CA, vignette)
 
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, draw_fullscreen};
+use super::pbr_renderer::LensEffectsConfig;
 use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_updatable_uniform_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
 };
 use std::sync::Arc;
+use wgpu::{Device, TextureFormat};
 
 /// Post-process uniforms for lens effects
 #[repr(C)]
@@ -45,6 +48,60 @@ pub(crate) fn linear_hdr_for_display(display: [f32; 3]) -> [f32; 3] {
     })
 }
 
+pub(super) fn create_effect_target(
+    device: &wgpu::Device,
+    label: &str,
+    (width, height): (u32, u32),
+    format: wgpu::TextureFormat,
+) -> crate::core::error::RenderResult<(TrackedTexture, wgpu::TextureView)> {
+    use crate::core::gpu_types::texture_2d_descriptor;
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    let descriptor = texture_2d_descriptor(label, width, height, format, usage);
+    let texture = tracked_create_texture(device, &descriptor)?;
+    let view = texture.default_view();
+    Ok((texture, view))
+}
+
+pub(super) struct FullscreenPassLabels {
+    pub layout: &'static str,
+    pub shader: &'static str,
+    pub pipeline: &'static str,
+    pub sampler: &'static str,
+}
+
+pub(super) fn create_fullscreen_pass(
+    device: &wgpu::Device,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    labels: FullscreenPassLabels,
+    shader_source: &str,
+    fragment_entry: &str,
+    surface_format: wgpu::TextureFormat,
+) -> (wgpu::RenderPipeline, wgpu::Sampler) {
+    use crate::core::{gpu_types::descriptor, shader_registry::create_labeled_shader_module};
+
+    let pipeline_layout = device.pipeline_layout(labels.layout, &[bind_group_layout]);
+    let shader = create_labeled_shader_module(device, labels.shader, shader_source);
+    let pipeline = descriptor::fullscreen_pipeline(
+        device, labels.pipeline,
+        Some(&pipeline_layout), &shader,
+        "vs_main", fragment_entry,
+        surface_format,
+    );
+    let sampler = device.linear_sampler(labels.sampler, wgpu::FilterMode::Nearest);
+    (pipeline, sampler)
+}
+
+pub(super) fn color_effect_layout(device: &wgpu::Device, label: &str) -> wgpu::BindGroupLayout {
+    use crate::core::gpu_types::layout;
+    use wgpu::ShaderStages;
+
+    device.bind_group_layout(label, &[
+        layout::filterable_texture_2d(0, ShaderStages::FRAGMENT),
+        layout::filtering_sampler(1, ShaderStages::FRAGMENT),
+        layout::uniform(2, ShaderStages::FRAGMENT),
+    ])
+}
+
 pub struct PostProcessPass {
     device: Arc<wgpu::Device>,
     pipeline: wgpu::RenderPipeline,
@@ -59,119 +116,32 @@ pub struct PostProcessPass {
 }
 
 impl PostProcessPass {
-    pub fn new(
-        device: Arc<wgpu::Device>,
-        surface_format: wgpu::TextureFormat,
-    ) -> anyhow::Result<Self> {
-        // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("post_process.bind_group_layout"),
-            entries: &[
-                // Input texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // Uniforms
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+    pub fn new(device: Arc<Device>, surface_format: TextureFormat) -> anyhow::Result<Self> {
+        let bind_group_layout = color_effect_layout(&device, "post_process.bind_group_layout");
 
-        // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("post_process.pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        // Create shader module
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
+        let (pipeline, sampler) = create_fullscreen_pass(
             &device,
-            "post_process.shader",
-            POST_PROCESS_SHADER,
-        );
-
-        // Create render pipeline
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            &device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("post_process.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+            &bind_group_layout,
+            FullscreenPassLabels {
+                layout: "post_process.pipeline_layout",
+                shader: "post_process.shader",
+                pipeline: "post_process.pipeline",
+                sampler: "post_process.sampler",
             },
+            POST_PROCESS_SHADER,
+            "fs_main",
+            surface_format,
         );
-
-        // Create sampler (linear filtering with clamp)
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("post_process.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer_init(
+        let uniform_buffer = tracked_updatable_uniform_buffer(
             &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("post_process.uniforms"),
-                contents: bytemuck::cast_slice(&[PostProcessUniforms {
-                    screen_dims: [1.0, 1.0, 1.0, 1.0],
-                    lens_params: [0.0, 0.0, 0.0, 0.7],
-                    lens_params2: [0.3, 0.0, 0.0, 0.0],
-                }]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+            "post_process.uniforms",
+            bytemuck::cast_slice(&[PostProcessUniforms {
+                screen_dims: [1.0, 1.0, 1.0, 1.0],
+                lens_params: [0.0, 0.0, 0.0, 0.7],
+                lens_params2: [0.3, 0.0, 0.0, 0.0],
+            }]),
         )?;
 
         Ok(Self {
@@ -198,26 +168,9 @@ impl PostProcessPass {
             || self.current_format != Some(format)
             || self.intermediate_texture.is_none()
         {
-            let texture = tracked_create_texture(
-                &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("post_process.intermediate"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-            )?;
-            self.intermediate_view =
-                Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            let (texture, view) =
+                create_effect_target(&self.device, "post_process.intermediate", (width, height), format)?;
+            self.intermediate_view = Some(view);
             self.intermediate_texture = Some(texture);
             self.current_size = (width, height);
             self.current_format = Some(format);
@@ -242,61 +195,24 @@ impl PostProcessPass {
         queue: &wgpu::Queue,
         input_view: &wgpu::TextureView,
         output_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        distortion: f32,
-        chromatic_aberration: f32,
-        vignette_strength: f32,
-        vignette_radius: f32,
-        vignette_softness: f32,
+        viewport: (u32, u32),
+        lens: &LensEffectsConfig,
     ) {
-        self.apply_from_input_internal(
-            encoder,
-            queue,
-            input_view,
-            output_view,
-            width,
-            height,
-            distortion,
-            chromatic_aberration,
-            vignette_strength,
-            vignette_radius,
-            vignette_softness,
-            false,
-        );
+        self.apply_from_input_internal(encoder, queue, input_view, output_view, viewport, lens, false);
     }
 
     /// Resolve a linear-HDR input into the display/output format. This is the
     /// single authoritative tonemap on the canonical-media viewer path.
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_from_linear_hdr(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         input_view: &wgpu::TextureView,
         output_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        distortion: f32,
-        chromatic_aberration: f32,
-        vignette_strength: f32,
-        vignette_radius: f32,
-        vignette_softness: f32,
+        viewport: (u32, u32),
+        lens: &LensEffectsConfig,
     ) {
-        self.apply_from_input_internal(
-            encoder,
-            queue,
-            input_view,
-            output_view,
-            width,
-            height,
-            distortion,
-            chromatic_aberration,
-            vignette_strength,
-            vignette_radius,
-            vignette_softness,
-            true,
-        );
+        self.apply_from_input_internal(encoder, queue, input_view, output_view, viewport, lens, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -306,15 +222,24 @@ impl PostProcessPass {
         queue: &wgpu::Queue,
         input_view: &wgpu::TextureView,
         output_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        distortion: f32,
-        chromatic_aberration: f32,
-        vignette_strength: f32,
-        vignette_radius: f32,
-        vignette_softness: f32,
+        viewport: (u32, u32),
+        lens: &LensEffectsConfig,
         tonemap_linear_hdr: bool,
     ) {
+        let (width, height) = viewport;
+        let LensEffectsConfig {
+            enabled,
+            mut distortion,
+            mut chromatic_aberration,
+            mut vignette_strength,
+            vignette_radius,
+            vignette_softness,
+        } = *lens;
+        if tonemap_linear_hdr && !enabled {
+            distortion = 0.0;
+            chromatic_aberration = 0.0;
+            vignette_strength = 0.0;
+        }
         let uniforms = PostProcessUniforms {
             screen_dims: [
                 width as f32,
@@ -337,45 +262,7 @@ impl PostProcessPass {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post_process.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post_process.render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.encode(encoder, input_view, output_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
     }
 
     /// Apply post-process effects and render to final target
@@ -384,15 +271,18 @@ impl PostProcessPass {
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         output_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        distortion: f32,
-        chromatic_aberration: f32,
-        vignette_strength: f32,
-        vignette_radius: f32,
-        vignette_softness: f32,
+        viewport: (u32, u32),
+        lens: &LensEffectsConfig,
     ) {
-        // Update uniforms
+        let (width, height) = viewport;
+        let LensEffectsConfig {
+            distortion,
+            chromatic_aberration,
+            vignette_strength,
+            vignette_radius,
+            vignette_softness,
+            ..
+        } = *lens;
         let uniforms = PostProcessUniforms {
             screen_dims: [
                 width as f32,
@@ -415,46 +305,26 @@ impl PostProcessPass {
             .intermediate_view
             .as_ref()
             .expect("Intermediate texture not allocated");
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post_process.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        self.encode(encoder, input_view, output_view, wgpu::LoadOp::Load);
+    }
 
-        // Render post-process pass
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post_process.render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        input_view: &wgpu::TextureView,
+        output_view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) {
+        use crate::core::gpu_types::binding;
+        let bind_group = self.device.bind_group("post_process.bind_group", &self.bind_group_layout, &[
+            binding::texture(0, input_view),
+            binding::sampler(1, &self.sampler),
+            binding::resource(2, self.uniform_buffer.as_entire_binding()),
+        ]);
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1); // Full-screen triangle
-        }
+        let mut pass = encoder.single_color_pass("post_process.render_pass", output_view, load);
+
+        draw_fullscreen(&mut pass, &self.pipeline, &bind_group);
     }
 }
 

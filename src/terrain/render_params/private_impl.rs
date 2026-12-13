@@ -1,5 +1,4 @@
 use super::decode_atmosphere::*;
-use super::decode_core::*;
 use super::decode_effects::*;
 use super::decode_lighting::*;
 use super::decode_materials::*;
@@ -9,10 +8,30 @@ use super::decode_vt::*;
 use super::parse::*;
 use super::*;
 
-impl TerrainRenderParams {
-    pub(crate) fn from_python_params(py: Python<'_>, params: Bound<'_, PyAny>) -> PyResult<Self> {
-        let core = parse_core_params(&params)?;
+pub(super) struct NestedTerrainInputs {
+    pub(super) chronos_frame: Option<Arc<crate::terrain::frame_compiler::CompiledFrame>>,
+    pub(super) overlays: Vec<Py<crate::core::overlay_layer::OverlayLayer>>,
+    pub(super) light: Py<PyAny>,
+    pub(super) ibl: Py<PyAny>,
+    pub(super) shadows: Py<PyAny>,
+    pub(super) triplanar: Py<PyAny>,
+    pub(super) pom: Py<PyAny>,
+    pub(super) lod: Py<PyAny>,
+    pub(super) sampling: Py<PyAny>,
+    pub(super) clamp: Py<PyAny>,
+    pub(super) media: Option<Py<crate::media_py::PyMedium>>,
+    pub(super) anamnesis_input_snapshot: Option<Vec<u8>>,
+    pub(super) decoded: DecodedTerrainSettings,
+    pub(super) water_optics: WaterOpticsSettingsNative,
+}
 
+impl NestedTerrainInputs {
+    pub(super) fn read(
+        params: &Bound<'_, PyAny>,
+        chronos_frame_json: Option<&str>,
+        aa_seed: Option<u64>,
+        aa_samples: u32,
+    ) -> PyResult<Self> {
         let light = params.getattr("light")?;
         let ibl = params.getattr("ibl")?;
         let shadows = params.getattr("shadows")?;
@@ -22,17 +41,13 @@ impl TerrainRenderParams {
         let sampling = params.getattr("sampling")?;
         let clamp = params.getattr("clamp")?;
         let media_value = params.getattr("media")?;
-        let media = if media_value.is_none() {
-            None
-        } else {
-            Some(
-                media_value
-                    .getattr("_native")?
-                    .extract::<Py<crate::media_py::PyMedium>>()?,
-            )
-        };
+        let media = option_if!(
+            unless media_value.is_none() => media_value
+                .getattr("_native")?
+                .extract::<Py<crate::media_py::PyMedium>>()?,
+        );
 
-        let water_optics = super::native_water::parse_water_optics(&params)?;
+        let water_optics = super::native_water::parse_water_optics(params)?;
         let decoded = DecodedTerrainSettings {
             light: parse_light_settings(&light)?,
             triplanar: parse_triplanar_settings(&triplanar)?,
@@ -41,47 +56,45 @@ impl TerrainRenderParams {
             clamp: parse_clamp_settings(&clamp)?,
             sampling: parse_sampling_settings(&sampling)?,
             shadow: parse_shadow_settings(&shadows)?,
-            fog: parse_fog_settings(&params),
-            reflection: parse_reflection_settings(&params),
-            detail: parse_detail_settings(&params)?,
-            height_ao: parse_height_ao_settings(&params),
-            sun_visibility: parse_sun_visibility_settings(&params),
-            bloom: parse_bloom_settings(&params),
-            materials: parse_material_layer_settings(&params),
-            vector_overlay: parse_vector_overlay_settings(&params),
-            tonemap: parse_tonemap_settings(&params),
-            aov: parse_aov_settings(&params),
-            screen_space: parse_screen_space_settings(&params),
-            dof: parse_dof_settings(&params),
-            motion_blur: parse_motion_blur_settings(&params),
-            lens_effects: parse_lens_effects_settings(&params),
-            denoise: parse_denoise_settings(&params),
-            volumetrics: parse_volumetrics_settings(&params),
-            sky: parse_sky_settings(&params)?,
-            probes: parse_probe_settings(&params),
-            reflection_probes: parse_reflection_probe_settings(&params),
-            vt: parse_vt_settings(&params),
+            fog: parse_fog_settings(params),
+            reflection: parse_reflection_settings(params),
+            detail: parse_detail_settings(params)?,
+            height_ao: parse_height_ao_settings(params),
+            sun_visibility: parse_sun_visibility_settings(params),
+            bloom: parse_bloom_settings(params),
+            materials: parse_material_layer_settings(params),
+            vector_overlay: parse_vector_overlay_settings(params),
+            tonemap: parse_tonemap_settings(params),
+            aov: parse_aov_settings(params),
+            screen_space: parse_screen_space_settings(params),
+            dof: parse_dof_settings(params),
+            motion_blur: parse_motion_blur_settings(params),
+            lens_effects: parse_lens_effects_settings(params),
+            denoise: parse_denoise_settings(params),
+            volumetrics: parse_volumetrics_settings(params),
+            sky: parse_sky_settings(params)?,
+            probes: parse_probe_settings(params),
+            reflection_probes: parse_reflection_probe_settings(params),
+            vt: parse_vt_settings(params),
         };
 
         let overlays = extract_overlays(params.getattr("overlays")?.as_gil_ref())?;
 
-        let chronos_frame = match core.chronos_frame_json.as_deref() {
+        let chronos_frame = match chronos_frame_json {
             Some(json) => {
                 let compiled = crate::terrain::frame_compiler::CompiledFrame::from_canonical(json)
                     .map_err(PyValueError::new_err)?;
-                if core.aa_seed != Some(compiled.frame_seed()) {
-                    return Err(PyValueError::new_err(format!(
+                reject_if! {
+                    aa_seed != Some(compiled.frame_seed()) => PyValueError::new_err(format!(
                         "chronos frame mismatch: aa_seed {:?} != compiled frame_seed {}",
-                        core.aa_seed,
+                        aa_seed,
                         compiled.frame_seed()
-                    )));
-                }
-                if core.aa_samples != compiled.samples() {
-                    return Err(PyValueError::new_err(format!(
+                    )),
+                    aa_samples != compiled.samples() => PyValueError::new_err(format!(
                         "chronos frame mismatch: aa_samples {} != compiled samples {}",
-                        core.aa_samples,
+                        aa_samples,
                         compiled.samples()
-                    )));
+                    )),
                 }
                 Some(Arc::new(compiled))
             }
@@ -90,54 +103,16 @@ impl TerrainRenderParams {
 
         // Preserve the public Python reference and rendering behavior. Unknown
         // custom input types remain renderable but cannot safely enter the cache.
-        let anamnesis_input_snapshot = py
+        let anamnesis_input_snapshot = params
+            .py()
             .import_bound("forge3d._anamnesis_params")
             .and_then(|module| module.getattr("input_snapshot"))
-            .and_then(|snapshot| snapshot.call1((&params,)))
+            .and_then(|snapshot| snapshot.call1((params,)))
             .and_then(|snapshot| snapshot.extract::<Vec<u8>>())
             .ok();
 
         Ok(Self {
-            size_px: core.size_px,
-            render_scale: core.render_scale,
-            terrain_span: core.terrain_span,
-            msaa_samples: core.msaa_samples,
-            z_scale: core.z_scale,
-            cam_target: core.cam_target,
-            cam_radius: core.cam_radius,
-            cam_phi_deg: core.cam_phi_deg,
-            cam_theta_deg: core.cam_theta_deg,
-            cam_gamma_deg: core.cam_gamma_deg,
-            fov_y_deg: core.fov_y_deg,
-            clip: core.clip,
-            exposure: core.exposure,
-            gamma: core.gamma,
-            albedo_mode: core.albedo_mode,
-            colormap_strength: core.colormap_strength,
-            hue_variation_strength: core.hue_variation_strength,
-            material_slope_bias: core.material_slope_bias,
-            material_layer_centers: core.material_layer_centers,
-            nodata_height_below: core.nodata_height_below,
-            ao_weight: core.ao_weight,
-            height_curve_mode: core.height_curve_mode,
-            height_curve_strength: core.height_curve_strength,
-            height_curve_power: core.height_curve_power,
-            lambert_contrast: core.lambert_contrast,
-            colormap_srgb: core.colormap_srgb,
-            output_srgb_eotf: core.output_srgb_eotf,
-            camera_mode: core.camera_mode,
-            culling: core.culling,
-            shading: core.shading,
-            terrain_shading_model: core.terrain_shading_model,
-            vt_store_path: core.vt_store_path,
-            prefetch_horizon_ms: core.prefetch_horizon_ms,
-            vt_upload_budget_bytes: core.vt_upload_budget_bytes,
-            debug_mode: core.debug_mode,
-            aa_samples: core.aa_samples,
-            aa_seed: core.aa_seed,
-            terrain_data_revision: core.terrain_data_revision,
             chronos_frame,
-            height_curve_lut: core.height_curve_lut,
             overlays,
             light: light.unbind(),
             ibl: ibl.unbind(),
@@ -147,14 +122,15 @@ impl TerrainRenderParams {
             lod: lod.unbind(),
             sampling: sampling.unbind(),
             clamp: clamp.unbind(),
-            python_object: params.into_py(py),
             media,
             anamnesis_input_snapshot,
             decoded,
             water_optics,
         })
     }
+}
 
+impl TerrainRenderParams {
     pub(crate) fn decoded(&self) -> &DecodedTerrainSettings {
         &self.decoded
     }

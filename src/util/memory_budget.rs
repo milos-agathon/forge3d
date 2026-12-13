@@ -154,9 +154,7 @@ pub fn estimate_cubemap_with_mips(face_size: u32, mip_levels: u32, bytes_per_pix
     let mut total = 0u64;
     for mip in 0..mip_levels {
         let mip_size = face_size >> mip;
-        if mip_size == 0 {
-            break;
-        }
+        break_if!(mip_size == 0);
         total += (mip_size as u64) * (mip_size as u64) * 6 * (bytes_per_pixel as u64);
     }
     total

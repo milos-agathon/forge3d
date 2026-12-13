@@ -20,44 +20,39 @@ pub const ERROR_APERTURE: &str = "aperture must be finite and > 0";
 pub const ERROR_FOCUS_DISTANCE: &str = "focus_distance must be finite and > 0";
 pub const ERROR_FOCAL_LENGTH: &str = "focal_length must be finite and > 0";
 
+pub(super) fn validate_positive(value: f32, message: &'static str) -> PyResult<()> {
+    reject_if!(!value.is_finite() || value <= 0.0 => pyo3::exceptions::PyRuntimeError::new_err(message));
+    Ok(())
+}
+
 /// Validates all components of a Vec3 are finite
 pub fn validate_vec3_finite(v: Vec3, _param_name: &str) -> PyResult<()> {
-    if !v.is_finite() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_VECFINITE));
-    }
+    reject_if!(!v.is_finite() => pyo3::exceptions::PyRuntimeError::new_err(ERROR_VECFINITE));
     Ok(())
 }
 
 /// Validates field of view angle
 pub fn validate_fovy(fovy_deg: f32) -> PyResult<()> {
-    if !fovy_deg.is_finite() || fovy_deg <= 0.0 || fovy_deg >= 180.0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_FOVY));
-    }
+    reject_if!(!fovy_deg.is_finite() || fovy_deg <= 0.0 || fovy_deg >= 180.0 =>
+        pyo3::exceptions::PyRuntimeError::new_err(ERROR_FOVY));
     Ok(())
 }
 
 /// Validates near plane distance  
 pub fn validate_near(znear: f32) -> PyResult<()> {
-    if !znear.is_finite() || znear <= 0.0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_NEAR));
-    }
-    Ok(())
+    validate_positive(znear, ERROR_NEAR)
 }
 
 /// Validates far plane distance relative to near
 pub fn validate_far(zfar: f32, znear: f32) -> PyResult<()> {
-    if !zfar.is_finite() || zfar <= znear {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_FAR));
-    }
+    reject_if!(!zfar.is_finite() || zfar <= znear =>
+        pyo3::exceptions::PyRuntimeError::new_err(ERROR_FAR));
     Ok(())
 }
 
 /// Validates aspect ratio
 pub fn validate_aspect(aspect: f32) -> PyResult<()> {
-    if !aspect.is_finite() || aspect <= 0.0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_ASPECT));
-    }
-    Ok(())
+    validate_positive(aspect, ERROR_ASPECT)
 }
 
 /// Validates clip space parameter
@@ -75,58 +70,38 @@ pub fn validate_up_not_colinear(eye: Vec3, target: Vec3, up: Vec3) -> PyResult<(
 
     // Check if cross product is near zero (vectors are parallel)
     let cross = view_dir.cross(up_norm);
-    if cross.length_squared() < 1e-6 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_UPCOLINEAR));
-    }
+    reject_if!(cross.length_squared() < 1e-6 =>
+        pyo3::exceptions::PyRuntimeError::new_err(ERROR_UPCOLINEAR));
     Ok(())
 }
 
 /// Validates orthographic left and right parameters
 pub fn validate_ortho_left_right(left: f32, right: f32) -> PyResult<()> {
-    if !left.is_finite() || !right.is_finite() || left >= right {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            ERROR_ORTHO_LEFT_RIGHT,
-        ));
-    }
+    reject_if!(!left.is_finite() || !right.is_finite() || left >= right =>
+        pyo3::exceptions::PyRuntimeError::new_err(ERROR_ORTHO_LEFT_RIGHT));
     Ok(())
 }
 
 /// Validates orthographic bottom and top parameters
 pub fn validate_ortho_bottom_top(bottom: f32, top: f32) -> PyResult<()> {
-    if !bottom.is_finite() || !top.is_finite() || bottom >= top {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            ERROR_ORTHO_BOTTOM_TOP,
-        ));
-    }
+    reject_if!(!bottom.is_finite() || !top.is_finite() || bottom >= top =>
+        pyo3::exceptions::PyRuntimeError::new_err(ERROR_ORTHO_BOTTOM_TOP));
     Ok(())
 }
 
 /// Validates aperture parameter for DOF
 pub fn validate_aperture(aperture: f32) -> PyResult<()> {
-    if !aperture.is_finite() || aperture <= 0.0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(ERROR_APERTURE));
-    }
-    Ok(())
+    validate_positive(aperture, ERROR_APERTURE)
 }
 
 /// Validates focus distance for DOF
 pub fn validate_focus_distance(focus_distance: f32) -> PyResult<()> {
-    if !focus_distance.is_finite() || focus_distance <= 0.0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            ERROR_FOCUS_DISTANCE,
-        ));
-    }
-    Ok(())
+    validate_positive(focus_distance, ERROR_FOCUS_DISTANCE)
 }
 
 /// Validates focal length for DOF
 pub fn validate_focal_length(focal_length: f32) -> PyResult<()> {
-    if !focal_length.is_finite() || focal_length <= 0.0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            ERROR_FOCAL_LENGTH,
-        ));
-    }
-    Ok(())
+    validate_positive(focal_length, ERROR_FOCAL_LENGTH)
 }
 
 /// Helper function to validate camera parameters (for internal use)

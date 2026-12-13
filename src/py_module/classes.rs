@@ -1,65 +1,51 @@
 use super::super::*;
 use crate::py_types::*;
 
-#[cfg(feature = "extension-module")]
+macro_rules! add_classes {
+    ($module:ident; $($(#[$attr:meta])* $class:ty),+ $(,)?) => {
+        $(
+            $(#[$attr])*
+            $module.add_class::<$class>()?;
+        )+
+    };
+}
+
 pub(crate) fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyScreenSpaceGI>()?;
-    m.add_class::<crate::core::session::Session>()?;
-    m.add_class::<crate::colormap::colormap1d::Colormap1D>()?;
-    m.add_class::<crate::core::overlay_layer::OverlayLayer>()?;
-    m.add_class::<crate::core::raster_recipe::ResidentRasterRecipe>()?;
-    m.add_class::<crate::py_types::PyAtmosphereLutHandle>()?;
-    m.add_class::<crate::terrain::render_params::TerrainRenderParams>()?;
-    m.add_class::<crate::py_functions::chronos::CompiledFrame>()?;
-    m.add_class::<crate::terrain::renderer::TerrainRenderer>()?;
-    m.add_class::<crate::render::material_set::MaterialSet>()?;
-    m.add_class::<crate::lighting::ibl_wrapper::IBL>()?;
-    m.add_class::<crate::scene::Scene>()?;
-    m.add_class::<crate::terrain::TerrainSpike>()?;
-    m.add_class::<crate::lighting::PyLight>()?;
-    m.add_class::<crate::lighting::PyMaterialShading>()?;
-    m.add_class::<crate::lighting::PyShadowSettings>()?;
-    m.add_class::<crate::lighting::PyGiSettings>()?;
-    m.add_class::<crate::lighting::PyAtmosphere>()?;
-    m.add_class::<crate::lighting::PySSAOSettings>()?;
-    m.add_class::<crate::lighting::PySSGISettings>()?;
-    m.add_class::<crate::lighting::PySSRSettings>()?;
-    m.add_class::<crate::lighting::PySkySettings>()?;
-    m.add_class::<crate::lighting::PyVolumetricSettings>()?;
-    m.add_class::<crate::lighting::py_bindings::PySunPosition>()?;
-    m.add_class::<AovFrame>()?;
-    m.add_class::<Frame>()?;
-    m.add_class::<HdrFrame>()?;
-    m.add_class::<OfflineBatchResult>()?;
-    m.add_class::<OfflineMetrics>()?;
-    m.add_class::<PySdfPrimitive>()?;
-    m.add_class::<PySdfScene>()?;
-    m.add_class::<PySdfSceneBuilder>()?;
-    m.add_class::<PyPickResult>()?;
-    m.add_class::<PyTerrainQueryResult>()?;
-    m.add_class::<PySelectionStyle>()?;
-    m.add_class::<PyRichPickResult>()?;
-    m.add_class::<PyHighlightStyle>()?;
-    m.add_class::<PyLassoState>()?;
-    m.add_class::<PyHeightfieldHit>()?;
-    m.add_class::<PyPointBuffer>()?;
-    #[cfg(feature = "splat-fusion")]
-    m.add_class::<crate::py_functions::splat::PyGaussianSplatCloud>()?;
-    m.add_class::<crate::animation::CameraKeyframe>()?;
-    m.add_class::<crate::animation::CameraAnimation>()?;
-    m.add_class::<crate::animation::CameraState>()?;
-    m.add_class::<crate::labels::py_bindings::PyLabelStyle>()?;
-    m.add_class::<crate::labels::py_bindings::PyLabelFlags>()?;
-    m.add_class::<crate::labels::py_bindings::PyLabelRationale>()?;
-    m.add_class::<crate::labels::py_bindings::PyLabelDepthHostAllocation>()?;
-    m.add_class::<crate::smoke::py::PySmokeDomain>()?;
-    m.add_class::<crate::smoke::py::PySmokeEmitter>()?;
-    m.add_class::<crate::smoke::py::PySmokeStepSettings>()?;
-    m.add_class::<crate::smoke::py::PySmokeRenderSettings>()?;
-    m.add_class::<crate::gis::RasterInfo>()?;
-    m.add_class::<crate::gis::VectorInfo>()?;
-    m.add_class::<crate::gis::AffineTransform>()?;
-    m.add_class::<crate::gis::CrsTransform>()?;
-    m.add_class::<crate::py_functions::mesh_bvh::GpuMeshHandle>()?;
+    add_classes! { m;
+        PyScreenSpaceGI,
+        crate::core::session::Session,
+        crate::colormap::colormap1d::Colormap1D,
+        crate::core::overlay_layer::OverlayLayer,
+        crate::core::raster_recipe::ResidentRasterRecipe,
+        crate::py_types::PyAtmosphereLutHandle,
+        crate::terrain::render_params::TerrainRenderParams,
+        crate::py_functions::chronos::CompiledFrame,
+        crate::terrain::renderer::TerrainRenderer,
+        crate::render::material_set::MaterialSet,
+        crate::lighting::ibl_wrapper::IBL,
+        crate::scene::Scene,
+        crate::terrain::TerrainSpike,
+        crate::lighting::PyLight, crate::lighting::PyMaterialShading,
+        crate::lighting::PyShadowSettings, crate::lighting::PyGiSettings,
+        crate::lighting::PyAtmosphere, crate::lighting::PySSAOSettings,
+        crate::lighting::PySSGISettings, crate::lighting::PySSRSettings,
+        crate::lighting::PySkySettings, crate::lighting::PyVolumetricSettings,
+        crate::lighting::py_bindings::PySunPosition,
+        AovFrame, Frame, HdrFrame, OfflineBatchResult, OfflineMetrics, PySdfPrimitive, PySdfScene,
+        PySdfSceneBuilder, PyPickResult, PyTerrainQueryResult, PySelectionStyle, PyRichPickResult,
+        PyHighlightStyle, PyLassoState, PyHeightfieldHit, PyPointBuffer,
+        #[cfg(feature = "splat-fusion")]
+        crate::py_functions::splat::PyGaussianSplatCloud,
+        crate::animation::CameraKeyframe, crate::animation::CameraAnimation,
+        crate::animation::CameraState,
+        crate::labels::py_bindings::PyLabelStyle, crate::labels::py_bindings::PyLabelFlags,
+        crate::labels::py_bindings::PyLabelRationale,
+        crate::labels::py_bindings::PyLabelDepthHostAllocation,
+        crate::smoke::py::PySmokeDomain, crate::smoke::py::PySmokeEmitter,
+        crate::smoke::py::PySmokeStepSettings, crate::smoke::py::PySmokeRenderSettings,
+        crate::gis::RasterInfo, crate::gis::VectorInfo, crate::gis::AffineTransform,
+        crate::gis::CrsTransform,
+        crate::py_functions::mesh_bvh::GpuMeshHandle,
+    }
     Ok(())
 }

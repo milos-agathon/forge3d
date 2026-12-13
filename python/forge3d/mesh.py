@@ -28,6 +28,18 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _tbn_vertices(samples, normal, tangent, bitangent):
+    handedness = float(np.sign(np.dot(np.cross(tangent, bitangent), normal)))
+    vertices, frames = [], []
+    for position, uv in samples:
+        vertices.append({"position": position, "normal": list(normal), "uv": uv})
+        frames.append({
+            "tangent": list(tangent), "bitangent": list(bitangent),
+            "normal": list(normal), "handedness": handedness,
+        })
+    return vertices, frames
+
+
 def generate_cube_tbn() -> Tuple[List[Dict[str, Any]], List[int], List[Dict[str, Any]]]:
     """Generate TBN data for a unit cube.
     
@@ -64,41 +76,26 @@ def generate_cube_tbn() -> Tuple[List[Dict[str, Any]], List[int], List[Dict[str,
     if native_fn is not None:
         result = native_fn()
         return result['vertices'], result['indices'], result['tbn_data']
-    # Pure-Python fallback: 6 faces, 4 vertices per face (no sharing)
-    vertices: List[Dict[str, Any]] = []
-    indices: List[int] = []
-    tbn_data: List[Dict[str, Any]] = []
-    # Define faces with normal and tangent/binormal axes
-    faces = [
-        # +X
-        (np.array([1, 0, 0], np.float32), np.array([0, 0, -1], np.float32), np.array([0, 1, 0], np.float32),
-         [np.array([1, -1, -1]), np.array([1, -1, 1]), np.array([1, 1, 1]), np.array([1, 1, -1])]),
-        # -X
-        (np.array([-1, 0, 0], np.float32), np.array([0, 0, 1], np.float32), np.array([0, 1, 0], np.float32),
-         [np.array([-1, -1, 1]), np.array([-1, -1, -1]), np.array([-1, 1, -1]), np.array([-1, 1, 1])]),
-        # +Y
-        (np.array([0, 1, 0], np.float32), np.array([1, 0, 0], np.float32), np.array([0, 0, 1], np.float32),
-         [np.array([-1, 1, -1]), np.array([1, 1, -1]), np.array([1, 1, 1]), np.array([-1, 1, 1])]),
-        # -Y
-        (np.array([0, -1, 0], np.float32), np.array([1, 0, 0], np.float32), np.array([0, 0, -1], np.float32),
-         [np.array([-1, -1, 1]), np.array([1, -1, 1]), np.array([1, -1, -1]), np.array([-1, -1, -1])]),
-        # +Z
-        (np.array([0, 0, 1], np.float32), np.array([1, 0, 0], np.float32), np.array([0, 1, 0], np.float32),
-         [np.array([-1, -1, 1]), np.array([-1, 1, 1]), np.array([1, 1, 1]), np.array([1, -1, 1])]),
-        # -Z
-        (np.array([0, 0, -1], np.float32), np.array([-1, 0, 0], np.float32), np.array([0, 1, 0], np.float32),
-         [np.array([1, -1, -1]), np.array([1, 1, -1]), np.array([-1, 1, -1]), np.array([-1, -1, -1])]),
-    ]
-    for n, t, b, corners in faces:
+    x, y, z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    nx, ny, nz = (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, -1.0)
+    # Each face has its own tangent frame and vertex order.
+    faces = (
+        (x, nz, y, ((1, -1, -1), (1, -1, 1), (1, 1, 1), (1, 1, -1))),
+        (nx, z, y, ((-1, -1, 1), (-1, -1, -1), (-1, 1, -1), (-1, 1, 1))),
+        (y, x, z, ((-1, 1, -1), (1, 1, -1), (1, 1, 1), (-1, 1, 1))),
+        (ny, x, nz, ((-1, -1, 1), (1, -1, 1), (1, -1, -1), (-1, -1, -1))),
+        (z, x, y, ((-1, -1, 1), (-1, 1, 1), (1, 1, 1), (1, -1, 1))),
+        (nz, nx, y, ((1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, -1))),
+    )
+    uvs = ((0, 0), (1, 0), (1, 1), (0, 1))
+    vertices, indices, tbn_data = [], [], []
+    for normal, tangent, bitangent, corners in faces:
         base = len(vertices)
-        uvs = [np.array([0, 0]), np.array([1, 0]), np.array([1, 1]), np.array([0, 1])]
-        for i in range(4):
-            pos = corners[i].astype(np.float32) * 0.5
-            vertices.append({'position': pos.tolist(), 'normal': n.tolist(), 'uv': uvs[i].tolist()})
-            handedness = float(np.sign(np.dot(np.cross(t, b), n)))
-            tbn_data.append({'tangent': t.tolist(), 'bitangent': b.tolist(), 'normal': n.tolist(), 'handedness': handedness})
-        # Two triangles per face
-        indices.extend([base + 0, base + 1, base + 2, base + 0, base + 2, base + 3])
+        samples = (([v * 0.5 for v in corner], list(uv)) for corner, uv in zip(corners, uvs))
+        face, frames = _tbn_vertices(samples, normal, tangent, bitangent)
+        vertices.extend(face)
+        tbn_data.extend(frames)
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
     return vertices, indices, tbn_data
 
 
@@ -147,33 +144,21 @@ def generate_plane_tbn(width: int, height: int) -> Tuple[List[Dict[str, Any]], L
         return result['vertices'], result['indices'], result['tbn_data']
     if width < 2 or height < 2:
         raise ValueError("width and height must be >= 2")
-    vertices: List[Dict[str, Any]] = []
-    indices: List[int] = []
-    tbn_data: List[Dict[str, Any]] = []
-    # Grid in XZ plane, Y up
-    for j in range(height):
-        v = j / (height - 1)
-        z = -0.5 + v
-        for i in range(width):
-            u = i / (width - 1)
-            x = -0.5 + u
-            pos = np.array([x, 0.0, z], np.float32)
-            n = np.array([0.0, 1.0, 0.0], np.float32)
-            t = np.array([1.0, 0.0, 0.0], np.float32)
-            b = np.array([0.0, 0.0, 1.0], np.float32)
-            vertices.append({'position': pos.tolist(), 'normal': n.tolist(), 'uv': [u, v]})
-            handedness = float(np.sign(np.dot(np.cross(t, b), n)))
-            tbn_data.append({'tangent': t.tolist(), 'bitangent': b.tolist(), 'normal': n.tolist(), 'handedness': handedness})
-    # Indices (two triangles per cell)
-    def idx(ii, jj):
-        return jj * width + ii
+    def samples():
+        for j in range(height):
+            v = j / (height - 1)
+            for i in range(width):
+                u = i / (width - 1)
+                position = np.array([u - 0.5, 0.0, v - 0.5], dtype=np.float32)
+                yield position.tolist(), [u, v]
+
+    vertices, tbn_data = _tbn_vertices(samples(), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+    indices = []
     for j in range(height - 1):
         for i in range(width - 1):
-            a = idx(i, j)
-            b = idx(i + 1, j)
-            c = idx(i, j + 1)
-            d = idx(i + 1, j + 1)
-            indices.extend([a, c, b, b, c, d])
+            top = j * width + i
+            bottom = (j + 1) * width + i
+            indices.extend([top, bottom, top + 1, top + 1, bottom, bottom + 1])
     return vertices, indices, tbn_data
 
 
@@ -222,21 +207,12 @@ def validate_tbn_data(tbn_data: List[Dict[str, Any]], tolerance: float = 1e-3) -
         n = np.array(tbn['normal'])
         h = tbn['handedness']
         
-        # Check unit length
-        t_len = np.linalg.norm(t)
-        b_len = np.linalg.norm(b)
-        n_len = np.linalg.norm(n)
-        
-        if abs(t_len - 1.0) > tolerance:
-            errors.append(f"Vertex {i}: Tangent length {t_len:.6f} not unit")
-            unit_length_ok = False
-        if abs(b_len - 1.0) > tolerance:
-            errors.append(f"Vertex {i}: Bitangent length {b_len:.6f} not unit")
-            unit_length_ok = False
-        if abs(n_len - 1.0) > tolerance:
-            errors.append(f"Vertex {i}: Normal length {n_len:.6f} not unit")
-            unit_length_ok = False
-            
+        lengths = (np.linalg.norm(t), np.linalg.norm(b), np.linalg.norm(n))
+        for name, length in zip(("Tangent", "Bitangent", "Normal"), lengths):
+            if abs(length - 1.0) > tolerance:
+                errors.append(f"Vertex {i}: {name} length {length:.6f} not unit")
+                unit_length_ok = False
+
         # Check orthogonality  
         dot_tn = abs(np.dot(t, n))
         if dot_tn > tolerance:

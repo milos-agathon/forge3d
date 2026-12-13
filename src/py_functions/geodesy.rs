@@ -3,23 +3,19 @@
 // full-f64 geodetic ⇄ geocentric (ECEF) conversion.
 // RELEVANT FILES: src/geo/geoid.rs, src/geo/geodesic.rs, src/geo/projections/geocentric.rs
 
+use crate::core::error::{OrError as _, value_error};
 use super::super::*;
 
-#[cfg(feature = "extension-module")]
 use numpy::{PyArray2, PyReadonlyArray2};
 
-#[cfg(feature = "extension-module")]
 fn solar_time_field<'py>(value: &Bound<'py, PyAny>, name: &str) -> Option<Bound<'py, PyAny>> {
-    if let Ok(dict) = value.downcast::<PyDict>() {
-        return dict.get_item(name).ok().flatten();
-    }
+    apply_if!(let Ok(dict) = value.downcast::<PyDict>() => return dict.get_item(name).ok().flatten());
     value
         .getattr(name)
         .ok()
         .or_else(|| value.get_item(name).ok())
 }
 
-#[cfg(feature = "extension-module")]
 fn solar_time_from_dict(value: &Bound<'_, PyAny>) -> PyResult<crate::geo::solar::SolarTime> {
     let required = |name: &str| {
         solar_time_field(value, name)
@@ -27,11 +23,7 @@ fn solar_time_from_dict(value: &Bound<'_, PyAny>) -> PyResult<crate::geo::solar:
     };
     let (year, month, day, hour, minute, second) = required("utc")?
         .extract::<(i32, u32, u32, u32, u32, f64)>()
-        .map_err(|_| {
-            PyValueError::new_err(
-                "solar_time['utc'] must be (year, month, day, hour, minute, second)",
-            )
-        })?;
+        .or_value_error("solar_time['utc'] must be (year, month, day, hour, minute, second)")?;
     let delta_t_seconds = match solar_time_field(value, "delta_t") {
         Some(alias) if !alias.is_none() => alias.extract()?,
         _ => {
@@ -59,7 +51,6 @@ fn solar_time_from_dict(value: &Bound<'_, PyAny>) -> PyResult<crate::geo::solar:
     })
 }
 
-#[cfg(feature = "extension-module")]
 fn terrain_grid_heights(
     dem: &PyReadonlyArray2<'_, f32>,
     bounds: (f64, f64, f64, f64),
@@ -68,24 +59,20 @@ fn terrain_grid_heights(
     let (left, bottom, right, top) = bounds;
     let right_unwrapped = if right <= left { right + 360.0 } else { right };
     let longitude_span = right_unwrapped - left;
-    if !(-180.0..=180.0).contains(&left)
-        || !(-180.0..=180.0).contains(&right)
-        || !(-90.0..=90.0).contains(&bottom)
-        || !(-90.0..=90.0).contains(&top)
-        || !(longitude_span > 0.0 && longitude_span < 180.0 && top > bottom)
-    {
-        return Err(PyValueError::new_err(
-            "bounds must be a local EPSG:4326 extent spanning less than 180 degrees",
-        ));
+    reject_if! {
+        !(-180.0..=180.0).contains(&left)
+            || !(-180.0..=180.0).contains(&right)
+            || !(-90.0..=90.0).contains(&bottom)
+            || !(-90.0..=90.0).contains(&top)
+            || !(longitude_span > 0.0 && longitude_span < 180.0 && top > bottom) =>
+            PyValueError::new_err("bounds must be a local EPSG:4326 extent spanning less than 180 degrees"),
     }
     let array = dem.as_array();
     let (height, width) = (array.nrows(), array.ncols());
-    if width < 2 || height < 2 || width > u32::MAX as usize || height > u32::MAX as usize {
-        return Err(PyValueError::new_err("dem must be at least 2x2"));
-    }
-    if array.iter().any(|height| !height.is_finite()) {
-        return Err(PyValueError::new_err("dem heights must be finite"));
-    }
+    reject_if!(width < 2 || height < 2 || width > u32::MAX as usize || height > u32::MAX as usize =>
+        PyValueError::new_err("dem must be at least 2x2"));
+    reject_if!(array.iter().any(|height| !height.is_finite()) =>
+        PyValueError::new_err("dem heights must be finite"));
     let longitude_step = longitude_span / width as f64;
     let latitude_step = (top - bottom) / height as f64;
     let heights = match height_system {
@@ -123,30 +110,19 @@ fn terrain_grid_heights(
     ))
 }
 
+py_signature! {
 /// NREL SPA topocentric solar vector.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (
-    utc,
-    lat,
-    lon,
-    elev_m = 0.0,
-    *,
-    tz_offset_hours = 0.0,
-    delta_t_seconds = 69.0,
-    pressure_mbar = 1013.25,
-    temperature_c = 15.0
-))]
 pub(crate) fn solar_position(
-    py: Python<'_>,
+    #[python] py: Python<'_>,
     utc: &Bound<'_, PyAny>,
     lat: f64,
     lon: f64,
-    elev_m: f64,
-    tz_offset_hours: f64,
-    delta_t_seconds: f64,
-    pressure_mbar: f64,
-    temperature_c: f64,
+    elev_m: f64 = 0.0;
+    tz_offset_hours: f64 = 0.0,
+    delta_t_seconds: f64 = 69.0,
+    pressure_mbar: f64 = 1013.25,
+    temperature_c: f64 = 15.0,
 ) -> PyResult<PyObject> {
     let (year, month, day, hour, minute, second) = utc
         .extract::<(i32, u32, u32, u32, u32, f64)>()
@@ -170,76 +146,57 @@ pub(crate) fn solar_position(
     })
     .map_err(PyValueError::new_err)?;
     let dict = PyDict::new_bound(py);
-    dict.set_item("zenith_deg", vector.zenith_deg)?;
-    dict.set_item("azimuth_deg", vector.azimuth_deg)?;
-    dict.set_item("apparent_elevation_deg", vector.apparent_elevation_deg)?;
-    dict.set_item("true_elevation_deg", vector.true_elevation_deg)?;
-    dict.set_item("distance_au", vector.distance_au)?;
-    dict.set_item("equation_of_time_min", vector.equation_of_time_min)?;
+    set_dict_fields!(dict, vector;
+        zenith_deg, azimuth_deg, apparent_elevation_deg, true_elevation_deg, distance_au,
+        equation_of_time_min
+    );
     Ok(dict.into_py(py))
 }
+}
 
+py_signature! { raw
 /// Curvature- and refraction-aware GPU viewshed over a north-up EPSG:4326 DEM.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (
-    dem,
-    observer,
-    bounds,
-    height_system,
-    *,
-    observer_height = 1.7,
-    target_height = 0.0,
-    max_distance = None,
-    earth_model = "ellipsoid",
-    sphere_radius_m = 6_371_008.8,
-    refraction_model = "bennett",
-    refraction_k = 0.13,
-    pressure_mbar = 1013.25,
-    temperature_c = 15.0
-))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn terrain_viewshed<'py>(
-    py: Python<'py>,
-    dem: PyReadonlyArray2<'py, f32>,
-    observer: (f64, f64),
-    bounds: (f64, f64, f64, f64),
-    height_system: &str,
-    observer_height: f64,
-    target_height: f64,
-    max_distance: Option<f64>,
-    earth_model: &str,
-    sphere_radius_m: f64,
-    refraction_model: &str,
-    refraction_k: f64,
-    pressure_mbar: f64,
-    temperature_c: f64,
+    #[python] py: Python<'py>,
+    dem: [PyReadonlyArray2<'py, f32>],
+    observer: [(f64, f64)],
+    bounds: [(f64, f64, f64, f64)],
+    height_system: [&str],
+    *,
+    observer_height: [f64] = [1.7],
+    target_height: [f64] = [0.0],
+    max_distance: [Option<f64>] = [None],
+    earth_model: [&str] = ["ellipsoid"],
+    sphere_radius_m: [f64] = [6_371_008.8],
+    refraction_model: [&str] = ["bennett"],
+    refraction_k: [f64] = [0.13],
+    pressure_mbar: [f64] = [1013.25],
+    temperature_c: [f64] = [15.0],
 ) -> PyResult<PyObject> {
     let (observer_lat, observer_lon) = observer;
     let (left, bottom, right, top) = bounds;
     let right_unwrapped = if right <= left { right + 360.0 } else { right };
     let longitude_span = right_unwrapped - left;
     let mut observer_lon_unwrapped = observer_lon;
-    if observer_lon_unwrapped < left {
-        observer_lon_unwrapped += 360.0;
-    }
-    if !(-90.0..=90.0).contains(&observer_lat)
-        || !(-180.0..=180.0).contains(&observer_lon)
-        || !(-180.0..=180.0).contains(&left)
-        || !(-180.0..=180.0).contains(&right)
-        || !(longitude_span > 0.0 && top > bottom)
-        || longitude_span >= 180.0
-        || top - bottom >= 180.0
-        || !(-90.0..=90.0).contains(&bottom)
-        || !(-90.0..=90.0).contains(&top)
-        || observer_lon_unwrapped < left
-        || observer_lon_unwrapped > right_unwrapped
-        || observer_lat < bottom
-        || observer_lat > top
-    {
-        return Err(PyValueError::new_err(
+    apply_if!(observer_lon_unwrapped < left => observer_lon_unwrapped += 360.0);
+    reject_if! {
+        !(-90.0..=90.0).contains(&observer_lat)
+            || !(-180.0..=180.0).contains(&observer_lon)
+            || !(-180.0..=180.0).contains(&left)
+            || !(-180.0..=180.0).contains(&right)
+            || !(longitude_span > 0.0 && top > bottom)
+            || longitude_span >= 180.0
+            || top - bottom >= 180.0
+            || !(-90.0..=90.0).contains(&bottom)
+            || !(-90.0..=90.0).contains(&top)
+            || observer_lon_unwrapped < left
+            || observer_lon_unwrapped > right_unwrapped
+            || observer_lat < bottom
+            || observer_lat > top => PyValueError::new_err(
             "observer must be finite and inside local EPSG:4326 bounds spanning less than 180 degrees",
-        ));
+        ),
     }
     let array = dem.as_array();
     let (height, width) = (array.nrows(), array.ncols());
@@ -363,50 +320,31 @@ pub(crate) fn terrain_viewshed<'py>(
     let horizon = ndarray::Array2::from_shape_vec(shape, output.horizon_distance_m)
         .map_err(|error| PyRuntimeError::new_err(format!("viewshed shape failed: {error}")))?;
     let dict = PyDict::new_bound(py);
-    dict.set_item(
-        "visibility",
-        PyArray2::from_owned_array_bound(py, visibility),
-    )?;
-    dict.set_item(
-        "curvature_drop_m",
-        PyArray2::from_owned_array_bound(py, curvature),
-    )?;
-    dict.set_item(
-        "refraction_gain_m",
-        PyArray2::from_owned_array_bound(py, refraction),
-    )?;
-    dict.set_item(
-        "horizon_distance_m",
-        PyArray2::from_owned_array_bound(py, horizon),
-    )?;
+    set_dict_fields!(dict; items
+        "visibility" => PyArray2::from_owned_array_bound(py, visibility),
+        "curvature_drop_m" => PyArray2::from_owned_array_bound(py, curvature),
+        "refraction_gain_m" => PyArray2::from_owned_array_bound(py, refraction),
+        "horizon_distance_m" => PyArray2::from_owned_array_bound(py, horizon),
+    );
     Ok(dict.into_py(py))
 }
+}
 
+py_signature! { raw
 /// Direct curvature-aware terrain-to-sun visibility; true pixels are lit.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (
-    dem,
-    solar_time,
-    bounds,
-    height_system,
-    *,
-    earth_model = "ellipsoid",
-    sphere_radius_m = 6_371_008.8,
-    refraction_model = "bennett",
-    refraction_k = 0.13
-))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn terrain_shadow_mask<'py>(
-    py: Python<'py>,
-    dem: PyReadonlyArray2<'py, f32>,
-    solar_time: &Bound<'py, PyAny>,
-    bounds: (f64, f64, f64, f64),
-    height_system: &str,
-    earth_model: &str,
-    sphere_radius_m: f64,
-    refraction_model: &str,
-    refraction_k: f64,
+    #[python] py: Python<'py>,
+    dem: [PyReadonlyArray2<'py, f32>],
+    solar_time: [&Bound<'py, PyAny>],
+    bounds: [(f64, f64, f64, f64)],
+    height_system: [&str],
+    *,
+    earth_model: [&str] = ["ellipsoid"],
+    sphere_radius_m: [f64] = [6_371_008.8],
+    refraction_model: [&str] = ["bennett"],
+    refraction_k: [f64] = [0.13],
 ) -> PyResult<PyObject> {
     let time = solar_time_from_dict(solar_time)?;
     let (heights, width, height, right_unwrapped, longitude_step, latitude_step, top) =
@@ -512,55 +450,41 @@ pub(crate) fn terrain_shadow_mask<'py>(
     .map_err(|error| PyRuntimeError::new_err(format!("shadow mask shape failed: {error}")))?;
     Ok(PyArray2::from_owned_array_bound(py, mask).into_py(py))
 }
+}
 
+py_signature! { raw
 /// Closed-form curved-Earth mountain shadow terminus.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (
-    dem,
-    peak_lat,
-    peak_lon,
-    solar_time,
-    bounds,
-    height_system,
-    *,
-    earth_model = "ellipsoid",
-    sphere_radius_m = 6_371_008.8,
-    refraction_model = "bennett",
-    refraction_k = 0.13
-))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn terrain_shadow_tip(
-    py: Python<'_>,
-    dem: PyReadonlyArray2<'_, f32>,
-    peak_lat: f64,
-    peak_lon: f64,
-    solar_time: &Bound<'_, PyAny>,
-    bounds: (f64, f64, f64, f64),
-    height_system: &str,
-    earth_model: &str,
-    sphere_radius_m: f64,
-    refraction_model: &str,
-    refraction_k: f64,
+    #[python] py: Python<'_>,
+    dem: [PyReadonlyArray2<'_, f32>],
+    peak_lat: [f64],
+    peak_lon: [f64],
+    solar_time: [&Bound<'_, PyAny>],
+    bounds: [(f64, f64, f64, f64)],
+    height_system: [&str],
+    *,
+    earth_model: [&str] = ["ellipsoid"],
+    sphere_radius_m: [f64] = [6_371_008.8],
+    refraction_model: [&str] = ["bennett"],
+    refraction_k: [f64] = [0.13],
 ) -> PyResult<PyObject> {
     let time = solar_time_from_dict(solar_time)?;
     let (heights, width, height, right_unwrapped, longitude_step, latitude_step, top) =
         terrain_grid_heights(&dem, bounds, height_system)?;
     let (left, bottom, _, _) = bounds;
     let mut peak_lon_unwrapped = peak_lon;
-    if peak_lon_unwrapped < left {
-        peak_lon_unwrapped += 360.0;
-    }
-    if !peak_lat.is_finite()
-        || !peak_lon.is_finite()
-        || peak_lat < bottom
-        || peak_lat > top
-        || peak_lon_unwrapped < left
-        || peak_lon_unwrapped > right_unwrapped
-    {
-        return Err(PyValueError::new_err(
+    apply_if!(peak_lon_unwrapped < left => peak_lon_unwrapped += 360.0);
+    reject_if! {
+        !peak_lat.is_finite()
+            || !peak_lon.is_finite()
+            || peak_lat < bottom
+            || peak_lat > top
+            || peak_lon_unwrapped < left
+            || peak_lon_unwrapped > right_unwrapped => PyValueError::new_err(
             "peak must be finite and inside bounds",
-        ));
+        ),
     }
     let pixel_x = (peak_lon_unwrapped - left) / longitude_step - 0.5;
     let pixel_y = (top - peak_lat) / latitude_step - 0.5;
@@ -652,77 +576,67 @@ pub(crate) fn terrain_shadow_tip(
         }
     };
     let dict = PyDict::new_bound(py);
-    dict.set_item("bearing_deg", bearing_deg)?;
-    dict.set_item("length_m", length_m)?;
-    dict.set_item("tip_lat", tip_lat)?;
-    dict.set_item("tip_lon", tip_lon)?;
-    dict.set_item("peak_height_m", peak_height_m)?;
-    dict.set_item("effective_radius_m", effective_radius_m)?;
+    set_dict_fields!(dict;
+        bearing_deg, length_m, tip_lat, tip_lon, peak_height_m, effective_radius_m,
+    );
     dict.set_item("solar_azimuth_deg", solar.azimuth_deg)?;
     dict.set_item("solar_apparent_elevation_deg", solar.apparent_elevation_deg)?;
     dict.set_item("solar_launch_elevation_deg", launch_elevation_deg)?;
     Ok(dict.into_py(py))
 }
+}
 
 /// Return the registered datum constants for Earth, Moon, or Mars.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (name))]
 pub(crate) fn body_info(py: Python<'_>, name: &str) -> PyResult<PyObject> {
-    let body = crate::geo::body::body(name).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let body = crate::geo::body::body(name).map_err(value_error)?;
     let dict = PyDict::new_bound(py);
-    dict.set_item("name", body.name)?;
-    dict.set_item("semi_major_m", body.ellipsoid.a)?;
-    dict.set_item("semi_minor_m", body.ellipsoid.b())?;
-    dict.set_item("flattening", body.ellipsoid.f)?;
-    dict.set_item("prime_meridian_w0_deg", body.prime_meridian_w0)?;
-    dict.set_item("rotation_rate_deg_per_day", body.rotation_rate)?;
-    dict.set_item(
-        "gravity_surface",
-        body.gravity_surface.map(|surface| surface.name()),
-    )?;
+    set_dict_fields!(dict; items
+        "name" => body.name,
+        "semi_major_m" => body.ellipsoid.a,
+        "semi_minor_m" => body.ellipsoid.b(),
+        "flattening" => body.ellipsoid.f,
+        "prime_meridian_w0_deg" => body.prime_meridian_w0,
+        "rotation_rate_deg_per_day" => body.rotation_rate,
+        "gravity_surface" => body.gravity_surface.map(|surface| surface.name()),
+    );
     Ok(dict.into_py(py))
 }
 
 /// EGM96 geoid undulation N(lat, lon) in metres (degree/order 120 synthesis,
 /// NGA F477 convention, WGS84 ellipsoid).
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (lat, lon))]
 pub(crate) fn geoid_undulation(lat: f64, lon: f64) -> PyResult<f64> {
-    if !(-90.0..=90.0).contains(&lat) || !lon.is_finite() {
-        return Err(PyValueError::new_err(format!(
+    reject_if!(!(-90.0..=90.0).contains(&lat) || !lon.is_finite() =>
+        PyValueError::new_err(format!(
             "invalid_argument: latitude must be in [-90, 90] and longitude finite, got ({lat}, {lon})"
         )));
-    }
     Ok(crate::geo::geoid::undulation_deg(lat, lon))
 }
 
 /// GMM3 Mars areoid undulation above its reference ellipsoid, metres.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (lat, lon))]
 pub(crate) fn areoid_undulation(lat: f64, lon: f64) -> PyResult<f64> {
-    if !(-90.0..=90.0).contains(&lat) || !lon.is_finite() {
-        return Err(PyValueError::new_err(format!(
+    reject_if!(!(-90.0..=90.0).contains(&lat) || !lon.is_finite() =>
+        PyValueError::new_err(format!(
             "invalid_argument: latitude must be in [-90, 90] and longitude finite, got ({lat}, {lon})"
         )));
-    }
     Ok(crate::geo::geoid::areoid_undulation_deg(lat, lon))
 }
 
 /// Convert an orthometric (EGM96) height to an ellipsoidal height:
 /// h = H + N(lat, lon). Returns metres.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (h_orthometric, lat, lon))]
 pub(crate) fn orthometric_to_ellipsoidal(h_orthometric: f64, lat: f64, lon: f64) -> PyResult<f64> {
-    if !(-90.0..=90.0).contains(&lat) || !lon.is_finite() || !h_orthometric.is_finite() {
-        return Err(PyValueError::new_err(
+    reject_if!(!(-90.0..=90.0).contains(&lat) || !lon.is_finite() || !h_orthometric.is_finite() =>
+        PyValueError::new_err(
             "invalid_argument: height must be finite, latitude in [-90, 90], longitude finite"
                 .to_string(),
         ));
-    }
     use crate::geo::units::{Angle, Height};
     Ok(crate::geo::geoid::orthometric_to_ellipsoidal(
         Height::new(h_orthometric),
@@ -734,16 +648,14 @@ pub(crate) fn orthometric_to_ellipsoidal(h_orthometric: f64, lat: f64, lon: f64)
 
 /// Convert an ellipsoidal height to an orthometric (EGM96) height:
 /// H = h − N(lat, lon). Returns metres.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (h_ellipsoidal, lat, lon))]
 pub(crate) fn ellipsoidal_to_orthometric(h_ellipsoidal: f64, lat: f64, lon: f64) -> PyResult<f64> {
-    if !(-90.0..=90.0).contains(&lat) || !lon.is_finite() || !h_ellipsoidal.is_finite() {
-        return Err(PyValueError::new_err(
+    reject_if!(!(-90.0..=90.0).contains(&lat) || !lon.is_finite() || !h_ellipsoidal.is_finite() =>
+        PyValueError::new_err(
             "invalid_argument: height must be finite, latitude in [-90, 90], longitude finite"
                 .to_string(),
         ));
-    }
     use crate::geo::units::{Angle, Height};
     Ok(crate::geo::geoid::ellipsoidal_to_orthometric(
         Height::new(h_ellipsoidal),
@@ -756,7 +668,6 @@ pub(crate) fn ellipsoidal_to_orthometric(h_ellipsoidal: f64, lat: f64, lon: f64)
 /// Karney inverse geodesic on a registered planetary ellipsoid: distance and
 /// azimuths between two points. Returns
 /// {"s12": m, "azi1": deg, "azi2": deg, "a12": deg}.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (lat1, lon1, lat2, lon2, *, body = "earth"))]
 pub(crate) fn geodesic_inverse(
@@ -768,32 +679,22 @@ pub(crate) fn geodesic_inverse(
     body: &str,
 ) -> PyResult<PyObject> {
     for (name, lat) in [("lat1", lat1), ("lat2", lat2)] {
-        if !(-90.0..=90.0).contains(&lat) {
-            return Err(PyValueError::new_err(format!(
-                "invalid_argument: {name} must be in [-90, 90], got {lat}"
-            )));
-        }
+        reject_if!(!(-90.0..=90.0).contains(&lat) =>
+            PyValueError::new_err(format!("invalid_argument: {name} must be in [-90, 90], got {lat}")));
     }
-    if !lon1.is_finite() || !lon2.is_finite() {
-        return Err(PyValueError::new_err(
-            "invalid_argument: longitudes must be finite".to_string(),
-        ));
-    }
-    let body = crate::geo::body::body(body).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    reject_if!(!lon1.is_finite() || !lon2.is_finite() =>
+        PyValueError::new_err("invalid_argument: longitudes must be finite".to_string()));
+    let body = crate::geo::body::body(body).map_err(value_error)?;
     let g = crate::geo::geodesic::Geodesic::new(&body.ellipsoid);
     let r = g.inverse(lat1, lon1, lat2, lon2);
     let dict = PyDict::new_bound(py);
-    dict.set_item("s12", r.s12)?;
-    dict.set_item("azi1", r.azi1)?;
-    dict.set_item("azi2", r.azi2)?;
-    dict.set_item("a12", r.a12)?;
+    set_dict_fields!(dict, r; s12, azi1, azi2, a12);
     Ok(dict.into_py(py))
 }
 
 /// Karney direct geodesic on a registered planetary ellipsoid: destination
 /// from start point, azimuth, and distance. Returns
 /// {"lat2": deg, "lon2": deg, "azi2": deg, "a12": deg}.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (lat1, lon1, azi1, s12, *, body = "earth"))]
 pub(crate) fn geodesic_direct(
@@ -810,20 +711,16 @@ pub(crate) fn geodesic_direct(
             "invalid_argument: lat1 must be in [-90, 90]; lon1/azi1/s12 must be finite".to_string(),
         ));
     }
-    let body = crate::geo::body::body(body).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let body = crate::geo::body::body(body).map_err(value_error)?;
     let g = crate::geo::geodesic::Geodesic::new(&body.ellipsoid);
     let r = g.direct(lat1, lon1, azi1, s12);
     let dict = PyDict::new_bound(py);
-    dict.set_item("lat2", r.lat2)?;
-    dict.set_item("lon2", r.lon2)?;
-    dict.set_item("azi2", r.azi2)?;
-    dict.set_item("a12", r.a12)?;
+    set_dict_fields!(dict, r; lat2, lon2, azi2, a12);
     Ok(dict.into_py(py))
 }
 
 /// WGS84 geodetic (lon, lat in degrees, ELLIPSOIDAL height in metres) →
 /// geocentric ECEF metres, full f64 (EPSG method 9602).
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (lon, lat, h = 0.0))]
 pub(crate) fn wgs84_to_ecef(lon: f64, lat: f64, h: f64) -> PyResult<(f64, f64, f64)> {
@@ -831,25 +728,22 @@ pub(crate) fn wgs84_to_ecef(lon: f64, lat: f64, h: f64) -> PyResult<(f64, f64, f
     // declaration point where the untyped float enters the typed algebra.
     let h = crate::geo::units::Height::<crate::geo::units::Ellipsoidal>::new(h);
     let v = crate::geo::projections::geocentric::wgs84_geodetic_to_ecef(lon, lat, h)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(value_error)?;
     Ok((v.x, v.y, v.z))
 }
 
 /// Geocentric ECEF metres → WGS84 geodetic (lon, lat degrees, ellipsoidal
 /// height metres), full f64.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (x, y, z))]
 pub(crate) fn ecef_to_wgs84(x: f64, y: f64, z: f64) -> PyResult<(f64, f64, f64)> {
     crate::geo::projections::geocentric::wgs84_ecef_to_geodetic(glam::DVec3::new(x, y, z))
-        .map(|(lon, lat, h)| (lon, lat, h.metres()))
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .map(|(lon, lat, h)| (lon, lat, h.metres())).map_err(value_error)
 }
 
 /// Convert a DEM of orthometric (EGM96) heights to ellipsoidal heights by
 /// adding N(lat, lon) per pixel. `bounds` is (left, bottom, right, top) in
 /// EPSG:4326 degrees; pixel centres are sampled. Returns float64.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (dem, bounds))]
 pub(crate) fn dem_orthometric_to_ellipsoidal<'py>(
@@ -858,15 +752,14 @@ pub(crate) fn dem_orthometric_to_ellipsoidal<'py>(
     bounds: (f64, f64, f64, f64),
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let (left, bottom, right, top) = bounds;
-    if !left.is_finite()
-        || !right.is_finite()
-        || !(right > left && top > bottom)
-        || !(-90.0..=90.0).contains(&bottom)
-        || !(-90.0..=90.0).contains(&top)
-    {
-        return Err(PyValueError::new_err(format!(
+    reject_if! {
+        !left.is_finite()
+            || !right.is_finite()
+            || !(right > left && top > bottom)
+            || !(-90.0..=90.0).contains(&bottom)
+            || !(-90.0..=90.0).contains(&top) => PyValueError::new_err(format!(
             "invalid_bounds: expected (left, bottom, right, top) EPSG:4326 degrees, got {bounds:?}"
-        )));
+        )),
     }
     let arr = dem.as_array();
     let (rows, cols) = (arr.nrows(), arr.ncols());

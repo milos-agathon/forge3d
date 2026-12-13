@@ -1,5 +1,8 @@
 //! P2.1/M5: Complete clipmap level with center block and nested rings.
 
+#[cfg(feature = "enable-globe")]
+use crate::core::error::string_context;
+use crate::core::error::OrError as _;
 use super::ring::{make_center_block, make_ring, make_ring_skirts};
 #[cfg(feature = "enable-globe")]
 use super::ring::{globe_ring_bounds, make_ring_with_cell_size};
@@ -24,9 +27,7 @@ enum ClipmapFrame {
 }
 
 fn snap_center_to_finest_grid(center: Vec2, base_cell_size: f32) -> Vec2 {
-    if !base_cell_size.is_finite() || base_cell_size <= 0.0 {
-        return center;
-    }
+    return_if!(!base_cell_size.is_finite() || base_cell_size <= 0.0 => center);
     (center / base_cell_size).round() * base_cell_size
 }
 
@@ -105,16 +106,15 @@ impl ClipmapLevel {
         terrain_extent: f32,
     ) -> Option<Self> {
         let center_distance = center_ecef.length();
-        if frame.mode() != super::globe::GlobeMode::Globe
-            || !center_ecef.is_finite()
-            || !center_distance.is_finite()
-            || center_distance == 0.0
-            || !terrain_extent.is_finite()
-            || terrain_extent <= 0.0
-            || config.center_resolution == 0
-            || config.ring_resolution == 0
-        {
-            return None;
+        return_if! {
+            frame.mode() != super::globe::GlobeMode::Globe
+                || !center_ecef.is_finite()
+                || !center_distance.is_finite()
+                || center_distance == 0.0
+                || !terrain_extent.is_finite()
+                || terrain_extent <= 0.0
+                || config.center_resolution == 0
+                || config.ring_resolution == 0 => None,
         }
         let base_cell_size = Self::new(config.clone(), Vec2::ZERO, terrain_extent).base_cell_size;
         let center_to_ecef = super::globe::GlobeFrame::tangent_to_ecef(center_ecef)?;
@@ -251,9 +251,7 @@ impl ClipmapLevel {
             triangle_count,
         });
 
-        self.mesh
-            .as_ref()
-            .ok_or_else(|| "clipmap mesh generation did not retain its result".to_string())
+        self.mesh.as_ref().or_string_error("clipmap mesh generation did not retain its result")
     }
 
     fn generation_center(&self) -> Vec2 {
@@ -266,71 +264,58 @@ impl ClipmapLevel {
 
     fn validate_generation_inputs(&self) -> Result<(), String> {
         let center = self.generation_center();
-        if !center.is_finite() || !self.center.is_finite() {
-            return Err("clipmap center must be finite".to_string());
-        }
-        if !self.terrain_extent.is_finite() || self.terrain_extent <= 0.0 {
-            return Err("clipmap terrain extent must be finite and positive".to_string());
-        }
-        if !self.base_cell_size.is_finite() || self.base_cell_size <= 0.0 {
-            return Err("clipmap base cell size must be finite and positive".to_string());
-        }
-        if self.config.center_resolution == 0 || self.config.ring_resolution == 0 {
-            return Err("clipmap center and ring resolutions must be positive".to_string());
-        }
-        if self.config.ring_count > 31 {
-            return Err("clipmap ring count exceeds the checked LOD shift range".to_string());
-        }
-        if !self.config.skirt_depth.is_finite() || !self.config.morph_range.is_finite() {
-            return Err("clipmap skirt depth and morph range must be finite".to_string());
+        reject_if! {
+            !center.is_finite() || !self.center.is_finite() =>
+                "clipmap center must be finite".to_string(),
+            !self.terrain_extent.is_finite() || self.terrain_extent <= 0.0 =>
+                "clipmap terrain extent must be finite and positive".to_string(),
+            !self.base_cell_size.is_finite() || self.base_cell_size <= 0.0 =>
+                "clipmap base cell size must be finite and positive".to_string(),
+            self.config.center_resolution == 0 || self.config.ring_resolution == 0 =>
+                "clipmap center and ring resolutions must be positive".to_string(),
+            self.config.ring_count > 31 =>
+                "clipmap ring count exceeds the checked LOD shift range".to_string(),
+            !self.config.skirt_depth.is_finite() || !self.config.morph_range.is_finite() =>
+                "clipmap skirt depth and morph range must be finite".to_string(),
         }
 
         // Reject address-space overflow before make_center_block/make_ring can
         // assert or reserve. The conservative ring bound also includes skirt
         // duplicates and moving-boundary splice coordinates.
-        let center_side = u64::from(self.config.center_resolution)
-            .checked_add(1)
-            .ok_or_else(|| "clipmap center resolution is out of range".to_string())?;
-        let center_vertices = center_side
-            .checked_mul(center_side)
-            .ok_or_else(|| "clipmap center vertex count is out of range".to_string())?;
+        let center_side = u64::from(self.config.center_resolution).checked_add(1)
+            .or_string_error("clipmap center resolution is out of range")?;
+        let center_vertices = center_side.checked_mul(center_side)
+            .or_string_error("clipmap center vertex count is out of range")?;
         let ring_side = u64::from(self.config.center_resolution)
             .checked_add(u64::from(self.config.ring_resolution).saturating_mul(2))
             .and_then(|value| value.checked_add(8))
-            .ok_or_else(|| "clipmap ring resolution is out of range".to_string())?;
+            .or_string_error("clipmap ring resolution is out of range")?;
         let ring_vertices = ring_side
             .checked_mul(ring_side)
             .and_then(|value| value.checked_mul(2))
             .and_then(|value| value.checked_mul(u64::from(self.config.ring_count)))
-            .ok_or_else(|| "clipmap ring vertex count is out of range".to_string())?;
-        let total_vertices = center_vertices
-            .checked_add(ring_vertices)
-            .ok_or_else(|| "clipmap total vertex count is out of range".to_string())?;
-        if total_vertices > u64::from(u32::MAX) {
-            return Err("clipmap configuration exceeds the u32 mesh address space".to_string());
-        }
+            .or_string_error("clipmap ring vertex count is out of range")?;
+        let total_vertices = center_vertices.checked_add(ring_vertices)
+            .or_string_error("clipmap total vertex count is out of range")?;
+        reject_if!(total_vertices > u64::from(u32::MAX) =>
+            "clipmap configuration exceeds the u32 mesh address space".to_string());
 
         let center_half =
             f64::from(self.base_cell_size) * f64::from(self.config.center_resolution) * 0.5;
-        if !center_half.is_finite() || center_half <= 0.0 {
-            return Err("clipmap center extent is out of range".to_string());
-        }
+        reject_if!(!center_half.is_finite() || center_half <= 0.0 =>
+            "clipmap center extent is out of range".to_string());
         let mut current_inner = center_half;
         for ring in 0..self.config.ring_count {
-            let scale = 1_u32
-                .checked_shl(ring)
-                .ok_or_else(|| "clipmap ring LOD shift is out of range".to_string())?;
+            let scale = 1_u32.checked_shl(ring)
+                .or_string_error("clipmap ring LOD shift is out of range")?;
             let width = f64::from(self.base_cell_size)
                 * f64::from(scale)
                 * f64::from(self.config.ring_resolution);
             let outer = current_inner + width;
-            if !width.is_finite()
+            reject_if!(!width.is_finite()
                 || width <= 0.0
                 || !outer.is_finite()
-                || outer <= current_inner
-            {
-                return Err(format!("clipmap ring {ring} extent is out of range"));
-            }
+                || outer <= current_inner => format!("clipmap ring {ring} extent is out of range"));
             current_inner = outer;
         }
         Ok(())
@@ -346,12 +331,10 @@ impl ClipmapLevel {
                 let local_x = vertex.position[0];
                 let local_y = vertex.position[1];
                 let local = DVec3::new(f64::from(local_x), f64::from(local_y), 0.0);
-                let world = self.globe_vertex_world(local).ok_or_else(|| {
-                    "globe clipmap vertex could not be projected into ECEF".to_string()
-                })?;
-                let render = camera
-                    .camera_relative(world)
-                    .map_err(|error| format!("globe clipmap vertex rebase failed: {error}"))?;
+                let world = self.globe_vertex_world(local)
+                    .or_string_error("globe clipmap vertex could not be projected into ECEF")?;
+                let render = camera.camera_relative(world)
+                    .map_err(string_context("globe clipmap vertex rebase failed"))?;
                 let direction = world.normalize();
                 let uv = crate::camera::Anchor::offset_to_render(
                     crate::geo::units::SceneOffset::scene(DVec3::new(
@@ -362,10 +345,9 @@ impl ClipmapLevel {
                 );
                 vertex.uv = [uv.x, uv.y];
                 vertex.set_globe_position(render.position, render.up);
-                if vertex.is_skirt() {
+                apply_if!(vertex.is_skirt() =>
                     vertex.morph_data[0] =
-                        -self.curvature_safe_skirt_depth_for_ring(vertex.ring_index());
-                }
+                    -self.curvature_safe_skirt_depth_for_ring(vertex.ring_index()));
             }
         }
         #[cfg(not(feature = "enable-globe"))]
@@ -393,12 +375,8 @@ impl ClipmapLevel {
 
     /// Get the generated mesh, generating if needed.
     pub fn mesh(&mut self) -> Result<&ClipmapMesh, String> {
-        if self.mesh.is_none() {
-            self.generate()?;
-        }
-        self.mesh
-            .as_ref()
-            .ok_or_else(|| "clipmap mesh is unavailable after generation".to_string())
+        apply_if!(self.mesh.is_none() => self.generate()?);
+        self.mesh.as_ref().or_string_error("clipmap mesh is unavailable after generation")
     }
 
     /// Update the clipmap center position.
@@ -414,9 +392,7 @@ impl ClipmapLevel {
         let delta = new_center - *current_center;
 
         // Only regenerate if moved significantly (half a cell)
-        if delta.length() < self.base_cell_size * 0.5 {
-            return Vec::new();
-        }
+        return_if!(delta.length() < self.base_cell_size * 0.5 => Vec::new());
 
         *current_center = new_center;
         self.center = DVec3::new(f64::from(new_center.x), 0.0, f64::from(new_center.y));
@@ -429,19 +405,15 @@ impl ClipmapLevel {
     /// Move a globe clipmap patch to an f64 ECEF center.
     #[cfg(feature = "enable-globe")]
     pub fn update_globe_center(&mut self, new_center_ecef: DVec3) -> Vec<TileId> {
-        if !new_center_ecef.is_finite()
+        return_if!(!new_center_ecef.is_finite()
             || new_center_ecef.length_squared() == 0.0
-            || (new_center_ecef - self.center).length() < f64::from(self.base_cell_size * 0.5)
-        {
-            return Vec::new();
+            || (new_center_ecef - self.center).length() < f64::from(self.base_cell_size * 0.5) =>
+            Vec::new());
+        let_or! {
+            Some(center_to_ecef) = super::globe::GlobeFrame::tangent_to_ecef(new_center_ecef) =>
+                return Vec::new(),
+            ClipmapFrame::Globe { camera, .. } = self.frame => return Vec::new(),
         }
-        let Some(center_to_ecef) = super::globe::GlobeFrame::tangent_to_ecef(new_center_ecef)
-        else {
-            return Vec::new();
-        };
-        let ClipmapFrame::Globe { camera, .. } = self.frame else {
-            return Vec::new();
-        };
         self.center = new_center_ecef;
         self.frame = ClipmapFrame::Globe {
             camera,
@@ -481,9 +453,7 @@ impl ClipmapLevel {
 
             for corner in &corners {
                 let tile = self.world_to_tile(*corner, lod);
-                if !tiles.contains(&tile) {
-                    tiles.push(tile);
-                }
+                apply_if!(!tiles.contains(&tile) => tiles.push(tile))
             }
 
             current_inner = current_outer;
@@ -543,9 +513,8 @@ impl ClipmapLevel {
         // fine footprint so ring readiness keeps its meaning without
         // demanding target-LOD tiles across the whole clipmap.
         let fine_regions = radii.len().min(GLOBE_FINE_FOOTPRINT_REGIONS);
-        let mut footprints: Vec<Vec<TileId>> = radii[..fine_regions]
-            .iter()
-            .map(|radius| {
+        let mut footprints: Vec<Vec<TileId>> =
+            crate::util::map_collect(radii[..fine_regions].iter(), |radius| {
                 let mut tiles = Vec::new();
                 self.append_globe_tiles(target_lod, f64::from(*radius), &mut tiles);
                 tiles.sort_by_key(|tile| {
@@ -555,8 +524,7 @@ impl ClipmapLevel {
                     (u64::from(dx) * u64::from(dx) + u64::from(dy) * u64::from(dy), dy, dx, tile.y, tile.x)
                 });
                 tiles
-            })
-            .collect();
+            });
         let outermost_fine = footprints.last().cloned().unwrap_or_default();
         footprints.resize(radii.len(), outermost_fine);
         Ok(footprints)
@@ -574,9 +542,7 @@ impl ClipmapLevel {
         } else {
             (angular_radius / latitude.cos().abs().max(1.0e-12)).min(std::f64::consts::PI)
         };
-        let Some(tile_count) = 1_u32.checked_shl(lod) else {
-            return;
-        };
+        let_or!(Some(tile_count) = 1_u32.checked_shl(lod) => return);
         let count = i64::from(tile_count);
         let scale = f64::from(tile_count);
         let x_min = ((longitude - longitude_radius) / std::f64::consts::TAU + 0.5) * scale;
@@ -596,9 +562,7 @@ impl ClipmapLevel {
             let x = raw_x.rem_euclid(count) as u32;
             for y in y_min..=y_max {
                 let tile = TileId::new(lod, x, y as u32);
-                if !tiles.contains(&tile) {
-                    tiles.push(tile);
-                }
+                apply_if!(!tiles.contains(&tile) => tiles.push(tile))
             }
         }
     }
@@ -614,9 +578,8 @@ impl ClipmapLevel {
             ClipmapFrame::Flat(center) => Ok(center),
             #[cfg(feature = "enable-globe")]
             ClipmapFrame::Globe { camera, .. } => {
-                let position = camera
-                    .camera_relative(self.center)
-                    .map_err(|error| format!("globe clipmap render center is invalid: {error}"))?
+                let position = camera.camera_relative(self.center)
+                    .map_err(string_context("globe clipmap render center is invalid"))?
                     .position;
                 Ok(Vec2::new(position.x, position.y))
             }
@@ -626,26 +589,20 @@ impl ClipmapLevel {
     /// Re-anchor globe geometry after more than half a finest cell of motion.
     #[cfg(feature = "enable-globe")]
     pub fn recenter(&mut self, camera_anchor: DVec3) -> Result<bool, String> {
-        if !camera_anchor.is_finite() {
-            return Err("globe clipmap camera anchor must be finite".to_string());
+        reject_if!(!camera_anchor.is_finite() =>
+            "globe clipmap camera anchor must be finite".to_string());
+        let_or! {
+            ClipmapFrame::Globe {
+                camera,
+                center_to_ecef,
+            } = self.frame => return Ok(false),
         }
-        let ClipmapFrame::Globe {
-            camera,
-            center_to_ecef,
-        } = self.frame
-        else {
-            return Ok(false);
-        };
         let displacement = (camera_anchor - camera.camera_anchor()).length();
-        if !displacement.is_finite() {
-            return Err("globe clipmap camera displacement is out of range".to_string());
-        }
-        if displacement <= f64::from(self.base_cell_size * 0.5) {
-            return Ok(false);
-        }
-        let camera = camera
-            .reanchored(camera_anchor)
-            .map_err(|error| format!("globe clipmap reanchor failed: {error}"))?;
+        reject_if!(!displacement.is_finite() =>
+            "globe clipmap camera displacement is out of range".to_string());
+        return_if!(displacement <= f64::from(self.base_cell_size * 0.5) => Ok(false));
+        let camera = camera.reanchored(camera_anchor)
+            .map_err(string_context("globe clipmap reanchor failed"))?;
         self.frame = ClipmapFrame::Globe {
             camera,
             center_to_ecef,
@@ -654,47 +611,42 @@ impl ClipmapLevel {
         Ok(true)
     }
 
-    #[cfg(feature = "enable-globe")]
-    fn globe_vertex_world(&self, local: DVec3) -> Option<DVec3> {
-        match self.frame {
-            ClipmapFrame::Flat(_) => None,
-            ClipmapFrame::Globe { center_to_ecef, .. } => {
-                if !local.is_finite() {
-                    return None;
+    cfg_items! { feature = "enable-globe";
+        fn globe_vertex_world(&self, local: DVec3) -> Option<DVec3> {
+            match self.frame {
+                ClipmapFrame::Flat(_) => None,
+                ClipmapFrame::Globe { center_to_ecef, .. } => {
+                    return_if!(!local.is_finite() => None);
+                    let center_radius = self.center.length();
+                    let radius = center_radius + local.z;
+                    return_if!(!center_radius.is_finite() || radius <= 0.0 => None);
+                    let horizontal = DVec3::new(local.x, local.y, 0.0);
+                    let distance = horizontal.length();
+                    let center_up = self.center / center_radius;
+                    let up = if distance == 0.0 {
+                        center_up
+                    } else {
+                        let tangent = center_to_ecef.transform_vector3(horizontal) / distance;
+                        let angle = distance / center_radius;
+                        center_up * angle.cos() + tangent * angle.sin()
+                    };
+                    Some(up.normalize() * radius)
                 }
-                let center_radius = self.center.length();
-                let radius = center_radius + local.z;
-                if !center_radius.is_finite() || radius <= 0.0 {
-                    return None;
-                }
-                let horizontal = DVec3::new(local.x, local.y, 0.0);
-                let distance = horizontal.length();
-                let center_up = self.center / center_radius;
-                let up = if distance == 0.0 {
-                    center_up
-                } else {
-                    let tangent = center_to_ecef.transform_vector3(horizontal) / distance;
-                    let angle = distance / center_radius;
-                    center_up * angle.cos() + tangent * angle.sin()
-                };
-                Some(up.normalize() * radius)
             }
         }
-    }
 
-    #[cfg(feature = "enable-globe")]
-    pub fn camera_anchor(&self) -> Option<DVec3> {
-        match self.frame {
-            ClipmapFrame::Flat(_) => None,
-            ClipmapFrame::Globe { camera, .. } => Some(camera.camera_anchor()),
+        pub fn camera_anchor(&self) -> Option<DVec3> {
+            match self.frame {
+                ClipmapFrame::Flat(_) => None,
+                ClipmapFrame::Globe { camera, .. } => Some(camera.camera_anchor()),
+            }
         }
-    }
 
-    #[cfg(feature = "enable-globe")]
-    pub(crate) fn globe_frame(&self) -> Option<super::globe::GlobeFrame> {
-        match self.frame {
-            ClipmapFrame::Flat(_) => None,
-            ClipmapFrame::Globe { camera, .. } => Some(camera),
+        pub(crate) fn globe_frame(&self) -> Option<super::globe::GlobeFrame> {
+            match self.frame {
+                ClipmapFrame::Flat(_) => None,
+                ClipmapFrame::Globe { camera, .. } => Some(camera),
+            }
         }
     }
 
@@ -743,10 +695,7 @@ pub fn clipmap_generate(
 ) -> Result<ClipmapMesh, String> {
     let mut level = ClipmapLevel::new(config.clone(), center, terrain_extent);
     level.generate()?;
-    level
-        .mesh
-        .take()
-        .ok_or_else(|| "flat clipmap generation did not retain its mesh".to_string())
+    level.mesh.take().or_string_error("flat clipmap generation did not retain its mesh")
 }
 
 /// Calculate triangle reduction percentage.

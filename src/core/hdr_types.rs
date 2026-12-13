@@ -5,9 +5,10 @@
 use wgpu::TextureFormat;
 
 /// HDR tone mapping operators
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ToneMappingOperator {
     /// Simple Reinhard tone mapping: color / (color + 1)
+    #[default]
     Reinhard,
     /// Extended Reinhard with white point: color * (1 + color/white²) / (1 + color)
     ReinhardExtended,
@@ -17,12 +18,6 @@ pub enum ToneMappingOperator {
     Uncharted2,
     /// Linear exposure-based mapping
     Exposure,
-}
-
-impl Default for ToneMappingOperator {
-    fn default() -> Self {
-        ToneMappingOperator::Reinhard
-    }
 }
 
 impl ToneMappingOperator {
@@ -38,29 +33,17 @@ impl ToneMappingOperator {
     }
 }
 
-/// HDR rendering configuration
-#[derive(Debug, Clone)]
-pub struct HdrConfig {
-    pub width: u32,
-    pub height: u32,
-    pub hdr_format: TextureFormat,
-    pub tone_mapping: ToneMappingOperator,
-    pub exposure: f32,
-    pub white_point: f32,
-    pub gamma: f32,
-}
-
-impl Default for HdrConfig {
-    fn default() -> Self {
-        Self {
-            width: 1920,
-            height: 1080,
-            hdr_format: TextureFormat::Rgba16Float,
-            tone_mapping: ToneMappingOperator::Reinhard,
-            exposure: 1.0,
-            white_point: 4.0,
-            gamma: 2.2,
-        }
+settings_with_defaults! {
+    /// HDR rendering configuration
+    #[derive(Debug, Clone)]
+    pub struct HdrConfig {
+        pub width: u32 = 1920,
+        pub height: u32 = 1080,
+        pub hdr_format: TextureFormat = TextureFormat::Rgba16Float,
+        pub tone_mapping: ToneMappingOperator = ToneMappingOperator::Reinhard,
+        pub exposure: f32 = 1.0,
+        pub white_point: f32 = 4.0,
+        pub gamma: f32 = 2.2,
     }
 }
 

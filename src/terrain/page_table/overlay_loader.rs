@@ -67,19 +67,15 @@ impl AsyncOverlayLoader {
         }
     }
 
-    pub fn request(&self, id: TileId) -> bool {
-        self.scheduler.request(id)
-    }
-    pub fn cancel(&self, ids: &[TileId]) -> usize {
-        self.scheduler.cancel(ids)
+    delegate_methods! {
+        pub fn request(&self, id: TileId) -> bool => scheduler.request;
+        pub fn cancel(&self, ids: &[TileId]) -> usize => scheduler.cancel;
     }
     pub fn drain_completed(&self, limit: usize) -> Vec<OverlayTileData> {
         self.scheduler.drain_completed(limit)
     }
-    pub fn stats(&self) -> (usize, usize, usize) {
-        self.scheduler.stats()
-    }
-    pub fn counters(&self) -> (usize, usize, usize, usize, usize, usize) {
-        self.scheduler.counters()
+    delegate_methods! {
+        pub fn stats(&self) -> (usize, usize, usize) => scheduler.stats;
+        pub fn counters(&self) -> (usize, usize, usize, usize, usize, usize) => scheduler.counters;
     }
 }

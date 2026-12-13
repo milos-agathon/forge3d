@@ -3,51 +3,33 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 #[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "MaterialShading")]
+#[pyclass(
+    get_all,
+    set_all,
+    module = "forge3d._forge3d",
+    name = "MaterialShading"
+)]
 #[derive(Clone)]
 pub struct PyMaterialShading {
-    #[pyo3(get, set)]
     pub brdf: String,
-    #[pyo3(get, set)]
     pub metallic: f32,
-    #[pyo3(get, set)]
     pub roughness: f32,
-    #[pyo3(get, set)]
     pub sheen: f32,
-    #[pyo3(get, set)]
     pub clearcoat: f32,
-    #[pyo3(get, set)]
     pub subsurface: f32,
-    #[pyo3(get, set)]
     pub anisotropy: f32,
 }
 
-#[cfg(feature = "extension-module")]
-#[pymethods]
-impl PyMaterialShading {
-    #[new]
-    #[pyo3(signature = (brdf="CookTorranceGgx", roughness=0.5, metallic=0.0, sheen=0.0, clearcoat=0.0, subsurface=0.0, anisotropy=0.0))]
-    pub fn new(
-        brdf: &str,
-        roughness: f32,
-        metallic: f32,
-        sheen: f32,
-        clearcoat: f32,
-        subsurface: f32,
-        anisotropy: f32,
-    ) -> PyResult<Self> {
-        let mat = Self {
-            brdf: brdf.to_string(),
-            metallic,
-            roughness,
-            sheen,
-            clearcoat,
-            subsurface,
-            anisotropy,
-        };
-        mat.to_native()?;
-        Ok(mat)
-    }
+lighting_parameters! {
+    PyMaterialShading [validate_with(to_native)](
+        brdf: &str = "CookTorranceGgx" => to_string,
+        roughness: f32 = 0.5,
+        metallic: f32 = 0.0,
+        sheen: f32 = 0.0,
+        clearcoat: f32 = 0.0,
+        subsurface: f32 = 0.0,
+        anisotropy: f32 = 0.0,
+    )
 
     #[staticmethod]
     pub fn lambert(roughness: f32) -> PyResult<Self> {
@@ -108,18 +90,10 @@ impl PyMaterialShading {
             }
         };
 
-        let mat = MaterialShading {
+        validated_lighting_settings!(self => MaterialShading {
             brdf: brdf_model.as_u32(),
-            metallic: self.metallic,
-            roughness: self.roughness,
-            sheen: self.sheen,
-            clearcoat: self.clearcoat,
-            subsurface: self.subsurface,
-            anisotropy: self.anisotropy,
+            metallic, roughness, sheen, clearcoat, subsurface, anisotropy,
             _pad: 0.0,
-        };
-
-        mat.validate().map_err(PyValueError::new_err)?;
-        Ok(mat)
+        })
     }
 }

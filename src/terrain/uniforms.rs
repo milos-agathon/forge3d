@@ -94,17 +94,13 @@ impl TerrainUniforms {
         let mut lanes = [0.0f32; 44];
 
         // [0..15] = view matrix (16 floats, keep in column-major format as stored)
-        for col in 0..4 {
-            for row in 0..4 {
-                lanes[col * 4 + row] = self.view[col][row];
-            }
+        for (col, row) in crate::util::grid_indices(0..4, 0..4) {
+            lanes[col * 4 + row] = self.view[col][row];
         }
 
         // [16..31] = proj matrix (16 floats, keep in column-major format as stored)
-        for col in 0..4 {
-            for row in 0..4 {
-                lanes[16 + col * 4 + row] = self.proj[col][row];
-            }
+        for (col, row) in crate::util::grid_indices(0..4, 0..4) {
+            lanes[16 + col * 4 + row] = self.proj[col][row];
         }
 
         // [32..35] = sun_exposure (4 floats: sun_dir.xyz, exposure)

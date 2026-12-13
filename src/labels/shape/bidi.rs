@@ -1,5 +1,4 @@
 use crate::labels::unicode::{bidi_class, mirrored, BidiClass};
-use std::fmt;
 use std::ops::Range;
 
 #[path = "bidi_brackets.rs"]
@@ -18,47 +17,29 @@ pub struct BidiParagraph {
     pub mirrored: Vec<Option<char>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum BidiError {
+    #[error("invalid bidi paragraph level {0}")]
     InvalidParagraphLevel(u8),
+    #[error("invalid bidi line range {}..{}", .0.start, .0.end)]
     InvalidLineRange(Range<usize>),
+    #[error("inconsistent bidi paragraph fields")]
     MalformedParagraph,
 }
 
-impl fmt::Display for BidiError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidParagraphLevel(level) => {
-                write!(formatter, "invalid bidi paragraph level {level}")
-            }
-            Self::InvalidLineRange(range) => write!(
-                formatter,
-                "invalid bidi line range {}..{}",
-                range.start, range.end
-            ),
-            Self::MalformedParagraph => write!(formatter, "inconsistent bidi paragraph fields"),
-        }
-    }
-}
-
-impl std::error::Error for BidiError {}
-
 pub fn resolve_bidi(text: &str, paragraph_level: Option<u8>) -> Result<BidiParagraph, BidiError> {
-    if paragraph_level.is_some_and(|level| level > 1) {
-        return Err(BidiError::InvalidParagraphLevel(paragraph_level.unwrap()));
-    }
+    reject_if!(paragraph_level.is_some_and(|level| level > 1) =>
+        BidiError::InvalidParagraphLevel(paragraph_level.unwrap()));
     let characters: Vec<_> = text.chars().collect();
     let classes: Vec<_> = characters.iter().copied().map(bidi_class).collect();
     let paragraph_level = paragraph_level.unwrap_or_else(|| explicit::paragraph_level(&classes));
     let mut units = explicit::resolve_explicit(&classes, paragraph_level);
     resolve::resolve_sequences(&characters, &mut units, paragraph_level);
     let levels: Vec<_> = units.iter().map(|unit| unit.level).collect();
-    let mirrored = characters
-        .iter()
-        .copied()
-        .zip(&levels)
-        .map(|(character, level)| (level & 1 == 1).then(|| mirrored(character)).flatten())
-        .collect();
+    let mirrored = crate::util::map_collect(
+        characters.iter().copied().zip(&levels),
+        |(character, level)| (level & 1 == 1).then(|| mirrored(character)).flatten(),
+    );
     Ok(BidiParagraph {
         text: text.to_owned(),
         paragraph_level,
@@ -73,18 +54,16 @@ pub fn visual_order(
     line_ranges: &[Range<usize>],
 ) -> Result<Vec<usize>, BidiError> {
     let length = paragraph.levels.len();
-    if paragraph.classes.len() != length
-        || paragraph.mirrored.len() != length
-        || paragraph.text.chars().count() != length
-        || paragraph.paragraph_level > 1
-    {
-        return Err(BidiError::MalformedParagraph);
+    reject_if! {
+        paragraph.classes.len() != length
+            || paragraph.mirrored.len() != length
+            || paragraph.text.chars().count() != length
+            || paragraph.paragraph_level > 1 => BidiError::MalformedParagraph,
     }
     let mut order = Vec::with_capacity(paragraph.levels.len());
     for line in line_ranges {
-        if line.start > line.end || line.end > paragraph.levels.len() {
-            return Err(BidiError::InvalidLineRange(line.clone()));
-        }
+        reject_if!(line.start > line.end || line.end > paragraph.levels.len() =>
+            BidiError::InvalidLineRange(line.clone()));
         let levels = line_levels(paragraph, line.clone());
         let mut line_order: Vec<_> = (line.start..line.end)
             .filter(|&index| !explicit::removed_by_x9(paragraph.classes[index]))
@@ -109,20 +88,16 @@ pub fn visual_order_groups(
     logical_characters: &[usize],
 ) -> Result<Vec<usize>, BidiError> {
     let length = paragraph.levels.len();
-    if paragraph.classes.len() != length
+    reject_if!(paragraph.classes.len() != length
         || paragraph.mirrored.len() != length
         || paragraph.text.chars().count() != length
         || paragraph.paragraph_level > 1
-        || logical_characters.iter().any(|&index| index >= length)
-    {
-        return Err(BidiError::MalformedParagraph);
-    }
+        || logical_characters.iter().any(|&index| index >= length) => BidiError::MalformedParagraph);
 
     let mut output = Vec::with_capacity(logical_characters.len());
     for line in line_ranges {
-        if line.start > line.end || line.end > length {
-            return Err(BidiError::InvalidLineRange(line.clone()));
-        }
+        reject_if!(line.start > line.end || line.end > length =>
+            BidiError::InvalidLineRange(line.clone()));
         let levels = line_levels(paragraph, line.clone());
         let group_indices = logical_characters
             .iter()
@@ -131,10 +106,9 @@ pub fn visual_order_groups(
             .filter(|(_, character)| !explicit::removed_by_x9(paragraph.classes[**character]))
             .map(|(group, _)| group)
             .collect::<Vec<_>>();
-        let group_levels = group_indices
-            .iter()
-            .map(|&group| levels[logical_characters[group] - line.start])
-            .collect::<Vec<_>>();
+        let group_levels = crate::util::map_vec(group_indices.iter(), |&group| {
+            levels[logical_characters[group] - line.start]
+        });
         let mut local_order = (0..group_indices.len()).collect::<Vec<_>>();
         reorder_items_l2(&group_levels, &mut local_order);
         output.extend(local_order.into_iter().map(|local| group_indices[local]));
@@ -171,26 +145,19 @@ pub(super) fn line_levels(paragraph: &BidiParagraph, line: Range<usize>) -> Vec<
         }
         previous = levels[index];
     }
-    if let Some(from) = reset_from {
-        levels[from..].fill(paragraph.paragraph_level);
-    }
+    apply_if!(let Some(from) = reset_from => levels[from..].fill(paragraph.paragraph_level));
     levels
 }
 
 fn reorder_l2(levels: &[u8], line_start: usize, order: &mut [usize]) {
-    let Some(maximum) = levels.iter().copied().max() else {
-        return;
-    };
-    let Some(lowest_odd) = levels.iter().copied().filter(|level| level & 1 == 1).min() else {
-        return;
-    };
+    let_or! {
+        Some(maximum) = levels.iter().copied().max() => return,
+        Some(lowest_odd) = levels.iter().copied().filter(|level| level & 1 == 1).min() => return,
+    }
     for threshold in (lowest_odd..=maximum).rev() {
         let mut start = 0;
         while start < order.len() {
-            if levels[order[start] - line_start] < threshold {
-                start += 1;
-                continue;
-            }
+            exit_if!(levels[order[start] - line_start] < threshold => start += 1; continue);
             let mut end = start + 1;
             while end < order.len() && levels[order[end] - line_start] >= threshold {
                 end += 1;
@@ -202,12 +169,10 @@ fn reorder_l2(levels: &[u8], line_start: usize, order: &mut [usize]) {
 }
 
 fn reorder_items_l2(levels: &[u8], order: &mut [usize]) {
-    let Some(&max_level) = levels.iter().max() else {
-        return;
-    };
-    let Some(min_odd) = levels.iter().copied().filter(|level| level & 1 == 1).min() else {
-        return;
-    };
+    let_or! {
+        Some(&max_level) = levels.iter().max() => return,
+        Some(min_odd) = levels.iter().copied().filter(|level| level & 1 == 1).min() => return,
+    }
     for level in (min_odd..=max_level).rev() {
         let mut start = 0usize;
         while start < order.len() {

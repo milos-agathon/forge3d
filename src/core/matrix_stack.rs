@@ -6,24 +6,21 @@
 use super::error::{RenderError, RenderResult};
 use glam::Mat4;
 
-/// Matrix stack for hierarchical transformation management
-#[derive(Debug, Clone)]
-pub struct MatrixStack {
-    /// Stack of transformation matrices  
-    stack: Vec<Mat4>,
-    /// Maximum allowed stack depth to prevent overflow
-    max_depth: usize,
+crate::core::record_with_constructor! {
+    /// Matrix stack for hierarchical transformation management
+    #[derive(Debug, Clone)]
+    pub struct MatrixStack {
+        #[doc = " Stack of transformation matrices  "]
+        stack: Vec<Mat4> = vec![Mat4::IDENTITY],
+        /// Maximum allowed stack depth to prevent overflow
+        max_depth: usize = 64, // Reasonable default for most use cases
+    }
+
+    /// Create a new matrix stack with identity as the initial matrix
+    pub fn new();
 }
 
 impl MatrixStack {
-    /// Create a new matrix stack with identity as the initial matrix
-    pub fn new() -> Self {
-        Self {
-            stack: vec![Mat4::IDENTITY],
-            max_depth: 64, // Reasonable default for most use cases
-        }
-    }
-
     /// Create a new matrix stack with a custom initial matrix
     pub fn with_initial(initial: Mat4) -> Self {
         Self {
@@ -51,12 +48,11 @@ impl MatrixStack {
     /// This duplicates the current matrix so transformations can be applied
     /// and later restored with pop().
     pub fn push(&mut self) -> RenderResult<()> {
-        if self.stack.len() >= self.max_depth {
-            return Err(RenderError::render(&format!(
+        reject_if!(self.stack.len() >= self.max_depth =>
+            RenderError::render(&format!(
                 "Matrix stack overflow: maximum depth {} exceeded",
                 self.max_depth
             )));
-        }
 
         let current = self.top();
         self.stack.push(current);
@@ -65,11 +61,8 @@ impl MatrixStack {
 
     /// Pop the top matrix from the stack, restoring the previous state
     pub fn pop(&mut self) -> RenderResult<()> {
-        if self.stack.len() <= 1 {
-            return Err(RenderError::render(
-                "Matrix stack underflow: cannot pop the last matrix",
-            ));
-        }
+        reject_if!(self.stack.len() <= 1 =>
+            RenderError::render("Matrix stack underflow: cannot pop the last matrix"));
 
         self.stack.pop();
         Ok(())
@@ -77,18 +70,14 @@ impl MatrixStack {
 
     /// Replace the current top matrix
     pub fn load(&mut self, matrix: Mat4) {
-        if let Some(top) = self.stack.last_mut() {
-            *top = matrix;
-        }
+        apply_if!(let Some(top) = self.stack.last_mut() => *top = matrix)
     }
 
     /// Multiply the current matrix by the given matrix
     ///
     /// This applies the transformation: current = current * matrix
     pub fn mult(&mut self, matrix: Mat4) {
-        if let Some(top) = self.stack.last_mut() {
-            *top = *top * matrix;
-        }
+        apply_if!(let Some(top) = self.stack.last_mut() => *top = *top * matrix)
     }
 
     /// Load an identity matrix as the current matrix
@@ -151,13 +140,12 @@ impl MatrixStack {
     /// If the current stack exceeds the new max depth, this will return an error.
     pub fn set_max_depth(&mut self, max_depth: usize) -> RenderResult<()> {
         let new_max = max_depth.max(1);
-        if self.stack.len() > new_max {
-            return Err(RenderError::render(&format!(
+        reject_if!(self.stack.len() > new_max =>
+            RenderError::render(&format!(
                 "Cannot set max depth to {}: current stack depth is {}",
                 new_max,
                 self.stack.len()
             )));
-        }
         self.max_depth = new_max;
         Ok(())
     }
@@ -181,11 +169,7 @@ impl MatrixStack {
     }
 }
 
-impl Default for MatrixStack {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(MatrixStack => new());
 
 /// RAII helper for scoped transformations
 ///

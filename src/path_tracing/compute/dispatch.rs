@@ -1,22 +1,14 @@
+use crate::core::gpu_types::labeled_encoder;
 use super::*;
+use crate::core::error::RenderResult;
 
-pub(super) fn dispatch(
-    resources: &DispatchResources,
-    width: u32,
-    height: u32,
-) -> crate::core::error::RenderResult<()> {
+pub(super) fn dispatch(resources: &DispatchResources, width: u32, height: u32) -> RenderResult<()> {
+    use crate::core::gpu_types::descriptor;
     let g = try_ctx()?;
-    let mut enc = g
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pt-encoder"),
-        });
+    let mut enc = labeled_encoder(&g.device, "pt-encoder");
 
     {
-        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pt-cpass"),
-            ..Default::default()
-        });
+        let mut cpass = enc.begin_compute_pass(&descriptor::compute_pass("pt-cpass"));
         cpass.set_pipeline(&resources.pipeline);
         cpass.set_bind_group(0, &resources.bg0, &[]);
         cpass.set_bind_group(1, &resources.bg1, &[]);

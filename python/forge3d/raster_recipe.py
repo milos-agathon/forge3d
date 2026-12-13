@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from ._canonical_json import canonical_json_bytes
 from ._native import get_native_module
 from .alignment import _affine_from_metadata, _require_rasterio
@@ -33,8 +34,7 @@ def _canonical(value: Any) -> bytes:
 
 
 def _grid(dataset: Any) -> PreparationGrid:
-    if not dataset.crs:
-        raise ValueError("Raster recipe inputs require a CRS and registered grid")
+    _reject_if(not dataset.crs, "Raster recipe inputs require a CRS and registered grid")
     return PreparationGrid(
         str(dataset.crs), dataset.width, dataset.height, dataset.transform.to_gdal(),
         registration=geotiff_registration(dataset),
@@ -227,8 +227,7 @@ class RasterRecipe:
             raise ValueError(
                 "Raster recipe thresholds must be strictly increasing and nonempty"
             )
-        if len(palette) != len(edges) + 1:
-            raise ValueError("Raster recipe needs one colour per class")
+        _reject_if(len(palette) != len(edges) + 1, "Raster recipe needs one colour per class")
         edges_as_text = [repr(edge) for edge in edges]
         if self._right:
             labels = [
@@ -371,9 +370,7 @@ class RasterRecipe:
     def metrics(self) -> dict[str, Any]:
         """Return observed completed dispatch counts and analysis transfer bytes."""
         with self._lock:
-            if self._resident is None:
-                return {}
-            return self._resident.metrics()
+            return {} if self._resident is None else self._resident.metrics()
 
     def close(self) -> None:
         """Release resources. The declaration can start a new GPU session."""
@@ -415,8 +412,7 @@ class RasterRecipe:
                 ):
                     raise ValueError("Raster recipe CRS mismatch with terrain")
             alignment = _terrain_alignment_grid(terrain)
-            if alignment is None:
-                raise ValueError("Raster recipe terrain requires a registered grid")
+            _reject_if(alignment is None, "Raster recipe terrain requires a registered grid")
             terrain_grid = PreparationGrid(
                 alignment["crs"],
                 alignment["width"],
@@ -424,8 +420,7 @@ class RasterRecipe:
                 _affine_from_metadata(alignment["transform"]).to_gdal(),
                 registration=alignment["registration"],
             )
-            if not self.grid.same_as(terrain_grid):
-                raise ValueError("Raster recipe grid mismatch with terrain")
+            _reject_if(not self.grid.same_as(terrain_grid), "Raster recipe grid mismatch with terrain")
             if _terrain_scene_diagonal(terrain) != span:
                 raise ValueError(
                     "Raster recipe grid conflicts with terrain resolution metadata"

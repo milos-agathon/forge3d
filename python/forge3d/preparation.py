@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Mapping, NoReturn, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, NoReturn, Sequence
 
 import numpy as np
 
@@ -25,6 +25,12 @@ from .raster_registration import (
     PixelRegistration, RegistrationConversion, geotiff_registration,
     pixel_registration, require_compatible_registration,
 )
+
+if TYPE_CHECKING:
+    from .map_scene import MapScene as _PreparedSceneResult
+else:
+    _PreparedSceneResult = Any
+
 
 __all__ = [
     "PreparationError", "PreparationGrid", "PreparationSource", "PreparationRecipe",
@@ -88,7 +94,13 @@ class PreparationGrid:
     width: int
     height: int
     geotransform: Sequence[float]
-    registration: PixelRegistration | None = None
+    if TYPE_CHECKING:
+        # A constructed grid always has an area or point registration.
+        registration: PixelRegistration
+        def __init__(self, crs: str, width: int, height: int, geotransform: Sequence[float],
+                     registration: PixelRegistration | None = None) -> None: ...
+    else:
+        registration: PixelRegistration | None = None
     _registration_declared: bool = field(init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -767,7 +779,7 @@ class PreparedScene:
     def to_scene(self, *, lighting: Any, output: Any, camera: Any = None,
                  styles: Mapping[str, Mapping[str, Any]] | None = None,
                   terrain_void_fill: float | None = None,
-                  assets_dir: str | Path | None = None) -> Any:
+                  assets_dir: str | Path | None = None) -> _PreparedSceneResult:
         """Create the existing MapScene seam; styles declare fixed display meaning.
 
         Classes use ``{"classes": {id: [r,g,b,a]}}``. Measurements use

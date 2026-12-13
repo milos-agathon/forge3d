@@ -1,49 +1,17 @@
 use super::*;
 
-#[cfg(feature = "extension-module")]
-#[pymethods]
-impl Scene {
+scene_effect_methods! {
+    water_surface_renderer;
     // C3 (native): Shoreline foam controls (mirror fallback API names)
     #[pyo3(text_signature = "($self)")]
-    pub fn enable_shoreline_foam(&mut self) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.water_surface_renderer {
-            renderer.set_foam_enabled(true);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Water surface not enabled. Call enable_water_surface() first.",
-            ))
-        }
-    }
+    update enable_shoreline_foam() => set_foam_enabled(true);
 
     #[pyo3(text_signature = "($self)")]
-    pub fn disable_shoreline_foam(&mut self) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.water_surface_renderer {
-            renderer.set_foam_enabled(false);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Water surface not enabled. Call enable_water_surface() first.",
-            ))
-        }
-    }
+    update disable_shoreline_foam() => set_foam_enabled(false);
 
     #[pyo3(text_signature = "($self, width_px, intensity, noise_scale)")]
-    pub fn set_shoreline_foam_params(
-        &mut self,
-        width_px: f32,
-        intensity: f32,
-        noise_scale: f32,
-    ) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.water_surface_renderer {
-            renderer.set_foam_params(width_px, intensity, noise_scale);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Water surface not enabled. Call enable_water_surface() first.",
-            ))
-        }
-    }
+    update set_shoreline_foam_params(width_px: f32, intensity: f32, noise_scale: f32)
+        => set_foam_params(width_px, intensity, noise_scale);
 
     // C1 (native): Upload a water mask from a numpy array (u8 or bool)
     //  - dtype=uint8: values interpreted in [0,255]
@@ -73,15 +41,11 @@ impl Scene {
                 ));
             };
 
-        if let Some(ref mut renderer) = self.water_surface_renderer {
-            let g = self.gpu_generation.checked_lease()?;
-            renderer.upload_water_mask(&g.device, &g.queue, &data_vec_u8, width, height)?;
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Water surface not enabled. Call enable_water_surface() first.",
-            ))
-        }
+        let renderer =
+            require_renderer(self.water_surface_renderer.as_mut())?;
+        let g = self.gpu_generation.checked_lease()?;
+        renderer.upload_water_mask(&g.device, &g.queue, &data_vec_u8, width, height)?;
+        Ok(())
     }
 
     /// Set water surface debug mode.
@@ -91,14 +55,5 @@ impl Scene {
     /// - 101: Shore-distance scalar (falsecolor ramp with white shoreline ring)
     /// - 102: IBL specular isolation (land = black, water shows compressed HDR fresnel)
     #[pyo3(text_signature = "($self, mode)")]
-    pub fn set_water_surface_debug_mode(&mut self, mode: u32) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.water_surface_renderer {
-            renderer.set_debug_mode(mode);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Water surface not enabled. Call enable_water_surface() first.",
-            ))
-        }
-    }
+    update set_water_surface_debug_mode(mode: u32) => set_debug_mode(mode);
 }

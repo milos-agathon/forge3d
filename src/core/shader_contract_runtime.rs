@@ -6,8 +6,7 @@
 //! feature-gated runtime lane that actually ran.
 
 use serde::Serialize;
-use std::cell::RefCell;
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct RuntimeBindingCheck {
@@ -89,9 +88,7 @@ impl RuntimeContractObservation {
                 "{name} observed range [{observed_min}, {observed_max}] outside [{allowed_min}, {allowed_max}]"
             ));
         }
-        if status != "passed" {
-            self.status = "failed".to_string();
-        }
+        apply_if!(status != "passed" => self.status = "failed".to_string());
         self.checked_bindings.push(RuntimeBindingCheck {
             name: name.to_string(),
             kind: kind.to_string(),
@@ -104,6 +101,40 @@ impl RuntimeContractObservation {
             status,
             alarm,
         });
+    }
+
+    pub(crate) fn check_uniform(
+        &mut self,
+        name: &str,
+        binding: u32,
+        value: f32,
+        allowed_min: f32,
+        allowed_max: f32,
+    ) {
+        self.check_range(
+            "uniform",
+            name,
+            Some(binding),
+            value,
+            value,
+            allowed_min,
+            allowed_max,
+        );
+    }
+
+    pub(crate) fn check_uniform_slice(
+        &mut self,
+        name: &str,
+        binding: u32,
+        values: &[f32],
+        allowed_min: f32,
+        allowed_max: f32,
+    ) {
+        let (min, max) = values.iter().copied().fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(min_value, max_value), value| (min_value.min(value), max_value.max(value)),
+        );
+        self.check_range("uniform", name, Some(binding), min, max, allowed_min, allowed_max);
     }
 
     pub(crate) fn check_length(
@@ -139,9 +170,7 @@ impl RuntimeContractObservation {
 
     pub(crate) fn exclude_input(&mut self, name: &str, binding: u32, value: f32, reason: &str) {
         // Exclusion is a proof-domain result, never a waiver of failed safety checks.
-        if self.status == "passed" {
-            self.status = "excluded".to_string();
-        }
+        apply_if!(self.status == "passed" => self.status = "excluded".to_string());
         self.exclusion_reason = Some(match self.exclusion_reason.take() {
             Some(previous) => format!("{previous}; {reason}"),
             None => reason.to_string(),
@@ -161,14 +190,11 @@ impl RuntimeContractObservation {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.status == "passed" || self.status == "excluded" {
-            return Ok(());
-        }
-        Err(self
-            .checked_bindings
-            .iter()
-            .filter_map(|binding| binding.alarm.as_deref())
-            .collect::<Vec<_>>()
+        return_if!(self.status == "passed" || self.status == "excluded" => Ok(()));
+        Err(crate::util::filter_map_collect::<_, _, Vec<_>>(
+            self.checked_bindings.iter(),
+            |binding| binding.alarm.as_deref(),
+        )
             .join("; "))
     }
 }

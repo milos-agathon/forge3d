@@ -1,64 +1,62 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use crate::core::error::{OrError as _, error_string};
+use crate::core::gpu_types::{QueueUpload as _, texture_usage, DeviceSetup as _, labeled_encoder};
+use crate::core::gpu_types::{descriptor::single_mip_array_view, single_level_texture_descriptor};
+use std::{cmp::Ordering, collections::{BinaryHeap, HashMap, HashSet, VecDeque}, time::Instant};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
-#[cfg(feature = "extension-module")]
 use super::*;
 
-#[cfg(feature = "extension-module")]
 use crate::core::feedback_buffer::{FeedbackBuffer, FeedbackEncoding};
-#[cfg(feature = "extension-module")]
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
 #[cfg(feature = "enable-staging-rings")]
 use crate::core::staging_rings::StagingRing;
-#[cfg(feature = "extension-module")]
 use crate::core::tile_cache::{TileCache, TileData, TileId};
-#[cfg(feature = "extension-module")]
 use crate::terrain::vt::VirtualTextureStore;
-#[cfg(feature = "extension-module")]
 use crate::terrain::vt_family_residency::{
     decode_family_mip_feedback, fair_family_budget_admit, logical_resident_slot_bytes,
     validate_material_atlas_capacity, validate_material_family_names,
     validate_material_residency_budget, FamilyResidency, FamilyResidencyTracker, TileKey,
     VT_FAMILY_COUNT,
 };
+use crate::terrain::render_params::{
+    TerrainRenderParams, TerrainVTSettingsNative, VTLayerFamilyNative,
+};
+use wgpu::{CommandEncoder, Device, Queue};
 
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_SUPPORTED_FAMILIES: &[&str] = &["albedo", "normal", "mask"];
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_FAMILY_COUNT: u32 = 3;
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_FAMILY_ALBEDO: u32 = 0;
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_FAMILY_NORMAL: u32 = 1;
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_FAMILY_MASK: u32 = 2;
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_BYTES_PER_PIXEL: usize = 4;
-#[cfg(feature = "extension-module")]
 const TERRAIN_VT_FALLBACK_COUNT: usize =
     super::core::MATERIAL_LAYER_CAPACITY * TERRAIN_VT_FAMILY_COUNT as usize;
 
-#[cfg(feature = "extension-module")]
+impl TileKey {
+    fn new(family_slot: u32, material_index: u32, [x, y]: [u32; 2], mip_level: u32) -> Self {
+        Self { family_slot, material_index, x, y, mip_level }
+    }
+
+    fn parent(self) -> Self {
+        Self::new(self.family_slot, self.material_index, [self.x / 2, self.y / 2], self.mip_level + 1)
+    }
+}
+
 fn feedback_key_in_bounds(key: TileKey, material_count: u32, max_mip_levels: u32) -> bool {
     key.family_slot < TERRAIN_VT_FAMILY_COUNT
         && key.material_index < material_count
         && key.mip_level < max_mip_levels
 }
 
-#[cfg(feature = "extension-module")]
 fn ensure_complete_provenance_feedback(overflow: u32) -> Result<(), String> {
-    if overflow == 0 {
-        Ok(())
-    } else {
-        Err(format!(
+    result_if!(
+        overflow == 0 => (),
+        format!(
             "terrain VT provenance feedback overflowed by {overflow} samples; capture is incomplete"
-        ))
-    }
+        ),
+    )
 }
 
-#[cfg(feature = "extension-module")]
 pub(super) fn bindless_bc_supported(device: &wgpu::Device) -> bool {
     let features = device.features();
     features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
@@ -87,14 +85,12 @@ pub(super) struct VTSource {
     categorical_levels: Option<u32>,
 }
 
-#[cfg(feature = "extension-module")]
 pub(super) struct TerrainVTBindingResources<'a> {
     pub atlas_views: &'a [wgpu::TextureView],
     pub page_table_view: &'a wgpu::TextureView,
     pub feedback_buffer: Option<&'a wgpu::Buffer>,
 }
 
-#[cfg(feature = "extension-module")]
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TerrainVtFamilyInfoGpu {
@@ -106,7 +102,6 @@ struct TerrainVtFamilyInfoGpu {
     virtual_size: [u32; 4],
 }
 
-#[cfg(feature = "extension-module")]
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TerrainVTUniformsGpu {
@@ -132,16 +127,15 @@ struct TerrainVTUniformsGpu {
 /// A uniform buffer smaller than the shader's declared struct is a bind-group
 /// validation failure at pipeline time, so this is derived rather than written
 /// out by hand.
-#[cfg(feature = "extension-module")]
 pub(crate) const VT_UNIFORM_BUFFER_BYTES: u64 = std::mem::size_of::<TerrainVTUniformsGpu>() as u64;
 
-#[cfg(feature = "extension-module")]
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 struct PageTableEntry {
     atlas_u: f32,
     atlas_v: f32,
-    is_resident: u32,
+    // The RGBA32Float resident channel is always exactly 0.0 or 1.0.
+    is_resident: f32,
     mip_bias: f32,
 }
 
@@ -156,7 +150,6 @@ struct PreparedVTSource {
     content_hash: [u8; 32],
 }
 
-#[cfg(feature = "extension-module")]
 #[derive(Clone, Copy, Default)]
 struct TerrainMaterialVTStats {
     resident_pages: u32,
@@ -205,24 +198,22 @@ struct TerrainMaterialVTStats {
     families: [FamilyResidency; VT_FAMILY_COUNT],
 }
 
-#[cfg(feature = "extension-module")]
 static LAST_VT_STATS: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
 
-#[cfg(feature = "extension-module")]
-pub fn latest_stats() -> HashMap<String, f32> {
+fn with_latest_stats<T: Default>(access: impl FnOnce(&mut HashMap<String, f32>) -> T) -> T {
     LAST_VT_STATS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .map(|stats| stats.clone())
+        .map(|mut stats| access(&mut stats))
         .unwrap_or_default()
 }
 
-#[cfg(feature = "extension-module")]
+pub fn latest_stats() -> HashMap<String, f32> {
+    with_latest_stats(|stats| stats.clone())
+}
+
 fn publish_stats(stats: &HashMap<String, f32>) {
-    if let Ok(mut latest) = LAST_VT_STATS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
+    with_latest_stats(|latest| {
         let height = latest
             .iter()
             .filter(|(key, _)| key.ends_with("_height") || key.starts_with("height_"))
@@ -230,10 +221,9 @@ fn publish_stats(stats: &HashMap<String, f32>) {
             .collect::<Vec<_>>();
         latest.clone_from(stats);
         latest.extend(height);
-    }
+    });
 }
 
-#[cfg(feature = "extension-module")]
 pub(super) fn publish_height_family_stats(
     residency_owner_id: u64,
     resident_tiles: u32,
@@ -247,10 +237,7 @@ pub(super) fn publish_height_family_stats(
         resident_tiles,
         resident_bytes,
     );
-    if let Ok(mut latest) = LAST_VT_STATS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
+    with_latest_stats(|latest| {
         latest.insert("resident_tiles_height".to_string(), resident_tiles as f32);
         latest.insert("resident_bytes_height".to_string(), resident_bytes as f32);
         latest.insert("budget_bytes_height".to_string(), budget_bytes as f32);
@@ -258,24 +245,19 @@ pub(super) fn publish_height_family_stats(
             "height_pending_requests".to_string(),
             pending_requests as f32,
         );
-    }
+    });
 }
 
-#[cfg(feature = "extension-module")]
 pub(super) fn clear_height_family_stats(residency_owner_id: u64) {
     crate::core::memory_tracker::global_tracker().clear_resident_owner(residency_owner_id);
-    if let Ok(mut latest) = LAST_VT_STATS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
+    with_latest_stats(|latest| {
         latest.insert("resident_tiles_height".to_string(), 0.0);
         latest.insert("resident_bytes_height".to_string(), 0.0);
         latest.insert("budget_bytes_height".to_string(), 0.0);
         latest.insert("height_pending_requests".to_string(), 0.0);
-    }
+    });
 }
 
-#[cfg(feature = "extension-module")]
 struct TerrainMaterialVTRuntime {
     residency_owner_id: u64,
     virtual_size: (u32, u32),
@@ -334,44 +316,28 @@ struct TerrainMaterialVTRuntime {
     admission_cursor: usize,
 }
 
-#[cfg(feature = "extension-module")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PriorityRequest {
     key: TileKey,
     score: u64,
 }
 
-#[cfg(feature = "extension-module")]
 impl Ord for PriorityRequest {
     fn cmp(&self, other: &Self) -> Ordering {
         self.score.cmp(&other.score).then_with(|| {
-            (
-                self.key.family_slot,
-                self.key.material_index,
-                self.key.mip_level,
-                self.key.y,
-                self.key.x,
-            )
-                .cmp(&(
-                    other.key.family_slot,
-                    other.key.material_index,
-                    other.key.mip_level,
-                    other.key.y,
-                    other.key.x,
-                ))
+            field_values!(tuple self.key; family_slot, material_index, mip_level, y, x)
+                .cmp(&field_values!(tuple other.key; family_slot, material_index, mip_level, y, x))
                 .reverse()
         })
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl PartialOrd for PriorityRequest {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(feature = "extension-module")]
 fn request_score(
     key: TileKey,
     desired_mip: u32,
@@ -392,7 +358,6 @@ fn request_score(
         + if prefetch { 0 } else { 500_000 }
 }
 
-#[cfg(feature = "extension-module")]
 pub(super) struct TerrainMaterialVT {
     pub sources: HashMap<(u32, String), VTSource>,
     runtime: Option<TerrainMaterialVTRuntime>,
@@ -404,7 +369,6 @@ pub(super) struct TerrainMaterialVT {
     test_residency_schedule: Option<Vec<TileKey>>,
 }
 
-#[cfg(feature = "extension-module")]
 impl TerrainMaterialVT {
     pub fn new() -> Self {
         Self {
@@ -425,9 +389,8 @@ impl TerrainMaterialVT {
         data: Vec<u8>,
         fallback_color: [f32; 4],
     ) -> Result<(), String> {
-        if virtual_size_px.0 == 0 || virtual_size_px.1 == 0 {
-            return Err("virtual_size_px must be > 0 in both dimensions".to_string());
-        }
+        reject_if!(virtual_size_px.0 == 0 || virtual_size_px.1 == 0 =>
+            "virtual_size_px must be > 0 in both dimensions".to_string());
         let family_supported = TERRAIN_VT_SUPPORTED_FAMILIES.contains(&family.as_str());
         if !family_supported {
             log::warn!(
@@ -448,12 +411,11 @@ impl TerrainMaterialVT {
         .map_err(|error| format!("VT source '{family}': {error}"))?;
 
         if let Some(existing) = self.sources.get(&(material_index, family.clone())) {
-            if existing.virtual_size != virtual_size_px {
-                return Err(format!(
+            reject_if!(existing.virtual_size != virtual_size_px =>
+                format!(
                     "Virtual size mismatch: existing {:?}, new {:?}",
                     existing.virtual_size, virtual_size_px
                 ));
-            }
         }
 
         // VERITAS provenance identity: derive the stable source id from the
@@ -481,23 +443,17 @@ impl TerrainMaterialVT {
     }
 
     fn bind_store(&mut self, path: &str) -> Result<(), String> {
-        if self.bound_store_path.as_deref() == Some(path) {
-            return Ok(());
-        }
+        return_if!(self.bound_store_path.as_deref() == Some(path) => Ok(()));
         let store = Arc::new(crate::terrain::vt::MmapPageStore::open(path)?);
         let metadata = store.metadata();
-        let width = u32::try_from(metadata.virtual_width).map_err(|_| {
-            "VT store virtual_width exceeds the renderer's u32 contract".to_string()
-        })?;
-        let height = u32::try_from(metadata.virtual_height).map_err(|_| {
-            "VT store virtual_height exceeds the renderer's u32 contract".to_string()
-        })?;
-        if metadata.family_count < TERRAIN_VT_FAMILY_COUNT {
-            return Err(format!(
-                "VT store exposes {} families; terrain material rendering requires {TERRAIN_VT_FAMILY_COUNT}",
-                metadata.family_count
-            ));
-        }
+        let width = u32::try_from(metadata.virtual_width)
+            .or_string_error("VT store virtual_width exceeds the renderer's u32 contract")?;
+        let height = u32::try_from(metadata.virtual_height)
+            .or_string_error("VT store virtual_height exceeds the renderer's u32 contract")?;
+        reject_if!(metadata.family_count < TERRAIN_VT_FAMILY_COUNT => format!(
+            "VT store exposes {} families; terrain material rendering requires {TERRAIN_VT_FAMILY_COUNT}",
+            metadata.family_count
+        ));
         self.sources.clear();
         let fallbacks = Self::default_family_fallbacks();
         // The on-disk page key is (family, mip, x, y) with no material axis,
@@ -532,8 +488,7 @@ impl TerrainMaterialVT {
         self.runtime = None;
         self.source_generation = self.source_generation.wrapping_add(1);
         self.last_stats = TerrainMaterialVTStats::default();
-        self.bound_store_path = None;
-        self.test_residency_schedule = None;
+        assign_fields!(self; value None => bound_store_path, test_residency_schedule);
         let _ = self.get_stats();
     }
 
@@ -554,16 +509,12 @@ impl TerrainMaterialVT {
             return Ok(());
         };
         let layers = Self::active_layers(vt)?;
-        if packed_store || layers.len() != 1 || layers[0].family != "albedo" {
-            return Err("a streamed categorical overlay requires the in-memory albedo VT family".into());
-        }
-        if existing.is_some_and(|source| source.categorical_levels.is_none()) {
-            return Err("streamed categorical albedo already has a competing material VT source".into());
-        }
+        reject_if!(packed_store || layers.len() != 1 || layers[0].family != "albedo" =>
+            "a streamed categorical overlay requires the in-memory albedo VT family".into());
+        reject_if!(existing.is_some_and(|source| source.categorical_levels.is_none()) =>
+            "streamed categorical albedo already has a competing material VT source".into());
         let content_hash = store.content_hash();
-        if existing.is_some_and(|source| source.content_hash == content_hash) {
-            return Ok(());
-        }
+        return_if!(existing.is_some_and(|source| source.content_hash == content_hash) => Ok(()));
         let virtual_size = (store.metadata().virtual_width as u32, store.metadata().virtual_height as u32);
         let categorical_levels = Some(store.categorical_level_count());
         self.sources.insert(key, VTSource {
@@ -606,18 +557,10 @@ impl TerrainMaterialVT {
                     "terrain VT residency schedule entry {index}: unsupported family '{family}'"
                 ));
             };
-            if !self.sources.contains_key(&(material_index, family.clone())) {
-                return Err(format!(
-                    "terrain VT residency schedule entry {index}: no source registered for family '{family}' material {material_index}"
-                ));
-            }
-            keys.push(TileKey {
-                family_slot,
-                material_index,
-                x: tile_x,
-                y: tile_y,
-                mip_level,
-            });
+            reject_if!(!self.sources.contains_key(&(material_index, family.clone())) => format!(
+                "terrain VT residency schedule entry {index}: no source registered for family '{family}' material {material_index}"
+            ));
+            keys.push(TileKey::new(family_slot, material_index, [tile_x, tile_y], mip_level));
         }
         self.test_residency_schedule = Some(keys);
         self.runtime = None;
@@ -625,11 +568,8 @@ impl TerrainMaterialVT {
     }
 
     pub fn get_stats(&self) -> HashMap<String, f32> {
-        let stats = if let Some(runtime) = self.runtime.as_ref() {
-            runtime.stats
-        } else {
-            self.last_stats
-        };
+        let stats = select_value!(let Some(runtime) = self.runtime.as_ref() =>
+            runtime.stats; otherwise self.last_stats);
         let mut out = HashMap::new();
         out.insert("resident_pages".to_string(), stats.resident_pages as f32);
         out.insert("total_pages".to_string(), stats.total_pages as f32);
@@ -745,9 +685,8 @@ impl TerrainMaterialVT {
             "resident_bytes_total".to_string(),
             resident_bytes_total as f32,
         );
-        if self.categorical_atlas_view().is_some() {
-            out.insert("categorical_atlas".to_string(), 1.0);
-        }
+        apply_if!(self.categorical_atlas_view().is_some() =>
+            out.insert("categorical_atlas".to_string(), 1.0));
         publish_stats(&out);
         out
     }
@@ -760,23 +699,10 @@ impl TerrainMaterialVT {
     /// preserved element for element, and a key may only leave it by becoming
     /// resident. Sorted so a Python-side comparison is stable.
     pub fn retained_request_set(&self) -> Vec<(u32, u32, u32, u32, u32)> {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return Vec::new();
-        };
-        let mut keys = runtime
-            .pending_feedback
-            .iter()
-            .flatten()
-            .map(|key| {
-                (
-                    key.family_slot,
-                    key.material_index,
-                    key.mip_level,
-                    key.x,
-                    key.y,
-                )
-            })
-            .collect::<Vec<_>>();
+        let_or!(Some(runtime) = self.runtime.as_ref() => return Vec::new());
+        let mut keys = crate::util::map_vec(runtime.pending_feedback.iter().flatten(), |key| {
+            field_values!(tuple key; family_slot, material_index, mip_level, x, y)
+        });
         keys.sort_unstable();
         keys
     }
@@ -791,19 +717,9 @@ impl TerrainMaterialVT {
         let Some(runtime) = self.runtime.as_ref() else {
             return Vec::new();
         };
-        let mut keys = runtime
-            .resident_page_keys()
-            .into_iter()
-            .map(|key| {
-                (
-                    key.family_slot,
-                    key.material_index,
-                    key.mip_level,
-                    key.x,
-                    key.y,
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut keys = crate::util::map_vec(runtime.resident_page_keys().into_iter(), |key| {
+            field_values!(tuple key; family_slot, material_index, mip_level, x, y)
+        });
         keys.sort_unstable();
         keys
     }
@@ -821,14 +737,9 @@ impl TerrainMaterialVT {
     /// ancestors, so nothing here can be satisfied incidentally while the map
     /// is held not-ready.
     pub fn force_live_retention_probe(&mut self, not_ready_frames: u32) -> Result<(), String> {
-        let runtime = self
-            .runtime
-            .as_mut()
-            .ok_or_else(|| "material VT runtime is not initialized".to_string())?;
+        let runtime = self.runtime.as_mut().or_string_error("material VT runtime is not initialized")?;
         let mut slots = runtime.sources.keys().copied().collect::<Vec<_>>();
-        if slots.is_empty() {
-            return Err("material VT runtime has no source".to_string());
-        }
+        reject_if!(slots.is_empty() => "material VT runtime has no source".to_string());
         slots.sort_unstable();
         // This test-only fault injector owns the probe's initial request set.
         // The first render may already have ingested shader feedback, depending
@@ -839,19 +750,12 @@ impl TerrainMaterialVT {
         let (pages_x, pages_y) = runtime.pages_at_mip(mip_level);
         for (index, (family_slot, material_index)) in slots.into_iter().enumerate() {
             let index = index as u32;
-            let key = TileKey {
-                family_slot,
-                material_index,
-                x: pages_x.saturating_sub(1) - (index % pages_x.max(1)),
-                y: pages_y.saturating_sub(1) - ((index / pages_x.max(1)) % pages_y.max(1)),
-                mip_level,
-            };
+            let x = pages_x.saturating_sub(1) - (index % pages_x.max(1));
+            let y = pages_y.saturating_sub(1) - ((index / pages_x.max(1)) % pages_y.max(1));
+            let key = TileKey::new(family_slot, material_index, [x, y], mip_level);
             runtime.pending_feedback[family_slot as usize].insert(key);
         }
-        runtime
-            .feedback_buffer
-            .as_ref()
-            .ok_or_else(|| "material VT feedback buffer is disabled".to_string())?
+        runtime.feedback_buffer.as_ref().or_string_error("material VT feedback buffer is disabled")?
             .force_not_ready_polls_for_test(not_ready_frames);
         runtime.stats.feedback_requests = runtime
             .pending_feedback
@@ -901,17 +805,9 @@ impl TerrainMaterialVT {
         }
     }
 
-    fn active_layers(
-        vt: &crate::terrain::render_params::TerrainVTSettingsNative,
-    ) -> Result<Vec<&crate::terrain::render_params::VTLayerFamilyNative>, String> {
-        if !vt.enabled {
-            return Ok(Vec::new());
-        }
-        let family_names = vt
-            .layers
-            .iter()
-            .map(|layer| layer.family.as_str())
-            .collect::<Vec<_>>();
+    fn active_layers(vt: &TerrainVTSettingsNative) -> Result<Vec<&VTLayerFamilyNative>, String> {
+        return_if!(!vt.enabled => Ok(Vec::new()));
+        let family_names = crate::util::map_vec(vt.layers.iter(), |layer| layer.family.as_str());
         validate_material_family_names(&family_names)?;
         Ok(vt.layers.iter().collect())
     }
@@ -923,22 +819,19 @@ impl TerrainMaterialVT {
             return Err("terrain VT requires at least one supported family".to_string());
         };
         for layer in layers.iter().copied().skip(1) {
-            if layer.virtual_size != first.virtual_size
+            reject_if!(layer.virtual_size != first.virtual_size
                 || layer.tile_size != first.tile_size
-                || layer.tile_border != first.tile_border
-            {
-                return Err(format!(
-                    "terrain VT families must share virtual_size_px/tile_size/tile_border; '{}' has {:?}/{}.{}, '{}' has {:?}/{}.{}",
-                    first.family,
-                    first.virtual_size,
-                    first.tile_size,
-                    first.tile_border,
-                    layer.family,
-                    layer.virtual_size,
-                    layer.tile_size,
-                    layer.tile_border,
-                ));
-            }
+                || layer.tile_border != first.tile_border => format!(
+                "terrain VT families must share virtual_size_px/tile_size/tile_border; '{}' has {:?}/{}.{}, '{}' has {:?}/{}.{}",
+                first.family,
+                first.virtual_size,
+                first.tile_size,
+                first.tile_border,
+                layer.family,
+                layer.virtual_size,
+                layer.tile_size,
+                layer.tile_border,
+            ));
         }
         Ok(first)
     }
@@ -961,9 +854,8 @@ impl TerrainMaterialVT {
     ) -> [[f32; 4]; TERRAIN_VT_FAMILY_COUNT as usize] {
         let mut fallbacks = Self::default_family_fallbacks();
         for layer in layers {
-            if let Some(slot) = Self::family_slot(&layer.family) {
-                fallbacks[slot as usize] = layer.fallback;
-            }
+            apply_if!(let Some(slot) = Self::family_slot(&layer.family) =>
+                fallbacks[slot as usize] = layer.fallback);
         }
         fallbacks
     }
@@ -991,15 +883,12 @@ impl TerrainMaterialVT {
         };
         for layer in layers {
             for material_index in 0..effective_material_count {
-                if !self
+                reject_if!(!self
                     .sources
-                    .contains_key(&(material_index, layer.family.clone()))
-                {
-                    return Err(format!(
-                        "terrain VT: family '{}' requested but no source registered for material {}; refusing to render with corrupted PBR",
-                        layer.family, material_index
-                    ));
-                }
+                    .contains_key(&(material_index, layer.family.clone())) => format!(
+                    "terrain VT: family '{}' requested but no source registered for material {}; refusing to render with corrupted PBR",
+                    layer.family, material_index
+                ));
             }
         }
         Ok(())
@@ -1019,9 +908,7 @@ impl TerrainMaterialVT {
         vt_uniform_buffer: &wgpu::Buffer,
         vt_fallback_uniform_buffer: &wgpu::Buffer,
     ) -> Result<bool, String> {
-        if let Some(path) = params.vt_store_path.as_deref() {
-            self.bind_store(path)?;
-        }
+        apply_if!(let Some(path) = params.vt_store_path.as_deref() => self.bind_store(path)?);
         let layers = Self::active_layers(&decoded.vt)?;
         if layers.is_empty() {
             self.runtime = None;
@@ -1081,63 +968,33 @@ impl TerrainMaterialVT {
             true,
             provenance_capture,
         );
-        queue.write_buffer(
-            vt_fallback_uniform_buffer,
-            0,
-            bytemuck::cast_slice(&fallback_colors),
-        );
+        queue.write_slice(vt_fallback_uniform_buffer, &fallback_colors);
 
         let chronos_required: Option<Vec<TileKey>> = match params.chronos_frame.as_ref() {
             Some(chronos_frame) => {
                 let required = &chronos_frame.state().required_residency;
+                use crate::terrain::frame_compiler::ChronosResidencyRecord;
+
+                let to_tile_key = |record: &ChronosResidencyRecord| record_fields!(TileKey; (from record;
+                    family_slot, material_index, x, y, mip_level,
+                ));
                 for (index, record) in required.iter().enumerate() {
-                    if record.family_slot >= TERRAIN_VT_FAMILY_COUNT {
-                        return Err(format!(
+                    reject_if! {
+                        record.family_slot >= TERRAIN_VT_FAMILY_COUNT => format!(
                             "chronos residency[{index}]: family slot {} out of range ({} families)",
                             record.family_slot, TERRAIN_VT_FAMILY_COUNT
-                        ));
-                    }
-                    if record.material_index >= effective_material_count {
-                        return Err(format!(
+                        ),
+                        record.material_index >= effective_material_count => format!(
                             "chronos residency[{index}]: material index {} out of range (material_count {})",
                             record.material_index, effective_material_count
-                        ));
+                        ),
                     }
-                    if !runtime
-                        .sources
-                        .contains_key(&(record.family_slot, record.material_index))
-                    {
-                        return Err(format!(
-                            "chronos residency[{index}]: no prepared source for family slot {} material {}",
-                            record.family_slot, record.material_index
-                        ));
-                    }
-                    if record.mip_level >= runtime.max_mip_levels {
-                        return Err(format!(
-                            "chronos residency[{index}]: mip {} out of range (max_mip_levels {})",
-                            record.mip_level, runtime.max_mip_levels
-                        ));
-                    }
-                    let (pages_x, pages_y) = runtime.pages_at_mip(record.mip_level);
-                    if record.x >= pages_x || record.y >= pages_y {
-                        return Err(format!(
-                            "chronos residency[{index}]: page ({}, {}) outside {}x{} pages at mip {}",
-                            record.x, record.y, pages_x, pages_y, record.mip_level
-                        ));
-                    }
+                    runtime.validate_prepared_residency(
+                        to_tile_key(record),
+                        format_args!("chronos residency[{index}]"),
+                    )?;
                 }
-                Some(
-                    required
-                        .iter()
-                        .map(|record| TileKey {
-                            family_slot: record.family_slot,
-                            material_index: record.material_index,
-                            x: record.x,
-                            y: record.y,
-                            mip_level: record.mip_level,
-                        })
-                        .collect(),
-                )
+                Some(required.iter().map(to_tile_key).collect())
             }
             None => None,
         };
@@ -1147,38 +1004,18 @@ impl TerrainMaterialVT {
             // so the residency-gated page walk cannot land on them.
             let compiled: HashSet<TileKey> = required.iter().copied().collect();
             for key in runtime.resident_page_keys() {
-                if !compiled.contains(&key) {
-                    runtime.evict_page(key);
-                }
+                apply_if!(!compiled.contains(&key) => runtime.evict_page(key))
             }
             (required.clone(), HashSet::new())
         } else if let Some(schedule) = self.test_residency_schedule.as_ref() {
             // Authored test schedule: page in exactly this ordered list —
             // no request collection, no sorting, no ancestor fill — so the
             // physical render starts from a known residency set.
-            for (index, key) in schedule.iter().enumerate() {
-                if !runtime
-                    .sources
-                    .contains_key(&(key.family_slot, key.material_index))
-                {
-                    return Err(format!(
-                        "terrain VT residency schedule entry {index}: no prepared source for family slot {} material {}",
-                        key.family_slot, key.material_index
-                    ));
-                }
-                if key.mip_level >= runtime.max_mip_levels {
-                    return Err(format!(
-                        "terrain VT residency schedule entry {index}: mip {} out of range (max_mip_levels {})",
-                        key.mip_level, runtime.max_mip_levels
-                    ));
-                }
-                let (pages_x, pages_y) = runtime.pages_at_mip(key.mip_level);
-                if key.x >= pages_x || key.y >= pages_y {
-                    return Err(format!(
-                        "terrain VT residency schedule entry {index}: page ({}, {}) outside {}x{} pages at mip {}",
-                        key.x, key.y, pages_x, pages_y, key.mip_level
-                    ));
-                }
+            for (index, &key) in schedule.iter().enumerate() {
+                runtime.validate_prepared_residency(
+                    key,
+                    format_args!("terrain VT residency schedule entry {index}"),
+                )?;
             }
             (schedule.clone(), HashSet::new())
         } else {
@@ -1201,9 +1038,7 @@ impl TerrainMaterialVT {
             .min(512);
         for request_batch in requests.rchunks(upload_batch_tiles) {
             let mut vt_upload_encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("terrain.material_vt.uploads"),
-                });
+                labeled_encoder(device, "terrain.material_vt.uploads");
             for &key in request_batch.iter().rev() {
                 let streamed = runtime.ensure_tile_resident(
                     &mut vt_upload_encoder,
@@ -1222,15 +1057,9 @@ impl TerrainMaterialVT {
         }
         if runtime.categorical_atlas.is_some() {
             let mip_level = runtime.max_mip_levels - 1;
-            let root = TileKey {
-                family_slot: TERRAIN_VT_FAMILY_ALBEDO,
-                material_index: 0,
-                mip_level,
-                x: 0,
-                y: 0,
-            };
+            let root = TileKey::new(TERRAIN_VT_FAMILY_ALBEDO, 0, [0, 0], mip_level);
             let layer = runtime.layer_mip_index(root.family_slot, 0, mip_level);
-            if runtime.page_tables[layer][0].is_resident == 0 {
+            if runtime.page_tables[layer][0].is_resident == 0.0 {
                 let upload_bytes = logical_resident_slot_bytes(runtime.slot_size);
                 let remaining = params
                     .vt_upload_budget_bytes
@@ -1241,83 +1070,58 @@ impl TerrainMaterialVT {
                          {upload_bytes} bytes required, {remaining} available"
                     ));
                 }
-                let mut upload = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("terrain.categorical_vt.root"),
-                });
+                let mut upload = labeled_encoder(device, "terrain.categorical_vt.root");
                 runtime.ensure_tile_resident(&mut upload, device.as_ref(), queue.as_ref(), root)?;
-                if runtime.page_tables[layer][0].is_resident == 0 {
-                    return Err("categorical VT could not admit its coarsest page".into());
-                }
+                reject_if!(runtime.page_tables[layer][0].is_resident == 0.0 =>
+                    "categorical VT could not admit its coarsest page".into());
                 queue.submit(Some(upload.finish()));
                 crate::core::gpu::wait_for_device_idle(device);
             }
         }
         if let Some(required) = chronos_required.as_ref() {
             for (index, key) in required.iter().enumerate() {
-                if !runtime.page_is_resident(*key) {
-                    return Err(format!(
-                        "chronos residency[{index}]: required page family {} material {} ({}, {}) mip {} is not resident after synchronous paging",
-                        key.family_slot, key.material_index, key.x, key.y, key.mip_level
-                    ));
-                }
-            }
-            let compiled: HashSet<TileKey> = required.iter().copied().collect();
-            if let Some(key) = runtime
-                .resident_page_keys()
-                .into_iter()
-                .find(|key| !compiled.contains(key))
-            {
-                return Err(format!(
-                    "chronos residency: page family {} material {} ({}, {}) mip {} is resident but not in the compiled residency set",
+                reject_if!(!runtime.page_is_resident(*key) => format!(
+                    "chronos residency[{index}]: required page family {} material {} ({}, {}) mip {} is not resident after synchronous paging",
                     key.family_slot, key.material_index, key.x, key.y, key.mip_level
                 ));
+            }
+            let compiled: HashSet<TileKey> = required.iter().copied().collect();
+            apply_if! {
+                let Some(key) = runtime
+                    .resident_page_keys()
+                    .into_iter()
+                    .find(|key| !compiled.contains(key)) => return Err(format!(
+                    "chronos residency: page family {} material {} ({}, {}) mip {} is resident but not in the compiled residency set",
+                    key.family_slot, key.material_index, key.x, key.y, key.mip_level
+                )),
             }
         }
         runtime.upload_page_tables(device.as_ref(), queue.as_ref());
         runtime.refresh_stats();
         self.last_stats = runtime.stats;
 
-        if let Some(feedback_buffer) = runtime.feedback_buffer.as_ref() {
-            feedback_buffer.clear(encoder);
-        }
+        apply_if!(let Some(feedback_buffer) = runtime.feedback_buffer.as_ref() =>
+            feedback_buffer.clear(encoder));
         let _ = self.get_stats();
 
         Ok(true)
     }
-    pub fn stage_feedback_readback(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), String> {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Ok(());
-        };
-        let Some(feedback_buffer) = runtime.feedback_buffer.as_ref() else {
-            return Ok(());
-        };
-        if feedback_buffer.has_pending_readback() {
-            return Ok(());
+    pub fn stage_feedback_readback(&mut self, encoder: &mut CommandEncoder) -> Result<(), String> {
+        let_or! {
+            Some(runtime) = self.runtime.as_mut() => return Ok(()),
+            Some(feedback_buffer) = runtime.feedback_buffer.as_ref() => return Ok(()),
         }
+        return_if!(feedback_buffer.has_pending_readback() => Ok(()));
         feedback_buffer.prepare_readback(encoder);
-        runtime.feedback_staged_encoding = if runtime.provenance_capture {
-            FeedbackEncoding::ProvenanceBitset
-        } else {
-            FeedbackEncoding::Append
-        };
+        runtime.feedback_staged_encoding = select_value!(runtime.provenance_capture =>
+            FeedbackEncoding::ProvenanceBitset; otherwise FeedbackEncoding::Append);
         runtime.feedback_staged = true;
         Ok(())
     }
 
-    pub fn finish_frame(
-        &mut self,
-        device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-    ) -> Result<(), String> {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Ok(());
-        };
-        if !runtime.feedback_staged {
-            return Ok(());
-        }
+    pub fn finish_frame(&mut self, device: &Device, _queue: &Queue) -> Result<(), String> {
+        let_or!(Some(runtime) = self.runtime.as_mut() => return Ok(()));
+        return_if!(!runtime.feedback_staged => Ok(()));
 
         if let Some(feedback_buffer) = runtime.feedback_buffer.as_ref() {
             let Some(entries) = feedback_buffer.try_read_feedback_entries_with_encoding(
@@ -1350,9 +1154,7 @@ impl TerrainMaterialVT {
         &mut self,
         device: &wgpu::Device,
     ) -> Result<Vec<(u32, u32, u32, u32, u32)>, String> {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Ok(Vec::new());
-        };
+        let_or!(Some(runtime) = self.runtime.as_mut() => return Ok(Vec::new()));
         if runtime.feedback_staged {
             if let Some(feedback_buffer) = runtime.feedback_buffer.as_ref() {
                 let entries = feedback_buffer.read_feedback_entries_blocking_with_encoding(
@@ -1363,19 +1165,9 @@ impl TerrainMaterialVT {
             }
             runtime.feedback_staged = false;
         }
-        Ok(runtime
-            .latest_shader_feedback
-            .iter()
-            .map(|key| {
-                (
-                    key.family_slot,
-                    key.material_index,
-                    key.mip_level,
-                    key.x,
-                    key.y,
-                )
-            })
-            .collect())
+        Ok(crate::util::map_collect(runtime.latest_shader_feedback.iter(), |key| {
+            field_values!(tuple key; family_slot, material_index, mip_level, x, y)
+        }))
     }
 
     /// VERITAS: resolve each unresolved shader-demand record from the latest
@@ -1391,9 +1183,7 @@ impl TerrainMaterialVT {
         &mut self,
         device: &wgpu::Device,
     ) -> Result<Vec<crate::core::provenance::ContributingTile>, String> {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Ok(Vec::new());
-        };
+        let_or!(Some(runtime) = self.runtime.as_mut() => return Ok(Vec::new()));
         // `finish_frame` normally consumes the async readback first. Reuse
         // the exact decoded snapshot it retained; otherwise a second read of
         // the already-consumed staging buffer makes an active feedback frame
@@ -1421,19 +1211,15 @@ impl TerrainMaterialVT {
         // A truncated capture must never surface as a partial provenance set.
         // Ordinary append-mode overflow remains a streaming miss, not a fatal
         // provenance error.
-        if feedback_encoding == FeedbackEncoding::ProvenanceBitset {
-            ensure_complete_provenance_feedback(overflow)?;
-        }
+        apply_if!(feedback_encoding == FeedbackEncoding::ProvenanceBitset =>
+            ensure_complete_provenance_feedback(overflow)?);
         // Scheduled test residency: the contributing set is exactly the
         // authored resident list. Pages resident at their desired mip emit
         // no shader-demand record, so the bounded feedback stream alone
         // cannot name them.
-        if let Some(schedule) = self.test_residency_schedule.as_ref() {
-            return Ok(runtime.resolve_feedback_keys_to_tiles(schedule));
-        }
-        if runtime.feedback_buffer.is_none() {
-            return Ok(Vec::new());
-        }
+        apply_if!(let Some(schedule) = self.test_residency_schedule.as_ref() =>
+            return Ok(runtime.resolve_feedback_keys_to_tiles(schedule)));
+        return_if!(runtime.feedback_buffer.is_none() => Ok(Vec::new()));
 
         Ok(runtime.resolve_feedback_keys_to_tiles(&runtime.latest_shader_feedback))
     }
@@ -1445,17 +1231,11 @@ impl TerrainMaterialVT {
         &mut self,
         feedback: &[(u32, u32, u32, u32, u32)],
     ) -> Vec<crate::core::provenance::ContributingTile> {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Vec::new();
-        };
+        let_or!(Some(runtime) = self.runtime.as_mut() => return Vec::new());
         let keys: Vec<TileKey> = feedback
             .iter()
-            .map(|&(family_slot, material_index, mip_level, x, y)| TileKey {
-                family_slot,
-                material_index,
-                mip_level,
-                x,
-                y,
+            .map(|&(family_slot, material_index, mip_level, x, y)| {
+                TileKey::new(family_slot, material_index, [x, y], mip_level)
             })
             .collect();
         runtime.resolve_feedback_keys_to_tiles(&keys)
@@ -1474,12 +1254,10 @@ impl TerrainMaterialVT {
             config3: [0, 0, 0, 0],
         };
         let fallback_colors = TerrainMaterialVTRuntime::default_fallback_colors();
-        queue.write_buffer(vt_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        queue.write_buffer(
-            vt_fallback_uniform_buffer,
-            0,
-            bytemuck::cast_slice(&fallback_colors),
-        );
+        repeat_calls! { run [method queue => write_buffer];
+            (vt_uniform_buffer, 0, bytemuck::bytes_of(&uniforms)),
+            (vt_fallback_uniform_buffer, 0, bytemuck::cast_slice(&fallback_colors)),
+        };
     }
 
     fn write_uniforms(
@@ -1499,11 +1277,7 @@ impl TerrainMaterialVT {
                 .filter(|(family_slot, _)| *family_slot == slot_u32)
                 .count() as u32;
             info.state = [
-                if family_enabled && source_count > 0 {
-                    1
-                } else {
-                    0
-                },
+                flag_value!(integer family_enabled && source_count > 0),
                 slot_u32 * runtime.material_count,
                 if runtime.bindless_bc { slot_u32 } else { 0 },
                 source_count,
@@ -1511,11 +1285,7 @@ impl TerrainMaterialVT {
             info.virtual_size = [
                 runtime.virtual_size.0,
                 runtime.virtual_size.1,
-                if runtime.bindless_bc && slot_u32 != TERRAIN_VT_FAMILY_ALBEDO {
-                    1
-                } else {
-                    0
-                },
+                flag_value!(integer runtime.bindless_bc && slot_u32 != TERRAIN_VT_FAMILY_ALBEDO),
                 0,
             ];
         }
@@ -1546,7 +1316,7 @@ impl TerrainMaterialVT {
                 u32::from(provenance_capture),
             ],
         };
-        queue.write_buffer(vt_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_value(vt_uniform_buffer, &uniforms);
     }
 
     fn ensure_runtime(
@@ -1564,12 +1334,11 @@ impl TerrainMaterialVT {
         let max_mip_levels = if let Some(required) = categorical_levels {
             // Class reduction continues after the grid has reached one page.
             // Each smaller level still gets its own entry in the page-table tail.
-            if required > u32::BITS || vt.max_mip_levels < required {
-                return Err(format!(
+            reject_if!(required > u32::BITS || vt.max_mip_levels < required =>
+                format!(
                     "categorical VT needs all {required} levels; max_mip_levels is {}",
                     vt.max_mip_levels
                 ));
-            }
             required
         } else {
             let full_levels = TerrainMaterialVTRuntime::full_pyramid_levels(
@@ -1595,9 +1364,7 @@ impl TerrainMaterialVT {
                 // capacity and the per-family budgets both pick it up.
                 && runtime.residency_budget_mb == vt.residency_budget_mb
         });
-        if runtime_matches {
-            return Ok(());
-        }
+        return_if!(runtime_matches => Ok(()));
 
         let runtime = TerrainMaterialVTRuntime::new(
             device,
@@ -1620,7 +1387,6 @@ impl TerrainMaterialVT {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl TerrainMaterialVTRuntime {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1657,29 +1423,26 @@ impl TerrainMaterialVTRuntime {
         let bindless_bc = categorical_levels.is_none() && bindless_bc_supported(device.as_ref());
         if !bindless_bc && categorical_levels.is_none() {
             let features = device.features();
-            if !features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+            apply_if!(!features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) =>
                 crate::core::degradation::record_degradation(
                     "rendering_fallback",
                     "terrain_vt_bc_atlas",
                     "adapter lacks TEXTURE_COMPRESSION_BC; using raw RGBA8 atlas uploads",
-                );
-            }
-            if !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
-                || !features.contains(
-                    wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
-                )
-            {
-                crate::core::degradation::record_degradation(
+                ));
+            apply_if! {
+                !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
+                    || !features.contains(
+                        wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                    ) => crate::core::degradation::record_degradation(
                     "rendering_fallback",
                     "terrain_vt_bindless_atlas",
                     "adapter lacks descriptor indexing; using the single-atlas compatibility path",
-                );
+                ),
             }
         }
-        if bindless_bc && (!atlas_size.is_multiple_of(4) || !slot_size.is_multiple_of(4)) {
-            return Err(
+        reject_if! {
+            bindless_bc && (!atlas_size.is_multiple_of(4) || !slot_size.is_multiple_of(4)) =>
                 "BC atlas_size and tile_size + 2*tile_border must be multiples of four".to_string(),
-            );
         }
         let atlas_formats = if categorical_levels.is_some() {
             Vec::new()
@@ -1695,37 +1458,20 @@ impl TerrainMaterialVTRuntime {
         let mut atlas_textures = Vec::with_capacity(atlas_formats.len());
         let mut atlas_views = Vec::with_capacity(atlas_formats.len());
         for format in atlas_formats {
-            let texture = tracked_create_texture(
-                device,
-                &wgpu::TextureDescriptor {
-                    label: Some("terrain.material_vt.atlas"),
-                    size: wgpu::Extent3d {
-                        width: atlas_size,
-                        height: atlas_size,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
+            let texture = device.tracked_sampled_upload(
+                "terrain.material_vt.atlas", [atlas_size, atlas_size], format,
             )
-            .map_err(|e| e.to_string())?;
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("terrain.material_vt.atlas.view"),
-                format: Some(format),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                ..Default::default()
-            });
+            .map_err(error_string)?;
+            let view = texture.create_view(&crate::core::gpu_types::descriptor::formatted_2d_view(
+                "terrain.material_vt.atlas.view", format,
+            ));
             atlas_textures.push(texture);
             atlas_views.push(view);
         }
         let categorical_atlas = if categorical_levels.is_some() {
             let texture = crate::terrain::categorical_raster::create_id_texture(device, atlas_size, atlas_size, 1)
-                .map_err(|error| error.to_string())?;
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                .map_err(error_string)?;
+            let view = texture.default_view();
             Some((texture, view))
         } else {
             None
@@ -1735,47 +1481,37 @@ impl TerrainMaterialVTRuntime {
             let max_tile_bytes =
                 slot_size as u64 * slot_size as u64 * TERRAIN_VT_BYTES_PER_PIXEL as u64;
             let buffer_size = max_tile_bytes.max(8 * 1024 * 1024);
-            StagingRing::new(device.clone(), queue.clone(), 3, buffer_size)
-                .map_err(|e| e.to_string())?
+            StagingRing::new(device.clone(), queue.clone(), 3, buffer_size).map_err(error_string)?
         };
 
         let page_table_descriptor =
             page_table_texture_descriptor(pages_x0, pages_y0, material_count, max_mip_levels);
         let (page_table_width, page_table_height) = page_table_physical_size(pages_x0, pages_y0);
         let page_table_texture =
-            tracked_create_texture(device, &page_table_descriptor).map_err(|e| e.to_string())?;
-        let page_table_view = page_table_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.material_vt.page_table.view"),
-            format: Some(wgpu::TextureFormat::Rgba32Float),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(TERRAIN_VT_FAMILY_COUNT * material_count),
-            ..Default::default()
-        });
+            tracked_create_texture(device, &page_table_descriptor).map_err(error_string)?;
+        let page_table_view = page_table_texture.create_view(&single_mip_array_view(
+            "terrain.material_vt.page_table.view",
+            wgpu::TextureFormat::Rgba32Float,
+            TERRAIN_VT_FAMILY_COUNT * material_count,
+        ));
 
         let mut prepared_sources = HashMap::new();
         for ((material_index, family), source) in sources {
-            let Some(family_slot) = TerrainMaterialVT::family_slot(family) else {
-                continue;
-            };
+            let_or!(Some(family_slot) = TerrainMaterialVT::family_slot(family) => continue);
             if family_mask & (1u32 << family_slot) == 0 || *material_index >= material_count {
                 continue;
             };
-            let Some(layer_for_family) =
-                layers.iter().find(|candidate| candidate.family == *family)
-            else {
-                continue;
-            };
-            if source.virtual_size != layer_for_family.virtual_size {
-                return Err(format!(
+            let_or! {
+                Some(layer_for_family) = layers.iter().find(|candidate| candidate.family == *family) =>
+                    continue,
+            }
+            reject_if!(source.virtual_size != layer_for_family.virtual_size =>
+                format!(
                     "VT source {:?} virtual size {:?} does not match layer contract {:?}",
                     (material_index, family),
                     source.virtual_size,
                     layer_for_family.virtual_size
                 ));
-            }
             // One trait, one page path: bind the source's store to THIS
             // runtime's atlas slot geometry. A packed file rejects a tiling it
             // was not packed with; an in-RAM ingest re-slices the shared mip
@@ -1840,15 +1576,13 @@ impl TerrainMaterialVTRuntime {
         // logical pages. Keep it at the fixed 256 KiB maximum; it remains
         // independent of virtual texture dimensions and bounded by CENSOR.
         let feedback_capacity = crate::core::feedback_buffer::FEEDBACK_MAX_SLOTS;
-        let feedback_buffer = if use_feedback {
-            Some(FeedbackBuffer::new(
+        let feedback_buffer = option_if!(
+            use_feedback => FeedbackBuffer::new(
                 device,
                 feedback_capacity,
                 feedback_layout,
-            )?)
-        } else {
-            None
-        };
+            )?,
+        );
 
         let mut page_tables = Vec::with_capacity(
             (TERRAIN_VT_FAMILY_COUNT * material_count * max_mip_levels) as usize,
@@ -1978,23 +1712,17 @@ impl TerrainMaterialVTRuntime {
                 + material_index] = self.layer_fallbacks[TERRAIN_VT_FAMILY_ALBEDO as usize];
         }
         for ((family_slot, material_index), source) in &self.sources {
-            if *family_slot == TERRAIN_VT_FAMILY_ALBEDO
-                && (*material_index as usize) < super::core::MATERIAL_LAYER_CAPACITY
-            {
+            apply_if!(*family_slot == TERRAIN_VT_FAMILY_ALBEDO
+                && (*material_index as usize) < super::core::MATERIAL_LAYER_CAPACITY =>
                 colors[*family_slot as usize * super::core::MATERIAL_LAYER_CAPACITY
-                    + *material_index as usize] = source.fallback_color;
-            }
+                    + *material_index as usize] = source.fallback_color);
         }
         colors
     }
 
     fn reset_frame_stats(&mut self, residency_budget_mb: f32) {
-        self.stats.cache_hits = 0;
-        self.stats.cache_misses = 0;
-        self.stats.tiles_streamed = 0;
-        self.stats.evictions = 0;
-        self.stats.last_upload_ms = 0.0;
-        self.stats.avg_upload_ms = 0.0;
+        assign_fields!(self.stats; value 0 => cache_hits, cache_misses, tiles_streamed, evictions);
+        assign_fields!(self.stats; value 0.0 => last_upload_ms, avg_upload_ms);
         self.stats.cache_budget_pages = self.budget_pages;
         self.stats.cache_budget_mb = residency_budget_mb;
         self.stats.source_count = self.sources.len() as u32;
@@ -2004,9 +1732,7 @@ impl TerrainMaterialVTRuntime {
             .map(|bucket| bucket.len() as u32)
             .sum();
         self.stats.feedback_tiles_streamed_by_family = [0; VT_FAMILY_COUNT];
-        self.stats.prefetch_requests = 0;
-        self.stats.store_page_misses = 0;
-        self.stats.uploaded_bytes = 0;
+        assign_fields!(self.stats; value 0 => prefetch_requests, store_page_misses, uploaded_bytes);
     }
 
     /// Decode and retain only records the GPU shader actually emitted. Each
@@ -2028,30 +1754,25 @@ impl TerrainMaterialVTRuntime {
             ) else {
                 continue;
             };
-            if family_slot >= TERRAIN_VT_FAMILY_COUNT
-                || !self.sources.contains_key(&(family_slot, material_index))
-            {
-                continue;
+            continue_if! {
+                family_slot >= TERRAIN_VT_FAMILY_COUNT
+                    || !self.sources.contains_key(&(family_slot, material_index)),
             }
             let (pages_x, pages_y) = self.pages_at_mip(mip_level);
-            if entry.tile_x >= pages_x || entry.tile_y >= pages_y {
-                continue;
-            }
-            let key = TileKey {
+            continue_if!(entry.tile_x >= pages_x || entry.tile_y >= pages_y);
+            let key = TileKey::new(
                 family_slot,
                 material_index,
-                x: entry.tile_x,
-                y: entry.tile_y,
+                [entry.tile_x, entry.tile_y],
                 mip_level,
-            };
+            );
             exact.insert(key);
             let feedback_uv = [
                 (entry.tile_x as f32 + 0.5) / pages_x.max(1) as f32,
                 (entry.tile_y as f32 + 0.5) / pages_y.max(1) as f32,
             ];
-            if !self.latest_feedback_uvs.contains(&feedback_uv) {
-                self.latest_feedback_uvs.push(feedback_uv);
-            }
+            apply_if!(!self.latest_feedback_uvs.contains(&feedback_uv) =>
+                self.latest_feedback_uvs.push(feedback_uv));
             if let Some(retained) = self.resolve_feedback_key(key) {
                 let cache_tile = self.encode_cache_tile(retained);
                 self.pending_feedback
@@ -2060,13 +1781,7 @@ impl TerrainMaterialVTRuntime {
         }
         self.latest_shader_feedback = exact.into_iter().collect();
         self.latest_shader_feedback.sort_by_key(|key| {
-            (
-                key.family_slot,
-                key.material_index,
-                key.mip_level,
-                key.y,
-                key.x,
-            )
+            field_values!(tuple key; family_slot, material_index, mip_level, y, x)
         });
         self.stats.feedback_requests = self
             .pending_feedback
@@ -2077,29 +1792,18 @@ impl TerrainMaterialVTRuntime {
     }
 
     fn complete_categorical_requests(&self, upload_budget: u64) -> Option<Vec<TileKey>> {
-        if self.categorical_atlas.is_none() || self.stats.total_pages > self.budget_pages {
-            return None;
-        }
+        return_if!(self.categorical_atlas.is_none() || self.stats.total_pages > self.budget_pages =>
+            None);
 
         let upload_slots = upload_budget / logical_resident_slot_bytes(self.slot_size);
         let mut requests = Vec::new();
         for mip_level in 0..self.max_mip_levels {
             let (pages_x, pages_y) = self.pages_at_mip(mip_level);
-            for y in 0..pages_y {
-                for x in 0..pages_x {
-                    let key = TileKey {
-                        family_slot: TERRAIN_VT_FAMILY_ALBEDO,
-                        material_index: 0,
-                        x,
-                        y,
-                        mip_level,
-                    };
-                    if !self.page_is_resident(key) {
-                        if requests.len() as u64 == upload_slots {
-                            return None;
-                        }
-                        requests.push(key);
-                    }
+            for (y, x) in crate::util::grid_indices(0..pages_y, 0..pages_x) {
+                let key = TileKey::new(TERRAIN_VT_FAMILY_ALBEDO, 0, [x, y], mip_level);
+                if !self.page_is_resident(key) {
+                    return_if!(requests.len() as u64 == upload_slots => None);
+                    requests.push(key);
                 }
             }
         }
@@ -2126,10 +1830,7 @@ impl TerrainMaterialVTRuntime {
         let velocity = self
             .last_camera_target
             .map(|previous| {
-                [
-                    current_target[0] - previous[0],
-                    current_target[1] - previous[1],
-                ]
+                [0, 1].map(|i| current_target[i] - previous[i])
             })
             .unwrap_or([0.0, 0.0]);
         self.last_camera_target = Some(current_target);
@@ -2148,24 +1849,21 @@ impl TerrainMaterialVTRuntime {
         let mut feedback_admissions = HashSet::<TileKey>::new();
         let source_slots = self.sources.keys().copied().collect::<Vec<_>>();
         for (family_slot, material_index) in source_slots.iter().copied() {
-            for y in start_y..=end_y {
-                for x in start_x..=end_x {
-                    let key = TileKey {
-                        family_slot,
-                        material_index,
-                        x: x as u32,
-                        y: y as u32,
-                        mip_level: desired_mip,
-                    };
-                    let score = request_score(
-                        key,
-                        desired_mip,
-                        false,
-                        false,
-                        self.page_screen_space_error(key, params),
-                    );
-                    let _ = self.admit_request(&mut priorities, key, score);
-                }
+            for (y, x) in crate::util::grid_indices(start_y..=end_y, start_x..=end_x) {
+                let key = TileKey::new(
+                    family_slot,
+                    material_index,
+                    [x as u32, y as u32],
+                    desired_mip,
+                );
+                let score = request_score(
+                    key,
+                    desired_mip,
+                    false,
+                    false,
+                    self.page_screen_space_error(key, params),
+                );
+                let _ = self.admit_request(&mut priorities, key, score);
             }
         }
 
@@ -2175,13 +1873,7 @@ impl TerrainMaterialVTRuntime {
                 self.predicted_lod_pages(&predicted_params, desired_mip, predicted_rect);
             for (family_slot, material_index) in source_slots.iter().copied() {
                 for &(x, y) in &predicted_pages {
-                    let key = TileKey {
-                        family_slot,
-                        material_index,
-                        x,
-                        y,
-                        mip_level: desired_mip,
-                    };
+                    let key = TileKey::new(family_slot, material_index, [x, y], desired_mip);
                     let score = request_score(
                         key,
                         desired_mip,
@@ -2276,11 +1968,7 @@ impl TerrainMaterialVTRuntime {
         (ordered, feedback_admissions)
     }
 
-    fn page_screen_space_error(
-        &self,
-        key: TileKey,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-    ) -> f32 {
+    fn page_screen_space_error(&self, key: TileKey, params: &TerrainRenderParams) -> f32 {
         let (pages_x, pages_y) = self.pages_at_mip(key.mip_level);
         let span = params.terrain_span.max(1.0);
         let page_world = (span / pages_x.max(1) as f32).max(span / pages_y.max(1) as f32);
@@ -2355,6 +2043,28 @@ impl TerrainMaterialVTRuntime {
         .collect()
     }
 
+    fn validate_prepared_residency(
+        &self,
+        key: TileKey,
+        context: impl std::fmt::Display,
+    ) -> Result<(), String> {
+        let source_key = (key.family_slot, key.material_index);
+        if !self.sources.contains_key(&source_key) {
+            let (family_slot, material_index) = source_key;
+            return Err(format!(
+                "{context}: no prepared source for family slot {family_slot} material {material_index}"
+            ));
+        }
+        let mip_level = key.mip_level;
+        reject_if!(mip_level >= self.max_mip_levels =>
+            format!("{context}: mip {mip_level} out of range (max_mip_levels {})", self.max_mip_levels));
+        let (pages_x, pages_y) = self.pages_at_mip(mip_level);
+        let (x, y) = (key.x, key.y);
+        reject_if!(x >= pages_x || y >= pages_y =>
+            format!("{context}: page ({x}, {y}) outside {pages_x}x{pages_y} pages at mip {mip_level}"));
+        Ok(())
+    }
+
     fn ensure_tile_resident(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2371,13 +2081,12 @@ impl TerrainMaterialVTRuntime {
             return Ok(false);
         }
 
-        let Some(source) = self
-            .sources
-            .get(&(key.family_slot, key.material_index))
-            .cloned()
-        else {
-            return Ok(false);
-        };
+        let_or! {
+            Some(source) = self
+                .sources
+                .get(&(key.family_slot, key.material_index))
+                .cloned() => return Ok(false),
+        }
 
         self.stats.cache_misses += 1;
         // Enforce the family's own residency budget first: evict within-family
@@ -2450,6 +2159,7 @@ impl TerrainMaterialVTRuntime {
     }
 
     fn upload_page_tables(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use crate::core::gpu_types::{descriptor, extent_2d};
         let mut dirty_layers = self.dirty_page_table_layers.drain().collect::<Vec<_>>();
         dirty_layers.sort_unstable();
 
@@ -2468,48 +2178,25 @@ impl TerrainMaterialVTRuntime {
             let rows_per_chunk = (8 * 1024 * 1024 / row_bytes.max(1))
                 .max(1)
                 .min(pages_y as usize);
-            let packed_entries = entries
-                .iter()
-                .map(|entry| {
-                    [
-                        entry.atlas_u,
-                        entry.atlas_v,
-                        if entry.is_resident > 0 { 1.0 } else { 0.0 },
-                        entry.mip_bias,
-                    ]
-                })
-                .collect::<Vec<_>>();
             for row_start in (0..pages_y as usize).step_by(rows_per_chunk) {
                 let rows = rows_per_chunk.min(pages_y as usize - row_start);
                 let entry_start = row_start * pages_x as usize;
                 let entry_end = (row_start + rows) * pages_x as usize;
                 queue.write_texture(
                     wgpu::ImageCopyTexture {
-                        texture: &self.page_table_texture,
-                        mip_level: 0,
                         origin: wgpu::Origin3d {
                             x: region_x,
                             y: region_y + row_start as u32,
                             z: array_layer,
                         },
-                        aspect: wgpu::TextureAspect::All,
+                        ..self.page_table_texture.as_image_copy()
                     },
-                    bytemuck::cast_slice(&packed_entries[entry_start..entry_end]),
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(pages_x * 16),
-                        rows_per_image: Some(rows as u32),
-                    },
-                    wgpu::Extent3d {
-                        width: pages_x,
-                        height: rows as u32,
-                        depth_or_array_layers: 1,
-                    },
+                    bytemuck::cast_slice(&entries[entry_start..entry_end]),
+                    descriptor::image_data_layout(pages_x * 16, rows as u32),
+                    extent_2d(pages_x, rows as u32),
                 );
                 let page_table_encoder =
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("terrain.material_vt.page_table_upload"),
-                    });
+                    labeled_encoder(device, "terrain.material_vt.page_table_upload");
                 queue.submit(Some(page_table_encoder.finish()));
                 crate::core::gpu::wait_for_device_idle(&device);
             }
@@ -2641,9 +2328,8 @@ impl TerrainMaterialVTRuntime {
     }
 
     fn record_fetched_page(&mut self, key: TileKey, width: u32, height: u32, digest: [u8; 32]) -> Result<(), String> {
-        if width != self.slot_size || height != self.slot_size {
-            return Err(format!("VT store page {key:?} is {width}x{height}, expected {}x{}", self.slot_size, self.slot_size));
-        }
+        reject_if!(width != self.slot_size || height != self.slot_size =>
+            format!("VT store page {key:?} is {width}x{height}, expected {}x{}", self.slot_size, self.slot_size));
         self.resident_page_digests.insert(key, digest);
         self.store_fetched_keys.insert(Self::page_key(key));
         self.stats.store_pages_fetched_distinct = self.store_fetched_keys.len() as u32;
@@ -2658,6 +2344,7 @@ impl TerrainMaterialVTRuntime {
         tile_data: &TileData,
         atlas_slot: crate::core::tile_cache::AtlasSlot,
     ) {
+        use crate::core::gpu_types::extent_2d;
         let origin = wgpu::Origin3d {
             x: atlas_slot.atlas_x,
             y: atlas_slot.atlas_y,
@@ -2670,21 +2357,20 @@ impl TerrainMaterialVTRuntime {
         };
         #[cfg(feature = "enable-staging-rings")]
         {
-            if self.bindless_bc
-                && self.staging_ring.upload_compressed_texture_region(
-                    encoder,
-                    queue,
-                    atlas_texture,
-                    origin,
-                    &tile_data.data,
-                    tile_data.width,
-                    tile_data.height,
-                    4,
-                    4,
-                    16,
-                )
-            {
-                return;
+            return_if! {
+                self.bindless_bc
+                    && self.staging_ring.upload_compressed_texture_region(
+                        encoder,
+                        queue,
+                        atlas_texture,
+                        origin,
+                        &tile_data.data,
+                        tile_data.width,
+                        tile_data.height,
+                        4,
+                        4,
+                        16,
+                    ),
             }
             if !self.bindless_bc
                 && self.staging_ring.upload_texture_region(
@@ -2703,10 +2389,8 @@ impl TerrainMaterialVTRuntime {
         }
         queue.write_texture(
             wgpu::ImageCopyTexture {
-                texture: atlas_texture,
-                mip_level: 0,
                 origin,
-                aspect: wgpu::TextureAspect::All,
+                ..atlas_texture.as_image_copy()
             },
             &tile_data.data,
             wgpu::ImageDataLayout {
@@ -2722,11 +2406,7 @@ impl TerrainMaterialVTRuntime {
                     tile_data.height
                 }),
             },
-            wgpu::Extent3d {
-                width: tile_data.width,
-                height: tile_data.height,
-                depth_or_array_layers: 1,
-            },
+            extent_2d(tile_data.width, tile_data.height),
         );
     }
 
@@ -2735,9 +2415,8 @@ impl TerrainMaterialVTRuntime {
         let (pages_x, _pages_y) = self.pages_at_mip(key.mip_level);
         let page_index = (key.y * pages_x + key.x) as usize;
         if let Some(entry) = self.page_tables[layer_index].get_mut(page_index) {
-            entry.atlas_u = atlas_slot.atlas_u;
-            entry.atlas_v = atlas_slot.atlas_v;
-            entry.is_resident = 1;
+            assign_fields!(entry; from atlas_slot => atlas_u, atlas_v);
+            entry.is_resident = 1.0;
             entry.mip_bias = 0.0;
             self.dirty_page_table_layers.insert(layer_index);
         }
@@ -2745,14 +2424,14 @@ impl TerrainMaterialVTRuntime {
 
     fn clear_page_entry(&mut self, key: TileKey) {
         self.resident_page_digests.remove(&key);
-        if !feedback_key_in_bounds(key, self.material_count, self.max_mip_levels) {
-            return;
-        }
+        return_if!(!feedback_key_in_bounds(
+            key,
+            self.material_count,
+            self.max_mip_levels
+        ));
         let layer_index = self.layer_mip_index(key.family_slot, key.material_index, key.mip_level);
         let (pages_x, pages_y) = self.pages_at_mip(key.mip_level);
-        if key.x >= pages_x || key.y >= pages_y {
-            return;
-        }
+        return_if!(key.x >= pages_x || key.y >= pages_y);
         let page_index = (key.y * pages_x + key.x) as usize;
         if let Some(entry) = self.page_tables[layer_index].get_mut(page_index) {
             *entry = PageTableEntry::default();
@@ -2764,9 +2443,7 @@ impl TerrainMaterialVTRuntime {
     /// mirror -- climb from `key.mip_level` toward coarser mips and return the
     /// first resident tile, or `None` when the whole chain is non-resident.
     fn resolve_resident_mip(&self, key: TileKey) -> Option<TileKey> {
-        if !feedback_key_in_bounds(key, self.material_count, self.max_mip_levels) {
-            return None;
-        }
+        return_if!(!feedback_key_in_bounds(key, self.material_count, self.max_mip_levels) => None);
         let mut mip_level = key.mip_level;
         loop {
             let (pages_x, pages_y) = self.pages_at_mip(mip_level);
@@ -2780,19 +2457,10 @@ impl TerrainMaterialVTRuntime {
                 .get(layer_index)
                 .and_then(|table| table.get(page_index))
             {
-                if entry.is_resident > 0 {
-                    return Some(TileKey {
-                        family_slot: key.family_slot,
-                        material_index: key.material_index,
-                        x,
-                        y,
-                        mip_level,
-                    });
-                }
+                return_if!(entry.is_resident > 0.0 =>
+                    Some(TileKey::new(key.family_slot, key.material_index, [x, y], mip_level)));
             }
-            if mip_level + 1 >= self.max_mip_levels {
-                return None;
-            }
+            return_if!(mip_level + 1 >= self.max_mip_levels => None);
             mip_level += 1;
         }
     }
@@ -2805,9 +2473,8 @@ impl TerrainMaterialVTRuntime {
 
         let mut resolved = HashSet::new();
         for &key in feedback {
-            if let Some(resident) = self.resolve_resident_mip(key) {
-                resolved.insert(resident);
-            }
+            apply_if!(let Some(resident) = self.resolve_resident_mip(key) =>
+                resolved.insert(resident));
         }
 
         let mut tiles = Vec::with_capacity(resolved.len());
@@ -2829,13 +2496,7 @@ impl TerrainMaterialVTRuntime {
             });
         }
         tiles.sort_by_key(|tile| {
-            (
-                tile.family_slot,
-                tile.source_id,
-                tile.mip_level,
-                tile.tile_y,
-                tile.tile_x,
-            )
+            field_values!(tuple tile; family_slot, source_id, mip_level, tile_y, tile_x)
         });
         tiles
     }
@@ -2869,18 +2530,11 @@ impl TerrainMaterialVTRuntime {
     fn store_resolve(&self, store: &Arc<dyn VirtualTextureStore>, key: TileKey) -> Option<TileKey> {
         let mut candidate = key;
         loop {
-            if self.store_contains_page(store.as_ref(), candidate) {
-                return Some(candidate);
+            return_if! {
+                self.store_contains_page(store.as_ref(), candidate) => Some(candidate),
+                candidate.mip_level + 1 >= self.max_mip_levels => None,
             }
-            if candidate.mip_level + 1 >= self.max_mip_levels {
-                return None;
-            }
-            candidate = TileKey {
-                mip_level: candidate.mip_level + 1,
-                x: candidate.x / 2,
-                y: candidate.y / 2,
-                ..candidate
-            };
+            candidate = candidate.parent();
         }
     }
 
@@ -2892,9 +2546,7 @@ impl TerrainMaterialVTRuntime {
     /// Resolve `key` to the finest page the bound store actually holds, or
     /// `None` after counting an explicit miss. In-RAM sources pass through.
     fn resolve_store_key(&mut self, key: TileKey) -> Option<TileKey> {
-        let Some(store) = self.store_for(key) else {
-            return Some(key);
-        };
+        let_or!(Some(store) = self.store_for(key) => return Some(key));
         match self.store_resolve(&store, key) {
             Some(resolved) => Some(resolved),
             None => {
@@ -2921,9 +2573,7 @@ impl TerrainMaterialVTRuntime {
         key: TileKey,
         score: u64,
     ) -> Option<TileKey> {
-        let Some(resolved) = self.resolve_store_key(key) else {
-            return None;
-        };
+        let_or!(Some(resolved) = self.resolve_store_key(key) => return None);
         self.insert_prioritized_with_ancestors(requests, resolved, score);
         Some(resolved)
     }
@@ -2939,25 +2589,16 @@ impl TerrainMaterialVTRuntime {
         // queueing a request that would abort the frame.
         let store = self.store_for(key);
         loop {
-            if store
-                .as_ref()
-                .is_none_or(|store| self.store_contains_page(store.as_ref(), key))
-            {
-                requests
+            apply_if! {
+                store
+                    .as_ref()
+                    .is_none_or(|store| self.store_contains_page(store.as_ref(), key)) => requests
                     .entry(key)
                     .and_modify(|current| *current = (*current).max(score))
-                    .or_insert(score);
+                    .or_insert(score),
             }
-            if key.mip_level + 1 >= self.max_mip_levels {
-                break;
-            }
-            key = TileKey {
-                family_slot: key.family_slot,
-                material_index: key.material_index,
-                x: key.x / 2,
-                y: key.y / 2,
-                mip_level: key.mip_level + 1,
-            };
+            break_if!(key.mip_level + 1 >= self.max_mip_levels);
+            key = key.parent();
             score = score.saturating_add(10_000_000);
         }
     }
@@ -2968,15 +2609,9 @@ impl TerrainMaterialVTRuntime {
     ) -> ([f32; 2], [f32; 2]) {
         if super::core::is_mesh_camera_mode(&params.camera_mode) {
             let aspect = params.size_px.0 as f32 / params.size_px.1.max(1) as f32;
-            let target = if super::core::is_north_up_camera_mode(&params.camera_mode) {
-                super::core::north_up_to_world(params.cam_target)
-            } else {
-                params.cam_target
-            };
-            let center = [
-                (target[0] / params.terrain_span.max(1e-3)) + 0.5,
-                (target[1] / params.terrain_span.max(1e-3)) + 0.5,
-            ];
+            let target = select_value!(super::core::is_north_up_camera_mode(&params.camera_mode) =>
+                super::core::north_up_to_world(params.cam_target); otherwise params.cam_target);
+            let center = [0, 1].map(|i| (target[i] / params.terrain_span.max(1e-3)) + 0.5);
             let half_height =
                 params.cam_radius.max(1.0) * (params.fov_y_deg.to_radians() * 0.5).tan();
             let half_width = half_height * aspect;
@@ -3024,22 +2659,19 @@ impl TerrainMaterialVTRuntime {
     }
 
     fn page_is_resident(&self, key: TileKey) -> bool {
-        if key.family_slot >= TERRAIN_VT_FAMILY_COUNT
-            || key.material_index >= self.material_count
-            || key.mip_level >= self.max_mip_levels
-        {
-            return false;
+        return_if! {
+            key.family_slot >= TERRAIN_VT_FAMILY_COUNT
+                || key.material_index >= self.material_count
+                || key.mip_level >= self.max_mip_levels => false,
         }
         let (pages_x, pages_y) = self.pages_at_mip(key.mip_level);
-        if key.x >= pages_x || key.y >= pages_y {
-            return false;
-        }
+        return_if!(key.x >= pages_x || key.y >= pages_y => false);
         let layer_index = self.layer_mip_index(key.family_slot, key.material_index, key.mip_level);
         let page_index = (key.y * pages_x + key.x) as usize;
         self.page_tables
             .get(layer_index)
             .and_then(|table| table.get(page_index))
-            .map(|entry| entry.is_resident > 0)
+            .map(|entry| entry.is_resident > 0.0)
             .unwrap_or(false)
     }
 
@@ -3051,21 +2683,18 @@ impl TerrainMaterialVTRuntime {
             for material_index in 0..self.material_count {
                 for mip_level in 0..self.max_mip_levels {
                     let layer_index = self.layer_mip_index(family_slot, material_index, mip_level);
-                    let Some(table) = self.page_tables.get(layer_index) else {
-                        continue;
-                    };
+                    let_or!(Some(table) = self.page_tables.get(layer_index) => continue);
                     let (pages_x, pages_y) = self.pages_at_mip(mip_level);
                     let page_count = (pages_x as usize).saturating_mul(pages_y as usize);
-                    for (page_index, entry) in table.iter().take(page_count).enumerate() {
-                        if entry.is_resident > 0 {
-                            keys.push(TileKey {
+                    push_each! {
+                        keys, for (page_index, entry) in table.iter().take(page_count).enumerate(), if entry.is_resident > 0.0 =>
+                            TileKey {
                                 family_slot,
                                 material_index,
                                 x: page_index as u32 % pages_x.max(1),
                                 y: page_index as u32 / pages_x.max(1),
                                 mip_level,
-                            });
-                        }
+                            },
                     }
                 }
             }
@@ -3091,13 +2720,12 @@ impl TerrainMaterialVTRuntime {
 
     fn decode_cache_tile(&self, tile: TileId) -> TileKey {
         let logical_material = tile.x / self.pages_x0.max(1);
-        TileKey {
-            family_slot: logical_material / self.material_count.max(1),
-            material_index: logical_material % self.material_count.max(1),
-            x: tile.x % self.pages_x0.max(1),
-            y: tile.y,
-            mip_level: tile.mip_level,
-        }
+        TileKey::new(
+            logical_material / self.material_count.max(1),
+            logical_material % self.material_count.max(1),
+            [tile.x % self.pages_x0.max(1), tile.y],
+            tile.mip_level,
+        )
     }
 
     fn total_pages_for(virtual_size: (u32, u32), tile_size: u32, max_mip_levels: u32) -> u32 {
@@ -3128,19 +2756,16 @@ impl TerrainMaterialVTRuntime {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl Drop for TerrainMaterialVTRuntime {
     fn drop(&mut self) {
         crate::core::memory_tracker::global_tracker().clear_resident_owner(self.residency_owner_id);
     }
 }
 
-#[cfg(feature = "extension-module")]
 fn ceil_div(value: u32, divisor: u32) -> u32 {
     value.div_ceil(divisor.max(1))
 }
 
-#[cfg(feature = "extension-module")]
 fn pages_for_mip_counts(pages_x0: u32, pages_y0: u32, mip_level: u32) -> (u32, u32) {
     let div = 1u32.checked_shl(mip_level).unwrap_or(u32::MAX).max(1);
     (
@@ -3149,7 +2774,6 @@ fn pages_for_mip_counts(pages_x0: u32, pages_y0: u32, mip_level: u32) -> (u32, u
     )
 }
 
-#[cfg(feature = "extension-module")]
 fn page_table_texture_descriptor(
     pages_x0: u32,
     pages_y0: u32,
@@ -3162,33 +2786,22 @@ fn page_table_texture_descriptor(
     // the physical height; its mip rectangles are packed left-to-right.
     let (physical_width, physical_height) = page_table_physical_size(pages_x0, pages_y0);
     let tail_width = page_table_tail_width(physical_width, max_mip_levels);
-    wgpu::TextureDescriptor {
-        label: Some("terrain.material_vt.page_table"),
-        size: wgpu::Extent3d {
+    single_level_texture_descriptor(
+        "terrain.material_vt.page_table",
+        wgpu::Extent3d {
             width: physical_width.max(tail_width),
             height: physical_height
-                + if max_mip_levels > 1 {
-                    physical_height.div_ceil(2)
-                } else {
-                    0
-                },
+                + select_value!(max_mip_levels > 1 => physical_height.div_ceil(2); otherwise 0),
             depth_or_array_layers: TERRAIN_VT_FAMILY_COUNT * material_count,
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    }
+        wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba32Float, texture_usage::SAMPLED_UPLOAD,
+    )
 }
 
-#[cfg(feature = "extension-module")]
 fn page_table_physical_size(pages_x0: u32, pages_y0: u32) -> (u32, u32) {
     (pages_x0.next_power_of_two(), pages_y0.next_power_of_two())
 }
 
-#[cfg(feature = "extension-module")]
 fn page_table_tail_width(base_width: u32, max_mip_levels: u32) -> u32 {
     (1..max_mip_levels)
         .map(|mip_level| (base_width >> mip_level.min(31)).max(1))
@@ -3196,25 +2809,24 @@ fn page_table_tail_width(base_width: u32, max_mip_levels: u32) -> u32 {
         .max(1)
 }
 
-#[cfg(feature = "extension-module")]
 fn page_table_region_origin(base_width: u32, base_height: u32, mip_level: u32) -> (u32, u32) {
-    if mip_level == 0 {
-        return (0, 0);
-    }
+    return_if!(mip_level == 0 => (0, 0));
     let tail_x = (1..mip_level)
         .map(|prior_mip| (base_width >> prior_mip.min(31)).max(1))
         .fold(0u32, u32::saturating_add);
     (tail_x, base_height)
 }
 
-#[cfg(feature = "extension-module")]
 fn page_table_subresource(layer_index: usize, max_mip_levels: u32) -> (u32, u32) {
     let max_mip_levels = max_mip_levels.max(1);
     ((layer_index as u32) / max_mip_levels, 0)
 }
 
-#[cfg(feature = "extension-module")]
 impl TerrainScene {
+    pub(super) fn lock_material_vt(&self) -> Result<std::sync::MutexGuard<'_, TerrainMaterialVT>> {
+        lock_resource(&self.material_vt, "material_vt mutex poisoned")
+    }
+
     pub(super) fn validate_material_vt_request(
         &self,
         params: &crate::terrain::render_params::TerrainRenderParams,
@@ -3226,13 +2838,9 @@ impl TerrainScene {
             let lut = overlay.borrow(py).raster_lut()?;
             lut.categorical.as_ref()?.store().cloned()
         });
-        if categorical.is_some() && decoded.reflection.enabled {
-            return Err(anyhow!("streamed categorical VT is unavailable in terrain water reflections"));
-        }
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        reject_if!(categorical.is_some() && decoded.reflection.enabled =>
+            anyhow!("streamed categorical VT is unavailable in terrain water reflections"));
+        let mut material_vt = self.lock_material_vt()?;
         material_vt.sync_categorical_overlay(categorical, &decoded.vt, params.vt_store_path.is_some())
             .map_err(anyhow::Error::msg)?;
         material_vt
@@ -3253,10 +2861,7 @@ impl TerrainScene {
         render_width: u32,
         render_height: u32,
     ) -> Result<bool> {
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        let mut material_vt = self.lock_material_vt()?;
         material_vt
             .prepare_frame(
                 encoder,
@@ -3276,20 +2881,14 @@ impl TerrainScene {
         &self,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        let mut material_vt = self.lock_material_vt()?;
         material_vt
             .stage_feedback_readback(encoder)
             .map_err(anyhow::Error::msg)
     }
 
     pub(super) fn finish_material_vt_frame(&self) -> Result<()> {
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        let mut material_vt = self.lock_material_vt()?;
         material_vt
             .finish_frame(self.device.as_ref(), self.queue.as_ref())
             .map_err(anyhow::Error::msg)
@@ -3300,10 +2899,7 @@ impl TerrainScene {
     pub(super) fn read_material_vt_contributing_tiles(
         &self,
     ) -> Result<Vec<crate::core::provenance::ContributingTile>> {
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        let mut material_vt = self.lock_material_vt()?;
         material_vt
             .read_contributing_tiles(self.device.as_ref())
             .map_err(anyhow::Error::msg)
@@ -3315,20 +2911,14 @@ impl TerrainScene {
         &self,
         feedback: &[(u32, u32, u32, u32, u32)],
     ) -> Result<Vec<crate::core::provenance::ContributingTile>> {
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        let mut material_vt = self.lock_material_vt()?;
         Ok(material_vt.resolve_captured_feedback_tiles(feedback))
     }
 
     pub(super) fn drain_latest_material_vt_shader_feedback(
         &self,
     ) -> Result<Vec<(u32, u32, u32, u32, u32)>> {
-        let mut material_vt = self
-            .material_vt
-            .lock()
-            .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        let mut material_vt = self.lock_material_vt()?;
         material_vt
             .drain_latest_shader_feedback(self.device.as_ref())
             .map_err(anyhow::Error::msg)

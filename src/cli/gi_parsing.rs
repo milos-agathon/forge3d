@@ -8,9 +8,7 @@ use crate::render::params::SsrParams;
 /// Parse a --gi value into a GiEntry.
 pub fn parse_gi_value(value: &str) -> Result<GiEntry, GiCliError> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("off") {
-        return Ok(GiEntry::Off);
-    }
+    return_if!(v.eq_ignore_ascii_case("off") => Ok(GiEntry::Off));
     let (mode_str, toggle) = if let Some((mode, state)) = v.split_once(':') {
         let t = Toggle::from_str(state).ok_or_else(|| {
             GiCliError::new(format!(
@@ -21,18 +19,12 @@ pub fn parse_gi_value(value: &str) -> Result<GiEntry, GiCliError> {
     } else {
         (v, Toggle::On)
     };
-    let normalized = mode_str.to_ascii_lowercase();
-    let effect = match normalized.as_str() {
-        "ssao" => GiEffect::Ssao,
-        "ssgi" => GiEffect::Ssgi,
-        "ssr" => GiEffect::Ssr,
-        "gtao" => GiEffect::Gtao,
-        other => {
-            return Err(GiCliError::new(format!(
-                "unknown --gi value '{other}'; expected one of ssao, ssgi, ssr, gtao, off"
-            )));
-        }
-    };
+    let effect = GiEffect::from_str(mode_str).ok_or_else(|| {
+        let other = mode_str.to_ascii_lowercase();
+        GiCliError::new(format!(
+            "unknown --gi value '{other}'; expected one of ssao, ssgi, ssr, gtao, off"
+        ))
+    })?;
     Ok(GiEntry::Effect(effect, toggle))
 }
 
@@ -72,10 +64,7 @@ pub fn parse_bool(args: &[String], idx: usize, flag: &str) -> Result<bool, GiCli
 pub fn clamp_with_warning(value: f32, min: f32, max: f32, flag: &str) -> f32 {
     if value < min || value > max {
         let clamped = value.clamp(min, max);
-        eprintln!(
-            "[forge3d CLI] clamping {flag} from {} to {}",
-            value, clamped
-        );
+        eprintln!("[forge3d CLI] clamping {flag} from {value} to {clamped}");
         clamped
     } else {
         value

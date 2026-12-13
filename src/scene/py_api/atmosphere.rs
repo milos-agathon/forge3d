@@ -2,20 +2,18 @@ use super::*;
 
 impl Scene {
     pub(crate) fn ensure_legacy_scene_atmosphere_unconfigured(&self) -> PyResult<()> {
-        if self.atmosphere_state.is_some() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+        reject_if!(self.atmosphere_state.is_some() =>
+            pyo3::exceptions::PyRuntimeError::new_err(
                 "AETHER is configured on Scene, but Scene has no spectral-atmosphere ".to_owned()
                     + "render consumer. Use TerrainRenderer with "
                     + "SkySettings(enabled=True, model='aether'), or call "
                     + "Scene.clear_atmosphere() before rendering. The render was blocked "
                     + "instead of silently using the legacy RGB sky/fog path.",
             ));
-        }
         Ok(())
     }
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     /// Resolve validated AETHER settings against the shipped LUT bank.
@@ -34,9 +32,7 @@ impl Scene {
             mie_g,
             ..Default::default()
         };
-        config
-            .validate()
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        config.validate().map_err(crate::core::error::value_error)?;
 
         let luts = crate::core::atmosphere::load_precomputed_atmosphere_luts(config.clone())
             .map_err(|error| {
@@ -47,11 +43,8 @@ impl Scene {
                      shipped transport tables; no nearby or legacy LUT was substituted."
                 ))
             })?;
-        let deterministic_sha256 = luts
-            .deterministic_sha256()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let deterministic_sha256 =
+            crate::core::provenance::to_hex(&luts.deterministic_sha256());
         self.atmosphere_state = Some(SceneAtmosphereState {
             config,
             precomputed_turbidity_bracket: luts.metadata.precomputed_turbidity_bracket,
@@ -78,14 +71,11 @@ impl Scene {
             "TerrainRenderer with SkySettings(enabled=True, model='aether')",
         )?;
         if let Some(state) = &self.atmosphere_state {
-            dict.set_item("turbidity", state.config.turbidity)?;
-            dict.set_item("ozone_du", state.config.ozone_du)?;
-            dict.set_item("mie_g", state.config.mie_g)?;
-            dict.set_item("precomputed", true)?;
-            dict.set_item(
-                "precomputed_turbidity_bracket",
-                state.precomputed_turbidity_bracket,
-            )?;
+            set_dict_fields!(dict, state.config; turbidity, ozone_du, mie_g);
+            set_dict_fields!(dict; items
+                "precomputed" => true,
+                "precomputed_turbidity_bracket" => state.precomputed_turbidity_bracket,
+            );
             dict.set_item("lut_byte_size", state.byte_size)?;
             dict.set_item("deterministic_sha256", &state.deterministic_sha256)?;
         }

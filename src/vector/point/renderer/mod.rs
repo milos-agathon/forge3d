@@ -1,12 +1,8 @@
 use super::types::*;
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
+use crate::{
+    core::{error::RenderError, resource_tracker::TrackedBuffer},
+    vector::{api::PointDef, data::PointInstance, layer::Layer},
 };
-use crate::vector::api::PointDef;
-use crate::vector::data::{validate_point_instances, PointInstance};
-use crate::vector::layer::Layer;
-use glam::Vec2;
 
 mod config;
 mod draw;

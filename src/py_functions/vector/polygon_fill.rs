@@ -1,3 +1,4 @@
+use crate::core::gpu_types::labeled_encoder;
 use super::*;
 use crate::vector::api::PolygonDef;
 
@@ -113,11 +114,7 @@ fn compute_polygon_view_proj(polys: &[PolygonDef], width: u32, height: u32) -> [
     let dy = (max_y - min_y).max(1e-6);
     let viewport_aspect = width as f32 / height as f32;
     let data_aspect = dx / dy;
-    let scale = if data_aspect > viewport_aspect {
-        2.0 / dx
-    } else {
-        2.0 / dy
-    };
+    let scale = select_value!(data_aspect > viewport_aspect => 2.0 / dx; otherwise 2.0 / dy);
 
     [
         [scale, 0.0, 0.0, -scale * center_x],
@@ -129,17 +126,15 @@ fn compute_polygon_view_proj(polys: &[PolygonDef], width: u32, height: u32) -> [
 
 fn extract_optional_rgba_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<[f32; 4]>> {
     if let Some(value) = obj {
-        Ok(value
-            .extract::<Vec<(f32, f32, f32, f32)>>()?
-            .into_iter()
-            .map(|(r, g, b, a)| [r, g, b, a])
-            .collect())
+        Ok(crate::util::map_collect(
+            value.extract::<Vec<(f32, f32, f32, f32)>>()?.into_iter(),
+            |(r, g, b, a)| [r, g, b, a],
+        ))
     } else {
         Ok(Vec::new())
     }
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction(signature = (width, height, exteriors, holes=None, fill_rgba=None, stroke_rgba=None, stroke_width=None, fill_rgba_list=None, coordinates_are_ndc=None, certificate=None, cache=None, *, linear_light=false))]
 pub(crate) fn vector_render_polygons_fill_py(
     py: Python<'_>,
@@ -163,11 +158,7 @@ pub(crate) fn vector_render_polygons_fill_py(
     let mut polys = parse_and_normalize_polygons(exteriors, holes, normalize)?;
     let fill = fill_rgba.unwrap_or((0.2, 0.4, 0.8, 1.0));
     let decode = |color| {
-        if linear_light {
-            crate::core::color_composite::decode_straight_srgb(color)
-        } else {
-            color
-        }
+        crate::core::color_composite::straight_color(color, linear_light)
     };
     let fill = [fill.0, fill.1, fill.2, fill.3];
     let fill_colors = extract_optional_rgba_list(fill_rgba_list)?;
@@ -181,12 +172,10 @@ pub(crate) fn vector_render_polygons_fill_py(
     let mut renderer =
         crate::vector::PolygonRenderer::new(&device, format).map_err(vector_runtime_err)?;
     let mut packed = Vec::with_capacity(polys.len());
-    for poly in &polys {
-        packed.push(
-            renderer
-                .tessellate_polygon(poly)
-                .map_err(vector_runtime_err)?,
-        );
+    push_each! {
+        packed, for poly in &polys => renderer
+            .tessellate_polygon(poly)
+            .map_err(vector_runtime_err)?,
     }
     renderer
         .upload_polygons(&device, &queue, &packed)
@@ -199,9 +188,7 @@ pub(crate) fn vector_render_polygons_fill_py(
         height,
         format,
     )?;
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vf.Vector.PolygonFill.Encoder"),
-    });
+    let mut encoder = labeled_encoder(&device, "vf.Vector.PolygonFill.Encoder");
 
     // CENSOR F-04: live per-pass timing for the certificate; falls back to a
     // 0.0 pass record when TIMESTAMP_QUERY is not granted.
@@ -209,28 +196,20 @@ pub(crate) fn vector_render_polygons_fill_py(
         crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
     let fill_scope = timing.begin(&mut encoder, "vector.polygon_fill");
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vf.Vector.PolygonFill.Render"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &final_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
+        let mut pass = begin_vector_color_pass(
+            &mut encoder,
+            &final_view,
+            None,
+            "vf.Vector.PolygonFill.Render",
+            None,
+        );
 
         let stroke = stroke_rgba.unwrap_or((0.0, 0.0, 0.0, 1.0));
         let total_indices: u32 = packed.iter().map(|poly| poly.indices.len() as u32).sum();
 
-        let transform = if normalize {
-            compute_polygon_view_proj(&polys, width, height)
-        } else {
-            glam::Mat4::IDENTITY.to_cols_array_2d()
+        let transform = select_value! {
+            normalize => compute_polygon_view_proj(&polys, width, height);
+            otherwise glam::Mat4::IDENTITY.to_cols_array_2d(),
         };
         renderer
             .render(
@@ -259,9 +238,8 @@ pub(crate) fn vector_render_polygons_fill_py(
         "vf.Vector.PolygonFill.Read",
         "map_async cancelled",
     )?;
-    if !timing.record_into_certificate() {
-        crate::core::certificate::record_pass("vector.polygon_fill", 0.0, packed.len() as u32);
-    }
+    apply_if!(!timing.record_into_certificate() =>
+        crate::core::certificate::record_pass("vector.polygon_fill", 0.0, packed.len() as u32));
     finish_vector_gpu(&gpu)?;
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;

@@ -41,10 +41,7 @@ pub fn analyze_single_image_contrast(
 
         let (min_l, max_l) =
             masked_band_min_max(pixels, width, height, x0, x1, y0, y1, cx, cy, radius);
-        if max_l <= 0.0 || max_l <= min_l {
-            values.push(0.0);
-            continue;
-        }
+        exit_if!(max_l <= 0.0 || max_l <= min_l => values.push(0.0); continue);
         let denom = (max_l + min_l).max(EPSILON);
         let contrast = (max_l - min_l) / denom;
         values.push(contrast.max(0.0));
@@ -54,14 +51,10 @@ pub fn analyze_single_image_contrast(
 }
 
 fn enforce_monotonic_contrast(values: &mut [f32]) {
-    if values.is_empty() {
-        return;
-    }
+    return_if!(values.is_empty());
     let mut prev = values[0];
     for v in &mut values[1..] {
-        if *v > prev {
-            *v = prev;
-        }
+        apply_if!(*v > prev => *v = prev);
         prev = *v;
     }
 }
@@ -122,15 +115,13 @@ pub fn compute_undershoot_metric(
     width: u32,
     height: u32,
 ) -> (f32, f32) {
-    if !validate_pixel_buffers(
+    return_if!(!validate_pixel_buffers(
         reference_pixels,
         baseline_pixels,
         thin_pixels,
         width,
         height,
-    ) {
-        return (0.0, 0.0);
-    }
+    ) => (0.0, 0.0));
 
     let result = compute_dynamic_roi_undershoot(
         reference_pixels,
@@ -139,9 +130,7 @@ pub fn compute_undershoot_metric(
         width,
         height,
     );
-    if let Some((before, after)) = result {
-        return (before, after);
-    }
+    apply_if!(let Some((before, after)) = result => return (before, after));
 
     compute_fallback_roi_undershoot(
         preset,
@@ -181,24 +170,20 @@ fn compute_dynamic_roi_undershoot(
     let mut sum_after = 0.0f64;
     let mut count = 0usize;
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y as usize * w + x as usize) * 4;
-            if idx + 3 >= reference_pixels.len() {
-                continue;
-            }
-            let l_ref = luminance(&reference_pixels[idx..idx + 4]);
-            let l_base = luminance(&baseline_pixels[idx..idx + 4]);
-            let l_thin = luminance(&thin_pixels[idx..idx + 4]);
-            let diff_base = (l_ref - l_base).abs();
-            let diff_thin = (l_ref - l_thin).abs();
-            if diff_thin > diff_base + IMPROVEMENT_THRESH {
-                let mb = (diff_base - EPSILON).max(0.0);
-                let mt = (diff_thin - EPSILON).max(0.0);
-                sum_before += mb as f64;
-                sum_after += mt as f64;
-                count += 1;
-            }
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        let idx = (y as usize * w + x as usize) * 4;
+        continue_if!(idx + 3 >= reference_pixels.len());
+        let l_ref = luminance(&reference_pixels[idx..idx + 4]);
+        let l_base = luminance(&baseline_pixels[idx..idx + 4]);
+        let l_thin = luminance(&thin_pixels[idx..idx + 4]);
+        let diff_base = (l_ref - l_base).abs();
+        let diff_thin = (l_ref - l_thin).abs();
+        if diff_thin > diff_base + IMPROVEMENT_THRESH {
+            let mb = (diff_base - EPSILON).max(0.0);
+            let mt = (diff_thin - EPSILON).max(0.0);
+            sum_before += mb as f64;
+            sum_after += mt as f64;
+            count += 1;
         }
     }
 
@@ -245,24 +230,10 @@ fn compute_fallback_roi_undershoot(
         x1f.max(0.0).min(width as f32) as u32
     };
 
-    let before = accumulate_mismatch(
-        reference_pixels,
-        baseline_pixels,
-        width,
-        roi_x0,
-        roi_x1,
-        roi_y0,
-        roi_y1,
-    );
-    let after = accumulate_mismatch(
-        reference_pixels,
-        thin_pixels,
-        width,
-        roi_x0,
-        roi_x1,
-        roi_y0,
-        roi_y1,
-    );
+    repeat_calls! { bind [function accumulate_mismatch];
+        before => (reference_pixels, baseline_pixels, width, roi_x0, roi_x1, roi_y0, roi_y1),
+        after => (reference_pixels, thin_pixels, width, roi_x0, roi_x1, roi_y0, roi_y1),
+    };
     (before.max(0.0), after.max(0.0))
 }
 
@@ -275,27 +246,18 @@ fn accumulate_mismatch(
     roi_y0: u32,
     roi_y1: u32,
 ) -> f32 {
-    if reference.is_empty() || ssr.is_empty() || width == 0 {
-        return 0.0;
-    }
+    return_if!(reference.is_empty() || ssr.is_empty() || width == 0 => 0.0);
     let w = width as usize;
     let mut sum = 0.0f64;
     let mut count = 0usize;
 
-    for y in roi_y0..roi_y1 {
-        for x in roi_x0..roi_x1 {
-            let idx = (y as usize * w + x as usize) * 4;
-            if idx + 3 >= reference.len() || idx + 3 >= ssr.len() {
-                continue;
-            }
-            let l_ref = luminance(&reference[idx..idx + 4]);
-            let l_ssr = luminance(&ssr[idx..idx + 4]);
-            let diff = (l_ref - l_ssr).abs();
-            if diff > EPSILON {
-                sum += (diff - EPSILON) as f64;
-                count += 1;
-            }
-        }
+    for (y, x) in crate::util::grid_indices(roi_y0..roi_y1, roi_x0..roi_x1) {
+        let idx = (y as usize * w + x as usize) * 4;
+        continue_if!(idx + 3 >= reference.len() || idx + 3 >= ssr.len());
+        let l_ref = luminance(&reference[idx..idx + 4]);
+        let l_ssr = luminance(&ssr[idx..idx + 4]);
+        let diff = (l_ref - l_ssr).abs();
+        apply_if!(all diff > EPSILON; sum += (diff - EPSILON) as f64, count += 1);
     }
 
     if count == 0 {
@@ -306,9 +268,7 @@ fn accumulate_mismatch(
 }
 
 pub fn count_edge_streaks(reference: &[u8], ssr: &[u8], width: u32, height: u32) -> u32 {
-    if reference.is_empty() || ssr.is_empty() || width == 0 || height == 0 {
-        return 0;
-    }
+    return_if!(reference.is_empty() || ssr.is_empty() || width == 0 || height == 0 => 0);
     let w = width as usize;
     let h = height as usize;
     let y_start = ((height as f32) * 0.60).floor() as usize;
@@ -320,24 +280,18 @@ pub fn count_edge_streaks(reference: &[u8], ssr: &[u8], width: u32, height: u32)
         let mut run = 0usize;
         for x in 0..w {
             let idx = (y * w + x) * 4;
-            if idx + 3 >= reference.len() || idx + 3 >= ssr.len() {
-                break;
-            }
+            break_if!(idx + 3 >= reference.len() || idx + 3 >= ssr.len());
             let l_ref = luminance(&reference[idx..idx + 4]);
             let l_ssr = luminance(&ssr[idx..idx + 4]);
             let diff = (l_ref - l_ssr).abs();
             if diff > threshold {
                 run += 1;
             } else if run > 0 {
-                if run > 1 {
-                    streaks += 1;
-                }
+                apply_if!(run > 1 => streaks += 1);
                 run = 0;
             }
         }
-        if run > 1 {
-            streaks += 1;
-        }
+        apply_if!(run > 1 => streaks += 1)
     }
 
     streaks

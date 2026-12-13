@@ -1,7 +1,10 @@
+use crate::core::gpu_types::{DeviceSetup as _, texture_usage, QueueUpload as _};
 use super::*;
-use crate::core::resource_tracker::{tracked_create_buffer_init, tracked_create_texture};
-use crate::viewer::event_loop::update_terrain_volumetrics_report;
-use crate::viewer::ipc::TerrainVolumetricsReport;
+use crate::core::resource_tracker::{
+    tracked_create_buffer_from_bytes, tracked_create_buffer_init,
+    tracked_texture_2d,
+};
+use crate::viewer::{event_loop::update_terrain_volumetrics_report, ipc::TerrainVolumetricsReport};
 use glam::{DVec2, DVec3};
 
 const MAX_VIEWER_TERRAIN_GRID_RESOLUTION: u32 = 2048;
@@ -49,11 +52,8 @@ pub(super) fn terrain_horizontal_units(
         .is_some_and(|name| name.eq_ignore_ascii_case("IAU"));
     let geographic =
         model == Some(crate::gis::raster_info::GeoKeyModel::Geographic) || wkt_geographic;
-    if geographic && !planetary {
-        TerrainHorizontalUnits::EarthDegrees
-    } else {
-        TerrainHorizontalUnits::MapUnits
-    }
+    select_value!(geographic && !planetary =>
+        TerrainHorizontalUnits::EarthDegrees; otherwise TerrainHorizontalUnits::MapUnits)
 }
 
 /// Metres per degree of longitude and latitude at `latitude_deg` on WGS84.
@@ -106,54 +106,43 @@ pub(super) fn terrain_footprint_from_info(
         });
     };
     let coefficients = [a, b, c, d, e, f];
-    if coefficients.iter().any(|value| !value.is_finite()) {
-        return Err(crate::gis::error::GisError::InvalidTransform(format!(
-            "unsupported_non_finite_transform: path={} coefficients={coefficients:?}",
-            info.path
-        )));
-    }
-    if b != 0.0 || d != 0.0 {
-        return Err(crate::gis::error::GisError::InvalidTransform(format!(
+    reject_if! {
+        via crate::gis::error::GisError::InvalidTransform;
+        coefficients.iter().any(|value| !value.is_finite()) =>
+            format!("unsupported_non_finite_transform: path={} coefficients={coefficients:?}", info.path),
+        b != 0.0 || d != 0.0 => format!(
             "unsupported_rotated_or_sheared_transform: path={} coefficients={coefficients:?}",
             info.path
-        )));
-    }
-    if a <= 0.0 || e >= 0.0 {
-        return Err(crate::gis::error::GisError::InvalidTransform(format!(
-            "unsupported_axis_orientation: path={} coefficients={coefficients:?}",
-            info.path
-        )));
+        ),
+        a <= 0.0 || e >= 0.0 =>
+            format!("unsupported_axis_orientation: path={} coefficients={coefficients:?}", info.path),
     }
     let span = DVec2::new(a * f64::from(info.width), -e * f64::from(info.height));
-    if !span.is_finite() || span.x <= 0.0 || span.y <= 0.0 {
-        return Err(crate::gis::error::GisError::InvalidTransform(format!(
+    reject_if!(!span.is_finite() || span.x <= 0.0 || span.y <= 0.0 =>
+        crate::gis::error::GisError::InvalidTransform(format!(
             "invalid_zero_or_non_finite_span: path={} coefficients={coefficients:?}",
             info.path
         )));
-    }
-    if units == TerrainHorizontalUnits::MapUnits {
-        return Ok(TerrainFootprint {
+    return_if!(units == TerrainHorizontalUnits::MapUnits =>
+        Ok(TerrainFootprint {
             world_origin_xz: DVec2::new(c, -f),
             world_span_xz: span,
             fallback: false,
             metres_per_degree: None,
-        });
-    }
+        }));
     let bottom = f - span.y;
-    if f > 90.0 || bottom < -90.0 {
-        return Err(crate::gis::error::GisError::InvalidTransform(format!(
+    reject_if!(f > 90.0 || bottom < -90.0 =>
+        crate::gis::error::GisError::InvalidTransform(format!(
             "unsupported_geographic_extent: path={} latitude {bottom}..{f} is outside -90..90",
             info.path
         )));
-    }
     let scale = wgs84_metres_per_degree(f - span.y * 0.5);
     let metric_span = span * scale;
-    if !metric_span.is_finite() || metric_span.x <= 0.0 || metric_span.y <= 0.0 {
-        return Err(crate::gis::error::GisError::InvalidTransform(format!(
+    reject_if!(!metric_span.is_finite() || metric_span.x <= 0.0 || metric_span.y <= 0.0 =>
+        crate::gis::error::GisError::InvalidTransform(format!(
             "invalid_zero_or_non_finite_span: path={} geographic span={span:?} scale={scale:?}",
             info.path
         )));
-    }
     Ok(TerrainFootprint {
         world_origin_xz: DVec2::ZERO,
         world_span_xz: metric_span,
@@ -180,16 +169,15 @@ impl ViewerTerrainScene {
     }
 
     pub fn load_terrain(&mut self, path: &str) -> Result<()> {
+        use crate::core::gpu_types::descriptor;
         use std::fs::File;
 
         // Metadata is a trust boundary. A read/decode failure is not equivalent
         // to an absent transform and must not silently become local placement.
         let preflight = Self::preflight_terrain_path(path)?;
-        let raster_info = preflight.raster_info;
-        let footprint = preflight.footprint;
-        if let Some(overlays) = self.overlay_stack.as_ref() {
-            overlays.validate_registered_grids(&raster_info)?;
-        }
+        bind_fields!(preflight; raster_info, footprint);
+        apply_if!(let Some(overlays) = self.overlay_stack.as_ref() =>
+            overlays.validate_registered_grids(&raster_info)?);
 
         let file = File::open(path)?;
         let mut decoder = tiff::decoder::Decoder::new(file)?;
@@ -235,16 +223,12 @@ impl ViewerTerrainScene {
             Samples::U64(v) => integers!(v, u64),
         };
         let bands = usize::from(raster_info.band_count);
-        if bands > 1 {
-            heightmap = heightmap.into_iter().step_by(bands).collect();
-        }
+        apply_if!(bands > 1 => heightmap = heightmap.into_iter().step_by(bands).collect());
         if let Some(valid) = crate::gis::raster_mask::read_explicit_mask(
             std::path::Path::new(path), &mut decoder, bands,
         )? {
             for (height, valid) in heightmap.iter_mut().zip(valid) {
-                if !valid {
-                    *height = f32::NAN;
-                }
+                apply_if!(!valid => *height = f32::NAN)
             }
         }
         let dense_legacy = heightmap.iter().all(|h| h.is_finite());
@@ -265,54 +249,26 @@ impl ViewerTerrainScene {
             if let Some(first) = range.next() {
                 (min_h, max_h) = range.fold((first, first), |(lo, hi), h| (lo.min(h), hi.max(h)));
                 for h in &mut heightmap {
-                    if !(-1000.0..=10000.0).contains(h) {
-                        *h = min_h;
-                    }
+                    apply_if!(!(-1000.0..=10000.0).contains(h) => *h = min_h)
                 }
             }
         }
         anyhow::ensure!(min_h <= max_h, "terrain has no valid heights");
         let masked = crate::terrain::masked_height::masked_texels(&heightmap);
 
-        let heightmap_texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.heightmap"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: if masked.is_some() { wgpu::TextureFormat::Rg32Float } else { wgpu::TextureFormat::R32Float },
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let heightmap_texture = tracked_texture_2d(
+            &self.device, "terrain_viewer.heightmap", width, height,
+            if masked.is_some() { wgpu::TextureFormat::Rg32Float } else { wgpu::TextureFormat::R32Float },
+            texture_usage::SAMPLED_UPLOAD,
         )?;
 
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &heightmap_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        self.queue.write_image_2d(
+            &heightmap_texture,
             masked.as_deref().map(bytemuck::cast_slice).unwrap_or_else(|| bytemuck::cast_slice(&heightmap)),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * if masked.is_some() {8} else {4}),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            width * if masked.is_some() {8} else {4}, width, height,
         );
 
-        let heightmap_view = heightmap_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let heightmap_view = heightmap_texture.default_view();
         let (grid_cols, grid_rows) = terrain_grid_dims(width, height);
         let (mut vertices, indices) = create_grid_mesh(grid_cols, grid_rows);
         if uses_registered_grid(&raster_info) {
@@ -329,13 +285,11 @@ impl ViewerTerrainScene {
             indices
         };
 
-        let vertex_buffer = tracked_create_buffer_init(
+        let vertex_buffer = tracked_create_buffer_from_bytes(
             &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain_viewer.vertex_buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            },
+            "terrain_viewer.vertex_buffer",
+            bytemuck::cast_slice(&vertices),
+            wgpu::BufferUsages::VERTEX,
         )?;
 
         let index_buffer = tracked_create_buffer_init(
@@ -369,42 +323,15 @@ impl ViewerTerrainScene {
             render_span_xz: [width as f32, height as f32],
         };
 
-        let uniform_buffer = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain_viewer.uniform_buffer"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniform_buffer = self.device
+            .tracked_updatable_uniform("terrain_viewer.uniform_buffer", &[uniforms])?;
 
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain_viewer.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer.sampler"));
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain_viewer.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&heightmap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let bind_group = self.device.bind_buffer_texture(
+            "terrain_viewer.bind_group", &self.bind_group_layout,
+            &uniform_buffer, &heightmap_view, &sampler,
+        );
 
         let next_revision = self.terrain_revision_counter.wrapping_add(1);
         let mut terrain = ViewerTerrainData {
@@ -446,11 +373,8 @@ impl ViewerTerrainScene {
         // old tracked texture owner is still accounted, then replace terrain;
         // no live bind group can outlast the owner recorded in the ledger.
         let staged_shadow_bind_groups = self.build_shadow_bind_groups_for(&terrain);
-        let staged_shadow_revision = if staged_shadow_bind_groups.is_empty() {
-            0
-        } else {
-            next_revision
-        };
+        let staged_shadow_revision = select_value!(staged_shadow_bind_groups.is_empty() =>
+            0; otherwise next_revision);
         let old_shadow_bind_groups =
             std::mem::replace(&mut self.shadow_bind_groups, staged_shadow_bind_groups);
         drop(old_shadow_bind_groups);
@@ -667,10 +591,7 @@ fn clip_missing_triangles(
             let a = tri[i];
             let b = tri[(i + 1) % 3];
             let a_valid = covered[a as usize];
-            if a_valid {
-                polygon[count] = a;
-                count += 1;
-            }
+            apply_if!(all a_valid; polygon[count] = a, count += 1);
             if a_valid != covered[b as usize] {
                 let edge = (a.min(b), a.max(b));
                 let index = match edges.entry(edge) {
@@ -693,9 +614,7 @@ fn clip_missing_triangles(
                 count += 1;
             }
         }
-        for i in 2..count {
-            result.extend_from_slice(&[polygon[0], polygon[i - 1], polygon[i]]);
-        }
+        extend_slices!(result, for i in 2..count => &[polygon[0], polygon[i - 1], polygon[i]]);
     }
     u32::try_from(result.len())?;
     Ok(result)
@@ -707,12 +626,10 @@ fn create_grid_mesh(cols: u32, rows: u32) -> (Vec<f32>, Vec<u32>) {
     let inv_u = 1.0 / (cols - 1) as f32;
     let inv_v = 1.0 / (rows - 1) as f32;
 
-    for y in 0..rows {
-        for x in 0..cols {
-            let u = x as f32 * inv_u;
-            let v = y as f32 * inv_v;
-            vertices.extend_from_slice(&[u, v, u, v]);
-        }
+    for (y, x) in crate::util::grid_indices(0..rows, 0..cols) {
+        let u = x as f32 * inv_u;
+        let v = y as f32 * inv_v;
+        vertices.extend_from_slice(&[u, v, u, v]);
     }
 
     for y in 0..(rows - 1) {

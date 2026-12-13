@@ -11,6 +11,7 @@ from typing import Literal
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from ._canonical_json import canonical_json_bytes
 from .bundle import _compute_sha256
 from .crs import geodesic_direct, geodesic_inverse
@@ -97,8 +98,7 @@ def _read_grid(path: Path, source_id: str, vertical_crs: str) -> tuple[TerrainGr
     from pyproj import CRS
     from pyproj.exceptions import CRSError
 
-    if not source_id.strip():
-        raise ValueError("Declare a nonempty terrain source ID")
+    _reject_if(not source_id.strip(), "Declare a nonempty terrain source ID")
     try:
         vertical = CRS.from_user_input(vertical_crs)
     except CRSError as exc:
@@ -111,8 +111,7 @@ def _read_grid(path: Path, source_id: str, vertical_crs: str) -> tuple[TerrainGr
     with rasterio.open(path) as dataset:
         if dataset.driver != "GTiff" or len(dataset.files) != 1 or dataset.count != 1:
             raise ValueError("Use a self-contained, single-band terrain GeoTIFF")
-        if dataset.crs is None:
-            raise ValueError("Raster must declare a horizontal CRS")
+        _reject_if(dataset.crs is None, "Raster must declare a horizontal CRS")
         raster_crs = CRS.from_wkt(dataset.crs.to_wkt())
         horizontal_part = raster_crs
         if raster_crs.is_compound:
@@ -130,8 +129,7 @@ def _read_grid(path: Path, source_id: str, vertical_crs: str) -> tuple[TerrainGr
                 and -90 <= f + e * dataset.height < f <= 90):
             raise ValueError("Use a north-up WGS 84 raster within longitude/latitude bounds")
         values = dataset.read(1, masked=True)
-        if values.dtype.kind not in "iuf":
-            raise ValueError("Terrain elevations must be real numbers")
+        _reject_if(values.dtype.kind not in "iuf", "Terrain elevations must be real numbers")
         nodata = dataset.nodata
         mask = np.ma.getmaskarray(values) | ~np.isfinite(values.data)
         if nodata is not None and math.isfinite(nodata):
@@ -162,8 +160,7 @@ def _positions(transect: Transect) -> tuple[Transect, list[tuple[LonLat, float]]
     first, last = sorted((start, end))
     inverse = geodesic_inverse(first[1], first[0], last[1], last[0])
     length = inverse["s12"]
-    if length <= 0:
-        raise ValueError("Transect endpoints must differ")
+    _reject_if(length <= 0, "Transect endpoints must differ")
     intervals = max(1, math.ceil(length / spacing))
     positions = [(first, 0.0)]
     for index in range(1, intervals):

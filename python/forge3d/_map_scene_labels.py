@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._checks import reject_if as _reject_if
+from . import label_plan
 from ._map_scene_common import _metadata, _metadata_dict, _same_crs
 from .diagnostics import (
     Diagnostic,
@@ -87,6 +89,22 @@ def _axis_to_height_index(value: float, viewport_extent: float, height_extent: i
     return int(round(unit * float(height_extent - 1)))
 
 
+def _sample_occlusion_grid(
+    image: Any, coords: Sequence[float], viewport_width: float, viewport_height: float,
+) -> tuple[float, list[int]]:
+    rows, cols = image.shape
+    col = _axis_to_height_index(float(coords[0]), viewport_width, cols)
+    row = _axis_to_height_index(float(coords[1]), viewport_height, rows)
+    return float(image[row, col]), [int(col), int(row)]
+
+
+def _occlusion_pair(value: Any, message: str) -> tuple[float, float]:
+    try:
+        return label_plan._float_pair(value)
+    except (TypeError, ValueError, IndexError):
+        raise ValueError(message) from None
+
+
 class _TerrainOcclusionSampler:
     def __init__(
         self,
@@ -100,8 +118,7 @@ class _TerrainOcclusionSampler:
             or not all(math.isfinite(float(value)) and float(value) > 0.0 for value in viewport_size)
         ):
             raise ValueError("Terrain occlusion viewport dimensions must be finite and positive")
-        if not math.isfinite(float(bias)):
-            raise ValueError("Terrain occlusion bias must be finite")
+        _reject_if(not math.isfinite(float(bias)), "Terrain occlusion bias must be finite")
         self.heightmap = heightmap
         self.viewport_width, self.viewport_height = (
             float(viewport_size[0]),
@@ -117,10 +134,9 @@ class _TerrainOcclusionSampler:
         label_id: str,
     ) -> Mapping[str, Any]:
         del label_id
-        row_count, col_count = self.heightmap.shape
-        col = _axis_to_height_index(float(coords[0]), self.viewport_width, col_count)
-        row = _axis_to_height_index(float(coords[1]), self.viewport_height, row_count)
-        elevation = float(self.heightmap[row, col])
+        elevation, pixel = _sample_occlusion_grid(
+            self.heightmap, coords, self.viewport_width, self.viewport_height
+        )
         explicit_z = _coordinate_has_explicit_z(record)
         z = float(coords[2]) if len(coords) > 2 else elevation
         height_tested = bool(explicit_z and abs(z) > 1.0e-6)
@@ -131,7 +147,7 @@ class _TerrainOcclusionSampler:
             "visible": bool(visible),
             "occlusion": "terrain",
             "bias": self.bias,
-            "sample_pixel": [int(col), int(row)],
+            "sample_pixel": pixel,
             "explicit_z": bool(explicit_z),
             "height_tested": height_tested,
             "depth_authority": "deterministic_terrain_proxy",
@@ -158,8 +174,7 @@ class _DepthOcclusionSampler:
         self._closed = True
         self._native_reservation = None
         estimated_bytes = _depth_input_bytes(depth_image)
-        if estimated_bytes <= 0:
-            raise ValueError("Depth occlusion image must be nonempty")
+        _reject_if(estimated_bytes <= 0, "Depth occlusion image must be nonempty")
         native = get_native_module()
         reserve = (
             getattr(native, "_reserve_label_depth_host_allocation", None)
@@ -175,57 +190,32 @@ class _DepthOcclusionSampler:
         )
         try:
             depth = np.array(depth_image, dtype=np.float32, order="C", copy=True)
-            if depth.ndim != 2:
-                raise ValueError("Depth occlusion image must be a 2D array")
+            _reject_if(depth.ndim != 2, "Depth occlusion image must be a 2D array")
             if depth.shape[0] == 0 or depth.shape[1] == 0:
                 raise ValueError("Depth occlusion image must be nonempty")
             if not np.isfinite(depth).all():
                 raise ValueError("Depth occlusion image must contain only finite values")
             convention = str(depth_convention or "").strip().lower()
-            if convention not in {
-                "normalized_device_depth",
-                "reverse_normalized_device_depth",
-                "linear_eye_depth",
-            }:
+            if convention not in label_plan._SUPPORTED_DEPTH_CONVENTIONS:
                 raise ValueError(
                     "Depth occlusion requires an explicit supported depth_convention"
                 )
+            domain_error = "Depth occlusion requires explicit depth_domain=[minimum, maximum]"
             if isinstance(depth_domain, (str, bytes)):
-                raise ValueError(
-                    "Depth occlusion requires explicit depth_domain=[minimum, maximum]"
-                )
-            try:
-                if len(depth_domain) != 2:  # type: ignore[arg-type]
-                    raise ValueError
-                domain = (float(depth_domain[0]), float(depth_domain[1]))  # type: ignore[index]
-            except (TypeError, ValueError, IndexError):
-                raise ValueError(
-                    "Depth occlusion requires explicit depth_domain=[minimum, maximum]"
-                ) from None
-            if not all(np.isfinite(value) for value in domain) or domain[0] >= domain[1]:
+                raise ValueError(domain_error)
+            domain = _occlusion_pair(depth_domain, domain_error)
+            if not label_plan._increasing_depth_domain(domain):
                 raise ValueError("Depth occlusion depth_domain must be finite and increasing")
             if float(depth.min()) < domain[0] or float(depth.max()) > domain[1]:
                 raise ValueError("Depth occlusion values must lie within depth_domain")
             resolved_bias = float(bias)
-            if not np.isfinite(resolved_bias):
-                raise ValueError("Depth occlusion bias must be finite")
-            try:
-                if len(viewport_size) != 2:
-                    raise ValueError
-                resolved_viewport = (
-                    float(viewport_size[0]),
-                    float(viewport_size[1]),
-                )
-            except (TypeError, ValueError, IndexError):
-                raise ValueError(
-                    "Depth occlusion viewport dimensions must be finite and positive"
-                ) from None
+            _reject_if(not np.isfinite(resolved_bias), "Depth occlusion bias must be finite")
+            viewport_error = "Depth occlusion viewport dimensions must be finite and positive"
+            resolved_viewport = _occlusion_pair(viewport_size, viewport_error)
             if not all(
                 np.isfinite(value) and value > 0.0 for value in resolved_viewport
             ):
-                raise ValueError(
-                    "Depth occlusion viewport dimensions must be finite and positive"
-                )
+                raise ValueError(viewport_error)
             self.depth_image = depth
             self._tracked_bytes = int(self.depth_image.nbytes)
             if self._tracked_bytes != estimated_bytes:
@@ -262,6 +252,16 @@ class _DepthOcclusionSampler:
         except Exception:
             pass
 
+    @property
+    def _depth_authority(self) -> str:
+        return "pre_supplied_authoritative" if self.authoritative else "deterministic_depth_proxy"
+
+    def _untested_sample(self, **details: Any) -> dict[str, Any]:
+        return {
+            "source": self.source, "visible": False, "occlusion": "depth_aov", "depth_tested": False,
+            **details, "depth_authority": self._depth_authority,
+        }
+
     def sample_label(
         self,
         coords: Sequence[float],
@@ -278,40 +278,19 @@ class _DepthOcclusionSampler:
         projected_depth = record.get(
             "projected_depth", record.get("screen_depth", record.get("anchor_depth"))
         )
-        if projected_depth is None and projection_authority in {
-            "deterministic",
-            "authoritative",
-            "deterministic_camera_projection",
-            "serialized_projected_anchor",
-        }:
+        has_projection = projection_authority in label_plan._DEPTH_PROJECTION_AUTHORITIES
+        if projected_depth is None and has_projection:
             projected_depth = coords[2] if len(coords) > 2 else None
         try:
             label_depth = float(projected_depth)
         except (TypeError, ValueError):
             label_depth = float("nan")
         if (
-            projection_authority
-            not in {
-                "deterministic",
-                "authoritative",
-                "deterministic_camera_projection",
-                "serialized_projected_anchor",
-            }
+            not has_projection
             or not all(math.isfinite(float(value)) for value in coords[:3])
             or not math.isfinite(label_depth)
         ):
-            return {
-                "source": self.source,
-                "visible": False,
-                "occlusion": "depth_aov",
-                "depth_tested": False,
-                "projection_authority_missing": True,
-                "depth_authority": (
-                    "pre_supplied_authoritative"
-                    if self.authoritative
-                    else "deterministic_depth_proxy"
-                ),
-            }
+            return self._untested_sample(projection_authority_missing=True)
         try:
             normalized_projected_domain = tuple(float(value) for value in projected_domain)
         except (TypeError, ValueError):
@@ -321,32 +300,18 @@ class _DepthOcclusionSampler:
             or normalized_projected_domain != self.depth_domain
             or not (self.depth_domain[0] <= label_depth <= self.depth_domain[1])
         ):
-            return {
-                "source": self.source,
-                "visible": False,
-                "occlusion": "depth_aov",
-                "depth_tested": False,
-                "depth_convention_incompatible": True,
-                "depth_convention": self.depth_convention,
-                "depth_domain": list(self.depth_domain),
-                "projected_depth_convention": projected_convention or None,
-                "projected_depth_domain": list(normalized_projected_domain),
-                "depth_authority": (
-                    "pre_supplied_authoritative"
-                    if self.authoritative
-                    else "deterministic_depth_proxy"
-                ),
-            }
-        row_count, col_count = self.depth_image.shape
-        col = _axis_to_height_index(float(coords[0]), self.viewport_width, col_count)
-        row = _axis_to_height_index(float(coords[1]), self.viewport_height, row_count)
-        scene_depth = float(self.depth_image[row, col])
+            return self._untested_sample(
+                depth_convention_incompatible=True, depth_convention=self.depth_convention,
+                depth_domain=list(self.depth_domain), projected_depth_convention=projected_convention or None,
+                projected_depth_domain=list(normalized_projected_domain),
+            )
+        scene_depth, pixel = _sample_occlusion_grid(
+            self.depth_image, coords, self.viewport_width, self.viewport_height
+        )
         explicit_z = _coordinate_has_explicit_z(record)
-        depth_tested = True
-        if self.depth_convention == "reverse_normalized_device_depth":
-            visible = label_depth >= scene_depth - self.bias
-        else:
-            visible = label_depth <= scene_depth + self.bias
+        visible, _ = label_plan._compare_label_depth(
+            self.depth_convention, label_depth, scene_depth, self.bias
+        )
         result: dict[str, Any] = {
             "scene_depth": scene_depth,
             "label_depth": label_depth,
@@ -354,17 +319,13 @@ class _DepthOcclusionSampler:
             "visible": bool(visible),
             "occlusion": "depth_aov",
             "bias": self.bias,
-            "sample_pixel": [int(col), int(row)],
+            "sample_pixel": pixel,
             "explicit_z": bool(explicit_z),
-            "depth_tested": depth_tested,
+            "depth_tested": True,
             "depth_convention": self.depth_convention,
             "depth_domain": list(self.depth_domain),
             "projection_authority": projection_authority or None,
-            "depth_authority": (
-                "pre_supplied_authoritative"
-                if self.authoritative
-                else "deterministic_depth_proxy"
-            ),
+            "depth_authority": self._depth_authority,
         }
         if not explicit_z:
             result["elevation"] = scene_depth
@@ -396,9 +357,7 @@ def _depth_occlusion_config(layer: "LabelLayer", terrain: "TerrainSource") -> Ma
             value = metadata.get(key)
             if value is None:
                 continue
-            if isinstance(value, Mapping):
-                return dict(value)
-            return {"image": value}
+            return dict(value) if isinstance(value, Mapping) else {"image": value}
     return None
 
 
@@ -623,9 +582,7 @@ def _valid_geometry(geometry: Mapping[str, Any]) -> tuple[str | None, str | None
         ):
             return "Polygon", "polygon"
         return None, None
-    if geometry_type:
-        return geometry_type, None
-    return None, None
+    return (geometry_type, None) if geometry_type else (None, None)
 
 
 def _feature_properties(feature: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -657,9 +614,7 @@ def _label_text_from_expression(expression: Any, properties: Mapping[str, Any]) 
     if isinstance(expression, str):
         if expression.startswith("{") and expression.endswith("}") and len(expression) > 2:
             field = expression[1:-1]
-            if field not in properties:
-                return "", field
-            return str(properties[field]), None
+            return ("", field) if field not in properties else (str(properties[field]), None)
         if expression in properties:
             return str(properties[expression]), None
         return str(expression), None
@@ -689,17 +644,7 @@ def _transform_label_geometry(
 
     from .crs import transform_coords
 
-    geometry_type = str(geometry.get("type", ""))
-    coordinates = geometry.get("coordinates")
-    if geometry_type == "Point" and _is_coordinate(coordinates):
-        xy = np.asarray([[float(coordinates[0]), float(coordinates[1])]], dtype=np.float64)
-        transformed = transform_coords(xy, from_crs, to_crs)[0]
-        updated = [float(transformed[0]), float(transformed[1])]
-        if len(coordinates) > 2:
-            updated.append(float(coordinates[2]))
-        return {"type": geometry_type, "coordinates": updated}
-    if geometry_type == "LineString" and isinstance(coordinates, Sequence) and not isinstance(coordinates, (str, bytes)):
-        points = [point for point in coordinates if _is_coordinate(point)]
+    def transform_points(points):
         transformed = transform_coords(
             np.asarray([[float(point[0]), float(point[1])] for point in points], dtype=np.float64),
             from_crs,
@@ -711,29 +656,27 @@ def _transform_label_geometry(
             if len(point) > 2:
                 new_point.append(float(point[2]))
             updated.append(new_point)
-        return {"type": geometry_type, "coordinates": updated}
-    if geometry_type == "Polygon" and isinstance(coordinates, Sequence) and not isinstance(coordinates, (str, bytes)):
+        return updated
+
+    geometry_type = str(geometry.get("type", ""))
+    coordinates = geometry.get("coordinates")
+    if geometry_type == "Point" and _is_coordinate(coordinates):
+        return {"type": geometry_type, "coordinates": transform_points([coordinates])[0]}
+    if geometry_type not in ("LineString", "Polygon"):
+        return geometry
+    if not isinstance(coordinates, Sequence) or isinstance(coordinates, (str, bytes)):
+        return geometry
+    if geometry_type == "LineString":
+        points = [point for point in coordinates if _is_coordinate(point)]
+        return {"type": geometry_type, "coordinates": transform_points(points)}
+    if geometry_type == "Polygon":
         rings = []
         for ring in coordinates:
             if not isinstance(ring, Sequence) or isinstance(ring, (str, bytes)):
                 rings.append(ring)
                 continue
             points = [point for point in ring if _is_coordinate(point)]
-            if not points:
-                rings.append([])
-                continue
-            transformed = transform_coords(
-                np.asarray([[float(point[0]), float(point[1])] for point in points], dtype=np.float64),
-                from_crs,
-                to_crs,
-            )
-            updated_ring = []
-            for point, xy in zip(points, transformed):
-                new_point = [float(xy[0]), float(xy[1])]
-                if len(point) > 2:
-                    new_point.append(float(point[2]))
-                updated_ring.append(new_point)
-            rings.append(updated_ring)
+            rings.append(transform_points(points) if points else [])
         return {"type": geometry_type, "coordinates": rings}
     return geometry
 

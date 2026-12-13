@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import sys
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _fields
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ._canonical_json import canonical_json_value
 from ._map_scene_common import _layer_id, _stable_hash
@@ -97,17 +97,7 @@ _DIAGNOSTIC_TOKENS = (
 _DIAGNOSTIC_SET = frozenset(_DIAGNOSTIC_TOKENS)
 _GOLDEN_STATUSES = frozenset({"exists", "missing", "deferred"})
 
-_REQUIRED_FIELDS = (
-    "schema_version",
-    "recipe_family",
-    "recipe_id",
-    "status",
-    "source_examples",
-    "source_evidence",
-    "required_inputs",
-    "optional_inputs",
-    "produced_outputs",
-    "layers",
+_MAPPING_FIELDS = (
     "alignment",
     "preprocessing",
     "camera_defaults",
@@ -115,13 +105,9 @@ _REQUIRED_FIELDS = (
     "styling_defaults",
     "annotations_defaults",
     "render_export_defaults",
-    "support_status",
-    "diagnostics",
-    "tests",
-    "golden_fixture_intent",
-    "non_goals",
-    "open_questions",
 )
+
+_IDENTITY_FIELDS = ("recipe_family", "recipe_id", "status")
 
 _SPATIAL_INPUT_HINTS = (
     "dem",
@@ -217,22 +203,15 @@ class RecipeManifest:
 
     def __post_init__(self) -> None:
         self.source_examples = [str(path) for path in self.source_examples]
-        self.source_evidence = [_source_evidence(item) for item in self.source_evidence]
-        self.required_inputs = [_recipe_input(item) for item in self.required_inputs]
-        self.optional_inputs = [_recipe_input(item) for item in self.optional_inputs]
-        self.produced_outputs = [_recipe_output(item) for item in self.produced_outputs]
-        self.layers = [_recipe_layer(item) for item in self.layers]
-        self.alignment = _dict(self.alignment)
-        self.preprocessing = _dict(self.preprocessing)
-        self.camera_defaults = _dict(self.camera_defaults)
-        self.lighting_defaults = _dict(self.lighting_defaults)
-        self.styling_defaults = _dict(self.styling_defaults)
-        self.annotations_defaults = _dict(self.annotations_defaults)
-        self.render_export_defaults = _dict(self.render_export_defaults)
+        for name, (record_type, defaults, _) in _RECORD_LIST_FIELDS.items():
+            records = [_read_record(item, record_type, **defaults) for item in getattr(self, name)]
+            setattr(self, name, records)
+        for name in _MAPPING_FIELDS:
+            setattr(self, name, _dict(getattr(self, name)))
         self.support_status = {str(key): str(value) for key, value in _dict(self.support_status).items()}
         self.diagnostics = [str(token) for token in self.diagnostics]
         self.tests = [str(test) for test in self.tests]
-        self.golden_fixture_intent = _golden_fixture_intent(self.golden_fixture_intent)
+        self.golden_fixture_intent = _read_record(self.golden_fixture_intent, GoldenFixtureIntent, status="missing")
         self.non_goals = [str(goal) for goal in self.non_goals]
         self.open_questions = [str(question) for question in self.open_questions]
         self.compiled_label_plans = _dict(self.compiled_label_plans)
@@ -244,22 +223,9 @@ class RecipeManifest:
 def manifest_from_dict(data: Mapping[str, Any]) -> RecipeManifest:
     return RecipeManifest(
         schema_version=str(data.get("schema_version", _SCHEMA_VERSION)),
-        recipe_family=str(data.get("recipe_family", "")),
-        recipe_id=str(data.get("recipe_id", "")),
-        status=str(data.get("status", "")),
-        source_examples=_list(data.get("source_examples")),
-        source_evidence=_list(data.get("source_evidence")),
-        required_inputs=_list(data.get("required_inputs")),
-        optional_inputs=_list(data.get("optional_inputs")),
-        produced_outputs=_list(data.get("produced_outputs")),
-        layers=_list(data.get("layers")),
-        alignment=_dict(data.get("alignment")),
-        preprocessing=_dict(data.get("preprocessing")),
-        camera_defaults=_dict(data.get("camera_defaults")),
-        lighting_defaults=_dict(data.get("lighting_defaults")),
-        styling_defaults=_dict(data.get("styling_defaults")),
-        annotations_defaults=_dict(data.get("annotations_defaults")),
-        render_export_defaults=_dict(data.get("render_export_defaults")),
+        **{name: str(data.get(name, "")) for name in _IDENTITY_FIELDS},
+        **{name: _list(data.get(name)) for name in ("source_examples", *_RECORD_LIST_FIELDS)},
+        **{name: _dict(data.get(name)) for name in _MAPPING_FIELDS},
         support_status=_dict(data.get("support_status")),
         diagnostics=_list(data.get("diagnostics")),
         tests=_list(data.get("tests")),
@@ -275,22 +241,13 @@ def manifest_from_dict(data: Mapping[str, Any]) -> RecipeManifest:
 def manifest_to_dict(manifest: RecipeManifest) -> dict[str, Any]:
     payload = {
         "schema_version": str(manifest.schema_version),
-        "recipe_family": str(manifest.recipe_family),
-        "recipe_id": str(manifest.recipe_id),
-        "status": str(manifest.status),
+        **{name: str(getattr(manifest, name)) for name in _IDENTITY_FIELDS},
         "source_examples": [str(path) for path in manifest.source_examples],
-        "source_evidence": [_source_evidence_to_dict(item) for item in manifest.source_evidence],
-        "required_inputs": [_recipe_input_to_dict(item) for item in manifest.required_inputs],
-        "optional_inputs": [_recipe_input_to_dict(item) for item in manifest.optional_inputs],
-        "produced_outputs": [_recipe_output_to_dict(item) for item in manifest.produced_outputs],
-        "layers": [_recipe_layer_to_dict(item) for item in manifest.layers],
-        "alignment": _json_value(manifest.alignment),
-        "preprocessing": _json_value(manifest.preprocessing),
-        "camera_defaults": _json_value(manifest.camera_defaults),
-        "lighting_defaults": _json_value(manifest.lighting_defaults),
-        "styling_defaults": _json_value(manifest.styling_defaults),
-        "annotations_defaults": _json_value(manifest.annotations_defaults),
-        "render_export_defaults": _json_value(manifest.render_export_defaults),
+        **{
+            name: [encode(item) for item in getattr(manifest, name)]
+            for name, (_, _, encode) in _RECORD_LIST_FIELDS.items()
+        },
+        **{name: _json_value(getattr(manifest, name)) for name in _MAPPING_FIELDS},
         "support_status": _json_value(manifest.support_status),
         "diagnostics": [str(token) for token in manifest.diagnostics],
         "tests": [str(test) for test in manifest.tests],
@@ -386,8 +343,7 @@ def validate_manifest(manifest: RecipeManifest | Mapping[str, Any], *, repo_root
     data = manifest_to_dict(manifest) if isinstance(manifest, RecipeManifest) else dict(manifest)
     emitted: set[str] = set()
 
-    def emit(token: str) -> None:
-        emitted.add(token)
+    emit = emitted.add
 
     for field_name in _REQUIRED_FIELDS:
         if field_name not in data:
@@ -415,18 +371,14 @@ def validate_manifest(manifest: RecipeManifest | Mapping[str, Any], *, repo_root
 
     _validate_string(data.get("recipe_id"), emit)
     _validate_string_list(data.get("source_examples"), emit)
-    _validate_evidence(data.get("source_evidence"), emit)
-    required_inputs = _validate_inputs(data.get("required_inputs"), emit)
-    optional_inputs = _validate_inputs(data.get("optional_inputs"), emit)
-    _validate_outputs(data.get("produced_outputs"), data.get("render_export_defaults"), emit)
-    _validate_layers(data.get("layers"), emit)
-    _validate_mapping(data.get("alignment"), emit)
-    _validate_mapping(data.get("preprocessing"), emit)
-    _validate_mapping(data.get("camera_defaults"), emit)
-    _validate_mapping(data.get("lighting_defaults"), emit)
-    _validate_mapping(data.get("styling_defaults"), emit)
-    _validate_mapping(data.get("annotations_defaults"), emit)
-    _validate_mapping(data.get("render_export_defaults"), emit)
+    _validate_records(data.get("source_evidence"), emit, _validate_evidence)
+    inputs: list[Mapping[str, Any]] = []
+    for field_name in ("required_inputs", "optional_inputs"):
+        _validate_records(data.get(field_name), emit, _validate_input, inputs)
+    _validate_records(data.get("produced_outputs"), emit, _validate_output, data.get("render_export_defaults"))
+    _validate_records(data.get("layers"), emit, _validate_layer)
+    for name in _MAPPING_FIELDS:
+        _validate_mapping(data.get(name), emit)
     _validate_support_status(data.get("support_status"), emit)
     _validate_diagnostics(data.get("diagnostics"), emit)
     _validate_string_list(data.get("tests"), emit)
@@ -435,7 +387,7 @@ def validate_manifest(manifest: RecipeManifest | Mapping[str, Any], *, repo_root
     _validate_string_list(data.get("open_questions"), emit)
     _validate_sources(data, Path(repo_root) if repo_root is not None else Path.cwd(), emit)
 
-    if _spatial_input_count(required_inputs + optional_inputs) > 1 and not _has_alignment(data.get("alignment")):
+    if _spatial_input_count(inputs) > 1 and not _has_alignment(data.get("alignment")):
         emit("recipe_manifest_alignment_unspecified")
 
     support_status = data.get("support_status")
@@ -453,15 +405,11 @@ def _list(value: Any) -> list[Any]:
         return []
     if isinstance(value, list):
         return value
-    if isinstance(value, tuple):
-        return list(value)
-    return []
+    return list(value) if isinstance(value, tuple) else []
 
 
 def _dict(value: Any) -> dict[str, Any]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    return {}
+    return dict(value) if isinstance(value, Mapping) else {}
 
 
 def _recipe_payload(value: Any) -> Mapping[str, Any]:
@@ -522,73 +470,30 @@ def _golden_fixture_payload(value: Mapping[str, Any] | None) -> dict[str, Any] |
     }
 
 
-def _source_evidence(value: SourceEvidence | Mapping[str, Any]) -> SourceEvidence:
-    if isinstance(value, SourceEvidence):
+def _read_record(value: Any, record_type: type, **required_defaults: Any) -> Any:
+    """Coerce required fields to their default's type and keep optional values as supplied."""
+    if isinstance(value, record_type):
         return value
-    return SourceEvidence(
-        path=str(value.get("path", "")),
-        line_start=value.get("line_start"),
-        line_end=value.get("line_end"),
-        note=value.get("note"),
-    )
+    values = {}
+    for member in _fields(record_type):
+        name = member.name
+        if name in required_defaults:
+            default = required_defaults[name]
+            values[name] = type(default)(value.get(name, default))
+        else:
+            values[name] = value.get(name)
+    return record_type(**values)
 
 
-def _recipe_input(value: RecipeInput | Mapping[str, Any]) -> RecipeInput:
-    if isinstance(value, RecipeInput):
-        return value
-    return RecipeInput(
-        name=str(value.get("name", "")),
-        kind=str(value.get("kind", "")),
-        crs=value.get("crs"),
-        shape=value.get("shape"),
-        format=value.get("format"),
-        role=value.get("role"),
-    )
-
-
-def _recipe_output(value: RecipeOutput | Mapping[str, Any]) -> RecipeOutput:
-    if isinstance(value, RecipeOutput):
-        return value
-    return RecipeOutput(
-        kind=str(value.get("kind", "")),
-        format=str(value.get("format", "")),
-        path=value.get("path"),
-        deterministic=value.get("deterministic"),
-    )
-
-
-def _recipe_layer(value: RecipeLayer | Mapping[str, Any]) -> RecipeLayer:
-    if isinstance(value, RecipeLayer):
-        return value
-    return RecipeLayer(
-        layer_id=str(value.get("layer_id", "")),
-        layer_type=str(value.get("layer_type", "")),
-        role=str(value.get("role", "")),
-        required=bool(value.get("required", False)),
-        style_ref=value.get("style_ref"),
-    )
-
-
-def _golden_fixture_intent(value: GoldenFixtureIntent | Mapping[str, Any]) -> GoldenFixtureIntent:
-    if isinstance(value, GoldenFixtureIntent):
-        return value
-    return GoldenFixtureIntent(
-        status=str(value.get("status", "missing")),
-        source_test=value.get("source_test"),
-        source_file=value.get("source_file"),
-        note=value.get("note"),
-    )
+def _with_optional_fields(data: dict[str, Any], item: Any, **converters: type) -> dict[str, Any]:
+    for name, convert in converters.items():
+        if getattr(item, name) is not None:
+            data[name] = convert(getattr(item, name))
+    return data
 
 
 def _source_evidence_to_dict(item: SourceEvidence) -> dict[str, Any]:
-    data: dict[str, Any] = {"path": str(item.path)}
-    if item.line_start is not None:
-        data["line_start"] = int(item.line_start)
-    if item.line_end is not None:
-        data["line_end"] = int(item.line_end)
-    if item.note is not None:
-        data["note"] = str(item.note)
-    return data
+    return _with_optional_fields({"path": str(item.path)}, item, line_start=int, line_end=int, note=str)
 
 
 def _recipe_input_to_dict(item: RecipeInput) -> dict[str, Any]:
@@ -601,12 +506,9 @@ def _recipe_input_to_dict(item: RecipeInput) -> dict[str, Any]:
 
 
 def _recipe_output_to_dict(item: RecipeOutput) -> dict[str, Any]:
-    data: dict[str, Any] = {"kind": str(item.kind), "format": str(item.format)}
-    if item.path is not None:
-        data["path"] = str(item.path)
-    if item.deterministic is not None:
-        data["deterministic"] = bool(item.deterministic)
-    return data
+    return _with_optional_fields(
+        {"kind": str(item.kind), "format": str(item.format)}, item, path=str, deterministic=bool,
+    )
 
 
 def _recipe_layer_to_dict(item: RecipeLayer) -> dict[str, Any]:
@@ -616,9 +518,7 @@ def _recipe_layer_to_dict(item: RecipeLayer) -> dict[str, Any]:
         "role": str(item.role),
         "required": bool(item.required),
     }
-    if item.style_ref is not None:
-        data["style_ref"] = str(item.style_ref)
-    return data
+    return _with_optional_fields(data, item, style_ref=str)
 
 
 def _golden_fixture_intent_to_dict(item: GoldenFixtureIntent) -> dict[str, Any]:
@@ -628,6 +528,34 @@ def _golden_fixture_intent_to_dict(item: GoldenFixtureIntent) -> dict[str, Any]:
         if value is not None:
             data[key] = str(value)
     return data
+
+
+_INPUT_RECORD = (RecipeInput, {"name": "", "kind": ""}, _recipe_input_to_dict)
+_RECORD_LIST_FIELDS: dict[str, tuple[type, Mapping[str, Any], Callable[[Any], dict[str, Any]]]] = {
+    "source_evidence": (SourceEvidence, {"path": ""}, _source_evidence_to_dict),
+    "required_inputs": _INPUT_RECORD,
+    "optional_inputs": _INPUT_RECORD,
+    "produced_outputs": (RecipeOutput, {"kind": "", "format": ""}, _recipe_output_to_dict),
+    "layers": (
+        RecipeLayer,
+        {"layer_id": "", "layer_type": "", "role": "", "required": False},
+        _recipe_layer_to_dict,
+    ),
+}
+
+_REQUIRED_FIELDS = (
+    "schema_version",
+    *_IDENTITY_FIELDS,
+    "source_examples",
+    *_RECORD_LIST_FIELDS,
+    *_MAPPING_FIELDS,
+    "support_status",
+    "diagnostics",
+    "tests",
+    "golden_fixture_intent",
+    "non_goals",
+    "open_questions",
+)
 
 
 def _json_value(value: Any) -> Any:
@@ -653,76 +581,60 @@ def _validate_mapping(value: Any, emit: Any) -> None:
         emit("recipe_manifest_invalid_field")
 
 
-def _validate_evidence(value: Any, emit: Any) -> None:
+def _validate_records(value: Any, emit: Any, validate: Any, *args: Any) -> None:
     if not isinstance(value, list):
         emit("recipe_manifest_invalid_field")
         return
     for item in value:
-        if not isinstance(item, Mapping) or not isinstance(item.get("path"), str) or not item.get("path"):
-            emit("recipe_manifest_invalid_field")
-            continue
-        for key in ("line_start", "line_end"):
-            if item.get(key) is not None and not isinstance(item.get(key), int):
-                emit("recipe_manifest_invalid_field")
-        if item.get("note") is not None and not isinstance(item.get("note"), str):
+        if isinstance(item, Mapping):
+            validate(item, emit, *args)
+        else:
             emit("recipe_manifest_invalid_field")
 
 
-def _validate_inputs(value: Any, emit: Any) -> list[Mapping[str, Any]]:
-    if not isinstance(value, list):
-        emit("recipe_manifest_invalid_field")
-        return []
-    valid: list[Mapping[str, Any]] = []
-    for item in value:
-        if not isinstance(item, Mapping):
-            emit("recipe_manifest_invalid_field")
-            continue
-        if not isinstance(item.get("name"), str) or not isinstance(item.get("kind"), str):
-            emit("recipe_manifest_invalid_field")
-            continue
-        valid.append(item)
-        for key in ("crs", "format", "role"):
-            if item.get(key) is not None and not isinstance(item.get(key), str):
-                emit("recipe_manifest_invalid_field")
-    return valid
-
-
-def _validate_outputs(value: Any, render_defaults: Any, emit: Any) -> None:
-    if not isinstance(value, list):
+def _validate_evidence(item: Mapping[str, Any], emit: Any) -> None:
+    if not isinstance(item.get("path"), str) or not item.get("path"):
         emit("recipe_manifest_invalid_field")
         return
-    for item in value:
-        if not isinstance(item, Mapping):
+    for key in ("line_start", "line_end"):
+        if item.get(key) is not None and not isinstance(item.get(key), int):
             emit("recipe_manifest_invalid_field")
-            continue
-        if not isinstance(item.get("kind"), str) or not isinstance(item.get("format"), str):
-            emit("recipe_manifest_invalid_field")
-            continue
-        path = item.get("path")
-        if path is not None and not isinstance(path, str):
-            emit("recipe_manifest_invalid_field")
-        if item.get("deterministic") is not None and not isinstance(item.get("deterministic"), bool):
-            emit("recipe_manifest_invalid_field")
-        if _requires_render_path(item) and path is None and not _has_example_defined_path_policy(render_defaults):
-            emit("recipe_manifest_render_path_unspecified")
+    if item.get("note") is not None and not isinstance(item.get("note"), str):
+        emit("recipe_manifest_invalid_field")
 
 
-def _validate_layers(value: Any, emit: Any) -> None:
-    if not isinstance(value, list):
+def _validate_input(item: Mapping[str, Any], emit: Any, inputs: list[Mapping[str, Any]]) -> None:
+    if not isinstance(item.get("name"), str) or not isinstance(item.get("kind"), str):
         emit("recipe_manifest_invalid_field")
         return
-    for item in value:
-        if not isinstance(item, Mapping):
+    inputs.append(item)
+    for key in ("crs", "format", "role"):
+        if item.get(key) is not None and not isinstance(item.get(key), str):
             emit("recipe_manifest_invalid_field")
-            continue
-        for key in ("layer_id", "layer_type", "role"):
-            if not isinstance(item.get(key), str) or not item.get(key):
-                emit("recipe_manifest_invalid_field")
-        if not isinstance(item.get("required"), bool):
+
+
+def _validate_output(item: Mapping[str, Any], emit: Any, render_defaults: Any) -> None:
+    if not isinstance(item.get("kind"), str) or not isinstance(item.get("format"), str):
+        emit("recipe_manifest_invalid_field")
+        return
+    path = item.get("path")
+    if path is not None and not isinstance(path, str):
+        emit("recipe_manifest_invalid_field")
+    if item.get("deterministic") is not None and not isinstance(item.get("deterministic"), bool):
+        emit("recipe_manifest_invalid_field")
+    if _requires_render_path(item) and path is None and not _has_example_defined_path_policy(render_defaults):
+        emit("recipe_manifest_render_path_unspecified")
+
+
+def _validate_layer(item: Mapping[str, Any], emit: Any) -> None:
+    for key in ("layer_id", "layer_type", "role"):
+        if not isinstance(item.get(key), str) or not item.get(key):
             emit("recipe_manifest_invalid_field")
-        layer_type = item.get("layer_type")
-        if isinstance(layer_type, str) and layer_type not in _ALLOWED_LAYER_TYPES:
-            emit("recipe_manifest_unsupported_layer")
+    if not isinstance(item.get("required"), bool):
+        emit("recipe_manifest_invalid_field")
+    layer_type = item.get("layer_type")
+    if isinstance(layer_type, str) and layer_type not in _ALLOWED_LAYER_TYPES:
+        emit("recipe_manifest_unsupported_layer")
 
 
 def _validate_support_status(value: Any, emit: Any) -> None:

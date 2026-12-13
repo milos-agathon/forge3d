@@ -9,6 +9,7 @@ use wgpu::*;
 
 mod bind_groups;
 mod creation;
+pub(crate) mod heightfield;
 
 pub struct TerrainPipeline {
     pub layout: PipelineLayout,
@@ -129,14 +130,12 @@ impl TerrainPipeline {
         bind_groups::make_bg_reflection(self, device, renderer)
     }
 
-    /// Check if descriptor indexing is supported
-    pub fn supports_descriptor_indexing(&self) -> bool {
-        self.descriptor_indexing
-    }
+    field_getters! {
+        /// Check if descriptor indexing is supported
+        pub fn supports_descriptor_indexing(&self) -> bool = descriptor_indexing;
 
-    /// Get maximum number of palette textures supported
-    pub fn max_palette_textures(&self) -> u32 {
-        self.max_palette_textures
+        /// Get maximum number of palette textures supported
+        pub fn max_palette_textures(&self) -> u32 = max_palette_textures;
     }
 }
 

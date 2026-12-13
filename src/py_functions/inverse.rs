@@ -12,22 +12,14 @@ use super::super::*;
 #[cfg(all(feature = "extension-module", feature = "enable-inverse-pt"))]
 use crate::path_tracing::inverse::{render_primal, solve, InverseParams, InverseSolveDesc};
 
+#[cfg(all(feature = "extension-module", feature = "enable-inverse-pt"))]
+use super::path_tracing::{terrain_camera_vectors, terrain_environment};
+
 /// Shared cam dict decode (origin/look_at/up/fov_y/exposure), matching
 /// hybrid_render_terrain_reference's key conventions.
 #[cfg(all(feature = "extension-module", feature = "enable-inverse-pt"))]
 fn extract_cam(cam: &Bound<'_, PyDict>) -> PyResult<([f32; 3], [f32; 3], [f32; 3], f32, f32)> {
-    let get_vec3 = |key: &str, default: [f32; 3]| -> PyResult<[f32; 3]> {
-        match cam.get_item(key)? {
-            Some(v) => {
-                let t: (f32, f32, f32) = v.extract()?;
-                Ok([t.0, t.1, t.2])
-            }
-            None => Ok(default),
-        }
-    };
-    let cam_origin = get_vec3("origin", [0.0, 50.0, 120.0])?;
-    let cam_look_at = get_vec3("look_at", [0.0, 0.0, 0.0])?;
-    let cam_up = get_vec3("up", [0.0, 1.0, 0.0])?;
+    let [cam_origin, cam_look_at, cam_up] = terrain_camera_vectors(cam)?;
     let fov_y_deg: f32 = match cam.get_item("fov_y")? {
         Some(v) => v.extract()?,
         None => 45.0,
@@ -64,19 +56,16 @@ fn sun_deg_from_dir(dir: [f32; 3]) -> (f32, f32) {
 fn extract_albedo(obj: &Bound<'_, PyAny>, texels: usize) -> PyResult<Vec<f32>> {
     if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray3<'_, f32>>() {
         let a = arr.as_array();
-        if a.shape()[2] != 3 || a.shape()[0] * a.shape()[1] != texels {
-            return Err(PyValueError::new_err(format!(
+        reject_if!(a.shape()[2] != 3 || a.shape()[0] * a.shape()[1] != texels =>
+            PyValueError::new_err(format!(
                 "albedo array must have shape ({texels} texels, 3); got {:?}",
                 a.shape()
             )));
-        }
         return Ok(a.iter().copied().collect());
     }
     if let Ok(triple) = obj.extract::<(f32, f32, f32)>() {
         let mut v = Vec::with_capacity(texels * 3);
-        for _ in 0..texels {
-            v.extend_from_slice(&[triple.0, triple.1, triple.2]);
-        }
+        extend_slices!(v, for _ in 0..texels => &[triple.0, triple.1, triple.2]);
         return Ok(v);
     }
     Err(PyValueError::new_err(
@@ -84,6 +73,7 @@ fn extract_albedo(obj: &Bound<'_, PyAny>, texels: usize) -> PyResult<Vec<f32>> {
     ))
 }
 
+py_signature! {
 /// Solve for terrain albedo, sun direction/intensity, and atmospheric
 /// turbidity from a single observed image (reverse-mode gradient
 /// descent through the terrain ReSTIR/hybrid primal). The observation is
@@ -100,66 +90,36 @@ fn extract_albedo(obj: &Bound<'_, PyAny>, texels: usize) -> PyResult<Vec<f32>> {
 #[cfg(all(feature = "extension-module", feature = "enable-inverse-pt"))]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (
-    target_rgba,
-    heightmap,
-    width,
-    height,
-    cam,
-    spacing = (1.0, 1.0),
-    exaggeration = 1.0,
-    init_albedo = None,
-    sun_azimuth_deg = 315.0,
-    sun_elevation_deg = 45.0,
-    sun_intensity = 2.5,
-    turbidity = 2.5,
-    sun_color = (1.0, 0.97, 0.92),
-    env_map = None,
-    env_intensity = 0.35,
-    iters = 32,
-    spp = 4,
-    frames = 2,
-    tile_size = 32,
-    seed = 7u32,
-    lr_albedo = 0.05,
-    lr_sun = 0.02,
-    lr_turbidity = 0.02,
-    early_stop_tol = 1e-4,
-    early_stop_patience = 8,
-    spatial_reuse = true,
-    edge_term = true,
-    score_correction = true,
-))]
 pub(crate) fn inverse_solve(
-    py: Python<'_>,
+    #[python] py: Python<'_>,
     target_rgba: numpy::PyReadonlyArray3<'_, u8>,
     heightmap: numpy::PyReadonlyArray2<'_, f32>,
     width: u32,
     height: u32,
     cam: &Bound<'_, PyDict>,
-    spacing: (f32, f32),
-    exaggeration: f32,
-    init_albedo: Option<Bound<'_, PyAny>>,
-    sun_azimuth_deg: f32,
-    sun_elevation_deg: f32,
-    sun_intensity: f32,
-    turbidity: f32,
-    sun_color: (f32, f32, f32),
-    env_map: Option<numpy::PyReadonlyArray3<'_, f32>>,
-    env_intensity: f32,
-    iters: u32,
-    spp: u32,
-    frames: u32,
-    tile_size: u32,
-    seed: u32,
-    lr_albedo: f32,
-    lr_sun: f32,
-    lr_turbidity: f32,
-    early_stop_tol: f32,
-    early_stop_patience: u32,
-    spatial_reuse: bool,
-    edge_term: bool,
-    score_correction: bool,
+    spacing: (f32, f32) = (1.0, 1.0),
+    exaggeration: f32 = 1.0,
+    init_albedo: Option<Bound<'_, PyAny>> = None,
+    sun_azimuth_deg: f32 = 315.0,
+    sun_elevation_deg: f32 = 45.0,
+    sun_intensity: f32 = 2.5,
+    turbidity: f32 = 2.5,
+    sun_color: (f32, f32, f32) = (1.0, 0.97, 0.92),
+    env_map: Option<numpy::PyReadonlyArray3<'_, f32>> = None,
+    env_intensity: f32 = 0.35,
+    iters: u32 = 32,
+    spp: u32 = 4,
+    frames: u32 = 2,
+    tile_size: u32 = 32,
+    seed: u32 = 7u32,
+    lr_albedo: f32 = 0.05,
+    lr_sun: f32 = 0.02,
+    lr_turbidity: f32 = 0.02,
+    early_stop_tol: f32 = 1e-4,
+    early_stop_patience: u32 = 8,
+    spatial_reuse: bool = true,
+    edge_term: bool = true,
+    score_correction: bool = true,
 ) -> PyResult<Py<PyAny>> {
     use numpy::PyArray1;
 
@@ -183,20 +143,7 @@ pub(crate) fn inverse_solve(
         Some(obj) => extract_albedo(obj, texels)?,
         None => vec![0.5f32; texels * 3],
     };
-    let env = match &env_map {
-        Some(arr) => {
-            let a = arr.as_array();
-            if a.shape()[2] != 3 {
-                return Err(PyValueError::new_err("env_map must have shape (H, W, 3)"));
-            }
-            Some((
-                a.iter().copied().collect::<Vec<f32>>(),
-                a.shape()[1] as u32,
-                a.shape()[0] as u32,
-            ))
-        }
-        None => None,
-    };
+    let env = terrain_environment(env_map.as_ref())?;
 
     let desc = InverseSolveDesc {
         heights,
@@ -254,11 +201,9 @@ pub(crate) fn inverse_solve(
     )?;
     d.set_item("sun_azimuth_deg", az_deg)?;
     d.set_item("sun_elevation_deg", el_deg)?;
-    d.set_item("sun_intensity", out.sun_intensity)?;
-    d.set_item("turbidity", out.turbidity)?;
-    d.set_item("loss_history", out.loss_history)?;
-    d.set_item("iterations_run", out.iterations_run)?;
-    d.set_item("peak_host_visible_bytes", out.peak_host_visible_bytes)?;
+    set_dict_fields!(d, out;
+        sun_intensity, turbidity, loss_history, iterations_run, peak_host_visible_bytes
+    );
     d.set_item(
         "rgba",
         PyArray1::<u8>::from_vec_bound(py, out.rgba).reshape([
@@ -269,7 +214,9 @@ pub(crate) fn inverse_solve(
     )?;
     Ok(d.into_py(py))
 }
+}
 
+py_signature! {
 /// Render the differentiable primal at explicit scene parameters —
 /// dispatches the same forward chain the solver dual-dispatches (identical
 /// to `hybrid_render_terrain_reference` at matched frames/seed/spp).
@@ -277,44 +224,25 @@ pub(crate) fn inverse_solve(
 #[cfg(all(feature = "extension-module", feature = "enable-inverse-pt"))]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (
-    heightmap,
-    width,
-    height,
-    cam,
-    albedo,
-    spacing = (1.0, 1.0),
-    exaggeration = 1.0,
-    sun_azimuth_deg = 315.0,
-    sun_elevation_deg = 45.0,
-    sun_intensity = 2.5,
-    turbidity = 2.5,
-    sun_color = (1.0, 0.97, 0.92),
-    env_map = None,
-    env_intensity = 0.35,
-    spp = 8,
-    frames = 2,
-    seed = 7u32,
-))]
 pub(crate) fn inverse_render_primal(
-    py: Python<'_>,
+    #[python] py: Python<'_>,
     heightmap: numpy::PyReadonlyArray2<'_, f32>,
     width: u32,
     height: u32,
     cam: &Bound<'_, PyDict>,
     albedo: &Bound<'_, PyAny>,
-    spacing: (f32, f32),
-    exaggeration: f32,
-    sun_azimuth_deg: f32,
-    sun_elevation_deg: f32,
-    sun_intensity: f32,
-    turbidity: f32,
-    sun_color: (f32, f32, f32),
-    env_map: Option<numpy::PyReadonlyArray3<'_, f32>>,
-    env_intensity: f32,
-    spp: u32,
-    frames: u32,
-    seed: u32,
+    spacing: (f32, f32) = (1.0, 1.0),
+    exaggeration: f32 = 1.0,
+    sun_azimuth_deg: f32 = 315.0,
+    sun_elevation_deg: f32 = 45.0,
+    sun_intensity: f32 = 2.5,
+    turbidity: f32 = 2.5,
+    sun_color: (f32, f32, f32) = (1.0, 0.97, 0.92),
+    env_map: Option<numpy::PyReadonlyArray3<'_, f32>> = None,
+    env_intensity: f32 = 0.35,
+    spp: u32 = 8,
+    frames: u32 = 2,
+    seed: u32 = 7u32,
 ) -> PyResult<Py<PyAny>> {
     use numpy::PyArray1;
 
@@ -327,20 +255,7 @@ pub(crate) fn inverse_render_primal(
     let texels = (dem_w as usize) * (dem_h as usize);
     let alb = extract_albedo(albedo, texels)?;
 
-    let env = match &env_map {
-        Some(arr) => {
-            let a = arr.as_array();
-            if a.shape()[2] != 3 {
-                return Err(PyValueError::new_err("env_map must have shape (H, W, 3)"));
-            }
-            Some((
-                a.iter().copied().collect::<Vec<f32>>(),
-                a.shape()[1] as u32,
-                a.shape()[0] as u32,
-            ))
-        }
-        None => None,
-    };
+    let env = terrain_environment(env_map.as_ref())?;
 
     // The primal path ignores the observed image; a zeroed target satisfies
     // the descriptor contract without affecting the render.
@@ -392,4 +307,5 @@ pub(crate) fn inverse_render_primal(
     )?;
     d.set_item("mean_rgb", mean[0])?;
     Ok(d.into_py(py))
+}
 }

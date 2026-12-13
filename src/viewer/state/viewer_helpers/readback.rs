@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{RenderPassExt as _, labeled_encoder};
 use std::path::Path;
 
 use crate::gis::raster_write::{
@@ -6,9 +7,8 @@ use crate::gis::raster_write::{
 use crate::gis::types::{AffineTransform, PixelRegistration, HEIGHT_SYSTEM_UNSPECIFIED};
 use crate::renderer::readback::read_texture_tight;
 use crate::util::image_write;
-use crate::viewer::viewer_render_helpers::render_view_to_rgba8_ex;
+use crate::viewer::{viewer_render_helpers::render_view_to_rgba8_ex, Viewer};
 use crate::viewer::viewer_types::{ActiveCameraKind, FrameCamera};
-use crate::viewer::Viewer;
 use anyhow::{bail, ensure, Context};
 use glam::{DVec2, DVec3, Vec3};
 
@@ -22,6 +22,7 @@ impl Viewer {
         height: u32,
         overwrite: bool,
     ) -> anyhow::Result<()> {
+        use crate::core::gpu_types::color_attachment;
         let limit = self.device.limits().max_texture_dimension_2d;
         ensure!(
             (1..=limit).contains(&width) && (1..=limit).contains(&height),
@@ -99,11 +100,7 @@ impl Viewer {
             far,
             orthographic_half_extents: Some(half_extents),
         };
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("viewer.geotiff_snapshot"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "viewer.geotiff_snapshot");
         let texture = scene
             .render_to_texture(
                 &mut encoder,
@@ -130,20 +127,9 @@ impl Viewer {
                 self.hud.set_resolution(width, height);
                 self.hud.upload_uniforms(&self.queue);
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer.geotiff_snapshot.labels"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let mut pass = encoder.color_pass(
+                    "viewer.geotiff_snapshot.labels", &[Some(color_attachment(&view, wgpu::LoadOp::Load))],
+                );
                 self.hud.render(&mut pass);
             }
             self.resize_labels(self.config.width, self.config.height);
@@ -217,29 +203,53 @@ impl Viewer {
         )
         .context("readback failed")?;
         for pixel in data.chunks_exact_mut(4) {
-            if bgra {
-                pixel.swap(0, 2);
-            }
+            apply_if!(bgra => pixel.swap(0, 2));
             pixel[3] = 255;
         }
         Ok(data)
+    }
+
+    pub(crate) fn capture_composite_view(
+        &self,
+        src_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        (width, height): (u32, u32),
+        far: f32,
+        mode: u32,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.with_comp_pipeline(|comp_pl, comp_bgl| {
+            let fog_view = select_value!(self.fog_enabled =>
+                &self.fog_resources.fog_output.view; otherwise &self.fog_resources.fog_zero_view);
+            render_view_to_rgba8_ex(crate::viewer::viewer_render_helpers::RenderViewArgs {
+                device: &self.device,
+                queue: &self.queue,
+                comp_pl,
+                comp_bgl,
+                sky_view: &self.sky_resources.sky.view,
+                depth_view,
+                fog_view,
+                surface_format: self.config.format,
+                width,
+                height,
+                far,
+                src_view,
+                mode,
+            })
+        })
     }
 
     pub(crate) fn capture_material_rgba8(&self) -> anyhow::Result<Vec<u8>> {
         let gi = self.gi.as_ref().context("GI manager not available")?;
         let far = self.viz_depth_max_override.unwrap_or(self.view_config.zfar);
         self.with_comp_pipeline(|comp_pl, comp_bgl| {
-            let fog_view = if self.fog_enabled {
-                &self.fog_output_view
-            } else {
-                &self.fog_zero_view
-            };
+            let fog_view = select_value!(self.fog_enabled =>
+                &self.fog_resources.fog_output.view; otherwise &self.fog_resources.fog_zero_view);
             render_view_to_rgba8_ex(crate::viewer::viewer_render_helpers::RenderViewArgs {
                 device: &self.device,
                 queue: &self.queue,
                 comp_pl,
                 comp_bgl,
-                sky_view: &self.sky_output_view,
+                sky_view: &self.sky_resources.sky.view,
                 depth_view: &gi.gbuffer().depth_view,
                 fog_view,
                 surface_format: self.config.format,

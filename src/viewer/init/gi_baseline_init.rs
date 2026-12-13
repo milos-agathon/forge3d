@@ -1,12 +1,11 @@
 // src/viewer/init/gi_baseline_init.rs
 // GI baseline pipeline initialization for the Viewer
 
-use crate::viewer::render_targets::{Target, TargetKind};
+use crate::{core::gpu_types::DeviceSetup as _, viewer::render_targets::{Target, TargetKind}};
 use std::sync::Arc;
-use wgpu::{BindGroupLayout, ComputePipeline, Device, TextureView};
+use wgpu::{BindGroupLayout, ComputePipeline, Device};
 
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::TrackedTexture;
 
 /// GI baseline shader source (copy lit to HDR)
 pub const GI_BASELINE_SHADER: &str = r#"
@@ -53,16 +52,11 @@ pub struct GiBaselineResources {
     pub gi_baseline_pipeline: ComputePipeline,
     pub gi_split_bgl: BindGroupLayout,
     pub gi_split_pipeline: ComputePipeline,
-    pub gi_baseline_hdr: TrackedTexture,
-    pub gi_baseline_hdr_view: TextureView,
-    pub gi_baseline_diffuse_hdr: TrackedTexture,
-    pub gi_baseline_diffuse_hdr_view: TextureView,
-    pub gi_baseline_spec_hdr: TrackedTexture,
-    pub gi_baseline_spec_hdr_view: TextureView,
-    pub gi_output_hdr: TrackedTexture,
-    pub gi_output_hdr_view: TextureView,
-    pub gi_debug: TrackedTexture,
-    pub gi_debug_view: TextureView,
+    pub gi_baseline: Target,
+    pub gi_diffuse: Target,
+    pub gi_specular: Target,
+    pub gi_output: Target,
+    pub gi_debug: Target,
 }
 
 /// Create GI baseline resources
@@ -71,183 +65,73 @@ pub fn create_gi_baseline_resources(
     width: u32,
     height: u32,
 ) -> RenderResult<GiBaselineResources> {
+    use crate::core::gpu_types::layout;
     // GI baseline bind group layout
-    let gi_baseline_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.gi.baseline.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-        ],
-    });
+    let gi_baseline_bgl = device.bind_group_layout("viewer.gi.baseline.bgl", &[
+        layout::compute::unfilterable_texture_2d(0),
+        layout::compute::write_only_texture_2d(1, wgpu::TextureFormat::Rgba16Float),
+    ]);
 
-    let gi_baseline_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.gi.baseline.shader",
-        GI_BASELINE_SHADER,
-    );
+    let gi_baseline_shader = device.registered_shader("viewer.gi.baseline.shader", GI_BASELINE_SHADER);
 
-    let gi_baseline_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.gi.baseline.pl"),
-        bind_group_layouts: &[&gi_baseline_bgl],
-        push_constant_ranges: &[],
-    });
+    let gi_baseline_pl = device.pipeline_layout("viewer.gi.baseline.pl", &[&gi_baseline_bgl]);
 
     let gi_baseline_pipeline = crate::core::shader_registry::with_error_scope(
         device,
         "viewer.gi.baseline.pipeline",
         || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.gi.baseline.pipeline"),
-                    layout: Some(&gi_baseline_pl),
-                    module: &gi_baseline_shader,
-                    entry_point: "cs_main",
-                },
+            device.compute_entry(
+                "viewer.gi.baseline.pipeline",
+                &gi_baseline_pl,
+                &gi_baseline_shader,
+                "cs_main",
             )
         },
     );
 
     // GI split bind group layout
-    let gi_split_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.gi.split.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-        ],
-    });
+    let gi_split_bgl = device.bind_group_layout("viewer.gi.split.bgl", &[
+        layout::compute::unfilterable_texture_2d(0),
+        layout::compute::unfilterable_texture_2d(1),
+        layout::compute::unfilterable_texture_2d(2),
+        layout::compute::write_only_texture_2d(3, wgpu::TextureFormat::Rgba16Float),
+        layout::compute::write_only_texture_2d(4, wgpu::TextureFormat::Rgba16Float),
+    ]);
 
-    let gi_split_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.gi.split.shader",
-        GI_SPLIT_SHADER,
-    );
+    let gi_split_shader = device.registered_shader("viewer.gi.split.shader", GI_SPLIT_SHADER);
 
-    let gi_split_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.gi.split.pl"),
-        bind_group_layouts: &[&gi_split_bgl],
-        push_constant_ranges: &[],
-    });
+    let gi_split_pl = device.pipeline_layout("viewer.gi.split.pl", &[&gi_split_bgl]);
 
     let gi_split_pipeline =
         crate::core::shader_registry::with_error_scope(device, "viewer.gi.split.pipeline", || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.gi.split.pipeline"),
-                    layout: Some(&gi_split_pl),
-                    module: &gi_split_shader,
-                    entry_point: "cs_main",
-                },
+            device.compute_entry(
+                "viewer.gi.split.pipeline",
+                &gi_split_pl,
+                &gi_split_shader,
+                "cs_main",
             )
         });
 
     // Create HDR textures
-    let Target {
-        texture: gi_baseline_hdr,
-        view: gi_baseline_hdr_view,
-    } = TargetKind::GiBaseline.create(device, width, height)?;
+    let gi_baseline = TargetKind::GiBaseline.create(device, width, height)?;
 
-    let Target {
-        texture: gi_baseline_diffuse_hdr,
-        view: gi_baseline_diffuse_hdr_view,
-    } = TargetKind::GiDiffuse.create(device, width, height)?;
+    let gi_diffuse = TargetKind::GiDiffuse.create(device, width, height)?;
 
-    let Target {
-        texture: gi_baseline_spec_hdr,
-        view: gi_baseline_spec_hdr_view,
-    } = TargetKind::GiSpecular.create(device, width, height)?;
+    let gi_specular = TargetKind::GiSpecular.create(device, width, height)?;
 
-    let Target {
-        texture: gi_output_hdr,
-        view: gi_output_hdr_view,
-    } = TargetKind::GiOutput.create(device, width, height)?;
+    let gi_output = TargetKind::GiOutput.create(device, width, height)?;
 
-    let Target {
-        texture: gi_debug,
-        view: gi_debug_view,
-    } = TargetKind::GiDebug.create(device, width, height)?;
+    let gi_debug = TargetKind::GiDebug.create(device, width, height)?;
 
     Ok(GiBaselineResources {
         gi_baseline_bgl,
         gi_baseline_pipeline,
         gi_split_bgl,
         gi_split_pipeline,
-        gi_baseline_hdr,
-        gi_baseline_hdr_view,
-        gi_baseline_diffuse_hdr,
-        gi_baseline_diffuse_hdr_view,
-        gi_baseline_spec_hdr,
-        gi_baseline_spec_hdr_view,
-        gi_output_hdr,
-        gi_output_hdr_view,
+        gi_baseline,
+        gi_diffuse,
+        gi_specular,
+        gi_output,
         gi_debug,
-        gi_debug_view,
     })
 }

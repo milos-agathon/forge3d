@@ -1,10 +1,11 @@
 //! CPU F3DZ encoder.
 
+use crate::core::error::OrError as _;
 use super::format::{
-    crc32, parse_prefix, write_prefix, ContainerHeader, PageIndexEntry, FLAG_BASE_ONLY,
-    PAGE_FLAG_BASE_ONLY, PAGE_FLAG_GPU_DIRECT, PAGE_FLAG_GPU_FAST, PAGE_FLAG_PROGRESSIVE,
-    PAGE_HEADER_LEN, PAGE_MAGIC, PREDICTOR_LORENZO, PREDICTOR_PLANE, PREDICTOR_PREVIOUS_LOD,
-    VERSION,
+    crc32, parse_prefix, put_len_u32, put_u16, put_u32, write_prefix, ContainerHeader,
+    PageIndexEntry, FLAG_BASE_ONLY, PAGE_FLAG_BASE_ONLY, PAGE_FLAG_GPU_DIRECT, PAGE_FLAG_GPU_FAST,
+    PAGE_FLAG_PROGRESSIVE, PAGE_HEADER_LEN, PAGE_MAGIC, PREDICTOR_LORENZO, PREDICTOR_PLANE,
+    PREDICTOR_PREVIOUS_LOD, VERSION,
 };
 use super::predict::{
     decode_residual_tokens, encode_residual_tokens, fit_least_squares_plane, lorenzo_prefix_safe,
@@ -14,27 +15,20 @@ use super::predict::{
 use super::rans::RansEncoded;
 use super::{F3dzError, F3dzResult};
 
-#[derive(Clone, Debug)]
-pub struct EncodeOptions {
-    pub epsilon: f32,
-    pub progressive: bool,
-    pub tile_size: u16,
-    pub height_datum: String,
-    /// Diagnostic ablation: bypass adaptive terrain prediction while keeping
-    /// quantization, page structure, token packing, and rANS identical.
-    pub force_order_zero: bool,
-}
-
-impl EncodeOptions {
-    pub fn new(epsilon: f32) -> Self {
-        Self {
-            epsilon,
-            progressive: true,
-            tile_size: super::format::MAX_GPU_PAGE_SIZE,
-            height_datum: String::new(),
-            force_order_zero: false,
-        }
+crate::core::record_with_constructor! {
+    #[derive(Clone, Debug)]
+    pub struct EncodeOptions {
+        pub epsilon: f32,
     }
+    => defaults {
+        pub progressive: bool = true,
+        pub tile_size: u16 = super::format::MAX_GPU_PAGE_SIZE,
+        pub height_datum: String = String::new(),
+        /// Diagnostic ablation: bypass adaptive terrain prediction while keeping
+        /// quantization, page structure, token packing, and rANS identical.
+        pub force_order_zero: bool = false,
+    }
+    pub fn new(fields);
 }
 
 pub fn encode_dem(
@@ -43,50 +37,8 @@ pub fn encode_dem(
     height: u32,
     options: &EncodeOptions,
 ) -> F3dzResult<Vec<u8>> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| F3dzError::InvalidArgument("DEM element count overflow".to_string()))?;
-    if values.len() != expected {
-        return Err(F3dzError::InvalidArgument(format!(
-            "DEM contains {} values, expected {expected}",
-            values.len()
-        )));
-    }
-    let header = ContainerHeader::new(
-        width,
-        height,
-        options.tile_size,
-        options.epsilon,
-        options.progressive,
-        options.height_datum.clone(),
-    )?;
-    let pages_x = width.div_ceil(u32::from(options.tile_size));
-    let pages_y = height.div_ceil(u32::from(options.tile_size));
-    let mut jobs = Vec::with_capacity(header.page_count as usize);
-    for page_y in 0..pages_y {
-        for page_x in 0..pages_x {
-            let page_width =
-                (width - page_x * u32::from(options.tile_size)).min(u32::from(options.tile_size));
-            let page_height =
-                (height - page_y * u32::from(options.tile_size)).min(u32::from(options.tile_size));
-            let source = extract_page(
-                values,
-                width as usize,
-                page_x as usize * options.tile_size as usize,
-                page_y as usize * options.tile_size as usize,
-                page_width as usize,
-                page_height as usize,
-            );
-            jobs.push(PageJob {
-                page_x,
-                page_y,
-                width: page_width,
-                height: page_height,
-                nan_count: source.iter().filter(|value| value.is_nan()).count() as u32,
-                source,
-            });
-        }
-    }
+    let header = source_header(values, width, height, options, options.progressive)?;
+    let jobs: Vec<_> = source_pages(values, &header).collect();
     // Pages are independent by format contract. Encode bounded contiguous
     // chunks in parallel, then join handles in spawn order so the container is
     // byte-identical regardless of scheduler or host core count.
@@ -95,51 +47,34 @@ pub fn encode_dem(
         .min(jobs.len())
         .max(1);
     let chunk_size = jobs.len().div_ceil(worker_count);
-    let encoded_pages = std::thread::scope(|scope| -> F3dzResult<Vec<EncodedPageJob>> {
-        let handles: Vec<_> = jobs
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|job| {
-                            Ok(EncodedPageJob {
-                                page_x: job.page_x,
-                                page_y: job.page_y,
-                                width: job.width,
-                                height: job.height,
-                                nan_count: job.nan_count,
-                                encoded: encode_page(
-                                    &job.source,
-                                    job.width as usize,
-                                    job.height as usize,
-                                    options.epsilon,
-                                    options.progressive,
-                                    options.force_order_zero,
-                                )?,
-                            })
-                        })
-                        .collect::<F3dzResult<Vec<_>>>()
+    let encoded_pages = std::thread::scope(|scope| -> F3dzResult<Vec<EncodedPage>> {
+        let handles: Vec<_> = crate::util::map_collect(jobs.chunks(chunk_size), |chunk| {
+            scope.spawn(move || {
+                crate::util::map_collect::<_, _, F3dzResult<Vec<_>>>(chunk.iter(), |job| {
+                    encode_page(
+                        &job.source,
+                        job.width as usize,
+                        job.height as usize,
+                        options.epsilon,
+                        options.progressive,
+                        options.force_order_zero,
+                    )
                 })
             })
-            .collect();
+        });
         let mut encoded = Vec::with_capacity(jobs.len());
         for handle in handles {
-            encoded.extend(handle.join().map_err(|_| {
-                F3dzError::InvalidArgument("F3DZ page encoder thread panicked".to_string())
-            })??);
+            encoded.extend(handle.join()
+                .or_message(F3dzError::InvalidArgument, "F3DZ page encoder thread panicked")??);
         }
         Ok(encoded)
     })?;
 
-    let mut payloads = Vec::with_capacity(header.page_count as usize);
     let mut entries = Vec::with_capacity(header.page_count as usize);
     let mut payload_offset = header.payload_offset;
-    for page in encoded_pages {
-        let encoded = page.encoded;
-        let payload_len = u32::try_from(encoded.payload.len()).map_err(|_| {
-            F3dzError::InvalidArgument("page payload exceeds u32 length".to_string())
-        })?;
+    for (page, encoded) in jobs.into_iter().zip(&encoded_pages) {
+        let payload_len = u32::try_from(encoded.payload.len())
+            .or_message(F3dzError::InvalidArgument, "page payload exceeds u32 length")?;
         let index = PageIndexEntry {
             page_x: page.page_x,
             page_y: page.page_y,
@@ -154,18 +89,14 @@ pub fn encode_dem(
             max_abs_err: encoded.max_abs_err,
             base_max_abs_err: encoded.base_max_abs_err,
             sample_count: page.width * page.height,
-            nan_count: page.nan_count,
+            nan_count: page.source.iter().filter(|value| value.is_nan()).count() as u32,
         };
-        payload_offset = payload_offset
-            .checked_add(u64::from(payload_len))
-            .ok_or_else(|| F3dzError::InvalidArgument("container payload overflow".to_string()))?;
+        payload_offset = payload_offset.checked_add(u64::from(payload_len))
+            .or_message(F3dzError::InvalidArgument, "container payload overflow")?;
         entries.push(index);
-        payloads.push(encoded.payload);
     }
     let mut out = write_prefix(&header, &entries)?;
-    for payload in payloads {
-        out.extend_from_slice(&payload);
-    }
+    extend_slices!(out, for encoded in encoded_pages => &encoded.payload);
     Ok(out)
 }
 
@@ -182,84 +113,89 @@ pub(crate) fn flate2_baseline_size(
     use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
 
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| F3dzError::InvalidArgument("DEM element count overflow".to_string()))?;
-    if values.len() != expected {
-        return Err(F3dzError::InvalidArgument(format!(
-            "DEM contains {} values, expected {expected}",
-            values.len()
-        )));
-    }
-    let header = ContainerHeader::new(
-        width,
-        height,
-        options.tile_size,
-        options.epsilon,
-        false,
-        options.height_datum.clone(),
-    )?;
-    let pages_x = width.div_ceil(u32::from(options.tile_size));
-    let pages_y = height.div_ceil(u32::from(options.tile_size));
+    let header = source_header(values, width, height, options, false)?;
     let mut total = usize::try_from(header.payload_offset)
-        .map_err(|_| F3dzError::InvalidArgument("baseline prefix exceeds usize".to_string()))?;
-    for page_y in 0..pages_y {
-        for page_x in 0..pages_x {
-            let page_width =
-                (width - page_x * u32::from(options.tile_size)).min(u32::from(options.tile_size));
-            let page_height =
-                (height - page_y * u32::from(options.tile_size)).min(u32::from(options.tile_size));
-            let source = extract_page(
-                values,
-                width as usize,
-                page_x as usize * options.tile_size as usize,
-                page_y as usize * options.tile_size as usize,
-                page_width as usize,
-                page_height as usize,
-            );
-            let quantized = quantize_source(&source, options.epsilon * 2.0, options.epsilon)?;
-            let tokens = encode_residual_tokens(
-                &quantized,
-                page_width as usize,
-                PREDICTOR_LORENZO,
-                PlaneModel::default(),
-                None,
-            )?;
-            let mut words = Vec::with_capacity(tokens.len() * 4);
-            for token in tokens {
-                words.extend_from_slice(&token.to_le_bytes());
-            }
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
-            encoder.write_all(&words).map_err(|error| {
-                F3dzError::InvalidArgument(format!("baseline zlib write failed: {error}"))
-            })?;
-            let compressed = encoder.finish().map_err(|error| {
-                F3dzError::InvalidArgument(format!("baseline zlib finish failed: {error}"))
-            })?;
-            total = total
-                .checked_add(compressed.len())
-                .ok_or_else(|| F3dzError::InvalidArgument("baseline size overflow".to_string()))?;
-        }
+        .map_err(|_| F3dzError::argument("baseline prefix exceeds usize"))?;
+    for page in source_pages(values, &header) {
+        let quantized = quantize_source(&page.source, options.epsilon * 2.0, options.epsilon)?;
+        let tokens = encode_residual_tokens(
+            &quantized,
+            page.width as usize,
+            PREDICTOR_LORENZO,
+            PlaneModel::default(),
+            None,
+        )?;
+        let mut words = Vec::with_capacity(tokens.len() * 4);
+        extend_slices!(words, for token in tokens => &token.to_le_bytes());
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&words).map_err(|error| {
+            F3dzError::InvalidArgument(format!("baseline zlib write failed: {error}"))
+        })?;
+        let compressed = encoder.finish().map_err(|error| {
+            F3dzError::InvalidArgument(format!("baseline zlib finish failed: {error}"))
+        })?;
+        total = total.checked_add(compressed.len())
+            .or_message(F3dzError::InvalidArgument, "baseline size overflow")?;
     }
     Ok(total)
 }
 
-struct PageJob {
+fn source_header(
+    values: &[f32],
+    width: u32,
+    height: u32,
+    options: &EncodeOptions,
+    progressive: bool,
+) -> F3dzResult<ContainerHeader> {
+    let expected = (width as usize).checked_mul(height as usize)
+        .or_message(F3dzError::InvalidArgument, "DEM element count overflow")?;
+    reject_if!(values.len() != expected =>
+        F3dzError::InvalidArgument(format!("DEM contains {} values, expected {expected}", values.len())));
+    ContainerHeader::new(
+        width,
+        height,
+        options.tile_size,
+        options.epsilon,
+        progressive,
+        options.height_datum.clone(),
+    )
+}
+
+struct SourcePage {
     page_x: u32,
     page_y: u32,
     width: u32,
     height: u32,
-    nan_count: u32,
     source: Vec<f32>,
 }
 
-struct EncodedPageJob {
-    page_x: u32,
-    page_y: u32,
-    width: u32,
-    height: u32,
-    nan_count: u32,
-    encoded: EncodedPage,
+/// Enumerate pages in the same row-major order as the serialized index.
+fn source_pages<'a>(
+    values: &'a [f32],
+    header: &'a ContainerHeader,
+) -> impl Iterator<Item = SourcePage> + 'a {
+    let tile = u32::from(header.tile_size);
+    let columns = header.width.div_ceil(tile);
+    (0..header.page_count).map(move |index| {
+        let page_x = index % columns;
+        let page_y = index / columns;
+        let x = page_x * tile;
+        let y = page_y * tile;
+        let width = tile.min(header.width - x);
+        let height = tile.min(header.height - y);
+        let mut source = Vec::with_capacity(width as usize * height as usize);
+        for row in y..y + height {
+            let start = row as usize * header.width as usize + x as usize;
+            source.extend_from_slice(&values[start..start + width as usize]);
+        }
+        SourcePage {
+            page_x,
+            page_y,
+            width,
+            height,
+            source,
+        }
+    })
 }
 
 struct EncodedPage {
@@ -281,17 +217,10 @@ fn encode_page(
 ) -> F3dzResult<EncodedPage> {
     let fine_step = epsilon * 2.0;
     let fine_quantized = quantize_source(source, fine_step, epsilon)?;
-    let base_step = if progressive {
-        epsilon * 8.0
-    } else {
-        fine_step
-    };
+    let base_step = select_value!(progressive => epsilon * 8.0; otherwise fine_step);
     let base_bound = if progressive { epsilon * 4.0 } else { epsilon };
-    let base_quantized = if progressive {
-        quantize_source(source, base_step, base_bound)?
-    } else {
-        fine_quantized.clone()
-    };
+    let base_quantized = select_value!(progressive =>
+        quantize_source(source, base_step, base_bound)?; otherwise fine_quantized.clone());
     let (predictor_id, selected_plane, base_scale, base_tokens, mut base_layer) =
         select_predictor_layer(&base_quantized, width, height, force_order_zero)?;
     let base_residual_tokens =
@@ -354,9 +283,7 @@ fn encode_page(
                 .is_some_and(|direct| direct.len() <= enhancement_layer.len()));
     if gpu_direct {
         base_layer = base_direct_layer.expect("direct base layer was proven available");
-        if let Some(layer) = enhancement_direct_layer {
-            enhancement_layer = layer;
-        }
+        apply_if!(let Some(layer) = enhancement_direct_layer => enhancement_layer = layer)
     }
     let reconstructed = reconstruct_values(&refined_quantized, fine_step);
     let max_abs_err = checked_max_error(source, &reconstructed, epsilon)?;
@@ -375,19 +302,10 @@ fn encode_page(
     put_i32(&mut payload, 12, selected_plane.x_slope);
     put_i32(&mut payload, 16, selected_plane.y_slope);
     put_i32(&mut payload, 20, selected_plane.intercept);
-    put_u32(
-        &mut payload,
-        24,
-        u32::try_from(base_layer.len())
-            .map_err(|_| F3dzError::InvalidArgument("base rANS layer too large".to_string()))?,
-    );
-    put_u32(
-        &mut payload,
-        28,
-        u32::try_from(enhancement_layer.len()).map_err(|_| {
-            F3dzError::InvalidArgument("enhancement rANS layer too large".to_string())
-        })?,
-    );
+    repeat_calls! { run [function put_len_u32; before (&mut payload) then (?)];
+        (24, base_layer.len(), "base rANS layer too large"),
+        (28, enhancement_layer.len(), "enhancement rANS layer too large"),
+    };
     put_u32(&mut payload, 32, source.len() as u32);
     put_u32(&mut payload, 36, fine_step.to_bits());
     put_u32(&mut payload, 40, base_step.to_bits());
@@ -395,7 +313,7 @@ fn encode_page(
     put_u32(&mut payload, 48, enhancement_scale);
     payload.extend_from_slice(&base_layer);
     let base_layer_len = u32::try_from(payload.len())
-        .map_err(|_| F3dzError::InvalidArgument("base page prefix too large".to_string()))?;
+        .map_err(|_| F3dzError::argument("base page prefix too large"))?;
     payload.extend_from_slice(&enhancement_layer);
     Ok(EncodedPage {
         predictor_id,
@@ -432,14 +350,10 @@ fn select_predictor_layer(
         ));
     }
     let plane = fit_least_squares_plane(quantized, width, height);
-    let lorenzo_tokens = encode_residual_tokens(
-        quantized,
-        width,
-        PREDICTOR_LORENZO,
-        PlaneModel::default(),
-        None,
-    )?;
-    let plane_tokens = encode_residual_tokens(quantized, width, PREDICTOR_PLANE, plane, None)?;
+    repeat_calls! { bind [function encode_residual_tokens; then (?)];
+        lorenzo_tokens => (quantized, width, PREDICTOR_LORENZO, PlaneModel::default(), None),
+        plane_tokens => (quantized, width, PREDICTOR_PLANE, plane, None),
+    };
     let (lorenzo_scale, lorenzo_tokens) = normalize_residual_tokens(&lorenzo_tokens)?;
     let (plane_scale, plane_tokens) = normalize_residual_tokens(&plane_tokens)?;
     let lorenzo_layer = encode_token_layer(&lorenzo_tokens)?;
@@ -471,75 +385,44 @@ pub fn base_only_stream(data: &[u8]) -> F3dzResult<Vec<u8>> {
     // canonical range before copying a single byte into the rewritten file.
     super::decode::decode_dem(data, None)?;
     let (mut header, mut entries) = parse_prefix(data)?;
-    if !header.progressive() || header.base_only() {
-        return Err(F3dzError::InvalidArgument(
-            "base-only rewrite requires a refined progressive stream".to_string(),
-        ));
-    }
+    reject_if!(!header.progressive() || header.base_only() =>
+        F3dzError::argument("base-only rewrite requires a refined progressive stream"));
     header.flags |= FLAG_BASE_ONLY;
     let mut payloads = Vec::with_capacity(entries.len());
     let mut payload_offset = header.payload_offset;
     for (page, entry) in entries.iter_mut().enumerate() {
-        let start = usize::try_from(entry.payload_offset).map_err(|_| F3dzError::CorruptPage {
-            page,
-            reason: "payload offset exceeds usize".to_string(),
-        })?;
-        let full_end = start
-            .checked_add(entry.payload_len as usize)
-            .ok_or_else(|| F3dzError::CorruptPage {
-                page,
-                reason: "payload range overflow".to_string(),
-            })?;
+        let (start, full_end) = entry.payload_bounds(page)?;
         let base_end = start
             .checked_add(entry.base_layer_len as usize)
             .ok_or_else(|| F3dzError::CorruptPage {
                 page,
                 reason: "base payload range overflow".to_string(),
             })?;
-        if full_end > data.len() || base_end > full_end {
-            return Err(F3dzError::Truncated {
-                needed: full_end,
-                available: data.len(),
-            });
-        }
+        reject_if!(full_end > data.len() || base_end > full_end =>
+            F3dzError::Truncated { needed: full_end, available: data.len() });
         let full_payload = &data[start..full_end];
-        if crc32(full_payload) != entry.crc32 {
-            return Err(F3dzError::CorruptPage {
+        reject_if!(crc32(full_payload) != entry.crc32 =>
+            F3dzError::CorruptPage {
                 page,
                 reason: "CRC mismatch before base-only rewrite".to_string(),
             });
-        }
         let mut payload = data[start..base_end].to_vec();
-        put_u16(
-            &mut payload,
-            6,
-            u16::from(
-                PAGE_FLAG_PROGRESSIVE
-                    | PAGE_FLAG_BASE_ONLY
-                    | (entry.flags & (PAGE_FLAG_GPU_FAST | PAGE_FLAG_GPU_DIRECT)),
-            ),
-        );
-        put_u32(&mut payload, 28, 0);
         entry.flags = PAGE_FLAG_PROGRESSIVE
             | PAGE_FLAG_BASE_ONLY
             | (entry.flags & (PAGE_FLAG_GPU_FAST | PAGE_FLAG_GPU_DIRECT));
+        put_u16(&mut payload, 6, u16::from(entry.flags));
+        put_u32(&mut payload, 28, 0);
         entry.payload_offset = payload_offset;
-        entry.payload_len = u32::try_from(payload.len()).map_err(|_| {
-            F3dzError::InvalidArgument("base-only payload exceeds u32 length".to_string())
-        })?;
+        entry.payload_len = u32::try_from(payload.len())
+            .or_message(F3dzError::InvalidArgument, "base-only payload exceeds u32 length")?;
         entry.base_layer_len = entry.payload_len;
         entry.crc32 = crc32(&payload);
-        payload_offset = payload_offset
-            .checked_add(u64::from(entry.payload_len))
-            .ok_or_else(|| {
-                F3dzError::InvalidArgument("base-only container overflow".to_string())
-            })?;
+        payload_offset = payload_offset.checked_add(u64::from(entry.payload_len))
+            .or_message(F3dzError::InvalidArgument, "base-only container overflow")?;
         payloads.push(payload);
     }
     let mut out = write_prefix(&header, &entries)?;
-    for payload in payloads {
-        out.extend_from_slice(&payload);
-    }
+    extend_slices!(out, for payload in payloads => &payload);
     Ok(out)
 }
 
@@ -552,59 +435,28 @@ fn encode_packed_layer(bytes: &[u8]) -> F3dzResult<Vec<u8>> {
     RansEncoded::encode(&bytes)?.to_bytes()
 }
 
-fn extract_page(
-    values: &[f32],
-    full_width: usize,
-    start_x: usize,
-    start_y: usize,
-    width: usize,
-    height: usize,
-) -> Vec<f32> {
-    let mut page = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let start = (start_y + y) * full_width + start_x;
-        page.extend_from_slice(&values[start..start + width]);
-    }
-    page
-}
-
 pub(crate) fn checked_max_error(
     source: &[f32],
     reconstructed: &[f32],
     bound: f32,
 ) -> F3dzResult<f32> {
-    if source.len() != reconstructed.len() {
-        return Err(F3dzError::InvalidArgument(
-            "source/reconstruction length mismatch".to_string(),
-        ));
-    }
+    reject_if!(source.len() != reconstructed.len() =>
+        F3dzError::argument("source/reconstruction length mismatch"));
     let mut max_error = 0.0f32;
     for (index, (&source, &reconstructed)) in source.iter().zip(reconstructed).enumerate() {
         if source.is_nan() {
-            if !reconstructed.is_nan() {
-                return Err(F3dzError::InvalidArgument(format!(
-                    "nodata did not round-trip at sample {index}"
-                )));
-            }
+            reject_if!(!reconstructed.is_nan() =>
+                F3dzError::InvalidArgument(format!("nodata did not round-trip at sample {index}")));
             continue;
         }
         let error = (source - reconstructed).abs();
-        if !error.is_finite() || error > bound {
-            return Err(F3dzError::InvalidArgument(format!(
+        reject_if!(!error.is_finite() || error > bound =>
+            F3dzError::InvalidArgument(format!(
                 "error bound violated at sample {index}: error={error} bound={bound}"
             )));
-        }
         max_error = max_error.max(error);
     }
     Ok(max_error)
-}
-
-fn put_u16(data: &mut [u8], offset: usize, value: u16) {
-    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(data: &mut [u8], offset: usize, value: u32) {
-    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn put_i32(data: &mut [u8], offset: usize, value: i32) {

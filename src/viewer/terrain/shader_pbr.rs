@@ -50,20 +50,16 @@ pub fn terrain_pbr_shader_source() -> std::borrow::Cow<'static, str> {
 }
 
 fn apply_switches(smooth: bool, ridge: Option<f32>) -> std::borrow::Cow<'static, str> {
-    if !smooth && ridge.is_none() {
-        return std::borrow::Cow::Borrowed(TERRAIN_PBR_SHADER);
-    }
+    return_if!(!smooth && ridge.is_none() => std::borrow::Cow::Borrowed(TERRAIN_PBR_SHADER));
     let mut src = TERRAIN_PBR_SHADER.to_string();
-    if smooth {
-        src = src.replacen(SMOOTH_NORMALS_LINE, "const SMOOTH_NORMALS: bool = true;", 1);
-    }
-    if let Some(gain) = ridge {
+    apply_if!(smooth =>
+        src = src.replacen(SMOOTH_NORMALS_LINE, "const SMOOTH_NORMALS: bool = true;", 1));
+    apply_if!(let Some(gain) = ridge =>
         src = src.replacen(
             RIDGE_GAIN_LINE,
             &format!("const RIDGE_GAIN: f32 = {gain:?};"),
             1,
-        );
-    }
+        ));
     std::borrow::Cow::Owned(src)
 }
 
@@ -199,34 +195,23 @@ fn alpha_probe_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         .expect("ALPHA viewer probe pipeline must validate");
         let texture = tracked_create_texture(
             &gpu.device,
-            &wgpu::TextureDescriptor {
-                label: Some("alpha.viewer.probe"),
-                size: wgpu::Extent3d {
-                    width: 3,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+            &crate::core::gpu_types::texture_2d_descriptor(
+                "alpha.viewer.probe",
+                3,
+                1,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            ),
         )
         .unwrap();
         let view = texture.create_view(&Default::default());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[Some(crate::core::gpu_types::color_attachment(
+                    &view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                ))],
                 ..Default::default()
             });
             pass.set_pipeline(&pipeline);

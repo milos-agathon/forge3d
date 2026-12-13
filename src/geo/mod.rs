@@ -2,6 +2,31 @@
 // Geographic utilities including CRS reprojection
 // RELEVANT FILES: src/geo/reproject.rs, python/forge3d/crs.py
 
+// Each row defines a distinct public marker and implements its sealed trait.
+// Constant values follow declaration order. A geoid or CRS also names a body type.
+macro_rules! geographic_tags {
+    ($(#[$trait_doc:meta])* pub trait $tag:ident $fields:tt
+        $($(#[$doc:meta])* $marker:ident $values:tt;)+) => {
+        $(#[$trait_doc])*
+        pub trait $tag: sealed::Sealed + Copy + core::fmt::Debug + 'static $fields
+
+        $(
+            $(#[$doc])*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $marker {}
+            impl sealed::Sealed for $marker {}
+            impl $tag for $marker {
+                geographic_tags!(@fields $fields $values);
+            }
+        )+
+    };
+    (@fields { $(type $assoc:ident: $bound:path;)? $(const $key:ident: $ty:ty;)+ }
+        ($(type $body:ty;)? $($value:expr),+)) => {
+        $(type $assoc = $body;)?
+        $(const $key: $ty = $value;)+
+    };
+}
+
 pub mod body;
 pub mod geodesic;
 pub mod geoid;

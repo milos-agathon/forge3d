@@ -11,10 +11,11 @@ import sys
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from ._native import get_native_module
 from .certificate import _captured_cpu_render
 
@@ -65,7 +66,106 @@ class AtmosphericSmokeCube:
         return domain
 
 
-if _HAS_NATIVE_SMOKE:
+if TYPE_CHECKING:
+    from ._smoke_render import _SmokeRenderMethods
+
+    class SmokeEmitter:
+        def __init__(
+            self,
+            center: tuple[float, float, float] = ...,
+            radius: float = ...,
+            density_rate: float = ...,
+            temperature_rate: float = ...,
+            fuel_rate: float = ...,
+            soot_rate: float = ...,
+            humidity_rate: float = ...,
+            emission_rate: float = ...,
+            velocity: tuple[float, float, float] = ...,
+            start_time: float = ...,
+            end_time: float = ...,
+        ) -> None: ...
+
+
+    class SmokeStepSettings:
+        def __init__(
+            self,
+            dt: float = ...,
+            density_decay: float = ...,
+            temperature_decay: float = ...,
+            velocity_damping: float = ...,
+            diffusion: float = ...,
+            buoyancy: float = ...,
+            vorticity: float = ...,
+            pressure_iterations: int = ...,
+            turbulence_strength: float = ...,
+            turbulence_seed: int = ...,
+            mac_cormack: bool = ...,
+            mass_conservation: bool = ...,
+            terrain_collision: bool = ...,
+            boundary_damping: float = ...,
+            wind: tuple[float, float, float] = ...,
+        ) -> None: ...
+
+
+    class SmokeRenderSettings:
+        def __init__(
+            self,
+            density_scale: float = ...,
+            extinction: float = ...,
+            scattering: float = ...,
+            absorption: float = ...,
+            phase_g: float = ...,
+            step_size: float = ...,
+            max_steps: int = ...,
+            self_shadow: bool = ...,
+            shadow_steps: int = ...,
+            shadow_step_size: float = ...,
+            jitter_strength: float = ...,
+            exposure: float = ...,
+            thin_color: tuple[float, float, float] = ...,
+            dense_color: tuple[float, float, float] = ...,
+            soot_absorption: float = ...,
+            fire_glow: float = ...,
+        ) -> None: ...
+
+
+    class SmokeDomain(_SmokeRenderMethods):
+        dims: tuple[int, int, int]
+        voxel_size: tuple[float, float, float]
+        origin: tuple[float, float, float]
+        time_seconds: float
+        frame_index: int
+        def __init__(
+            self,
+            dims: tuple[int, int, int],
+            voxel_size: tuple[float, float, float] = ...,
+            origin: tuple[float, float, float] = ...,
+            brick_size: tuple[int, int, int] = ...,
+            sparse_threshold: float = ...,
+        ) -> None: ...
+        @classmethod
+        def from_density(
+            cls,
+            density: np.ndarray,
+            voxel_size: tuple[float, float, float] = ...,
+            origin: tuple[float, float, float] = ...,
+        ) -> SmokeDomain: ...
+        def set_density(self, density: np.ndarray) -> None: ...
+        def set_velocity(self, velocity: np.ndarray) -> None: ...
+        def add_emitter(self, emitter: SmokeEmitter, dt: float) -> None: ...
+        def step(
+            self,
+            settings: SmokeStepSettings,
+            emitters: Sequence[SmokeEmitter] | None = ...,
+        ) -> None: ...
+        def to_density_numpy(self) -> np.ndarray: ...
+        def to_velocity_numpy(self) -> np.ndarray: ...
+        def to_particle_age_numpy(self) -> np.ndarray: ...
+        def sample_density(self, position: tuple[float, float, float]) -> float: ...
+        def sample_temperature(self, position: tuple[float, float, float]) -> float: ...
+        def memory_report(self) -> dict[str, Any]: ...
+        def physics_report(self) -> dict[str, Any]: ...
+elif _HAS_NATIVE_SMOKE:
     SmokeDomain = _native.SmokeDomain
     SmokeEmitter = _native.SmokeEmitter
     SmokeStepSettings = _native.SmokeStepSettings
@@ -89,10 +189,8 @@ else:
         def __post_init__(self) -> None:
             self.center = _tuple3_float(self.center, "center")
             self.velocity = _tuple3_float(self.velocity, "velocity")
-            if self.radius <= 0.0:
-                raise ValueError("radius must be > 0")
-            if self.end_time < self.start_time:
-                raise ValueError("end_time must be >= start_time")
+            _reject_if(self.radius <= 0.0, "radius must be > 0")
+            _reject_if(self.end_time < self.start_time, "end_time must be >= start_time")
 
     @dataclass
     class SmokeStepSettings:
@@ -113,8 +211,7 @@ else:
         wind: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
         def __post_init__(self) -> None:
-            if self.dt <= 0.0:
-                raise ValueError("dt must be > 0")
+            _reject_if(self.dt <= 0.0, "dt must be > 0")
             self.wind = _tuple3_float(self.wind, "wind")
 
     @dataclass
@@ -259,67 +356,20 @@ else:
 
             old_mass = float(self.density.sum())
             advect_velocity = self.velocity.copy()
-            advected_age = _smoke_advect_scalar(
-                self.particle_age,
-                advect_velocity,
-                xx,
-                yy,
-                zz,
-                settings.dt,
-                self.voxel_size,
-                mac_cormack=settings.mac_cormack,
-                min_value=-1.0,
-            )
-            self.density = _smoke_advect_scalar(
-                self.density,
-                advect_velocity,
-                xx,
-                yy,
-                zz,
-                settings.dt,
-                self.voxel_size,
-                mac_cormack=settings.mac_cormack,
-            )
-            self.temperature = _smoke_advect_scalar(
-                self.temperature,
-                advect_velocity,
-                xx,
-                yy,
-                zz,
-                settings.dt,
-                self.voxel_size,
-                mac_cormack=settings.mac_cormack,
-            )
-            self.fuel = _smoke_advect_scalar(
-                self.fuel,
-                advect_velocity,
-                xx,
-                yy,
-                zz,
-                settings.dt,
-                self.voxel_size,
-                mac_cormack=settings.mac_cormack,
-            )
-            self.soot = _smoke_advect_scalar(
-                self.soot,
-                advect_velocity,
-                xx,
-                yy,
-                zz,
-                settings.dt,
-                self.voxel_size,
-                mac_cormack=settings.mac_cormack,
-            )
-            self.humidity = _smoke_advect_scalar(
-                self.humidity,
-                advect_velocity,
-                xx,
-                yy,
-                zz,
-                settings.dt,
-                self.voxel_size,
-                mac_cormack=settings.mac_cormack,
-            )
+
+            def advect(field: np.ndarray, *, min_value: float = 0.0) -> np.ndarray:
+                return _smoke_advect_scalar(
+                    field, advect_velocity, xx, yy, zz, settings.dt, self.voxel_size,
+                    mac_cormack=settings.mac_cormack,
+                    min_value=min_value,
+                )
+
+            advected_age = advect(self.particle_age, min_value=-1.0)
+            self.density = advect(self.density)
+            self.temperature = advect(self.temperature)
+            self.fuel = advect(self.fuel)
+            self.soot = advect(self.soot)
+            self.humidity = advect(self.humidity)
             if settings.diffusion > 0.0:
                 mix = float(np.clip(settings.diffusion * settings.dt * 32.0, 0.0, 0.25))
                 self.density = _smoke_diffuse_scalar(self.density, mix)
@@ -693,8 +743,7 @@ def interpolate_density_frames(a: np.ndarray, b: np.ndarray, alpha: float) -> np
     alpha = float(np.clip(alpha, 0.0, 1.0))
     a = _as_density(a)
     b = _as_density(b)
-    if a.shape != b.shape:
-        raise ValueError("density frames must have matching shapes")
+    _reject_if(a.shape != b.shape, "density frames must have matching shapes")
     return np.ascontiguousarray(a * (1.0 - alpha) + b * alpha, dtype=np.float32)
 
 
@@ -750,33 +799,29 @@ def _smoke_smoothstep(edge0: float, edge1: float, value: np.ndarray | float) -> 
     return t * t * (3.0 - 2.0 * t)
 
 
+def _smoke_volume_corners(
+    src: np.ndarray, x: np.ndarray, y: np.ndarray, z: np.ndarray,
+) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+    depth, height, width = src.shape
+    x0, y0, z0 = (np.floor(axis).astype(np.int64) for axis in (x, y, z))
+
+    def neighbors(lower: np.ndarray, size: int) -> tuple[np.ndarray, np.ndarray]:
+        return np.clip(lower, 0, size - 1), np.clip(lower + 1, 0, size - 1)
+
+    xs, ys, zs = neighbors(x0, width), neighbors(y0, height), neighbors(z0, depth)
+    corners = tuple(src[iz, iy, ix] for iz in zs for iy in ys for ix in xs)
+    return (x0, y0, z0), corners
+
+
 def _smoke_sample_volume(field: np.ndarray, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
     src = np.asarray(field, dtype=np.float32)
     depth, height, width = src.shape
     valid = (x >= 0.0) & (x <= width - 1.0) & (y >= 0.0) & (y <= height - 1.0) & (z >= 0.0) & (z <= depth - 1.0)
-    x0 = np.floor(x).astype(np.int64)
-    y0 = np.floor(y).astype(np.int64)
-    z0 = np.floor(z).astype(np.int64)
-    x1 = x0 + 1
-    y1 = y0 + 1
-    z1 = z0 + 1
-    x0c = np.clip(x0, 0, width - 1)
-    x1c = np.clip(x1, 0, width - 1)
-    y0c = np.clip(y0, 0, height - 1)
-    y1c = np.clip(y1, 0, height - 1)
-    z0c = np.clip(z0, 0, depth - 1)
-    z1c = np.clip(z1, 0, depth - 1)
+    (x0, y0, z0), corners = _smoke_volume_corners(src, x, y, z)
     wx = x - x0.astype(np.float32)
     wy = y - y0.astype(np.float32)
     wz = z - z0.astype(np.float32)
-    c000 = src[z0c, y0c, x0c]
-    c100 = src[z0c, y0c, x1c]
-    c010 = src[z0c, y1c, x0c]
-    c110 = src[z0c, y1c, x1c]
-    c001 = src[z1c, y0c, x0c]
-    c101 = src[z1c, y0c, x1c]
-    c011 = src[z1c, y1c, x0c]
-    c111 = src[z1c, y1c, x1c]
+    c000, c100, c010, c110, c001, c101, c011, c111 = corners
     c00 = c000 * (1.0 - wx) + c100 * wx
     c10 = c010 * (1.0 - wx) + c110 * wx
     c01 = c001 * (1.0 - wx) + c101 * wx
@@ -825,62 +870,8 @@ def _smoke_local_min_max_volume(
     z: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     src = np.asarray(field, dtype=np.float32)
-    depth, height, width = src.shape
-    x0 = np.floor(x).astype(np.int64)
-    y0 = np.floor(y).astype(np.int64)
-    z0 = np.floor(z).astype(np.int64)
-    x1 = x0 + 1
-    y1 = y0 + 1
-    z1 = z0 + 1
-    x0c = np.clip(x0, 0, width - 1)
-    x1c = np.clip(x1, 0, width - 1)
-    y0c = np.clip(y0, 0, height - 1)
-    y1c = np.clip(y1, 0, height - 1)
-    z0c = np.clip(z0, 0, depth - 1)
-    z1c = np.clip(z1, 0, depth - 1)
-    corners = (
-        src[z0c, y0c, x0c],
-        src[z0c, y0c, x1c],
-        src[z0c, y1c, x0c],
-        src[z0c, y1c, x1c],
-        src[z1c, y0c, x0c],
-        src[z1c, y0c, x1c],
-        src[z1c, y1c, x0c],
-        src[z1c, y1c, x1c],
-    )
+    _, corners = _smoke_volume_corners(src, x, y, z)
     return np.minimum.reduce(corners).astype(np.float32), np.maximum.reduce(corners).astype(np.float32)
-
-
-def _smoke_light_transmittance(
-    density: np.ndarray,
-    soot: np.ndarray,
-    layer_index: int,
-    sun_dir: np.ndarray,
-    settings: Any,
-) -> np.ndarray:
-    depth, _altitude_count, width = density.shape
-    z_grid, x_grid = np.mgrid[0:depth, 0:width].astype(np.float32)
-    y_grid = np.full((depth, width), float(layer_index), dtype=np.float32)
-    step_size = float(getattr(settings, "shadow_step_size", 0.0))
-    if step_size <= 0.0:
-        step_size = 1.0
-    steps = int(max(1, getattr(settings, "shadow_steps", 20)))
-    optical_depth = np.zeros((depth, width), dtype=np.float32)
-    for step_index in range(1, steps + 1):
-        distance = float(step_index) * step_size
-        sample_x = x_grid + float(sun_dir[0]) * distance
-        sample_y = y_grid + float(sun_dir[1]) * distance
-        sample_z = z_grid + float(sun_dir[2]) * distance
-        sample_density = _smoke_sample_volume(density, sample_x, sample_y, sample_z)
-        sample_soot = _smoke_sample_volume(soot, sample_x, sample_y, sample_z)
-        optical_depth += (
-            sample_density
-            * float(settings.density_scale)
-            * float(settings.extinction)
-            * (1.0 + sample_soot * float(settings.soot_absorption) * 0.85)
-            * step_size
-        ).astype(np.float32)
-    return np.exp(-np.clip(optical_depth, 0.0, 9.0)).astype(np.float32)
 
 
 def _smoke_shadow_grid(
@@ -966,10 +957,8 @@ def _smoke_diffuse_scalar(field: np.ndarray, mix: float) -> np.ndarray:
 
 def _as_density(value: np.ndarray) -> np.ndarray:
     arr = np.ascontiguousarray(value, dtype=np.float32)
-    if arr.ndim != 3:
-        raise ValueError("density must be a 3D array shaped (z, y, x)")
-    if not np.isfinite(arr).all():
-        raise ValueError("density contains non-finite values")
+    _reject_if(arr.ndim != 3, "density must be a 3D array shaped (z, y, x)")
+    _reject_if(not np.isfinite(arr).all(), "density contains non-finite values")
     return arr
 
 
@@ -977,8 +966,7 @@ def _as_velocity(value: np.ndarray, density_shape: tuple[int, int, int]) -> np.n
     arr = np.ascontiguousarray(value, dtype=np.float32)
     if arr.shape != density_shape + (3,):
         raise ValueError(f"velocity must be shaped {density_shape + (3,)}")
-    if not np.isfinite(arr).all():
-        raise ValueError("velocity contains non-finite values")
+    _reject_if(not np.isfinite(arr).all(), "velocity contains non-finite values")
     return arr
 
 
@@ -1015,9 +1003,7 @@ def _preferred_zyx_order(dims: Sequence[str]) -> tuple[str, str, str] | None:
     z = next((by_lower[name] for name in z_names if name in by_lower), None)
     y = next((by_lower[name] for name in y_names if name in by_lower), None)
     x = next((by_lower[name] for name in x_names if name in by_lower), None)
-    if z and y and x:
-        return (z, y, x)
-    return None
+    return (z, y, x) if z and y and x else None
 
 
 def _levels_from_dataset(ds: Any) -> tuple[float, ...]:

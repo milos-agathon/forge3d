@@ -1,8 +1,7 @@
 //! Bundle manifest schema and I/O.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use super::BUNDLE_VERSION;
 
@@ -124,12 +123,8 @@ impl BundleManifest {
         let data = std::fs::read_to_string(path)?;
         let manifest: Self = serde_json::from_str(&data)?;
 
-        if manifest.version > BUNDLE_VERSION {
-            return Err(BundleError::VersionMismatch {
-                expected: BUNDLE_VERSION,
-                got: manifest.version,
-            });
-        }
+        reject_if!(manifest.version > BUNDLE_VERSION =>
+            BundleError::VersionMismatch { expected: BUNDLE_VERSION, got: manifest.version });
 
         Ok(manifest)
     }
@@ -149,11 +144,8 @@ impl BundleManifest {
     /// Verify a file's checksum
     pub fn verify_checksum(&self, rel_path: &str, actual_hash: &str) -> BundleResult<()> {
         if let Some(expected) = self.checksums.get(rel_path) {
-            if expected != actual_hash {
-                return Err(BundleError::ChecksumMismatch {
-                    path: rel_path.to_string(),
-                });
-            }
+            reject_if!(expected != actual_hash =>
+                BundleError::ChecksumMismatch { path: rel_path.to_string() });
         }
         Ok(())
     }
@@ -181,8 +173,5 @@ fn chrono_timestamp() -> String {
     let minute = (day_secs % 3600) / 60;
     let second = day_secs % 60;
 
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        years, month, day, hour, minute, second
-    )
+    format!("{years:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }

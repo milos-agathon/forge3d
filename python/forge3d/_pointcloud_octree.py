@@ -12,6 +12,14 @@ if TYPE_CHECKING:
     from .pointcloud import OctreeBounds, OctreeKey, OctreeNode
 
 
+def midpoint(minimum, maximum) -> tuple[float, float, float]:
+    return (
+        (minimum[0] + maximum[0]) / 2,
+        (minimum[1] + maximum[1]) / 2,
+        (minimum[2] + maximum[2]) / 2,
+    )
+
+
 def bounds_for_key(root_bounds: Optional[OctreeBounds], key: OctreeKey) -> OctreeBounds:
     """Subdivide each axis using the key's bits, from root to leaf.
 
@@ -30,7 +38,7 @@ def bounds_for_key(root_bounds: Optional[OctreeBounds], key: OctreeKey) -> Octre
 
     for depth in range(key.depth):
         shift = key.depth - depth - 1
-        mid = [(min_pt[axis] + max_pt[axis]) / 2 for axis in range(3)]
+        mid = midpoint(min_pt, max_pt)
         for axis, coordinate in enumerate(coordinates):
             if (coordinate >> shift) & 1:
                 min_pt[axis] = mid[axis]

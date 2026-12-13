@@ -73,9 +73,7 @@ impl ClipmapVertex {
     pub fn set_globe_position(&mut self, position: Vec3, geodetic_up: Vec3) {
         self.position = position.to_array();
         self.normal_oct = encode_octahedral(geodetic_up);
-        if self.morph_data[1] >= 0.0 {
-            self.morph_data[1] = -self.morph_data[1] - 1.0;
-        }
+        apply_if!(self.morph_data[1] >= 0.0 => self.morph_data[1] = -self.morph_data[1] - 1.0)
     }
 
     pub fn is_skirt(&self) -> bool {
@@ -89,22 +87,14 @@ impl ClipmapVertex {
     /// Return the encoded curvature-safe depth for globe skirts, while flat
     /// vertices retain their legacy camera-mode depth contract.
     pub fn skirt_depth_or(&self, legacy_flat_depth: f32) -> f32 {
-        if !self.is_skirt() {
-            return 0.0;
-        }
-        if self.is_globe() && self.morph_data[0].is_finite() {
-            (-self.morph_data[0]).max(0.0)
-        } else {
-            legacy_flat_depth.max(0.0)
-        }
+        return_if!(!self.is_skirt() => 0.0);
+        select_value!(self.is_globe() && self.morph_data[0].is_finite() =>
+            (-self.morph_data[0]).max(0.0); otherwise legacy_flat_depth.max(0.0))
     }
 
     pub fn ring_index(&self) -> u32 {
-        if self.is_globe() {
-            (-self.morph_data[1] - 1.0) as u32
-        } else {
-            self.morph_data[1] as u32
-        }
+        select_value!(self.is_globe() =>
+            (-self.morph_data[1] - 1.0) as u32; otherwise self.morph_data[1] as u32)
     }
 
     pub fn is_globe(&self) -> bool {
@@ -116,26 +106,16 @@ impl ClipmapVertex {
     }
 
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &Self::ATTRIBUTES,
-        }
+        crate::core::gpu_types::descriptor::vertex_layout::<Self>(&Self::ATTRIBUTES)
     }
 }
 
 fn sign_not_zero(value: f32) -> f32 {
-    if value >= 0.0 {
-        1.0
-    } else {
-        -1.0
-    }
+    select_value!(value >= 0.0 => 1.0; otherwise -1.0)
 }
 
 fn encode_octahedral(normal: Vec3) -> [f32; 2] {
-    if !normal.is_finite() || normal.length_squared() == 0.0 {
-        return [0.0, 0.0];
-    }
+    return_if!(!normal.is_finite() || normal.length_squared() == 0.0 => [0.0, 0.0]);
     let normal = normal.normalize();
     let projected = normal / (normal.x.abs() + normal.y.abs() + normal.z.abs());
     let encoded = if projected.z < 0.0 {

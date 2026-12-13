@@ -1,6 +1,7 @@
 // src/viewer/init/composite_init.rs
 // Composite pipeline initialization for the Viewer
 
+use crate::core::gpu_types::DeviceSetup as _;
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, Device, RenderPipeline};
 
@@ -52,61 +53,14 @@ fn fs_main(inp: VSOut) -> @location(0) vec4<f32> {
 
 /// Create composite bind group layout
 pub fn create_composite_bind_group_layout(device: &Arc<Device>) -> BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.comp.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
+    use crate::core::gpu_types::layout;
+    device.bind_group_layout("viewer.comp.bgl", &[
+        layout::unfilterable_texture_2d(0, wgpu::ShaderStages::FRAGMENT),
+        layout::unfilterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
+        layout::unfilterable_texture_2d(2, wgpu::ShaderStages::FRAGMENT),
+        layout::uniform(3, wgpu::ShaderStages::FRAGMENT),
+        layout::unfilterable_texture_2d(4, wgpu::ShaderStages::FRAGMENT),
+    ])
 }
 
 /// Create composite render pipeline
@@ -115,46 +69,17 @@ pub fn create_composite_pipeline(
     comp_bgl: &BindGroupLayout,
     surface_format: wgpu::TextureFormat,
 ) -> RenderPipeline {
-    let comp_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.comp.shader",
-        COMPOSITE_SHADER,
-    );
+    use crate::core::gpu_types::descriptor;
+    let comp_shader = device.registered_shader("viewer.comp.shader", COMPOSITE_SHADER);
 
-    let comp_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.comp.pl"),
-        bind_group_layouts: &[comp_bgl],
-        push_constant_ranges: &[],
-    });
+    let comp_pl_layout =
+        device.create_pipeline_layout(&descriptor::pipeline_layout("viewer.comp.pl", &[comp_bgl]));
 
     crate::core::shader_registry::with_error_scope(device, "viewer.comp.pipeline", || {
-        crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("viewer.comp.pipeline"),
-                layout: Some(&comp_pl_layout),
-                vertex: wgpu::VertexState {
-                    module: &comp_shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &comp_shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+        descriptor::fullscreen_main(
+            device, "viewer.comp.pipeline",
+            &comp_pl_layout, &comp_shader,
+            surface_format,
         )
     })
 }

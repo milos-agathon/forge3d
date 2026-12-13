@@ -196,9 +196,7 @@ def _finite_sum3(a: float, b: float, c: float) -> float:
     n = a / m + b / m + c / m
     if n == 0.0:
         return 0.0
-    if abs(n) > _F64_MAX / m:
-        return math.copysign(math.inf, n)
-    return n * m
+    return math.copysign(math.inf, n) if abs(n) > _F64_MAX / m else n * m
 
 
 def _round_saturating_int(values: "np.ndarray", dtype: "np.dtype") -> "np.ndarray":

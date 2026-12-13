@@ -34,22 +34,18 @@ impl PolarStereographicA {
     }
 
     pub fn forward(&self, lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-        if self.lat0_deg.abs() != 90.0 {
-            return Err(ProjError::Domain(
+        reject_if! {
+            via ProjError::Domain;
+            self.lat0_deg.abs() != 90.0 =>
                 "polar stereographic variant A requires a polar natural origin".to_string(),
-            ));
-        }
-        if lat_deg.abs() > 90.0 || !lon_deg.is_finite() {
-            return Err(ProjError::Domain(format!(
-                "polar stereographic input out of range: lon={lon_deg}, lat={lat_deg}"
-            )));
+            lat_deg.abs() > 90.0 || !lon_deg.is_finite() =>
+                format!("polar stereographic input out of range: lon={lon_deg}, lat={lat_deg}"),
         }
         let rho = self.rho(lat_deg);
         let theta = (lon_deg - self.lon0_deg).to_radians();
-        let (de, dn) = if self.north() {
-            (rho * theta.sin(), -rho * theta.cos())
-        } else {
-            (rho * theta.sin(), rho * theta.cos())
+        let (de, dn) = select_value! {
+            self.north() => (rho * theta.sin(), -rho * theta.cos());
+            otherwise (rho * theta.sin(), rho * theta.cos()),
         };
         Ok((self.false_easting + de, self.false_northing + dn))
     }
@@ -61,15 +57,11 @@ impl PolarStereographicA {
         let rho = de.hypot(dn);
         let t = rho * ((1.0 + e).powf(1.0 + e) * (1.0 - e).powf(1.0 - e)).sqrt()
             / (2.0 * self.ellipsoid.a * self.k0);
-        let lat_abs = if rho == 0.0 {
-            core::f64::consts::FRAC_PI_2
-        } else {
-            lat_from_epsg_t(t, e)?
-        };
-        let (lat, lon) = if self.north() {
-            (lat_abs, self.lon0_deg + de.atan2(-dn).to_degrees())
-        } else {
-            (-lat_abs, self.lon0_deg + de.atan2(dn).to_degrees())
+        let lat_abs = select_value!(rho == 0.0 =>
+            core::f64::consts::FRAC_PI_2; otherwise lat_from_epsg_t(t, e)?);
+        let (lat, lon) = select_value! {
+            self.north() => (lat_abs, self.lon0_deg + de.atan2(-dn).to_degrees());
+            otherwise (-lat_abs, self.lon0_deg + de.atan2(dn).to_degrees()),
         };
         Ok((lon, lat.to_degrees()))
     }

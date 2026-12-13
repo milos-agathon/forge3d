@@ -85,27 +85,21 @@ pub(crate) fn atmosphere_bake_luts(
 /// Convert the complete AETHER wavelength basis to linear sRGB.
 #[pyfunction]
 pub(crate) fn atmosphere_spectral_to_linear_rgb(samples: Vec<f32>) -> PyResult<(f32, f32, f32)> {
-    if samples.len() != NUM_WAVELENGTHS {
-        return Err(PyValueError::new_err(format!(
+    reject_if! {
+        via PyValueError::new_err;
+        samples.len() != NUM_WAVELENGTHS => format!(
             "AETHER requires exactly {NUM_WAVELENGTHS} wavelength samples, got {}",
             samples.len()
-        )));
-    }
-    if samples.iter().any(|value| !value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "AETHER wavelength samples must all be finite",
-        ));
+        ),
+        samples.iter().any(|value| !value.is_finite()) => "AETHER wavelength samples must all be finite",
     }
     let rgb = spectral_to_linear_rgb(&samples);
     Ok((rgb[0], rgb[1], rgb[2]))
 }
 
 fn sun_direction(elevation_deg: f32) -> PyResult<[f32; 3]> {
-    if !elevation_deg.is_finite() || !(-90.0..=90.0).contains(&elevation_deg) {
-        return Err(PyValueError::new_err(
-            "sun_elevation_deg must be finite and in [-90, 90]",
-        ));
-    }
+    reject_if!(!elevation_deg.is_finite() || !(-90.0..=90.0).contains(&elevation_deg) =>
+        PyValueError::new_err("sun_elevation_deg must be finite and in [-90, 90]"));
     let elevation = elevation_deg.to_radians();
     Ok([0.0, elevation.sin(), elevation.cos()])
 }
@@ -129,11 +123,8 @@ pub(crate) fn atmosphere_generate_environment(
     ground_albedo: f32,
     mode: &str,
 ) -> PyResult<PyObject> {
-    if width < 2 || height < 2 || width > 2048 || height > 1024 {
-        return Err(PyValueError::new_err(
-            "AETHER environment dimensions must be 2..2048 by 2..1024",
-        ));
-    }
+    reject_if!(width < 2 || height < 2 || width > 2048 || height > 1024 =>
+        PyValueError::new_err("AETHER environment dimensions must be 2..2048 by 2..1024"));
     let config = config(turbidity, ozone_du, mie_g, ground_albedo, 4)?;
     let sun = sun_direction(sun_elevation_deg)?;
     let rgb_linear = match mode {
@@ -170,9 +161,7 @@ pub(crate) fn atmosphere_generate_environment(
     let array = Array3::from_shape_vec((height as usize, width as usize, 3), rgb_linear)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let report = PyDict::new_bound(py);
-    report.set_item("width", width)?;
-    report.set_item("height", height)?;
-    report.set_item("mode", mode)?;
+    set_dict_fields!(report; width, height, mode);
     report.set_item("linear_hdr", true)?;
     report.set_item("rgb_linear", array.into_pyarray_bound(py))?;
     Ok(report.into())

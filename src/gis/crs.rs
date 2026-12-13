@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
-use crate::gis::affine::validate_bounds_tuple;
-use crate::gis::error::{GisError, GisResult};
+use crate::geo::body::Body;
+use crate::geo::projections::{
+    epsg_projection_definition, ProjError, ProjResult, ProjectionDefinition,
+};
+use crate::gis::{affine::validate_bounds_tuple, error::{GisError, GisResult}};
 use crate::gis::raster_write::CrsSpec;
 use crate::gis::types::{RasterBounds, RasterInfo, RasterWarning, WARNING_MISSING_CRS};
 
@@ -16,6 +19,34 @@ pub struct CrsInspection {
     pub axis_order: Option<String>,
     pub axis_order_policy: String,
     pub warnings: Vec<RasterWarning>,
+}
+
+pub(super) fn validate_wkt_structure(value: &str) -> GisResult<String> {
+    let trimmed = value.trim();
+    reject_if!(!looks_like_wkt(trimmed) =>
+        GisError::crs_message("CRS WKT must start with a supported WKT CRS token"));
+    let mut depth = 0i32;
+    for ch in trimmed.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                reject_if!(
+                    depth < 0 => GisError::crs_message("CRS WKT has unbalanced brackets")
+                );
+            }
+            _ => {}
+        }
+    }
+    reject_if!(depth != 0 => GisError::crs_message("CRS WKT has unbalanced brackets"));
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn looks_like_wkt(value: &str) -> bool {
+    let upper = value.trim_start().to_ascii_uppercase();
+    ["GEOGCRS[", "PROJCRS[", "GEOGCS[", "PROJCS["]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
 }
 
 pub fn inspect_info_crs(info: &RasterInfo, source_kind: &str) -> GisResult<CrsInspection> {
@@ -50,7 +81,7 @@ pub fn inspect_crs_spec(spec: &CrsSpec, source_kind: &str) -> CrsInspection {
 
 pub fn require_crs(info: &RasterInfo) -> GisResult<CrsSpec> {
     CrsSpec::from_raster_info(info)
-        .ok_or_else(|| GisError::MissingCrs("missing_crs: raster has no CRS metadata".to_string()))
+        .ok_or_else(|| GisError::missing_crs("raster has no CRS metadata"))
 }
 
 pub fn crs_equal(left: &CrsSpec, right: &CrsSpec) -> bool {
@@ -67,16 +98,13 @@ pub fn authority_map(spec: &CrsSpec) -> Option<HashMap<String, String>> {
 
 pub fn epsg_code(spec: &CrsSpec) -> Option<u32> {
     if let Some((name, code)) = &spec.authority {
-        if name.eq_ignore_ascii_case("EPSG") {
-            return code.parse().ok();
-        }
+        return_if!(name.eq_ignore_ascii_case("EPSG") => code.parse().ok());
     }
-    if spec
-        .wkt
-        .as_deref()
-        .is_some_and(|wkt| wkt.to_ascii_uppercase().contains("WGS 84"))
-    {
-        return Some(4326);
+    return_if! {
+        spec
+            .wkt
+            .as_deref()
+            .is_some_and(|wkt| wkt.to_ascii_uppercase().contains("WGS 84")) => Some(4326),
     }
     None
 }
@@ -110,9 +138,7 @@ fn body_fixed_body(code: u32) -> GisResult<&'static crate::geo::body::Body> {
     match code {
         301 => Ok(&crate::geo::body::MOON),
         499 => Ok(&crate::geo::body::MARS),
-        _ => Err(GisError::InvalidCrs(format!(
-            "unsupported FORGE3D body-fixed code {code}"
-        ))),
+        _ => Err(GisError::crs_message(format_args!("unsupported FORGE3D body-fixed code {code}"))),
     }
 }
 
@@ -127,20 +153,23 @@ fn explicit_planetocentric_projection(
     }
 }
 
+fn iau_ellipsoid(body: &Body, code: u32) -> GisResult<crate::geo::projections::Ellipsoid> {
+    crate::geo::projections::iau_ellipsoid(body, code)
+        .ok_or_else(|| GisError::InvalidCrs(format!("unsupported IAU code {code}")))
+}
+
 fn validate_planetocentric_projection(
     code: u32,
     projection: crate::geo::projections::ProjectionDefinition,
 ) -> GisResult<&'static crate::geo::body::Body> {
     let body = iau_body(code)?;
-    let expected = crate::geo::projections::iau_ellipsoid(body, code)
-        .ok_or_else(|| GisError::InvalidCrs(format!("unsupported IAU code {code}")))?;
+    let expected = iau_ellipsoid(body, code)?;
     let actual = planetocentric_projection_ellipsoid(projection)?;
-    if !ellipsoids_equivalent(actual, expected) {
-        return Err(GisError::InvalidCrs(format!(
+    reject_if!(!ellipsoids_equivalent(actual, expected) =>
+        GisError::InvalidCrs(format!(
             "body mismatch: explicit projection ellipsoid does not match {} IAU:{code}",
             body.name
         )));
-    }
     Ok(body)
 }
 
@@ -151,9 +180,7 @@ fn planetocentric_projection_ellipsoid(
     match projection {
         P::PlanetocentricEquirectangular(projection) => Ok(projection.ellipsoid),
         P::PlanetocentricPolarStereographicA(projection) => Ok(projection.ellipsoid),
-        _ => Err(GisError::InvalidCrs(
-            "custom projection is not planetocentric".to_string(),
-        )),
+        _ => Err(GisError::crs_message("custom projection is not planetocentric")),
     }
 }
 
@@ -165,17 +192,15 @@ fn planetocentric_projection_body(
         a: crate::geo::body::MARS.ellipsoid.a,
         f: 0.0,
     };
-    if ellipsoids_equivalent(ellipsoid, crate::geo::body::MOON.ellipsoid) {
-        Ok(&crate::geo::body::MOON)
-    } else if ellipsoids_equivalent(ellipsoid, crate::geo::body::MARS.ellipsoid)
-        || ellipsoids_equivalent(ellipsoid, mars_sphere)
-    {
-        Ok(&crate::geo::body::MARS)
-    } else {
-        Err(GisError::InvalidCrs(
+    select_value! {
+        ellipsoids_equivalent(ellipsoid, crate::geo::body::MOON.ellipsoid) =>
+            Ok(&crate::geo::body::MOON),
+        ellipsoids_equivalent(ellipsoid, crate::geo::body::MARS.ellipsoid)
+            || ellipsoids_equivalent(ellipsoid, mars_sphere) => Ok(&crate::geo::body::MARS);
+        otherwise Err(GisError::InvalidCrs(
             "explicit planetocentric projection ellipsoid does not match a registered body"
                 .to_string(),
-        ))
+        )),
     }
 }
 
@@ -251,18 +276,13 @@ pub(crate) fn native_crs_metadata(
 }
 
 pub fn canonical_label(spec: &CrsSpec) -> GisResult<String> {
-    if let Some(projection) = spec.projection {
-        return Ok(format!("forge3d:{projection:?}"));
+    apply_if! {
+        let Some(projection) = spec.projection => return Ok(format!("forge3d:{projection:?}")),
+        let Some((name, code)) = &spec.authority =>
+            return Ok(format!("{}:{code}", name.to_ascii_uppercase())),
+        let Some(wkt) = &spec.wkt => return Ok(wkt.clone()),
     }
-    if let Some((name, code)) = &spec.authority {
-        return Ok(format!("{}:{code}", name.to_ascii_uppercase()));
-    }
-    if let Some(wkt) = &spec.wkt {
-        return Ok(wkt.clone());
-    }
-    Err(GisError::MissingCrs(
-        "missing_crs: CRS definition is empty".to_string(),
-    ))
+    Err(GisError::missing_crs("CRS definition is empty"))
 }
 
 pub fn transform_bounds(
@@ -283,25 +303,14 @@ pub fn transform_bounds_densified(
     dst: &CrsSpec,
     densify: u32,
 ) -> GisResult<RasterBounds> {
-    if crs_equal(src, dst) {
-        return Ok(bounds);
-    }
-    if densify == 0 {
-        return Err(GisError::InvalidArgument(
-            "invalid_argument: transform_bounds densify must be at least 1".to_string(),
-        ));
-    }
+    return_if!(crs_equal(src, dst) => Ok(bounds));
+    reject_if!(
+        densify == 0 => GisError::invalid_argument("transform_bounds densify must be at least 1")
+    );
     let n = densify as usize;
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    let mut extent = RasterBounds::EMPTY;
     let mut fold = |x: f64, y: f64| -> GisResult<()> {
-        let (tx, ty) = transform_point(x, y, src, dst)?;
-        min_x = min_x.min(tx);
-        max_x = max_x.max(tx);
-        min_y = min_y.min(ty);
-        max_y = max_y.max(ty);
+        extent = extent.union(RasterBounds::point(transform_point(x, y, src, dst)?));
         Ok(())
     };
     for i in 0..=n {
@@ -313,106 +322,104 @@ pub fn transform_bounds_densified(
         fold(bounds.left, y)?;
         fold(bounds.right, y)?;
     }
-    validate_bounds_tuple((min_x, min_y, max_x, max_y), false)
+    validate_bounds_tuple(extent.tuple(), false)
 }
 
 /// Check whether a CRS pair is dispatchable by the built-in engine without
 /// evaluating any coordinate.
-pub fn transform_pair_supported(src: &CrsSpec, dst: &CrsSpec) -> GisResult<()> {
-    use crate::geo::projections::epsg_projection_definition;
-    for code in [iau_code(src), iau_code(dst)].into_iter().flatten() {
-        iau_body(code)?;
-    }
-    for code in [body_fixed_code(src), body_fixed_code(dst)]
-        .into_iter()
-        .flatten()
-    {
-        body_fixed_body(code)?;
-    }
-    if crs_equal(src, dst) {
-        return Ok(());
-    }
-    if let (Some(projection), Some(code)) = (explicit_planetocentric_projection(src), iau_code(dst))
-    {
-        validate_planetocentric_projection(code, projection)?;
-        return Ok(());
-    }
-    if let (Some(code), Some(projection)) = (iau_code(src), explicit_planetocentric_projection(dst))
-    {
-        validate_planetocentric_projection(code, projection)?;
-        return Ok(());
-    }
-    let projection_and_fixed = match (
-        explicit_planetocentric_projection(src),
-        body_fixed_code(dst),
-        body_fixed_code(src),
-        explicit_planetocentric_projection(dst),
-    ) {
-        (Some(projection), Some(fixed), None, None)
-        | (None, None, Some(fixed), Some(projection)) => Some((projection, fixed)),
-        _ => None,
-    };
-    if let Some((projection, fixed)) = projection_and_fixed {
-        let projection_body = planetocentric_projection_body(projection)?;
-        let fixed_body = body_fixed_body(fixed)?;
-        if projection_body == fixed_body {
-            return Ok(());
-        }
-        return Err(GisError::InvalidCrs(format!(
-            "body mismatch: {} projection cannot transform to {} body-fixed CRS",
-            projection_body.name, fixed_body.name
+fn unsupported_transform<T>(src: &CrsSpec, dst: &CrsSpec) -> GisResult<T> {
+    Err(GisError::BackendUnavailable(format!(
+        "BackendUnavailable: CRS transform {} to {} requires an unavailable PROJ backend",
+        canonical_label(src)?,
+        canonical_label(dst)?
+    )))
+}
+
+fn common_iau_body(
+    src: &CrsSpec,
+    source: u32,
+    dst: &CrsSpec,
+    target: u32,
+) -> GisResult<&'static Body> {
+    let source_body = iau_body(source)?;
+    let target_body = iau_body(target)?;
+    reject_if!(source_body != target_body =>
+        GisError::InvalidCrs(format!(
+            "body mismatch: {} CRS {} cannot transform to {} CRS {}",
+            source_body.name,
+            canonical_label(src)?,
+            target_body.name,
+            canonical_label(dst)?
         )));
-    }
+    Ok(source_body)
+}
+
+/// Compare two resolved registry bodies, retaining the caller's CRS terminology.
+fn matching_bodies(
+    (source, source_kind): (&'static Body, &str),
+    (target, target_kind): (&'static Body, &str),
+) -> GisResult<&'static Body> {
+    result_if!(
+        source == target => source,
+        GisError::InvalidCrs(format!(
+            "body mismatch: {}{source_kind} cannot transform to {}{target_kind}",
+            source.name, target.name
+        )),
+    )
+}
+
+pub fn transform_pair_supported(src: &CrsSpec, dst: &CrsSpec) -> GisResult<()> {
+    let (src_iau, dst_iau) = (iau_code(src), iau_code(dst));
+    let (src_fixed, dst_fixed) = (body_fixed_code(src), body_fixed_code(dst));
+    try_each!(code in [src_iau, dst_iau].into_iter().flatten() => iau_body(code));
+    try_each!(code in [src_fixed, dst_fixed].into_iter().flatten() => body_fixed_body(code));
+    return_if!(crs_equal(src, dst) => Ok(()));
     let (src_planetocentric, dst_planetocentric) = (
         explicit_planetocentric_projection(src),
         explicit_planetocentric_projection(dst),
     );
+    apply_if!(let Some((code, projection)) = dst_iau
+        .zip(src_planetocentric)
+        .or(src_iau.zip(dst_planetocentric)) =>
+        return validate_planetocentric_projection(code, projection).map(|_| ()));
+    let projection_and_fixed = match (src_planetocentric, dst_fixed, src_fixed, dst_planetocentric)
+    {
+        (Some(projection), Some(fixed), None, None)
+        | (None, None, Some(fixed), Some(projection)) => Some((projection, fixed)),
+        _ => None,
+    };
+    apply_if!(let Some((projection, fixed)) = projection_and_fixed =>
+        return matching_bodies(
+            (planetocentric_projection_body(projection)?, " projection"),
+            (body_fixed_body(fixed)?, " body-fixed CRS"),
+        )
+        .map(|_| ()));
     if src_planetocentric.is_some() || dst_planetocentric.is_some() {
-        if let (Some(source), Some(target)) = (src_planetocentric, dst_planetocentric) {
-            let source_body = planetocentric_projection_body(source)?;
-            let target_body = planetocentric_projection_body(target)?;
-            if source_body == target_body {
-                return Ok(());
-            }
-            return Err(GisError::InvalidCrs(format!(
-                "body mismatch: {} projection cannot transform to {} projection",
-                source_body.name, target_body.name
-            )));
-        }
-        return Err(GisError::InvalidCrs(
-            "planetocentric custom projections cannot be mixed with Earth or untyped custom CRSs"
-                .to_string(),
+        apply_if!(let (Some(source), Some(target)) = (src_planetocentric, dst_planetocentric) =>
+            return matching_bodies(
+                (planetocentric_projection_body(source)?, " projection"),
+                (planetocentric_projection_body(target)?, " projection"),
+            )
+            .map(|_| ()));
+        return Err(GisError::crs_message(
+            "planetocentric custom projections cannot be mixed with Earth or untyped custom CRSs",
         ));
     }
     if src.projection.is_some() || dst.projection.is_some() {
-        if iau_code(src).is_some()
-            || iau_code(dst).is_some()
-            || body_fixed_code(src).is_some()
-            || body_fixed_code(dst).is_some()
-        {
-            return Err(GisError::InvalidCrs(
-                "planetary IAU/body-fixed CRSs cannot be mixed with custom Earth projections"
-                    .to_string(),
+        if src_iau.is_some() || dst_iau.is_some() || src_fixed.is_some() || dst_fixed.is_some() {
+            return Err(GisError::crs_message(
+                "planetary IAU/body-fixed CRSs cannot be mixed with custom Earth projections",
             ));
         }
         return Ok(());
     }
-    match (
-        iau_code(src),
-        body_fixed_code(src),
-        iau_code(dst),
-        body_fixed_code(dst),
-    ) {
+    match (src_iau, src_fixed, dst_iau, dst_fixed) {
         (Some(iau), None, None, Some(fixed)) | (None, Some(fixed), Some(iau), None) => {
-            let geographic_body = iau_body(iau)?;
-            let fixed_body = body_fixed_body(fixed)?;
-            if geographic_body == fixed_body {
-                return Ok(());
-            }
-            return Err(GisError::InvalidCrs(format!(
-                "body mismatch: {} planetary CRS cannot transform to {} body-fixed CRS",
-                geographic_body.name, fixed_body.name
-            )));
+            return matching_bodies(
+                (iau_body(iau)?, " planetary CRS"),
+                (body_fixed_body(fixed)?, " body-fixed CRS"),
+            )
+            .map(|_| ());
         }
         (None, Some(source), None, Some(target)) => {
             return Err(GisError::InvalidCrs(format!(
@@ -423,20 +430,9 @@ pub fn transform_pair_supported(src: &CrsSpec, dst: &CrsSpec) -> GisResult<()> {
         }
         _ => {}
     }
-    match (iau_code(src), iau_code(dst)) {
+    match (src_iau, dst_iau) {
         (Some(source), Some(target)) => {
-            let source_body = iau_body(source)?;
-            let target_body = iau_body(target)?;
-            if source_body == target_body {
-                return Ok(());
-            }
-            return Err(GisError::InvalidCrs(format!(
-                "body mismatch: {} CRS {} cannot transform to {} CRS {}",
-                source_body.name,
-                canonical_label(src)?,
-                target_body.name,
-                canonical_label(dst)?
-            )));
+            return common_iau_body(src, source, dst, target).map(|_| ())
         }
         (Some(code), None) | (None, Some(code)) => {
             let body = iau_body(code)?;
@@ -451,17 +447,11 @@ pub fn transform_pair_supported(src: &CrsSpec, dst: &CrsSpec) -> GisResult<()> {
         (epsg_code(src), epsg_code(dst)),
         (Some(4326 | 4979), Some(4978)) | (Some(4978), Some(4326 | 4979))
     );
-    if is_geocentric_pair {
-        return Ok(());
-    }
+    return_if!(is_geocentric_pair => Ok(()));
     let ok = |code: u32| code == 4326 || epsg_projection_definition(code).is_some();
     match (epsg_code(src), epsg_code(dst)) {
         (Some(s), Some(d)) if ok(s) && ok(d) => Ok(()),
-        _ => Err(GisError::BackendUnavailable(format!(
-            "BackendUnavailable: CRS transform {} to {} requires an unavailable PROJ backend",
-            canonical_label(src)?,
-            canonical_label(dst)?
-        ))),
+        _ => unsupported_transform(src, dst),
     }
 }
 
@@ -482,9 +472,7 @@ pub fn datum_steps(
     use crate::geo::projections::{epsg_geodetic_datum, DatumStep, GeodeticDatum};
 
     transform_pair_supported(src, dst)?;
-    if crs_equal(src, dst) {
-        return Ok(Vec::new());
-    }
+    return_if!(crs_equal(src, dst) => Ok(Vec::new()));
     let is_planetary = |spec: &CrsSpec| {
         iau_code(spec).is_some()
             || body_fixed_code(spec).is_some()
@@ -493,13 +481,9 @@ pub fn datum_steps(
     // A supported planetary pair has already passed the body and convention
     // checks above. EPSG datum operations describe Earth datum changes and do
     // not apply to same-body IAU/body-fixed/planetocentric transforms.
-    if is_planetary(src) || is_planetary(dst) {
-        return Ok(Vec::new());
-    }
+    return_if!(is_planetary(src) || is_planetary(dst) => Ok(Vec::new()));
     let datum = |spec: &CrsSpec| -> GisResult<GeodeticDatum> {
-        if spec.projection.is_some() {
-            return Ok(GeodeticDatum::Wgs84);
-        }
+        return_if!(spec.projection.is_some() => Ok(GeodeticDatum::Wgs84));
         epsg_code(spec)
             .and_then(epsg_geodetic_datum)
             .ok_or_else(|| {
@@ -510,9 +494,7 @@ pub fn datum_steps(
             })
     };
     let (src_datum, dst_datum) = (datum(src)?, datum(dst)?);
-    if src_datum == dst_datum {
-        return Ok(Vec::new());
-    }
+    return_if!(src_datum == dst_datum => Ok(Vec::new()));
     let forward = src_datum.operation_to_wgs84().map(|operation| DatumStep {
         operation,
         reverse: false,
@@ -552,6 +534,44 @@ pub fn datum_step_warnings(src: &CrsSpec, dst: &CrsSpec) -> GisResult<Vec<Raster
         .collect())
 }
 
+/// A planar endpoint resolves to either a projection or geographic longitude/latitude.
+enum PlanarCrs {
+    Projected(ProjectionDefinition),
+    Geographic,
+}
+
+impl PlanarCrs {
+    fn iau(body: &Body, code: u32) -> Option<Self> {
+        crate::geo::projections::iau_projection(body, code)
+            .map(Self::Projected)
+            .or_else(|| {
+                crate::geo::projections::iau_geographic(body, code).then_some(Self::Geographic)
+            })
+    }
+
+    fn from_spec(spec: &CrsSpec) -> Option<Self> {
+        let code = epsg_code(spec);
+        spec.projection
+            .or_else(|| code.and_then(epsg_projection_definition))
+            .map(Self::Projected)
+            .or_else(|| (code == Some(4326)).then_some(Self::Geographic))
+    }
+
+    fn inverse(self, x: f64, y: f64) -> ProjResult<(f64, f64)> {
+        match self {
+            Self::Projected(projection) => projection.inverse(x, y),
+            Self::Geographic => Ok((x, y)),
+        }
+    }
+
+    fn forward(self, lon: f64, lat: f64) -> ProjResult<(f64, f64)> {
+        match self {
+            Self::Projected(projection) => projection.forward(lon, lat),
+            Self::Geographic => Ok((lon, lat)),
+        }
+    }
+}
+
 /// Transform geographic/projected 3D coordinates to/from body-fixed Cartesian
 /// coordinates for WGS84 Earth or a registered planetocentric IAU body. The
 /// WGS84 path uses typed ellipsoidal height for EPSG method 9602. Planar-only
@@ -567,124 +587,62 @@ pub fn transform_point3(
         ecef_to_planetocentric, planetocentric_to_ecef, wgs84_ecef_to_geodetic,
         wgs84_geodetic_to_ecef,
     };
-    use crate::geo::projections::ProjError;
     use crate::geo::units::{Ellipsoidal, Height};
     use glam::DVec3;
 
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return Err(GisError::TransformFailed(
-            "coordinate values must be finite".to_string(),
-        ));
-    }
-    if crs_equal(src, dst) {
-        return Ok((x, y, z));
-    }
+    reject_if!(!x.is_finite() || !y.is_finite() || !z.is_finite() =>
+        GisError::TransformFailed("coordinate values must be finite".to_string()));
+    return_if!(crs_equal(src, dst) => Ok((x, y, z)));
     let map_err = |error: ProjError| GisError::TransformFailed(error.to_string());
-    if let (Some(projection), Some(fixed)) = (
-        explicit_planetocentric_projection(src),
-        body_fixed_code(dst),
-    ) {
-        let projection_body = planetocentric_projection_body(projection)?;
-        let fixed_body = body_fixed_body(fixed)?;
-        if projection_body != fixed_body {
-            return Err(GisError::InvalidCrs(format!(
-                "body mismatch: {} projection cannot transform to {} body-fixed CRS",
-                projection_body.name, fixed_body.name
-            )));
-        }
-        let ellipsoid = planetocentric_projection_ellipsoid(projection)?;
-        let (lon, lat) = projection.inverse(x, y).map_err(map_err)?;
-        let point = planetocentric_to_ecef(&ellipsoid, lon, lat, z).map_err(map_err)?;
-        return Ok((point.x, point.y, point.z));
-    }
-    if let (Some(fixed), Some(projection)) = (
-        body_fixed_code(src),
-        explicit_planetocentric_projection(dst),
-    ) {
-        let fixed_body = body_fixed_body(fixed)?;
-        let projection_body = planetocentric_projection_body(projection)?;
-        if fixed_body != projection_body {
-            return Err(GisError::InvalidCrs(format!(
-                "body mismatch: {} body-fixed CRS cannot transform to {} projection",
-                fixed_body.name, projection_body.name
-            )));
-        }
-        let ellipsoid = planetocentric_projection_ellipsoid(projection)?;
-        let (lon, lat, height) =
-            ecef_to_planetocentric(&ellipsoid, DVec3::new(x, y, z)).map_err(map_err)?;
-        let (out_x, out_y) = projection.forward(lon, lat).map_err(map_err)?;
-        return Ok((out_x, out_y, height));
-    }
-    match (
-        iau_code(src),
-        body_fixed_code(src),
-        iau_code(dst),
-        body_fixed_code(dst),
-    ) {
-        (Some(source), None, None, Some(target)) => {
-            let source_body = iau_body(source)?;
-            let target_body = body_fixed_body(target)?;
-            if source_body != target_body {
-                return Err(GisError::InvalidCrs(format!(
-                    "body mismatch: {} cannot transform to {}",
-                    source_body.name, target_body.name
-                )));
+    for (surface, fixed, to_fixed) in [(src, dst, true), (dst, src, false)] {
+        let_or!(Some(fixed_code) = body_fixed_code(fixed) => continue);
+        // Resolve errors in input-to-output order, including for a malformed pair.
+        let check_body = |body: GisResult<&'static Body>, kind, fixed_kind| {
+            let fixed = body_fixed_body(fixed_code);
+            select_value! {
+                to_fixed => matching_bodies((body?, kind), (fixed?, fixed_kind));
+                otherwise matching_bodies((fixed?, fixed_kind), (body?, kind)),
             }
-            let (lon, lat) = if let Some(projection) =
-                crate::geo::projections::iau_projection(source_body, source)
-            {
-                projection.inverse(x, y).map_err(map_err)?
-            } else if crate::geo::projections::iau_geographic(source_body, source) {
-                (x, y)
-            } else {
-                return Err(GisError::InvalidCrs(format!(
-                    "unsupported IAU code {source}"
-                )));
-            };
-            let ellipsoid = crate::geo::projections::iau_ellipsoid(source_body, source)
-                .ok_or_else(|| GisError::InvalidCrs(format!("unsupported IAU code {source}")))?;
+        };
+        let (planar, ellipsoid) = if let Some(p) = explicit_planetocentric_projection(surface) {
+            check_body(
+                planetocentric_projection_body(p),
+                " projection",
+                " body-fixed CRS",
+            )?;
+            (
+                PlanarCrs::Projected(p),
+                planetocentric_projection_ellipsoid(p)?,
+            )
+        } else if let Some(code) = iau_code(surface) {
+            let body = check_body(iau_body(code), "", "")?;
+            let planar = PlanarCrs::iau(body, code)
+                .ok_or_else(|| GisError::InvalidCrs(format!("unsupported IAU code {code}")))?;
+            (planar, iau_ellipsoid(body, code)?)
+        } else {
+            continue;
+        };
+        if to_fixed {
+            let (lon, lat) = planar.inverse(x, y).map_err(map_err)?;
             let point = planetocentric_to_ecef(&ellipsoid, lon, lat, z).map_err(map_err)?;
             return Ok((point.x, point.y, point.z));
         }
-        (None, Some(source), Some(target), None) => {
-            let source_body = body_fixed_body(source)?;
-            let target_body = iau_body(target)?;
-            if source_body != target_body {
-                return Err(GisError::InvalidCrs(format!(
-                    "body mismatch: {} cannot transform to {}",
-                    source_body.name, target_body.name
-                )));
-            }
-            let ellipsoid = crate::geo::projections::iau_ellipsoid(target_body, target)
-                .ok_or_else(|| GisError::InvalidCrs(format!("unsupported IAU code {target}")))?;
-            let (lon, lat, height) =
-                ecef_to_planetocentric(&ellipsoid, DVec3::new(x, y, z)).map_err(map_err)?;
-            let (out_x, out_y) = if let Some(projection) =
-                crate::geo::projections::iau_projection(target_body, target)
-            {
-                projection.forward(lon, lat).map_err(map_err)?
-            } else if crate::geo::projections::iau_geographic(target_body, target) {
-                (lon, lat)
-            } else {
-                return Err(GisError::InvalidCrs(format!(
-                    "unsupported IAU code {target}"
-                )));
-            };
-            return Ok((out_x, out_y, height));
-        }
-        _ => {}
+        let (lon, lat, height) =
+            ecef_to_planetocentric(&ellipsoid, DVec3::new(x, y, z)).map_err(map_err)?;
+        let (out_x, out_y) = planar.forward(lon, lat).map_err(map_err)?;
+        return Ok((out_x, out_y, height));
     }
     match (epsg_code(src), epsg_code(dst)) {
         (Some(4326 | 4979), Some(4978)) => {
             // EPSG:4979's third axis is ellipsoidal height; EPSG:4326 input
             // carries the same ellipsoidal-height convention for `z`.
-            let point = wgs84_geodetic_to_ecef(x, y, Height::<Ellipsoidal>::new(z))
-                .map_err(|error| GisError::TransformFailed(error.to_string()))?;
+            let point =
+                wgs84_geodetic_to_ecef(x, y, Height::<Ellipsoidal>::new(z)).map_err(map_err)?;
             Ok((point.x, point.y, point.z))
         }
         (Some(4978), Some(4326 | 4979)) => wgs84_ecef_to_geodetic(DVec3::new(x, y, z))
             .map(|(lon, lat, h)| (lon, lat, h.metres()))
-            .map_err(|error| GisError::TransformFailed(error.to_string())),
+            .map_err(map_err),
         _ => Err(GisError::BackendUnavailable(format!(
             "BackendUnavailable: CRS transform {} to {} has no built-in 3D path",
             canonical_label(src)?,
@@ -699,169 +657,89 @@ pub fn transform_point3(
 /// and 5042), or an explicit `CrsSpec.projection`. Anything else is an explicit
 /// `BackendUnavailable` â€” the engine never silently passes coordinates through.
 pub fn transform_point(x: f64, y: f64, src: &CrsSpec, dst: &CrsSpec) -> GisResult<(f64, f64)> {
-    use crate::geo::projections::{epsg_projection_definition, ProjError, ProjectionDefinition};
-
-    if !x.is_finite() || !y.is_finite() {
-        return Err(GisError::TransformFailed(
-            "coordinate values must be finite".to_string(),
-        ));
-    }
+    reject_if!(!x.is_finite() || !y.is_finite() =>
+        GisError::TransformFailed("coordinate values must be finite".to_string()));
     transform_pair_supported(src, dst)?;
-    if crs_equal(src, dst) {
-        return Ok((x, y));
-    }
-    let unsupported = |src: &CrsSpec, dst: &CrsSpec| -> GisResult<(f64, f64)> {
-        Err(GisError::BackendUnavailable(format!(
-            "BackendUnavailable: CRS transform {} to {} requires an unavailable PROJ backend",
-            canonical_label(src)?,
-            canonical_label(dst)?
-        )))
-    };
-    let map_err = |err: ProjError| -> GisError {
-        match err {
-            ProjError::Domain(msg) => GisError::InvalidBounds(msg),
-            other => GisError::TransformFailed(other.to_string()),
+    return_if!(crs_equal(src, dst) => Ok((x, y)));
+    let (source, target) = match (
+        iau_code(src),
+        iau_code(dst),
+        explicit_planetocentric_projection(src),
+        explicit_planetocentric_projection(dst),
+    ) {
+        (Some(s), Some(t), _, _) => {
+            let body = common_iau_body(src, s, dst, t)?;
+            (PlanarCrs::iau(body, s), PlanarCrs::iau(body, t))
         }
-    };
-    if let (Some(source), Some(target)) = (iau_code(src), iau_code(dst)) {
-        let source_body = iau_body(source)?;
-        let target_body = iau_body(target)?;
-        if source_body != target_body {
-            return Err(GisError::InvalidCrs(format!(
-                "body mismatch: {} CRS {} cannot transform to {} CRS {}",
-                source_body.name,
-                canonical_label(src)?,
-                target_body.name,
-                canonical_label(dst)?
-            )));
+        (_, Some(t), Some(projection), _) => {
+            let body = validate_planetocentric_projection(t, projection)?;
+            (
+                Some(PlanarCrs::Projected(projection)),
+                PlanarCrs::iau(body, t),
+            )
         }
-        let (lon, lat) = if let Some(projection) =
-            crate::geo::projections::iau_projection(source_body, source)
-        {
-            projection.inverse(x, y).map_err(map_err)?
-        } else if crate::geo::projections::iau_geographic(source_body, source) {
-            (x, y)
-        } else {
-            return unsupported(src, dst);
-        };
-        return if let Some(projection) =
-            crate::geo::projections::iau_projection(target_body, target)
-        {
-            projection.forward(lon, lat).map_err(map_err)
-        } else if crate::geo::projections::iau_geographic(target_body, target) {
-            Ok((lon, lat))
-        } else {
-            unsupported(src, dst)
-        };
-    }
-    if let (Some(projection), Some(target)) =
-        (explicit_planetocentric_projection(src), iau_code(dst))
-    {
-        let body = validate_planetocentric_projection(target, projection)?;
-        let (lon, lat) = projection.inverse(x, y).map_err(map_err)?;
-        return if let Some(target_projection) =
-            crate::geo::projections::iau_projection(body, target)
-        {
-            target_projection.forward(lon, lat).map_err(map_err)
-        } else if crate::geo::projections::iau_geographic(body, target) {
-            Ok((lon, lat))
-        } else {
-            unsupported(src, dst)
-        };
-    }
-    if let (Some(source), Some(projection)) =
-        (iau_code(src), explicit_planetocentric_projection(dst))
-    {
-        let body = validate_planetocentric_projection(source, projection)?;
-        let (lon, lat) = if let Some(source_projection) =
-            crate::geo::projections::iau_projection(body, source)
-        {
-            source_projection.inverse(x, y).map_err(map_err)?
-        } else if crate::geo::projections::iau_geographic(body, source) {
-            (x, y)
-        } else {
-            return unsupported(src, dst);
-        };
-        return projection.forward(lon, lat).map_err(map_err);
-    }
-    if (iau_code(src).is_some() && body_fixed_code(dst).is_some())
-        || (body_fixed_code(src).is_some() && iau_code(dst).is_some())
-    {
-        return Err(GisError::BackendUnavailable(
-            "planetary geographic/body-fixed conversion requires transform_point3".to_string(),
-        ));
-    }
-    if iau_code(src).is_some() || iau_code(dst).is_some() {
-        return Err(GisError::InvalidCrs(
-            "body mismatch: planetary IAU and Earth EPSG CRSs cannot be mixed".to_string(),
-        ));
-    }
-    let (src_code, dst_code) = (epsg_code(src), epsg_code(dst));
-    // An explicit projection definition on the CrsSpec wins; otherwise resolve
-    // the EPSG code through the one authoritative projection table. 4326 stays
-    // geographic (a `None` here, handled by the passthrough branch below).
-    let resolve = |spec: &CrsSpec, code: Option<u32>| -> Option<ProjectionDefinition> {
-        spec.projection
-            .or_else(|| code.and_then(epsg_projection_definition))
+        (Some(s), _, _, Some(projection)) => {
+            let body = validate_planetocentric_projection(s, projection)?;
+            (
+                PlanarCrs::iau(body, s),
+                Some(PlanarCrs::Projected(projection)),
+            )
+        }
+        (Some(_), _, _, _) | (_, Some(_), _, _) => {
+            reject_if!(body_fixed_code(src).is_some() || body_fixed_code(dst).is_some() =>
+                GisError::BackendUnavailable(
+                    "planetary geographic/body-fixed conversion requires transform_point3"
+                        .to_string(),
+                ));
+            return Err(GisError::crs_message(
+                "body mismatch: planetary IAU and Earth EPSG CRSs cannot be mixed",
+            ));
+        }
+        _ => (PlanarCrs::from_spec(src), PlanarCrs::from_spec(dst)),
     };
-    // Route through geographic WGS84: src â†’ 4326 â†’ dst.
-    let (lon, lat) = if let Some(projection) = resolve(src, src_code) {
-        projection.inverse(x, y).map_err(map_err)?
-    } else if src_code == Some(4326) {
-        (x, y)
-    } else {
-        return unsupported(src, dst);
+    let map_err = |err| match err {
+        ProjError::Domain(msg) => GisError::InvalidBounds(msg),
+        other => GisError::TransformFailed(other.to_string()),
     };
-    if let Some(projection) = resolve(dst, dst_code) {
-        projection.forward(lon, lat).map_err(map_err)
-    } else if dst_code == Some(4326) {
-        Ok((lon, lat))
-    } else {
-        unsupported(src, dst)
-    }
+    let_or!(Some(source) = source => return unsupported_transform(src, dst));
+    let (lon, lat) = source.inverse(x, y).map_err(map_err)?;
+    let_or!(Some(target) = target => return unsupported_transform(src, dst));
+    target.forward(lon, lat).map_err(map_err)
 }
 
 pub fn web_mercator_bounds(bounds: RasterBounds, src: &CrsSpec) -> GisResult<RasterBounds> {
     let src_epsg = epsg_code(src);
     validate_bounds_tuple(bounds.tuple(), src_epsg == Some(4326))?;
     if src_epsg == Some(4326) {
-        if bounds.left > bounds.right {
-            return Err(GisError::InvalidBounds(
+        reject_if!(bounds.left > bounds.right =>
+            GisError::InvalidBounds(
                 "antimeridian_bounds_unsupported: split antimeridian bounds before transforming"
                     .to_string(),
             ));
-        }
-        if bounds.bottom < -WEB_MERCATOR_MAX_LAT || bounds.top > WEB_MERCATOR_MAX_LAT {
-            return Err(GisError::InvalidBounds(format!(
+        reject_if!(bounds.bottom < -WEB_MERCATOR_MAX_LAT || bounds.top > WEB_MERCATOR_MAX_LAT =>
+            GisError::InvalidBounds(format!(
                 "invalid_latitude_range: Web Mercator supports latitudes within +/-{WEB_MERCATOR_MAX_LAT}"
             )));
-        }
     }
     let dst = CrsSpec::from_string("EPSG:3857".to_string())?;
     transform_bounds(bounds, src, &dst)
 }
 
 pub fn parse_crs_string(value: String) -> GisResult<CrsSpec> {
-    if let Some(code) = parse_epsg_code(&value) {
-        return CrsSpec::from_string(format!("EPSG:{code}"));
-    }
+    apply_if!(let Some(code) = parse_epsg_code(&value) =>
+        return CrsSpec::from_string(format!("EPSG:{code}")));
     CrsSpec::from_string(value)
 }
 
 fn parse_epsg_code(crs: &str) -> Option<u32> {
     let trimmed = crs.trim();
     let (authority, code) = trimmed.split_once(':')?;
-    if authority.eq_ignore_ascii_case("EPSG") {
-        code.parse::<u32>().ok()
-    } else {
-        None
-    }
+    select_value!(authority.eq_ignore_ascii_case("EPSG") =>
+        code.parse::<u32>().ok(); otherwise None)
 }
 
 #[cfg(feature = "extension-module")]
-use pyo3::prelude::*;
-#[cfg(feature = "extension-module")]
-use pyo3::types::PyAny;
+use pyo3::{prelude::*, types::PyAny};
 
 #[cfg_attr(
     feature = "extension-module",
@@ -881,10 +759,7 @@ impl CrsTransform {
         // domain limits, e.g. UTM-south coordinates outside Web Mercator's
         // latitude range.)
         transform_pair_supported(&src, &dst)?;
-        if !always_xy {
-            native_crs_metadata(&src)?;
-            native_crs_metadata(&dst)?;
-        }
+        apply_if!(all !always_xy; native_crs_metadata(&src)?, native_crs_metadata(&dst)?);
         Ok(Self {
             src,
             dst,
@@ -892,11 +767,8 @@ impl CrsTransform {
         })
     }
     fn ordered_xy(&self, spec: &CrsSpec, x: f64, y: f64) -> GisResult<(f64, f64)> {
-        if self.axis_order_policy == "native" && native_crs_metadata(spec)?.1 == "yx" {
-            Ok((y, x))
-        } else {
-            Ok((x, y))
-        }
+        select_value!(self.axis_order_policy == "native" && native_crs_metadata(spec)?.1 == "yx" =>
+            Ok((y, x)); otherwise Ok((x, y)))
     }
 
     pub(crate) fn apply_point(&self, x: f64, y: f64) -> GisResult<(f64, f64)> {
@@ -980,10 +852,7 @@ impl CrsTransform {
         let list = pyo3::types::PyList::empty_bound(py);
         for step in datum_steps(&self.src, &self.dst)? {
             let entry = pyo3::types::PyDict::new_bound(py);
-            entry.set_item("epsg_code", step.operation.epsg_code)?;
-            entry.set_item("name", step.operation.name)?;
-            entry.set_item("method", step.operation.method)?;
-            entry.set_item("method_epsg_code", step.operation.method_epsg_code)?;
+            set_dict_fields!(entry, step.operation; epsg_code, name, method, method_epsg_code);
             entry.set_item("source_datum", step.source_datum().name())?;
             entry.set_item("target_datum", step.target_datum().name())?;
             entry.set_item("reverse", step.reverse)?;

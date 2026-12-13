@@ -69,11 +69,8 @@ fn tone_curve_aces(value: f32) -> f32 {
     let e = 0.14;
     let numerator = value * (a * value + b);
     let denominator = value * (c * value + d) + e;
-    if denominator.abs() < f32::EPSILON {
-        0.0
-    } else {
-        (numerator / denominator).clamp(0.0, 1.0)
-    }
+    select_value!(denominator.abs() < f32::EPSILON =>
+        0.0; otherwise (numerator / denominator).clamp(0.0, 1.0))
 }
 
 fn tone_curve_hable(value: f32) -> f32 {
@@ -92,17 +89,10 @@ fn tone_curve_hable(value: f32) -> f32 {
         let white_scale = {
             let w_num = HABLE_WHITE_POINT * (HABLE_WHITE_POINT * a + c * b) + d * e;
             let w_den = HABLE_WHITE_POINT * (HABLE_WHITE_POINT * a + b) + d * f;
-            if w_den.abs() < f32::EPSILON {
-                1.0
-            } else {
-                (w_num / w_den) - e / f
-            }
+            select_value!(w_den.abs() < f32::EPSILON => 1.0; otherwise (w_num / w_den) - e / f)
         };
-        if white_scale.abs() < f32::EPSILON {
-            0.0
-        } else {
-            (tone / white_scale).clamp(0.0, 1.0)
-        }
+        select_value!(white_scale.abs() < f32::EPSILON =>
+            0.0; otherwise (tone / white_scale).clamp(0.0, 1.0))
     }
 }
 
@@ -117,11 +107,7 @@ fn tone_map_scalar(value: f32, config: ToneMappingConfig) -> f32 {
 
 /// Apply tone mapping to RGB color using provided configuration
 pub fn tone_map_color(color: [f32; 3], config: ToneMappingConfig) -> [f32; 3] {
-    [
-        tone_map_scalar(color[0], config),
-        tone_map_scalar(color[1], config),
-        tone_map_scalar(color[2], config),
-    ]
+    [0, 1, 2].map(|i| tone_map_scalar(color[i], config))
 }
 
 /// Provide WGSL source for the tone mapping pass used by shaders

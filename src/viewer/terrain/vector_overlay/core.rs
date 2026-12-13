@@ -1,27 +1,25 @@
+use crate::core::gpu_types::QueueUpload as _;
 use super::*;
-use crate::core::resource_tracker::tracked_create_buffer_init;
+use crate::core::resource_tracker::tracked_create_buffer_from_bytes;
 
 impl VectorOverlayStack {
     /// Create a new vector overlay stack
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
-        Self {
-            device,
-            queue,
-            layers: Vec::new(),
-            next_id: 0,
-            enabled: true,
-            dirty: false,
-            global_opacity: 1.0,
-            pipeline_triangles: None,
-            pipeline_lines: None,
-            pipeline_points: None,
-            bind_group_layout: None,
-            uniform_buffer: None,
-            bind_group: None,
-            sampler: None,
-            oit_pipeline_triangles: None,
-            oit_pipeline_lines: None,
-            oit_pipeline_points: None,
+        record_fields! { Self;
+            (fields
+                device,
+                queue,
+                layers: Vec::new(),
+                next_id: 0,
+                enabled: true,
+                dirty: false,
+                global_opacity: 1.0,
+            )
+            (value None;
+                pipeline_triangles, pipeline_lines, pipeline_points, bind_group_layout,
+                uniform_buffer, bind_group, sampler, oit_pipeline_triangles, oit_pipeline_lines,
+                oit_pipeline_points,
+            )
         }
     }
 
@@ -39,23 +37,19 @@ impl VectorOverlayStack {
         let id = id.unwrap_or(self.next_id);
         let next_id = self.next_id.max(id.saturating_add(1));
         // Create vertex buffer
-        let vertex_buffer = tracked_create_buffer_init(
+        let vertex_buffer = tracked_create_buffer_from_bytes(
             &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("vector_overlay_vertices_{}", id)),
-                contents: bytemuck::cast_slice(&layer.vertices),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            },
+            &format!("vector_overlay_vertices_{}", id),
+            bytemuck::cast_slice(&layer.vertices),
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         )?;
 
         // Create index buffer
-        let index_buffer = tracked_create_buffer_init(
+        let index_buffer = tracked_create_buffer_from_bytes(
             &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("vector_overlay_indices_{}", id)),
-                contents: bytemuck::cast_slice(&layer.indices),
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            },
+            &format!("vector_overlay_indices_{}", id),
+            bytemuck::cast_slice(&layer.indices),
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         )?;
 
         let layer_name = layer.name.clone();
@@ -93,17 +87,13 @@ impl VectorOverlayStack {
         candidate.next_id = self.next_id;
         candidate.enabled = self.enabled;
         candidate.global_opacity = self.global_opacity;
-        for layer in self
+        try_each!(layer in self
             .layers
             .iter()
-            .filter(|layer| !removed_ids.contains(&layer.id))
-        {
-            candidate.add_layer_with_id(Some(layer.id), layer.config.clone())?;
-        }
+            .filter(|layer| !removed_ids.contains(&layer.id)) =>
+            candidate.add_layer_with_id(Some(layer.id), layer.config.clone()));
         let mut ids = Vec::with_capacity(additions.len());
-        for layer in additions {
-            ids.push(candidate.add_layer(layer)?);
-        }
+        push_each! { ids, for layer in additions => candidate.add_layer(layer)? }
         Ok((candidate, ids))
     }
 
@@ -144,14 +134,12 @@ impl VectorOverlayStack {
         self.enabled
     }
 
-    /// Enable or disable the overlay system
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
+    field_setters! {
+        /// Enable or disable the overlay system
+        pub fn set_enabled(&mut self, enabled: bool) => enabled;
 
-    /// Set global opacity
-    pub fn set_global_opacity(&mut self, opacity: f32) {
-        self.global_opacity = opacity.clamp(0.0, 1.0);
+        /// Set global opacity
+        pub fn set_global_opacity(&mut self, opacity: f32) => global_opacity = opacity.clamp(0.0, 1.0);
     }
 
     /// Get visible layers in z-order
@@ -167,11 +155,7 @@ impl VectorOverlayStack {
     ) {
         for layer in &mut self.layers {
             repack_source_vertices(&mut layer.config, terrain, anchor);
-            self.queue.write_buffer(
-                &layer.vertex_buffer,
-                0,
-                bytemuck::cast_slice(&layer.config.vertices),
-            );
+            self.queue.write_slice(&layer.vertex_buffer, &layer.config.vertices);
         }
     }
 
@@ -192,16 +176,13 @@ impl VectorOverlayStack {
     /// Absolute f64 vector sources retained independently of anchor-packed GPU
     /// vertices. Used by whole-batch prospective validation.
     pub(crate) fn source_world_points(&self) -> Vec<DVec3> {
-        self.layers
-            .iter()
-            .flat_map(|layer| {
-                layer
-                    .config
-                    .source_vertices
-                    .iter()
-                    .map(|vertex| vertex.position)
-            })
-            .collect()
+        crate::util::flat_map_collect(self.layers.iter(), |layer| {
+            layer
+                .config
+                .source_vertices
+                .iter()
+                .map(|vertex| vertex.position)
+        })
     }
 
     pub(crate) fn memory_evidence(&self) -> (u64, u64, u64, Vec<u64>) {
@@ -225,16 +206,12 @@ impl VectorOverlayStack {
             .iter()
             .map(|layer| layer.vertex_buffer.size() + layer.index_buffer.size())
             .sum();
-        let ids = self
-            .layers
-            .iter()
-            .flat_map(|layer| {
-                [
-                    layer.vertex_buffer.ledger_id(),
-                    layer.index_buffer.ledger_id(),
-                ]
-            })
-            .collect();
+        let ids = crate::util::flat_map_collect(self.layers.iter(), |layer| {
+            [
+                layer.vertex_buffer.ledger_id(),
+                layer.index_buffer.ledger_id(),
+            ]
+        });
         (source, render, device, ids)
     }
 }

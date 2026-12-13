@@ -40,19 +40,11 @@ fn sumx(u: f64, v: f64) -> (f64, f64) {
 
 fn ang_normalize(x: f64) -> f64 {
     let y = (x % 360.0 + 540.0) % 360.0 - 180.0;
-    if y == -180.0 {
-        180.0
-    } else {
-        y
-    }
+    select_value!(y == -180.0 => 180.0; otherwise y)
 }
 
 fn lat_fix(x: f64) -> f64 {
-    if x.abs() > 90.0 {
-        f64::NAN
-    } else {
-        x
-    }
+    select_value!(x.abs() > 90.0 => f64::NAN; otherwise x)
 }
 
 /// AngDiff: (y - x) reduced to [-180, 180], with the exact remainder e.
@@ -74,11 +66,7 @@ fn remainder(x: f64, y: f64) -> f64 {
     } else if r.abs() == y / 2.0 {
         // Tie: pick the representative with even quotient, matching libm.
         let q = (x / y - r / y).round();
-        if (q as i64) % 2 == 0 {
-            r
-        } else {
-            r - y.copysign(r)
-        }
+        select_value!((q as i64) % 2 == 0 => r; otherwise r - y.copysign(r))
     } else {
         r
     }
@@ -87,13 +75,9 @@ fn remainder(x: f64, y: f64) -> f64 {
 /// AngRound: round tiny values to zero-ish grid to suppress underflow noise.
 fn ang_round(x: f64) -> f64 {
     const Z: f64 = 1.0 / 16.0;
-    if x == 0.0 {
-        return 0.0;
-    }
+    return_if!(x == 0.0 => 0.0);
     let mut y = x.abs();
-    if y < Z {
-        y = Z - (Z - y);
-    }
+    apply_if!(y < Z => y = Z - (Z - y));
     y.copysign(x)
 }
 
@@ -122,27 +106,16 @@ fn sincosd(x: f64) -> (f64, f64) {
         2 => (-s, -c),
         _ => (-c, s),
     };
-    if x != 0.0 {
-        s += 0.0;
-        c += 0.0;
-    }
-    if s == 0.0 {
-        s = s.copysign(x);
-    }
+    apply_if!(all x != 0.0; s += 0.0, c += 0.0);
+    apply_if!(s == 0.0 => s = s.copysign(x));
     (s, c)
 }
 
 fn atan2d(y: f64, x: f64) -> f64 {
     let (mut y, mut x) = (y, x);
     let mut q = 0;
-    if y.abs() > x.abs() {
-        core::mem::swap(&mut x, &mut y);
-        q = 2;
-    }
-    if x < 0.0 {
-        x = -x;
-        q += 1;
-    }
+    apply_if!(all y.abs() > x.abs(); core::mem::swap(&mut x, &mut y), q = 2);
+    apply_if!(all x < 0.0; x = -x, q += 1);
     let ang = y.atan2(x).to_degrees();
     match q {
         1 => (if y >= 0.0 { 180.0 } else { -180.0 }) - ang,
@@ -188,20 +161,14 @@ fn sin_cos_series(sinp: bool, sinx: f64, cosx: f64, c: &[f64], n: usize) -> f64 
         k -= 1;
         y0 = ar * y1 - y0 + c[k];
     }
-    if sinp {
-        2.0 * sinx * cosx * y0
-    } else {
-        cosx * (y0 - y1)
-    }
+    select_value!(sinp => 2.0 * sinx * cosx * y0; otherwise cosx * (y0 - y1))
 }
 
 fn astroid(x: f64, y: f64) -> f64 {
     let p = sq(x);
     let q = sq(y);
     let r = (p + q - 1.0) / 6.0;
-    if q == 0.0 && r <= 0.0 {
-        return 0.0;
-    }
+    return_if!(q == 0.0 && r <= 0.0 => 0.0);
     let s = p * q / 4.0;
     let r2 = sq(r);
     let r3 = r * r2;
@@ -232,6 +199,18 @@ fn a1m1f(eps: f64) -> f64 {
     (t + eps) / (1.0 - eps)
 }
 
+fn fill_distance_series(eps: f64, c: &mut [f64; GEODESIC_ORDER + 1], coeff: &[f64; 18]) {
+    let eps2 = sq(eps);
+    let mut d = eps;
+    let mut o = 0usize;
+    for (l, item) in c.iter_mut().enumerate().take(GEODESIC_ORDER + 1).skip(1) {
+        let m = (GEODESIC_ORDER - l) / 2;
+        *item = d * polyval(&coeff[o..=o + m], eps2) / coeff[o + m + 1];
+        o += m + 2;
+        d *= eps;
+    }
+}
+
 fn c1f(eps: f64, c: &mut [f64; GEODESIC_ORDER + 1]) {
     const COEFF: [f64; 18] = [
         -1.0, 6.0, -16.0, 32.0, // C1[1]
@@ -241,15 +220,7 @@ fn c1f(eps: f64, c: &mut [f64; GEODESIC_ORDER + 1]) {
         -7.0, 1280.0, // C1[5]
         -7.0, 2048.0, // C1[6]
     ];
-    let eps2 = sq(eps);
-    let mut d = eps;
-    let mut o = 0usize;
-    for (l, item) in c.iter_mut().enumerate().take(GEODESIC_ORDER + 1).skip(1) {
-        let m = (GEODESIC_ORDER - l) / 2;
-        *item = d * polyval(&COEFF[o..=o + m], eps2) / COEFF[o + m + 1];
-        o += m + 2;
-        d *= eps;
-    }
+    fill_distance_series(eps, c, &COEFF);
 }
 
 fn c1pf(eps: f64, c: &mut [f64; GEODESIC_ORDER + 1]) {
@@ -261,15 +232,7 @@ fn c1pf(eps: f64, c: &mut [f64; GEODESIC_ORDER + 1]) {
         3467.0, 7680.0, // C1p[5]
         38081.0, 61440.0, // C1p[6]
     ];
-    let eps2 = sq(eps);
-    let mut d = eps;
-    let mut o = 0usize;
-    for (l, item) in c.iter_mut().enumerate().take(GEODESIC_ORDER + 1).skip(1) {
-        let m = (GEODESIC_ORDER - l) / 2;
-        *item = d * polyval(&COEFF[o..=o + m], eps2) / COEFF[o + m + 1];
-        o += m + 2;
-        d *= eps;
-    }
+    fill_distance_series(eps, c, &COEFF);
 }
 
 fn a2m1f(eps: f64) -> f64 {
@@ -287,15 +250,7 @@ fn c2f(eps: f64, c: &mut [f64; GEODESIC_ORDER + 1]) {
         63.0, 1280.0, // C2[5]
         77.0, 2048.0, // C2[6]
     ];
-    let eps2 = sq(eps);
-    let mut d = eps;
-    let mut o = 0usize;
-    for (l, item) in c.iter_mut().enumerate().take(GEODESIC_ORDER + 1).skip(1) {
-        let m = (GEODESIC_ORDER - l) / 2;
-        *item = d * polyval(&COEFF[o..=o + m], eps2) / COEFF[o + m + 1];
-        o += m + 2;
-        d *= eps;
-    }
+    fill_distance_series(eps, c, &COEFF);
 }
 
 // ---------------------------------------------------------------------------
@@ -345,8 +300,7 @@ pub struct DirectResult {
 
 impl Geodesic {
     pub fn new(ellipsoid: &Ellipsoid) -> Self {
-        let a = ellipsoid.a;
-        let f = ellipsoid.f;
+        bind_fields!(ellipsoid; a, f);
         let f1 = 1.0 - f;
         let e2 = f * (2.0 - f);
         let ep2 = e2 / sq(f1);
@@ -533,26 +487,19 @@ impl Geodesic {
             }
             a1 += 1.0;
         }
-        let mut s12b = 0.0;
-        let mut m12b = 0.0;
-        if want_s12b {
-            let b1 = sin_cos_series(true, ssig2, csig2, &ca, GEODESIC_ORDER)
-                - sin_cos_series(true, ssig1, csig1, &ca, GEODESIC_ORDER);
-            s12b = a1 * (sig12 + b1);
-            if want_m12b {
-                let b2 = sin_cos_series(true, ssig2, csig2, &cb, GEODESIC_ORDER)
-                    - sin_cos_series(true, ssig1, csig1, &cb, GEODESIC_ORDER);
-                let j12 = m0 * sig12 + (a1 * b1 - a2 * b2);
-                m12b = dn2 * (csig1 * ssig2) - dn1 * (ssig1 * csig2) - csig1 * csig2 * j12;
-            }
-        } else if want_m12b {
-            let b1 = sin_cos_series(true, ssig2, csig2, &ca, GEODESIC_ORDER)
-                - sin_cos_series(true, ssig1, csig1, &ca, GEODESIC_ORDER);
-            let b2 = sin_cos_series(true, ssig2, csig2, &cb, GEODESIC_ORDER)
-                - sin_cos_series(true, ssig1, csig1, &cb, GEODESIC_ORDER);
+        let series_difference = |coeff| {
+            sin_cos_series(true, ssig2, csig2, coeff, GEODESIC_ORDER)
+                - sin_cos_series(true, ssig1, csig1, coeff, GEODESIC_ORDER)
+        };
+        let b1 = select_value!(want_s12b || want_m12b => series_difference(&ca); otherwise 0.0);
+        let s12b = if want_s12b { a1 * (sig12 + b1) } else { 0.0 };
+        let m12b = if want_m12b {
+            let b2 = series_difference(&cb);
             let j12 = m0 * sig12 + (a1 * b1 - a2 * b2);
-            m12b = dn2 * (csig1 * ssig2) - dn1 * (ssig1 * csig2) - csig1 * csig2 * j12;
-        }
+            dn2 * (csig1 * ssig2) - dn1 * (ssig1 * csig2) - csig1 * csig2 * j12
+        } else {
+            0.0
+        };
         (s12b, m12b, m0)
     }
 
@@ -590,10 +537,9 @@ impl Geodesic {
         };
 
         let mut salp1 = cbet2 * somg12;
-        let mut calp1 = if comg12 >= 0.0 {
-            sbet12 + cbet2 * sbet1 * sq(somg12) / (1.0 + comg12)
-        } else {
-            sbet12a - cbet2 * sbet1 * sq(somg12) / (1.0 - comg12)
+        let mut calp1 = select_value! {
+            comg12 >= 0.0 => sbet12 + cbet2 * sbet1 * sq(somg12) / (1.0 + comg12);
+            otherwise sbet12a - cbet2 * sbet1 * sq(somg12) / (1.0 - comg12),
         };
         let ssig12 = salp1.hypot(calp1);
         let csig12 = sbet1 * sbet2 + cbet1 * cbet2 * comg12;
@@ -603,11 +549,8 @@ impl Geodesic {
             let mut calp2 = sbet12
                 - cbet1
                     * sbet2
-                    * (if comg12 >= 0.0 {
-                        sq(somg12) / (1.0 + comg12)
-                    } else {
-                        1.0 - comg12
-                    });
+                    * (select_value!(comg12 >= 0.0 =>
+                        sq(somg12) / (1.0 + comg12); otherwise 1.0 - comg12));
             norm2(&mut salp2, &mut calp2);
             salp2calp2 = Some((salp2, calp2));
             sig12 = ssig12.atan2(csig12);
@@ -643,11 +586,8 @@ impl Geodesic {
                     true,
                 );
                 x = -1.0 + m12b / (cbet1 * cbet2 * m0 * core::f64::consts::PI);
-                betscale = if x < -0.01 {
-                    sbet12a / x
-                } else {
-                    -self.f * sq(cbet1) * core::f64::consts::PI
-                };
+                betscale = select_value!(x < -0.01 =>
+                    sbet12a / x; otherwise -self.f * sq(cbet1) * core::f64::consts::PI);
                 lamscale = betscale / cbet1;
                 y = lam12x / lamscale;
             }
@@ -662,11 +602,8 @@ impl Geodesic {
             } else {
                 let k = astroid(x, y);
                 let omg12a = lamscale
-                    * if self.f >= 0.0 {
-                        -x * k / (1.0 + k)
-                    } else {
-                        -y * (1.0 + k) / k
-                    };
+                    * select_value!(self.f >= 0.0 =>
+                        -x * k / (1.0 + k); otherwise -y * (1.0 + k) / k);
                 let somg12 = omg12a.sin();
                 let comg12 = -omg12a.cos();
                 salp1 = cbet2 * somg12;
@@ -700,9 +637,7 @@ impl Geodesic {
     ) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
         // returns (lam12, salp2, calp2, sig12, ssig1, csig1, ssig2, csig2, eps, domg12, dlam12)
         let mut calp1 = calp1_in;
-        if sbet1 == 0.0 && calp1 == 0.0 {
-            calp1 = -TINY;
-        }
+        apply_if!(sbet1 == 0.0 && calp1 == 0.0 => calp1 = -TINY);
         let salp0 = salp1 * cbet1;
         let calp0 = calp1.hypot(salp1 * sbet1);
 
@@ -715,11 +650,8 @@ impl Geodesic {
         let salp2 = if cbet2 != cbet1 { salp0 / cbet2 } else { salp1 };
         let calp2 = if cbet2 != cbet1 || sbet2.abs() != -sbet1 {
             (sq(calp1 * cbet1)
-                + if cbet1 < -sbet1 {
-                    (cbet2 - cbet1) * (cbet1 + cbet2)
-                } else {
-                    (sbet1 - sbet2) * (sbet1 + sbet2)
-                })
+                + select_value!(cbet1 < -sbet1 =>
+                    (cbet2 - cbet1) * (cbet1 + cbet2); otherwise (sbet1 - sbet2) * (sbet1 + sbet2)))
             .sqrt()
                 / cbet2
         } else {
@@ -778,15 +710,8 @@ impl Geodesic {
 
         let mut lat1 = ang_round(lat_fix(lat1));
         let mut lat2 = ang_round(lat_fix(lat2));
-        let swapp = if lat1.abs() < lat2.abs() || lat2.is_nan() {
-            -1.0
-        } else {
-            1.0
-        };
-        if swapp < 0.0 {
-            lonsign = -lonsign;
-            core::mem::swap(&mut lat1, &mut lat2);
-        }
+        let swapp = select_value!(lat1.abs() < lat2.abs() || lat2.is_nan() => -1.0; otherwise 1.0);
+        apply_if!(all swapp < 0.0; lonsign = -lonsign, core::mem::swap(&mut lat1, &mut lat2));
         let latsign = if lat1 < 0.0 { 1.0 } else { -1.0 };
         lat1 *= latsign;
         lat2 *= latsign;
@@ -801,9 +726,7 @@ impl Geodesic {
         cbet2 = cbet2.max(TINY);
 
         if cbet1 < -sbet1 {
-            if cbet2 == cbet1 {
-                sbet2 = if sbet2 < 0.0 { sbet1 } else { -sbet1 };
-            }
+            apply_if!(cbet2 == cbet1 => sbet2 = if sbet2 < 0.0 { sbet1 } else { -sbet1 })
         } else if sbet2.abs() == -sbet1 {
             cbet2 = cbet1;
         }
@@ -944,9 +867,7 @@ impl Geodesic {
                     // lambda12 measures eta against (slam12, clam12), so its
                     // return value IS the residual v — do not subtract lam12.
                     let v = lam12_calc;
-                    if tripb || !(v.abs() >= if tripn { 8.0 } else { 1.0 } * TOL0) {
-                        break;
-                    }
+                    break_if!(tripb || !(v.abs() >= if tripn { 8.0 } else { 1.0 } * TOL0));
                     if v > 0.0 && (numit > MAXIT1 || calp1 / salp1 > calp1b / salp1b) {
                         salp1b = salp1;
                         calp1b = calp1;
@@ -992,9 +913,7 @@ impl Geodesic {
                 have_area_sig = true;
             }
         }
-        if meridian {
-            a12 = sig12.to_degrees();
-        }
+        apply_if!(meridian => a12 = sig12.to_degrees());
         let _ = m12x;
 
         // Area term S12 (for geodesic polygon accumulation).
@@ -1035,10 +954,7 @@ impl Geodesic {
         } else {
             let mut salp12 = salp2 * calp1 - calp2 * salp1;
             let mut calp12 = calp2 * calp1 + salp2 * salp1;
-            if salp12 == 0.0 && calp12 < 0.0 {
-                salp12 = TINY * calp1;
-                calp12 = -1.0;
-            }
+            apply_if!(all salp12 == 0.0 && calp12 < 0.0; salp12 = TINY * calp1, calp12 = -1.0);
             alp12 = salp12.atan2(calp12);
         }
         s12_area += self.c2 * alp12;
@@ -1078,11 +994,7 @@ impl Geodesic {
         let calp0 = calp1.hypot(salp1 * sbet1);
         let mut ssig1 = sbet1;
         let somg1 = salp0 * sbet1;
-        let mut csig1 = if sbet1 != 0.0 || calp1 != 0.0 {
-            cbet1 * calp1
-        } else {
-            1.0
-        };
+        let mut csig1 = select_value!(sbet1 != 0.0 || calp1 != 0.0 => cbet1 * calp1; otherwise 1.0);
         let comg1 = csig1;
         norm2(&mut ssig1, &mut csig1);
 
@@ -1131,10 +1043,7 @@ impl Geodesic {
 
         let sbet2 = calp0 * ssig2;
         let mut cbet2 = salp0.hypot(calp0 * csig2);
-        if cbet2 == 0.0 {
-            cbet2 = TINY;
-            csig2 = TINY;
-        }
+        apply_if!(all cbet2 == 0.0; cbet2 = TINY, csig2 = TINY);
         let somg2 = salp0 * ssig2;
         let comg2 = csig2;
         let salp2 = salp0;
@@ -1169,13 +1078,9 @@ impl Geodesic {
 /// antimeridian correctly via crossing counting.
 pub fn polygon_perimeter_area(geod: &Geodesic, points: &[(f64, f64)]) -> (f64, f64) {
     // points are (lon, lat) pairs; the ring need not be explicitly closed.
-    if points.len() < 2 {
-        return (0.0, 0.0);
-    }
+    return_if!(points.len() < 2 => (0.0, 0.0));
     let mut closed: Vec<(f64, f64)> = points.to_vec();
-    if closed.first() != closed.last() {
-        closed.push(closed[0]);
-    }
+    apply_if!(closed.first() != closed.last() => closed.push(closed[0]));
     let mut perimeter = 0.0;
     let mut area = 0.0;
     let mut crossings: i64 = 0;
@@ -1188,9 +1093,7 @@ pub fn polygon_perimeter_area(geod: &Geodesic, points: &[(f64, f64)]) -> (f64, f
         crossings += transit(lon1, lon2);
     }
     let area0 = 4.0 * core::f64::consts::PI * geod.c2;
-    if crossings % 2 != 0 {
-        area += (if area < 0.0 { 1.0 } else { -1.0 }) * area0 / 2.0;
-    }
+    apply_if!(crossings % 2 != 0 => area += (if area < 0.0 { 1.0 } else { -1.0 }) * area0 / 2.0);
     // Reduce to (-area0/2, area0/2].
     if area > area0 / 2.0 {
         area -= area0;
@@ -1212,12 +1115,10 @@ fn transit(lon1: f64, lon2: f64) -> i64 {
     let (lon12, _) = ang_diff(lon1, lon2);
     let lon1 = ang_normalize(lon1);
     let lon2 = ang_normalize(lon2);
-    if lon12 > 0.0 && ((lon1 < 0.0 && lon2 >= 0.0) || (lon1 > 0.0 && lon2 == 0.0)) {
-        1
-    } else if lon12 < 0.0 && lon1 >= 0.0 && lon2 < 0.0 {
-        -1
-    } else {
-        0
+    select_value! {
+        lon12 > 0.0 && ((lon1 < 0.0 && lon2 >= 0.0) || (lon1 > 0.0 && lon2 == 0.0)) => 1,
+        lon12 < 0.0 && lon1 >= 0.0 && lon2 < 0.0 => -1;
+        otherwise 0,
     }
 }
 

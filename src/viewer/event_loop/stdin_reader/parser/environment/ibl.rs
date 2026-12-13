@@ -1,14 +1,10 @@
 use crate::viewer::viewer_enums::ViewerCmd;
 
 pub(super) fn parse_ibl_command(line: &str) -> Option<Vec<ViewerCmd>> {
-    if !(line.starts_with(":ibl") || line.starts_with("ibl ")) {
-        return None;
-    }
+    return_if!(!(line.starts_with(":ibl") || line.starts_with("ibl ")) => None);
 
     let toks: Vec<&str> = line.trim_start_matches(':').split_whitespace().collect();
-    if toks.len() < 2 {
-        return Some(vec![]);
-    }
+    return_if!(toks.len() < 2 => Some(vec![]));
 
     let cmd = match toks[1] {
         "on" | "1" | "true" => Some(ViewerCmd::IblToggle(true)),
@@ -28,11 +24,10 @@ pub(super) fn parse_ibl_command(line: &str) -> Option<Vec<ViewerCmd>> {
             .and_then(|s| s.parse::<u32>().ok())
             .map(ViewerCmd::IblRes),
         _ => {
-            if toks[1].contains('.') || toks[1].starts_with('/') || toks[1].starts_with('\\') {
-                Some(ViewerCmd::LoadIbl(toks[1].to_string()))
-            } else {
-                None
-            }
+            option_if!(
+                toks[1].contains('.') || toks[1].starts_with('/') || toks[1].starts_with('\\') =>
+                    ViewerCmd::LoadIbl(toks[1].to_string()),
+            )
         }
     };
 

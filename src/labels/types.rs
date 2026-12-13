@@ -27,57 +27,94 @@ pub struct LabelFlags {
     pub leader: bool,
 }
 
-/// Style configuration for a label.
-#[derive(Debug, Clone)]
-pub struct LabelStyle {
-    /// Font size in pixels.
-    pub size: f32,
-    /// Text color as RGBA in linear space (0..1).
-    pub color: [f32; 4],
-    /// Halo (outline) color as RGBA.
-    pub halo_color: [f32; 4],
-    /// Halo width in pixels (0 = no halo).
-    pub halo_width: f32,
-    /// Priority for collision resolution (higher = more important).
-    pub priority: i32,
-    /// Minimum depth (near plane) for visibility.
-    pub min_depth: f32,
-    /// Maximum depth (far plane) for visibility.
-    pub max_depth: f32,
-    /// Alpha fade based on depth (0 = no fade, 1 = full fade at max_depth).
-    pub depth_fade: f32,
-    /// Minimum zoom level for visibility (0.0 = always visible at min zoom).
-    pub min_zoom: f32,
-    /// Maximum zoom level for visibility (f32::MAX = always visible at max zoom).
-    pub max_zoom: f32,
-    /// Rotation angle in radians (0 = horizontal).
-    pub rotation: f32,
-    /// Offset from anchor position in screen pixels (x, y).
-    pub offset: [f32; 2],
-    /// Style flags (underline, small-caps, leader).
-    pub flags: LabelFlags,
-    /// Horizon fade angle in degrees (labels near horizon fade).
-    pub horizon_fade_angle: f32,
+settings_with_defaults! {
+    /// Style configuration for a label.
+    #[derive(Debug, Clone)]
+    pub struct LabelStyle {
+        /// Font size in pixels.
+        pub size: f32 = 14.0,
+        /// Text color as RGBA in linear space (0..1).
+        pub color: [f32; 4] = [0.1, 0.1, 0.1, 1.0],
+        /// Halo (outline) color as RGBA.
+        pub halo_color: [f32; 4] = [1.0, 1.0, 1.0, 0.8],
+        /// Halo width in pixels (0 = no halo).
+        pub halo_width: f32 = 1.5,
+        /// Priority for collision resolution (higher = more important).
+        pub priority: i32 = 0,
+        /// Minimum depth (near plane) for visibility.
+        pub min_depth: f32 = 0.0,
+        /// Maximum depth (far plane) for visibility.
+        pub max_depth: f32 = 1.0,
+        /// Alpha fade based on depth (0 = no fade, 1 = full fade at max_depth).
+        pub depth_fade: f32 = 0.0,
+        /// Minimum zoom level for visibility (0.0 = always visible at min zoom).
+        pub min_zoom: f32 = 0.0,
+        /// Maximum zoom level for visibility (f32::MAX = always visible at max zoom).
+        pub max_zoom: f32 = f32::MAX,
+        /// Rotation angle in radians (0 = horizontal).
+        pub rotation: f32 = 0.0,
+        /// Offset from anchor position in screen pixels (x, y).
+        pub offset: [f32; 2] = [0.0, 0.0],
+        /// Style flags (underline, small-caps, leader).
+        pub flags: LabelFlags = LabelFlags::default(),
+        /// Horizon fade angle in degrees (labels near horizon fade).
+        pub horizon_fade_angle: f32 = 5.0,
+    }
 }
 
-impl Default for LabelStyle {
-    fn default() -> Self {
-        Self {
-            size: 14.0,
-            color: [0.1, 0.1, 0.1, 1.0],
-            halo_color: [1.0, 1.0, 1.0, 0.8],
-            halo_width: 1.5,
-            priority: 0,
-            min_depth: 0.0,
-            max_depth: 1.0,
-            depth_fade: 0.0,
-            min_zoom: 0.0,
-            max_zoom: f32::MAX,
-            rotation: 0.0,
-            offset: [0.0, 0.0],
-            flags: LabelFlags::default(),
-            horizon_fade_angle: 5.0,
+#[derive(Default)]
+pub(crate) struct LabelStyleOverrides {
+    pub size: Option<f32>,
+    pub color: Option<[f32; 4]>,
+    pub halo_color: Option<[f32; 4]>,
+    pub halo_width: Option<f32>,
+    pub priority: Option<i32>,
+    pub min_zoom: Option<f32>,
+    pub max_zoom: Option<f32>,
+    pub offset: Option<[f32; 2]>,
+    pub rotation: Option<f32>,
+    pub underline: Option<bool>,
+    pub small_caps: Option<bool>,
+    pub leader: Option<bool>,
+    pub horizon_fade_angle: Option<f32>,
+}
+
+impl LabelStyleOverrides {
+    pub(crate) fn resolve(self) -> LabelStyle {
+        let base = LabelStyle::default();
+        LabelStyle {
+            size: self.size.unwrap_or(base.size),
+            color: self.color.unwrap_or(base.color),
+            halo_color: self.halo_color.unwrap_or(base.halo_color),
+            halo_width: self.halo_width.unwrap_or(base.halo_width),
+            priority: self.priority.unwrap_or(base.priority),
+            min_zoom: self.min_zoom.unwrap_or(base.min_zoom),
+            max_zoom: self.max_zoom.unwrap_or(base.max_zoom),
+            offset: self.offset.unwrap_or(base.offset),
+            rotation: self.rotation.unwrap_or(base.rotation),
+            horizon_fade_angle: self.horizon_fade_angle.unwrap_or(base.horizon_fade_angle),
+            flags: LabelFlags {
+                underline: self.underline.unwrap_or(base.flags.underline),
+                small_caps: self.small_caps.unwrap_or(base.flags.small_caps),
+                leader: self.leader.unwrap_or(base.flags.leader),
+            },
+            ..base
         }
+    }
+
+    pub(crate) fn callout(
+        size: Option<f32>,
+        color: Option<[f32; 4]>,
+        offset: Option<[f32; 2]>,
+    ) -> LabelStyle {
+        Self {
+            size,
+            color,
+            offset,
+            leader: offset.map(|_| true),
+            ..Self::default()
+        }
+        .resolve()
     }
 }
 
@@ -115,8 +152,7 @@ impl LabelStyle {
 
     /// Set min/max zoom range for scale-dependent visibility.
     pub fn with_zoom_range(mut self, min_zoom: f32, max_zoom: f32) -> Self {
-        self.min_zoom = min_zoom;
-        self.max_zoom = max_zoom;
+        assign_fields!(self; locals => min_zoom, max_zoom);
         self
     }
 

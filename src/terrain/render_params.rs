@@ -2,11 +2,8 @@
 // PyO3 terrain render parameter wrapper bridging Python configs to Rust
 // Exists to store validated terrain settings in a native-friendly structure
 // RELEVANT FILES: python/forge3d/terrain_params.py, src/overlay_layer.rs, src/terrain_renderer.rs, tests/test_terrain_render_params_native.py
-#[cfg(feature = "extension-module")]
 use pyo3::exceptions::PyValueError;
-#[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
-#[cfg(feature = "extension-module")]
 use std::sync::Arc;
 
 mod core;

@@ -8,8 +8,7 @@ impl CloudRenderer {
 
     pub fn set_quality(&mut self, quality: CloudQuality) {
         self.params.quality = quality;
-        self.noise_texture = None;
-        self.noise_view = None;
+        assign_fields!(self; value None => noise_texture, noise_view);
         self.noise_resolution = 0;
         self.bind_group_textures = None;
         self.update_uniforms();
@@ -53,24 +52,18 @@ impl CloudRenderer {
     }
 
     pub(super) fn update_uniforms(&mut self) {
-        self.uniforms.cloud_params = [
-            self.params.coverage,
-            self.params.scale,
-            self.params.height,
-            self.params.fade_distance,
-        ];
+        self.uniforms.cloud_params = field_values!(self.params;
+            coverage, scale, height, fade_distance,
+        );
         self.uniforms.wind_params = [
             self.params.wind_direction.x,
             self.params.wind_direction.y,
             self.params.wind_strength,
             self.params.animation_preset.animation_speed(),
         ];
-        self.uniforms.scattering_params = [
-            self.params.scatter_strength,
-            self.params.absorption,
-            self.params.phase_g,
-            self.params.ambient_strength,
-        ];
+        self.uniforms.scattering_params = field_values!(self.params;
+            scatter_strength, absorption, phase_g, ambient_strength,
+        );
         let step_size = match self.params.quality {
             CloudQuality::Low => 12.0,
             CloudQuality::Medium => 8.0,
@@ -93,11 +86,7 @@ impl CloudRenderer {
     }
 
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     pub fn set_camera(&mut self, view_proj: Mat4, camera_pos: Vec3) {
@@ -126,11 +115,6 @@ impl CloudRenderer {
     }
 
     pub fn get_params(&self) -> (f32, f32, f32, f32) {
-        (
-            self.params.density,
-            self.params.coverage,
-            self.params.scale,
-            self.params.wind_strength,
-        )
+        field_values!(tuple self.params; density, coverage, scale, wind_strength)
     }
 }

@@ -8,13 +8,7 @@ use super::RenderAvailability;
 use crate::viewer::Viewer;
 
 pub(super) fn mat4_to_array(m: Mat4) -> [[f32; 4]; 4] {
-    let c = m.to_cols_array();
-    [
-        [c[0], c[1], c[2], c[3]],
-        [c[4], c[5], c[6], c[7]],
-        [c[8], c[9], c[10], c[11]],
-        [c[12], c[13], c[14], c[15]],
-    ]
+    m.to_cols_array_2d()
 }
 
 impl Viewer {
@@ -27,7 +21,7 @@ impl Viewer {
         self.log_snapshot_geometry_gate(availability);
         self.log_missing_geometry_gate(availability);
 
-        if self.geom_bind_group.is_none() {
+        if self.geometry.geom_bind_group.is_none() {
             if let Err(err) = self.ensure_geom_bind_group() {
                 eprintln!("[viewer] failed to build geometry bind group: {err}");
             }
@@ -35,14 +29,14 @@ impl Viewer {
 
         if let (Some(mut gi), Some(zv), Some(_bgl)) = (
             self.gi.take(),
-            self.z_view.take(),
-            self.geom_bind_group_layout.as_ref(),
+            self.geometry.z_view.take(),
+            self.geometry.geom_bind_group_layout.as_ref(),
         ) {
             self.render_geometry_pass(encoder, &mut gi, &zv);
             self.render_geometry_fog(encoder, &mut gi);
             self.render_postfx_stage(&mut gi, encoder, &zv, view);
             self.gi = Some(gi);
-            self.z_view = Some(zv);
+            self.geometry.z_view = Some(zv);
         }
 
         availability
@@ -51,11 +45,11 @@ impl Viewer {
     fn geometry_availability(&self) -> RenderAvailability {
         RenderAvailability {
             have_gi: self.gi.is_some(),
-            have_pipe: self.geom_pipeline.is_some(),
-            have_cam: self.geom_camera_buffer.is_some(),
+            have_pipe: self.geometry.geom_pipeline.is_some(),
+            have_cam: self.geometry.geom_camera_buffer.is_some(),
             have_vb: self.geom_vb.is_some(),
-            have_z: self.z_view.is_some(),
-            have_bgl: self.geom_bind_group_layout.is_some(),
+            have_z: self.geometry.z_view.is_some(),
+            have_bgl: self.geometry.geom_bind_group_layout.is_some(),
         }
     }
 

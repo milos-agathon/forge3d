@@ -1,16 +1,13 @@
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
         ViewerCmd::PickAt { x, y, shift, ctrl } => {
             let count = viewer.pick_at_screen(*x, *y, *shift, *ctrl);
             println!("[picking] IPC pick at ({x}, {y}) produced {count} results");
-            true
         }
         ViewerCmd::UpdateLabels => {
             viewer.update_labels();
-            true
         }
         ViewerCmd::AddVectorOverlay {
             id,
@@ -26,10 +23,8 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             point_size,
             z_order,
         } => {
-            let world_points = vertices
-                .iter()
-                .map(|vertex| glam::DVec3::from(vertex.position))
-                .collect::<Vec<_>>();
+            let world_points =
+                crate::util::map_vec(vertices.iter(), |vertex| glam::DVec3::from(vertex.position));
             if let Err(err) = viewer.validate_content_points(world_points.iter().copied()) {
                 eprintln!("[vector_overlay] rejected '{name}': {err}");
                 viewer.reject_command(format!(
@@ -59,11 +54,8 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     OverlayPrimitive, VectorOverlayLayer, VectorSourceVertex,
                 };
 
-                let source_vertices: Vec<VectorSourceVertex> = vertices
-                    .iter()
-                    .copied()
-                    .map(VectorSourceVertex::from)
-                    .collect();
+                let source_vertices: Vec<VectorSourceVertex> =
+                    crate::util::map_collect(vertices.iter().copied(), VectorSourceVertex::from);
                 let primitive =
                     OverlayPrimitive::from_str(primitive).unwrap_or(OverlayPrimitive::Triangles);
 
@@ -83,17 +75,15 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     z_order: *z_order,
                 };
 
-                let id = match terrain_viewer.add_vector_overlay_with_id(*id, layer, &frame.anchor)
-                {
-                    Ok(id) => id,
-                    Err(e) => {
+                let id = value_or!(
+                    terrain_viewer.add_vector_overlay_with_id(*id, layer, &frame.anchor), id, e => {
                         eprintln!("[vector_overlay] failed to add '{}': {e}", name);
                         viewer.command_error = Some(format!(
                             "vector_overlay_execution_failed: name={name} error={e}"
                         ));
                         return true;
-                    }
-                };
+                    },
+                );
                 if let Some((source_delta, packed_delta)) = vector_deltas {
                     viewer.last_vector_source_delta = source_delta;
                     viewer.last_vector_packed_delta = packed_delta;
@@ -108,38 +98,32 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 if let Some((layer_name, render_vertices, render_indices, primitive)) =
                     terrain_viewer.vector_overlay_render_data(id)
                 {
-                    if let Some(layer_data) =
-                        crate::viewer::terrain::vector_overlay::build_layer_bvh(
-                            id,
-                            &layer_name,
-                            &render_vertices,
-                            &render_indices,
-                            primitive,
-                        )
-                    {
-                        viewer.unified_picking.register_layer_bvh(layer_data);
+                    apply_if! {
+                        let Some(layer_data) = crate::viewer::terrain::vector_overlay::build_layer_bvh(
+                                id,
+                                &layer_name,
+                                &render_vertices,
+                                &render_indices,
+                                primitive,
+                            ) => viewer.unified_picking.register_layer_bvh(layer_data),
                     }
                 }
             } else {
                 eprintln!("[vector_overlay] No terrain loaded - load terrain first");
                 viewer.reject_command("vector overlay requires loaded terrain");
-            }
-            true
+            };
         }
-        ViewerCmd::PollPickEvents => true,
+        ViewerCmd::PollPickEvents => return true,
         ViewerCmd::SetLassoMode { enabled } => {
             viewer.unified_picking.set_lasso_enabled(*enabled);
             let state = if *enabled { "active" } else { "inactive" };
-            if let Ok(mut lasso_state) = crate::viewer::event_loop::get_lasso_state().lock() {
-                *lasso_state = state.to_string();
-            }
+            apply_if!(let Ok(mut lasso_state) = crate::viewer::event_loop::get_lasso_state().lock() =>
+                *lasso_state = state.to_string());
             println!("[picking] Lasso mode: {}", state);
-            true
         }
-        ViewerCmd::GetLassoState => true,
+        ViewerCmd::GetLassoState => return true,
         ViewerCmd::ClearSelection => {
             println!("[picking] Clear selection requested");
-            true
         }
         ViewerCmd::RemoveVectorOverlay { id } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
@@ -150,21 +134,18 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 }
             }
             viewer.unified_picking.remove_layer_bvh(*id);
-            true
         }
         ViewerCmd::SetVectorOverlayVisible { id, visible } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_vector_overlay_visible(*id, *visible);
                 println!("[vector_overlay] id={} visible={}", id, visible);
-            }
-            true
+            };
         }
         ViewerCmd::SetVectorOverlayOpacity { id, opacity } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_vector_overlay_opacity(*id, *opacity);
                 println!("[vector_overlay] id={} opacity={:.2}", id, opacity);
-            }
-            true
+            };
         }
         ViewerCmd::ListVectorOverlays => {
             if let Some(ref terrain_viewer) = viewer.terrain_viewer {
@@ -176,23 +157,21 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 }
             } else {
                 println!("[vector_overlay] No terrain loaded");
-            }
-            true
+            };
         }
         ViewerCmd::SetVectorOverlaysEnabled { enabled } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_vector_overlays_enabled(*enabled);
                 println!("[vector_overlay] enabled={}", enabled);
-            }
-            true
+            };
         }
         ViewerCmd::SetGlobalVectorOverlayOpacity { opacity } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_global_vector_overlay_opacity(*opacity);
                 println!("[vector_overlay] global opacity={:.2}", opacity);
-            }
-            true
+            };
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }

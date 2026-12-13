@@ -13,12 +13,18 @@
 // RELEVANT FILES: src/shaders/hybrid_terrain_traversal.wgsl,
 //                 src/path_tracing/hybrid_compute/terrain_heightfield.rs
 
+use crate::core::gpu_types::{DeviceSetup as _, labeled_encoder};
+use crate::core::{gpu::{read_mapped, read_mapped_vec}, resource_tracker::StorageBufferUsage};
+use super::setup::{aov_views, encode_restir_dispatch, encode_restir_frame, output_entries, restir_bind_groups, HYBRID_AOVS};
 use super::terrain_checkpoint::{StateResource, TerrainCheckpoint};
 use super::terrain_categorical::TerrainCategoricalAlbedo;
 use super::terrain_heightfield::{AlbedoSampling, TerrainPtScene};
 use super::*;
-use crate::core::atmosphere::AETHER_RADIOMETRIC_SCALE_MAX;
-use crate::core::memory_tracker::global_tracker;
+use crate::path_tracing::compute::readback::{
+    copy_readback_rows, decode_rgba16f_as_opaque_rgba8, rgba16f_channels, stage_readback,
+    stage_texture_readback,
+};
+use crate::core::{atmosphere::AETHER_RADIOMETRIC_SCALE_MAX, memory_tracker::global_tracker};
 use crate::core::shader_contract_runtime::RuntimeContractObservation;
 use crate::path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight};
 use crate::path_tracing::restir::{
@@ -62,20 +68,13 @@ fn estimator_variance(m2: f32, frames: u32) -> Result<f32, RenderError> {
 fn parse_terrain_statistics(bytes: &[u8]) -> Result<&[TerrainStatistics], RenderError> {
     let stats: &[TerrainStatistics] = bytemuck::cast_slice(bytes);
     for s in stats {
-        if s.overflow != 0 {
-            return Err(RenderError::render(
-                "terrain PT traversal counters overflowed u32",
-            ));
-        }
-        if s.trace_error != 0 {
-            return Err(RenderError::render(
+        reject_if! {
+            via RenderError::render;
+            s.overflow != 0 => "terrain PT traversal counters overflowed u32",
+            s.trace_error != 0 =>
                 "terrain PT SDF traversal did not converge or produced invalid geometry",
-            ));
-        }
-        if !s.x.is_finite() || s.x < 0.0 || !s.y.is_finite() || s.y < 0.0 {
-            return Err(RenderError::render(
+            !s.x.is_finite() || s.x < 0.0 || !s.y.is_finite() || s.y < 0.0 =>
                 "terrain PT produced invalid frame-radiance moments",
-            ));
         }
     }
     Ok(stats)
@@ -83,12 +82,20 @@ fn parse_terrain_statistics(bytes: &[u8]) -> Result<&[TerrainStatistics], Render
 
 fn finite_min_max(values: impl Iterator<Item = f32>) -> (f32, f32) {
     values.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), value| {
-        if !value.is_finite() || lo.is_nan() {
-            (f32::NAN, f32::NAN)
-        } else {
-            (lo.min(value), hi.max(value))
-        }
+        select_value!(!value.is_finite() || lo.is_nan() =>
+            (f32::NAN, f32::NAN); otherwise (lo.min(value), hi.max(value)))
     })
+}
+
+fn check_samples(
+    observed: &mut RuntimeContractObservation,
+    kind: &str,
+    name: &str,
+    samples: impl Iterator<Item = f32>,
+    (minimum, maximum): (f32, f32),
+) {
+    let (lo, hi) = finite_min_max(samples);
+    observed.check_range(kind, name, None, lo, hi, minimum, maximum);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -112,16 +119,14 @@ fn observe_runtime_contract(
         "hybrid_terrain_traversal",
         "src/shaders/hybrid_terrain_traversal.wgsl",
         "main_terrain",
-        if canonical {
-            "shaders/contracts/hybrid_terrain_traversal.toml"
-        } else {
-            "runtime-safety:hybrid-terrain"
+        select_value! {
+            canonical => "shaders/contracts/hybrid_terrain_traversal.toml";
+            otherwise "runtime-safety:hybrid-terrain",
         },
     );
     if canonical {
         let mut check = |name: &str, values: &[f32], lo: f32, hi: f32| {
-            let (actual_lo, actual_hi) = finite_min_max(values.iter().copied());
-            observed.check_range("uniform", name, None, actual_lo, actual_hi, lo, hi);
+            check_samples(&mut observed, "uniform", name, values.iter().copied(), (lo, hi));
         };
         check("uniforms.width", &[base.width as f32], 8.0, 8.0);
         check("uniforms.height", &[base.height as f32], 8.0, 8.0);
@@ -196,18 +201,15 @@ fn observe_runtime_contract(
             0.0,
             32.0,
         );
-        check(
-            "earth_curvature.inv_two_r_prime",
-            &[earth_curvature.inv_two_r_prime],
-            0.0,
-            1e-6,
-        );
-        check(
-            "earth_curvature.ray_origin_geodetic",
-            &earth_curvature.ray_origin_geodetic,
-            -180.0,
-            180.0,
-        );
+        repeat_calls! { run [function check];
+            ("earth_curvature.inv_two_r_prime", &[earth_curvature.inv_two_r_prime], 0.0, 1e-6),
+            (
+                "earth_curvature.ray_origin_geodetic",
+                &earth_curvature.ray_origin_geodetic,
+                -180.0,
+                180.0,
+            ),
+        };
         check(
             "earth_curvature.enabled",
             &[earth_curvature.enabled as f32],
@@ -220,11 +222,8 @@ fn observe_runtime_contract(
             uploaded_radiometry(desc);
         let mut exact = |name: &str, values: &[f32], expected: &[f32]| {
             for (axis, (&value, &target)) in values.iter().zip(expected).enumerate() {
-                let name = if values.len() == 1 {
-                    name.to_string()
-                } else {
-                    format!("{name}.{axis}")
-                };
+                let name = select_value!(values.len() == 1 =>
+                    name.to_string(); otherwise format!("{name}.{axis}"));
                 observed.check_range("uniform", &name, None, value, value, target, target);
             }
         };
@@ -239,12 +238,10 @@ fn observe_runtime_contract(
             (glam::Vec3::from(desc.cam_look_at) - glam::Vec3::from(desc.cam_origin)).normalize();
         let right = forward.cross(glam::Vec3::from(desc.cam_up)).normalize();
         let up = right.cross(forward).normalize();
-        exact(
-            "uniforms.cam_forward",
-            &base.cam_forward,
-            &forward.to_array(),
-        );
-        exact("uniforms.cam_right", &base.cam_right, &right.to_array());
+        repeat_calls! { run [function exact];
+            ("uniforms.cam_forward", &base.cam_forward, &forward.to_array()),
+            ("uniforms.cam_right", &base.cam_right, &right.to_array()),
+        };
         exact("uniforms.cam_up", &base.cam_up, &up.to_array());
         exact(
             "uniforms.cam_aspect",
@@ -271,22 +268,12 @@ fn observe_runtime_contract(
             &[base.pixel_offset_x as f32, base.pixel_offset_y as f32],
             &[desc.pixel_offset_x as f32, desc.pixel_offset_y as f32],
         );
-        exact(
-            "uniforms.ortho_half_height",
-            &[base.ortho_half_height],
-            &[desc.ortho_half_height],
-        );
-        exact("uniforms.sensor_rect", &base.sensor_rect, &desc.sensor_rect);
-        exact(
-            "uniforms.cam_fov_y",
-            &[base.cam_fov_y],
-            &[desc.fov_y_deg.to_radians()],
-        );
-        exact(
-            "uniforms.cam_exposure",
-            &[base.cam_exposure],
-            &[uploaded_exposure],
-        );
+        repeat_calls! { run [function exact];
+            ("uniforms.ortho_half_height", &[base.ortho_half_height], &[desc.ortho_half_height]),
+            ("uniforms.sensor_rect", &base.sensor_rect, &desc.sensor_rect),
+            ("uniforms.cam_fov_y", &[base.cam_fov_y], &[desc.fov_y_deg.to_radians()]),
+            ("uniforms.cam_exposure", &[base.cam_exposure], &[uploaded_exposure]),
+        };
         exact(
             "uniforms.frame_index",
             &[base.frame_index as f32],
@@ -368,12 +355,7 @@ fn observe_runtime_contract(
         exact(
             "terrain.albedo_pad",
             &terrain.albedo_pad,
-            &[
-                desc.albedo[0],
-                desc.albedo[1],
-                desc.albedo[2],
-                (desc.turbidity - 1.0).max(0.0),
-            ],
+            &crate::util::with_w(desc.albedo, (desc.turbidity - 1.0).max(0.0)),
         );
         let cw = desc.dem_width.saturating_sub(1);
         let ch = desc.dem_height.saturating_sub(1);
@@ -390,11 +372,7 @@ fn observe_runtime_contract(
         let mip_count = cw.max(ch).max(1).next_power_of_two().ilog2() + 1;
         let (env_w, env_h) = desc.env_map.as_ref().map_or((0, 0), |(_, w, h)| (*w, *h));
         let terrain_flags = 1.0
-            + if desc.albedo_map.is_some() {
-                2.0 + 4.0
-            } else {
-                0.0
-            };
+            + select_value!(desc.albedo_map.is_some() => 2.0 + 4.0; otherwise 0.0);
         exact(
             "terrain.mips",
             &terrain.mips.map(|v| v as f32),
@@ -413,8 +391,7 @@ fn observe_runtime_contract(
     }
     {
         let mut check = |name: &str, values: &[f32], lo: f32, hi: f32| {
-            let (actual_lo, actual_hi) = finite_min_max(values.iter().copied());
-            observed.check_range("buffer", name, None, actual_lo, actual_hi, lo, hi);
+            check_samples(&mut observed, "buffer", name, values.iter().copied(), (lo, hi));
         };
         check("accum_hdr.samples", accum, 0.0, 131_026.0);
         let accum_frames = accum.iter().skip(3).step_by(4).copied().collect::<Vec<_>>();
@@ -424,15 +401,13 @@ fn observe_runtime_contract(
             frames as f32,
             frames as f32,
         );
-        let welford_mean = welford.iter().step_by(2).copied().collect::<Vec<_>>();
-        let welford_m2 = welford
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .copied()
-            .collect::<Vec<_>>();
-        check("terrain_welford.mean", &welford_mean, 0.0, 65_504.0);
-        check("terrain_welford.m2", &welford_m2, 0.0, 8_581_615_000.0);
+        for (name, offset, maximum) in [
+            ("terrain_welford.mean", 0, 65_504.0),
+            ("terrain_welford.m2", 1, 8_581_615_000.0),
+        ] {
+            let samples = welford.iter().skip(offset).step_by(2).copied();
+            check_samples(&mut observed, "buffer", name, samples, (0.0, maximum));
+        }
     }
 
     let pixels = (desc.width as u64) * (desc.height as u64);
@@ -498,10 +473,9 @@ fn observe_runtime_contract(
         1.0,
         1.0,
     );
-    let valid = reservoirs
-        .iter()
-        .filter(|r| r.m > 0 && r.weight > 0.0 && r.target_pdf > 0.0)
-        .collect::<Vec<_>>();
+    let valid = crate::util::filter_collect::<_, Vec<_>>(reservoirs.iter(), |r| {
+        r.m > 0 && r.weight > 0.0 && r.target_pdf > 0.0
+    });
     observed.check_length(
         "buffer",
         "terrain_reservoirs_prev.valid",
@@ -515,11 +489,8 @@ fn observe_runtime_contract(
     );
     let spectral_reservoir = desc.albedo_map.is_some();
     let light_index_hi = if spectral_reservoir { 2.0 } else { 0.0 };
-    let target_pdf_bounds = if spectral_reservoir {
-        (1.0 / 4.0, 1.0 / 2.0)
-    } else {
-        (1.0, 1.0)
-    };
+    let target_pdf_bounds = select_value!(spectral_reservoir =>
+        (1.0 / 4.0, 1.0 / 2.0); otherwise (1.0, 1.0));
     for (name, values, lo, hi) in [
         (
             "light_type",
@@ -548,15 +519,8 @@ fn observe_runtime_contract(
     ] {
         if !values.is_empty() {
             let (actual_lo, actual_hi) = finite_min_max(values.into_iter());
-            observed.check_range(
-                "buffer",
-                &format!("terrain_reservoirs_prev.{name}"),
-                None,
-                actual_lo,
-                actual_hi,
-                lo,
-                hi,
-            );
+            let name = format!("terrain_reservoirs_prev.{name}");
+            observed.check_range("buffer", &name, None, actual_lo, actual_hi, lo, hi);
         }
     }
     observed.check_length(
@@ -578,24 +542,12 @@ fn observe_runtime_contract(
         0.0,
         512.0,
     );
-    let (reservoir_min, reservoir_max) = finite_min_max(
-        reservoirs
-            .iter()
-            .flat_map(|value| [value.w_sum, value.weight, value.target_pdf]),
-    );
-    observed.check_range(
-        "buffer",
-        "terrain_reservoirs_prev.weights",
-        None,
-        reservoir_min,
-        reservoir_max,
-        0.0,
-        65_536.0,
+    let weights = reservoirs.iter().flat_map(|value| [value.w_sum, value.weight, value.target_pdf]);
+    check_samples(
+        &mut observed, "buffer", "terrain_reservoirs_prev.weights", weights, (0.0, 65_536.0),
     );
     for axis in 0..3 {
-        if valid.is_empty() && !canonical {
-            break;
-        }
+        break_if!(valid.is_empty() && !canonical);
         let directions = valid.iter().map(|value| value.sample.direction[axis]);
         let (lo, hi) = finite_min_max(directions);
         let (expected_lo, expected_hi) = if canonical {
@@ -611,29 +563,13 @@ fn observe_runtime_contract(
                 glam::Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos()).normalize();
             (direction[axis] - 0.01, direction[axis] + 0.01)
         };
-        observed.check_range(
-            "buffer",
-            &format!("terrain_reservoirs_prev.direction.{axis}"),
-            None,
-            lo,
-            hi,
-            expected_lo,
-            expected_hi,
-        );
+        let name = format!("terrain_reservoirs_prev.direction.{axis}");
+        observed.check_range("buffer", &name, None, lo, hi, expected_lo, expected_hi);
     }
     let beauty_values = beauty
         .chunks_exact(2)
         .map(|bytes| f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32());
-    let (beauty_min, beauty_max) = finite_min_max(beauty_values);
-    observed.check_range(
-        "texture",
-        "out_tex.samples",
-        None,
-        beauty_min,
-        beauty_max,
-        0.0,
-        1.0,
-    );
+    check_samples(&mut observed, "texture", "out_tex.samples", beauty_values, (0.0, 1.0));
     observed
 }
 
@@ -682,11 +618,10 @@ fn record_runtime_contract(
     beauty: &[u8],
 ) -> Result<(), RenderError> {
     for canonical in [false, true] {
-        if canonical
-            && (!crate::core::shader_contract_runtime::capture_active()
-                || !is_canonical_proof_fixture(desc))
-        {
-            continue;
+        continue_if! {
+            canonical
+                && (!crate::core::shader_contract_runtime::capture_active()
+                    || !is_canonical_proof_fixture(desc)),
         }
         let observed = observe_runtime_contract(
             desc,
@@ -702,17 +637,14 @@ fn record_runtime_contract(
             beauty,
             canonical,
         );
-        let errors = observed
-            .checked_bindings
-            .iter()
-            .filter_map(|binding| binding.alarm.as_deref())
-            .collect::<Vec<_>>()
+        let errors = crate::util::filter_map_collect::<_, _, Vec<_>>(
+            observed.checked_bindings.iter(),
+            |binding| binding.alarm.as_deref(),
+        )
             .join("; ");
         crate::core::shader_contract_runtime::record_observation(observed)
             .map_err(RenderError::render)?;
-        if !errors.is_empty() {
-            return Err(RenderError::render(errors));
-        }
+        reject_if!(!errors.is_empty() => RenderError::render(errors));
     }
     Ok(())
 }
@@ -873,8 +805,7 @@ impl TrackedGpu {
     fn texture(&mut self, width: u32, height: u32, format: wgpu::TextureFormat) {
         let bpp: u64 = match format {
             wgpu::TextureFormat::Rgba32Float => 16,
-            wgpu::TextureFormat::Rgba16Float => 8,
-            wgpu::TextureFormat::Rg32Float => 8,
+            wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rg32Float => 8,
             wgpu::TextureFormat::R32Float | wgpu::TextureFormat::Rgba8Unorm => 4,
             _ => 4,
         };
@@ -899,54 +830,25 @@ fn read_texture_pixels(
     height: u32,
     bytes_per_pixel: u32,
 ) -> Result<Vec<u8>, RenderError> {
+    use crate::core::gpu_types::extent_2d;
     let unpadded = width * bytes_per_pixel;
     let padded = align_copy_bpr(unpadded);
-    let size = (padded as u64) * (height as u64);
-    let staging = tracked_create_buffer(
+    let (staging, submission) = stage_texture_readback(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("hybrid-pt-terrain-readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
+        queue,
+        (
+            "hybrid-pt-terrain-readback",
+            "hybrid-pt-terrain-readback-enc",
+        ),
+        texture,
+        extent_2d(width, height),
+        padded,
     )?;
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("hybrid-pt-terrain-readback-enc"),
-    });
-    enc.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::ImageCopyBuffer {
-            buffer: &staging,
-            layout: wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    let submission = queue.submit([enc.finish()]);
     let slice = map_terrain_readback(device, &staging, submission)?;
-    let out = {
-        let data = slice.get_mapped_range();
-        let mut rows = Vec::with_capacity((unpadded as usize) * (height as usize));
-        for y in 0..height as usize {
-            let start = y * padded as usize;
-            rows.extend_from_slice(&data[start..start + unpadded as usize]);
-        }
-        rows
-    };
-    staging.unmap();
+    let out = read_mapped(&staging, &slice, |data| {
+        let capacity = (unpadded as usize) * (height as usize);
+        copy_readback_rows(data, padded as usize, unpadded as usize, height as usize, capacity)
+    });
     drop(staging);
     Ok(out)
 }
@@ -957,31 +859,23 @@ fn read_buffer(
     buffer: &wgpu::Buffer,
     size: u64,
 ) -> Result<Vec<u8>, RenderError> {
-    if !buffer.usage().contains(wgpu::BufferUsages::COPY_SRC) {
-        return Err(RenderError::render(
-            "terrain PT readback source buffer requires COPY_SRC usage",
-        ));
-    }
-    let staging = tracked_create_buffer(
+    reject_if!(!buffer.usage().contains(wgpu::BufferUsages::COPY_SRC) =>
+        RenderError::render("terrain PT readback source buffer requires COPY_SRC usage"));
+    let (staging, submission) = stage_readback(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("hybrid-pt-terrain-buf-readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        queue,
+        (
+            "hybrid-pt-terrain-buf-readback",
+            "hybrid-pt-terrain-buf-enc",
+        ),
+        size,
+        |encoder, staging| {
+            encoder.copy_buffer_to_buffer(buffer, 0, staging, 0, size);
         },
     )?;
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("hybrid-pt-terrain-buf-enc"),
-    });
-    enc.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
-    let submission = queue.submit([enc.finish()]);
+
     let slice = map_terrain_readback(device, &staging, submission)?;
-    let out = {
-        let data = slice.get_mapped_range();
-        data.to_vec()
-    };
-    staging.unmap();
+    let out = read_mapped_vec(&staging, &slice);
     drop(staging);
     Ok(out)
 }
@@ -1004,17 +898,6 @@ pub(super) fn map_terrain_readback<'a>(
     Ok(slice)
 }
 
-fn f16_bytes_to_rgb(data: &[u8], width: u32, height: u32) -> Vec<f32> {
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in data.chunks_exact(8) {
-        for c in 0..3 {
-            let bits = u16::from_le_bytes([px[c * 2], px[c * 2 + 1]]);
-            out.push(f16::from_bits(bits).to_f32());
-        }
-    }
-    out
-}
-
 fn finite3(v: [f32; 3]) -> bool {
     v.iter().all(|x| x.is_finite())
 }
@@ -1035,11 +918,7 @@ fn uploaded_radiometry(desc: &TerrainReferenceDesc) -> (f32, f32, [f32; 3], f32)
 
 fn factor_sun_lighting(sun_intensity: f32, sun_color: [f32; 3]) -> ([f32; 3], f32, [f32; 3]) {
     (
-        [
-            sun_intensity * sun_color[0],
-            sun_intensity * sun_color[1],
-            sun_intensity * sun_color[2],
-        ],
+        [0, 1, 2].map(|i| sun_intensity * sun_color[i]),
         sun_intensity.max(1e-6),
         sun_color,
     )
@@ -1056,68 +935,56 @@ fn should_require_valid_sun_reservoirs(
 /// Trust-boundary validation of every public input before any GPU work.
 fn validate_desc(desc: &TerrainReferenceDesc) -> Result<(), RenderError> {
     let err = |msg: String| Err(RenderError::Render(msg));
-    if desc.width == 0 || desc.height == 0 || desc.max_frames == 0 {
-        return err("terrain reference requires non-zero width/height/max_frames".into());
-    }
-    if desc.min_frames > desc.max_frames {
-        return err(format!(
+    return_if! {
+        desc.width == 0 || desc.height == 0 || desc.max_frames == 0 =>
+            err("terrain reference requires non-zero width/height/max_frames".into()),
+        desc.min_frames > desc.max_frames => err(format!(
             "min_frames ({}) must be <= max_frames ({})",
             desc.min_frames, desc.max_frames
-        ));
-    }
-    if desc.spp == 0 || desc.spp > 64 {
-        return err(format!("spp must be in 1..=64, got {}", desc.spp));
-    }
-    if !(desc.exaggeration.is_finite() && desc.exaggeration > 0.0) {
-        return err("terrain exaggeration must be finite and > 0".into());
-    }
-    if !(finite3(desc.cam_origin) && finite3(desc.cam_look_at) && finite3(desc.cam_up)) {
-        return err("camera origin/look_at/up must be finite".into());
+        )),
+        desc.spp == 0 || desc.spp > 64 => err(format!("spp must be in 1..=64, got {}", desc.spp)),
+        !(desc.exaggeration.is_finite() && desc.exaggeration > 0.0) =>
+            err("terrain exaggeration must be finite and > 0".into()),
+        !(finite3(desc.cam_origin) && finite3(desc.cam_look_at) && finite3(desc.cam_up)) =>
+            err("camera origin/look_at/up must be finite".into()),
     }
     let origin = glam::Vec3::from(desc.cam_origin);
     let forward = glam::Vec3::from(desc.cam_look_at) - origin;
-    if forward.length() < 1e-6 {
-        return err("camera look_at must differ from origin".into());
-    }
-    if forward
-        .normalize()
-        .cross(glam::Vec3::from(desc.cam_up))
-        .length()
-        < 1e-6
-    {
-        return err("camera up vector must not be parallel to the view direction".into());
+    return_if! {
+        forward.length() < 1e-6 => err("camera look_at must differ from origin".into()),
+        forward
+            .normalize()
+            .cross(glam::Vec3::from(desc.cam_up))
+            .length()
+            < 1e-6 => err("camera up vector must not be parallel to the view direction".into()),
     }
     match desc.camera_model {
         CameraModel::Pinhole | CameraModel::OffAxis => {
-            if !(desc.fov_y_deg.is_finite() && desc.fov_y_deg > 0.0 && desc.fov_y_deg < 180.0) {
-                return err(format!(
-                    "fov_y must be finite and in (0, 180) degrees, got {}",
-                    desc.fov_y_deg
-                ));
+            return_if! {
+                !(desc.fov_y_deg.is_finite() && desc.fov_y_deg > 0.0 && desc.fov_y_deg < 180.0) =>
+                    err(format!("fov_y must be finite and in (0, 180) degrees, got {}", desc.fov_y_deg)),
             }
         }
         CameraModel::Orthographic => {
-            if !(desc.ortho_half_height.is_finite() && desc.ortho_half_height > 0.0) {
-                return err(format!(
+            return_if!(!(desc.ortho_half_height.is_finite() && desc.ortho_half_height > 0.0) =>
+                err(format!(
                     "orthographic half_height must be finite and > 0, got {}",
                     desc.ortho_half_height
-                ));
-            }
+                )));
         }
     }
     let [x0, y0, x1, y1] = desc.sensor_rect;
-    if !desc.sensor_rect.iter().all(|v| v.is_finite())
-        || x0 < 0.0
-        || y0 < 0.0
-        || x1 > 1.0
-        || y1 > 1.0
-        || x0 >= x1
-        || y0 >= y1
-    {
-        return err(format!(
+    return_if! {
+        !desc.sensor_rect.iter().all(|v| v.is_finite())
+            || x0 < 0.0
+            || y0 < 0.0
+            || x1 > 1.0
+            || y1 > 1.0
+            || x0 >= x1
+            || y0 >= y1 => err(format!(
             "sensor_rect must be finite, ordered, and inside [0,1], got {:?}",
             desc.sensor_rect
-        ));
+        )),
     }
     if desc.full_width == 0
         || desc.full_height == 0
@@ -1140,86 +1007,71 @@ fn validate_desc(desc: &TerrainReferenceDesc) -> Result<(), RenderError> {
         (desc.pixel_offset_x + desc.width) as f32 / desc.full_width as f32,
         (desc.pixel_offset_y + desc.height) as f32 / desc.full_height as f32,
     ];
-    if desc
-        .sensor_rect
-        .iter()
-        .zip(expected_rect)
-        .any(|(actual, expected)| (actual - expected).abs() > 1e-4)
-    {
-        return err(format!(
+    return_if! {
+        desc
+            .sensor_rect
+            .iter()
+            .zip(expected_rect)
+            .any(|(actual, expected)| (actual - expected).abs() > 1e-4) => err(format!(
             "sensor_rect {:?} does not match canonical tile rectangle {:?}",
             desc.sensor_rect, expected_rect
-        ));
-    }
-    if !(desc.exposure.is_finite() && desc.exposure > 0.0) {
-        return err("exposure must be finite and > 0".into());
-    }
-    if !(desc.sun_azimuth_deg.is_finite() && desc.sun_elevation_deg.is_finite()) {
-        return err("sun azimuth/elevation must be finite".into());
-    }
-    if !(desc.sun_intensity.is_finite() && desc.sun_intensity >= 0.0) {
-        return err("sun intensity must be finite and >= 0".into());
-    }
-    if !finite3(desc.sun_color) || desc.sun_color.iter().any(|c| *c < 0.0) {
-        return err("sun color must have three finite non-negative components".into());
-    }
-    if !(desc.env_intensity.is_finite() && desc.env_intensity >= 0.0) {
-        return err("env intensity must be finite and >= 0".into());
-    }
-    if !(desc.turbidity.is_finite() && desc.turbidity >= 1.0) {
-        return err(format!(
+        )),
+        !(desc.exposure.is_finite() && desc.exposure > 0.0) =>
+            err("exposure must be finite and > 0".into()),
+        !(desc.sun_azimuth_deg.is_finite() && desc.sun_elevation_deg.is_finite()) =>
+            err("sun azimuth/elevation must be finite".into()),
+        !(desc.sun_intensity.is_finite() && desc.sun_intensity >= 0.0) =>
+            err("sun intensity must be finite and >= 0".into()),
+        !finite3(desc.sun_color) || desc.sun_color.iter().any(|c| *c < 0.0) =>
+            err("sun color must have three finite non-negative components".into()),
+        !(desc.env_intensity.is_finite() && desc.env_intensity >= 0.0) =>
+            err("env intensity must be finite and >= 0".into()),
+        !(desc.turbidity.is_finite() && desc.turbidity >= 1.0) => err(format!(
             "turbidity must be finite and >= 1, got {}",
             desc.turbidity
-        ));
+        )),
     }
     if let Some(albedo_map) = &desc.albedo_map {
         let expected = (desc.dem_width as usize)
             .checked_mul(desc.dem_height as usize)
             .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| RenderError::Render("albedo map dimensions overflow".into()))?;
-        if albedo_map.len() != expected {
-            return err(format!(
+            .ok_or_else(|| RenderError::render("albedo map dimensions overflow"))?;
+        return_if!(albedo_map.len() != expected =>
+            err(format!(
                 "albedo map length {} does not match DEM shape {}x{}x4",
                 albedo_map.len(),
                 desc.dem_height,
                 desc.dem_width
-            ));
-        }
-        if albedo_map.chunks_exact(4).any(|rgba| {
+            )));
+        return_if!(albedo_map.chunks_exact(4).any(|rgba| {
             rgba.iter().any(|v| !v.is_finite())
                 || rgba[..3].iter().any(|v| *v < 0.0)
                 || !(0.0..=1.0).contains(&rgba[3])
-        }) {
-            return err("albedo map RGB must be finite and >= 0; alpha must be in [0,1]".into());
-        }
+        }) => err("albedo map RGB must be finite and >= 0; alpha must be in [0,1]".into()));
     }
-    if !(desc.variance_threshold.is_finite() && desc.variance_threshold > 0.0) {
-        return err("variance threshold must be finite and > 0".into());
-    }
-    if !(desc.spacing.0.is_finite()
-        && desc.spacing.0 > 0.0
-        && desc.spacing.1.is_finite()
-        && desc.spacing.1 > 0.0)
-    {
-        return err(format!(
+    return_if! {
+        !(desc.variance_threshold.is_finite() && desc.variance_threshold > 0.0) =>
+            err("variance threshold must be finite and > 0".into()),
+        !(desc.spacing.0.is_finite()
+            && desc.spacing.0 > 0.0
+            && desc.spacing.1.is_finite()
+            && desc.spacing.1 > 0.0) => err(format!(
             "terrain spacing must be finite and > 0, got {:?}",
             desc.spacing
-        ));
+        )),
     }
     if let Some((verts, idx)) = &desc.mesh {
-        if verts.is_empty() || verts.len() % 3 != 0 {
-            return err("mesh vertices must be a non-empty flat [x,y,z] list".into());
-        }
-        if idx.is_empty() || idx.len() % 3 != 0 {
-            return err("mesh indices must be a non-empty multiple of 3".into());
-        }
-        if verts.iter().any(|v| !v.is_finite()) {
-            return err("mesh vertices contain non-finite values".into());
+        return_if! {
+            verts.is_empty() || verts.len() % 3 != 0 =>
+                err("mesh vertices must be a non-empty flat [x,y,z] list".into()),
+            idx.is_empty() || idx.len() % 3 != 0 =>
+                err("mesh indices must be a non-empty multiple of 3".into()),
+            verts.iter().any(|v| !v.is_finite()) =>
+                err("mesh vertices contain non-finite values".into()),
         }
         let vcount = (verts.len() / 3) as u32;
-        if idx.iter().any(|i| *i >= vcount) {
-            return err("mesh indices reference out-of-bounds vertices".into());
-        }
+        return_if!(idx.iter().any(|i| *i >= vcount) =>
+            err("mesh indices reference out-of-bounds vertices".into()));
     }
     Ok(())
 }
@@ -1282,9 +1134,8 @@ impl HybridPathTracer {
         albedo: &TerrainCategoricalAlbedo,
     ) -> Result<(TerrainReferenceOutput, Vec<u32>), RenderError> {
         validate_desc(desc)?;
-        if desc.albedo_map.is_some() {
-            return Err(RenderError::Render("categorical albedo cannot be combined with an RGBA albedo map".into()));
-        }
+        reject_if!(desc.albedo_map.is_some() =>
+            RenderError::render("categorical albedo cannot be combined with an RGBA albedo map"));
         let source = match &desc.sdf_scene {
             Some(scene) => super::sdf_scene::specialize(scene)?,
             None => crate::shader_sources::hybrid_kernel(),
@@ -1303,6 +1154,7 @@ impl HybridPathTracer {
         mut on_frame: Option<&mut OnFrame>,
         categorical: Option<(&TerrainCategoricalAlbedo, &str)>,
     ) -> Result<TerrainReferenceRun, RenderError> {
+        use crate::core::gpu_types::{descriptor, binding};
         let context = &self.context;
         context.check_live()?;
         let device = &context.device;
@@ -1317,9 +1169,7 @@ impl HybridPathTracer {
             let (mut mip_width, mut mip_height) = (source_width.next_power_of_two(), source_height.next_power_of_two());
             loop {
                 tracked.texture(mip_width, mip_height, wgpu::TextureFormat::R32Uint);
-                if mip_width == 1 && mip_height == 1 {
-                    break;
-                }
+                break_if!(mip_width == 1 && mip_height == 1);
                 mip_width = (mip_width / 2).max(1);
                 mip_height = (mip_height / 2).max(1);
             }
@@ -1329,16 +1179,10 @@ impl HybridPathTracer {
         let start = checkpoint
             .as_ref()
             .map_or_else(FrameProgress::default, |state| state.progress);
-        let checkpoint_buffer_usage = if start.frames > 0 {
-            wgpu::BufferUsages::COPY_DST
-        } else {
-            wgpu::BufferUsages::empty()
-        };
-        let checkpoint_texture_usage = if start.frames > 0 {
-            wgpu::TextureUsages::COPY_DST
-        } else {
-            wgpu::TextureUsages::empty()
-        };
+        let checkpoint_buffer_usage = select_value!(start.frames > 0 =>
+            wgpu::BufferUsages::COPY_DST; otherwise wgpu::BufferUsages::empty());
+        let checkpoint_texture_usage = select_value!(start.frames > 0 =>
+            wgpu::TextureUsages::COPY_DST; otherwise wgpu::TextureUsages::empty());
 
         // --- Terrain scene: min-max pyramid + env map (validates the DEM,
         // registers itself with the memory tracker, frees on drop) ---
@@ -1363,23 +1207,19 @@ impl HybridPathTracer {
         // --- Optional mesh mixed through the shared HybridScene seam ---
         let hybrid_scene = match &desc.mesh {
             Some((verts, idx)) => {
-                let vertices: Vec<crate::sdf::hybrid::Vertex> = verts
-                    .chunks_exact(3)
-                    .map(|c| crate::sdf::hybrid::Vertex {
+                let vertices: Vec<crate::sdf::hybrid::Vertex> =
+                    crate::util::map_collect(verts.chunks_exact(3), |c| crate::sdf::hybrid::Vertex {
                         position: [c[0], c[1], c[2]],
                         _pad: 0.0,
-                    })
-                    .collect();
-                let tris: Vec<crate::accel::types::Triangle> = idx
-                    .chunks_exact(3)
-                    .map(|t| {
+                    });
+                let tris: Vec<crate::accel::types::Triangle> =
+                    crate::util::map_collect(idx.chunks_exact(3), |t| {
                         let p = |i: u32| {
                             let b = (i as usize) * 3;
                             [verts[b], verts[b + 1], verts[b + 2]]
                         };
                         crate::accel::types::Triangle::new(p(t[0]), p(t[1]), p(t[2]))
-                    })
-                    .collect();
+                    });
                 let bvh = crate::accel::build_bvh(
                     &tris,
                     &crate::accel::types::BuildOptions::default(),
@@ -1438,14 +1278,7 @@ impl HybridPathTracer {
             camera_flags: u32::from(desc.seamless_camera),
             sensor_rect: desc.sensor_rect,
         };
-        let base_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-base-ubo"),
-                contents: bytemuck::bytes_of(&base),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let base_ubo = device.tracked_updatable_uniform("hybrid-pt-terrain-base-ubo", &base)?;
         tracked.buffer(&base_ubo);
         // The SDF scene lives entirely in the specialized shader's constants;
         // the count fields keep the static ABI at 0 while the shader branches
@@ -1461,52 +1294,17 @@ impl HybridPathTracer {
                 .as_ref()
                 .map(|m| m.bvh_node_count)
                 .unwrap_or(0),
-            traversal_mode: if desc.mesh.is_some() || desc.sdf_scene.is_some() {
-                TraversalMode::Hybrid as u32
-            } else {
-                TraversalMode::TerrainOnly as u32
-            },
+            traversal_mode: select_value!(desc.mesh.is_some() || desc.sdf_scene.is_some() =>
+                TraversalMode::Hybrid as u32; otherwise TraversalMode::TerrainOnly as u32),
             _pad: [0; 2],
         };
-        let hybrid_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-hybrid-ubo"),
-                contents: bytemuck::bytes_of(&hybrid_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let hybrid_ubo = device.tracked_uniform("hybrid-pt-terrain-hybrid-ubo", &hybrid_uniforms)?;
         tracked.buffer(&hybrid_ubo);
-        let lighting = LightingUniforms {
-            light_dir,
-            lighting_type: 1,
-            light_color,
-            shadows_enabled: 1,
-            ambient_color: [0.0, 0.0, 0.0],
-            shadow_intensity: 1.0,
-            hdri_intensity: env_intensity,
-            hdri_rotation: 0.0,
-            specular_power: 32.0,
-            _pad: [0; 5],
-        };
-        let lighting_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-lighting-ubo"),
-                contents: bytemuck::bytes_of(&lighting),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let lighting = LightingUniforms::directional(light_dir, light_color, env_intensity);
+        let lighting_ubo = device.tracked_uniform("hybrid-pt-terrain-lighting-ubo", &lighting)?;
         tracked.buffer(&lighting_ubo);
         let terrain_uniforms = terrain_scene.uniforms(desc.spp, WELFORD_WINDOW);
-        let terrain_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-ubo"),
-                contents: bytemuck::bytes_of(&terrain_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let terrain_ubo = device.tracked_uniform("hybrid-pt-terrain-ubo", &terrain_uniforms)?;
         tracked.buffer(&terrain_ubo);
         let earth_curvature = super::terrain_heightfield::EarthCurvatureUniforms::new(
             desc.earth_model,
@@ -1514,26 +1312,13 @@ impl HybridPathTracer {
             desc.observer_geodetic_deg,
             f64::from(desc.sun_azimuth_deg),
         )?;
-        let earth_curvature_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-earth-curvature-ubo"),
-                contents: bytemuck::bytes_of(&earth_curvature),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let earth_curvature_ubo = device
+            .tracked_uniform("hybrid-pt-earth-curvature-ubo", &earth_curvature)?;
         tracked.buffer(&earth_curvature_ubo);
 
         // --- Scene buffers (the spheres slot needs 1 dummy element) ---
-        let scene_buf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-pt-terrain-scene"),
-                size: std::mem::size_of::<Sphere>() as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
+        let scene_buf = StorageBufferUsage::NO_COPY
+            .allocate(device, "hybrid-pt-terrain-scene", std::mem::size_of::<Sphere>() as u64)?;
         tracked.buffer(&scene_buf);
 
         // --- Directional-light table for the ReSTIR spatial pass ---
@@ -1543,24 +1328,12 @@ impl HybridPathTracer {
             restir_sun_color,
             1.0,
         );
-        let dir_lights_buf = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-dir-lights"),
-                contents: bytemuck::bytes_of(&sun_light),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
+        let dir_lights_buf = StorageBufferUsage::NO_COPY
+            .initialize(device, "hybrid-pt-terrain-dir-lights", bytemuck::bytes_of(&sun_light))?;
         tracked.buffer(&dir_lights_buf);
         let area_light = <GpuAreaLight as bytemuck::Zeroable>::zeroed();
-        let area_lights_buf = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-area-lights"),
-                contents: bytemuck::bytes_of(&area_light),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
+        let area_lights_buf = StorageBufferUsage::NO_COPY
+            .initialize(device, "hybrid-pt-terrain-area-lights", bytemuck::bytes_of(&area_light))?;
         tracked.buffer(&area_lights_buf);
 
         // --- Accumulation (same shape as render.rs "hybrid-pt-accum"),
@@ -1569,28 +1342,16 @@ impl HybridPathTracer {
         let px_count = (width as u64) * (height as u64);
         let px_usize = px_count as usize;
         let stats_size = std::mem::size_of::<TerrainStatistics>() as u64;
-        let accum_buf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-pt-accum"),
-                size: px_count * 16,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
+        let accum_buf = StorageBufferUsage::COPY_SRC_DST
+            .allocate(device, "hybrid-pt-accum", px_count * 16)?;
         tracked.buffer(&accum_buf);
-        let welford_buf = tracked_create_buffer(
+        let welford_buf = crate::core::resource_tracker::tracked_create_unmapped_buffer(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-pt-terrain-welford"),
-                size: px_count * stats_size,
-                usage: wgpu::BufferUsages::STORAGE
+            "hybrid-pt-terrain-welford",
+            px_count * stats_size,
+            wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | checkpoint_buffer_usage,
-                mapped_at_creation: false,
-            },
         )?;
         tracked.buffer(&welford_buf);
         // Canonical Reservoir buffers (80-byte stride, matching
@@ -1600,15 +1361,10 @@ impl HybridPathTracer {
         let reservoir_curr = create_reservoir_buffer(device, px_usize)?;
         let reservoir_out = create_reservoir_buffer(device, px_usize)?;
         let prev_init = vec![Reservoir::default(); px_usize];
-        let reservoir_prev = tracked_create_buffer_init(
+        let reservoir_prev = StorageBufferUsage::COPY_SRC_DST.initialize(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hybrid-pt-terrain-reservoir-prev"),
-                contents: bytemuck::cast_slice(&prev_init),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            },
+            "hybrid-pt-terrain-reservoir-prev",
+            bytemuck::cast_slice(&prev_init),
         )?;
         tracked.buffer(&reservoir_curr);
         tracked.buffer(&reservoir_out);
@@ -1619,36 +1375,19 @@ impl HybridPathTracer {
         tracked.buffer(&gbuffer_pos);
 
         // --- Output + AOV targets (matching _pt_render_gpu_mesh's plumbing) ---
-        let out_tex = tracked_create_texture(
+        let out_tex = crate::core::resource_tracker::tracked_texture_2d(
             device,
-            &wgpu::TextureDescriptor {
-                label: Some("hybrid-pt-terrain-out"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | checkpoint_texture_usage,
-                view_formats: &[],
-            },
+            "hybrid-pt-terrain-out",
+            width,
+            height,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | checkpoint_texture_usage,
         )?;
         tracked.texture(width, height, wgpu::TextureFormat::Rgba16Float);
-        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let aovs_all = [
-            AovKind::Albedo,
-            AovKind::Normal,
-            AovKind::Depth,
-            AovKind::Direct,
-            AovKind::Indirect,
-            AovKind::Emission,
-            AovKind::Visibility,
-        ];
+        let out_view = out_tex.default_view();
+        let aovs_all = HYBRID_AOVS;
         let persistent_aovs = [
             AovKind::Albedo,
             AovKind::Normal,
@@ -1660,11 +1399,7 @@ impl HybridPathTracer {
             width,
             height,
             &aovs_all,
-            if start.frames > 0 {
-                &persistent_aovs
-            } else {
-                &[]
-            },
+            select_value!(start.frames > 0 => &persistent_aovs; otherwise &[]),
         )?;
         let state_resources = [
             StateResource::Buffer(&accum_buf),
@@ -1679,15 +1414,7 @@ impl HybridPathTracer {
         for kind in aovs_all {
             tracked.texture(width, height, kind.texture_format());
         }
-        let aov_views: Vec<wgpu::TextureView> = aovs_all
-            .iter()
-            .map(|k| {
-                aov_frames
-                    .get_texture(*k)
-                    .unwrap()
-                    .create_view(&wgpu::TextureViewDescriptor::default())
-            })
-            .collect();
+        let aov_views = aov_views(&aov_frames);
 
         // --- Memory-budget gate (hard): everything above is registered with
         // the tracker; refuse to render if the working set exceeds the
@@ -1704,134 +1431,36 @@ impl HybridPathTracer {
             )));
         }
 
-        if let Some(checkpoint) = checkpoint.as_mut() {
-            checkpoint.restore(device, queue, &state_resources)?;
-        }
+        apply_if!(let Some(checkpoint) = checkpoint.as_mut() =>
+            checkpoint.restore(device, queue, &state_resources)?);
 
         // --- Bind groups ---
-        let bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg0"),
-            layout: &self.layouts.uniforms,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: base_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lighting_ubo.as_entire_binding(),
-                },
-            ],
-        });
-        let mut bg1_entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: hybrid_ubo.as_entire_binding(),
-            },
-        ];
-        bg1_entries.extend(
-            hybrid_scene
-                .get_mesh_bind_entries_on(context)?
-                .into_iter()
-                .enumerate()
-                .map(|(i, mut entry)| {
-                    entry.binding = (i + 2) as u32;
-                    entry
-                }),
+        let bg0 =
+            self.create_frame_bind_group(device, "hybrid-pt-terrain-bg0", &base_ubo, &lighting_ubo);
+        let bg1 = self.create_scene_bind_group(
+            context,
+            "hybrid-pt-terrain-bg1",
+            &hybrid_scene,
+            &scene_buf,
+            &hybrid_ubo,
+        )?;
+        let [height_view, minmax_view, env_view, albedo_view] =
+            super::layouts::terrain_accum_views(&terrain_scene);
+        let bg2_entries = super::layouts::terrain_accum_entries(
+            [&height_view, &minmax_view, &env_view, &albedo_view],
+            [&accum_buf, &welford_buf, &reservoir_curr, &reservoir_prev],
+            [&terrain_ubo, &earth_curvature_ubo],
         );
-        let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg1"),
-            layout: &self.layouts.scene,
-            entries: &bg1_entries,
-        });
-        let height_view = terrain_scene
-            .pyramid
-            .height_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let minmax_view = terrain_scene
-            .pyramid
-            .minmax_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let env_view = terrain_scene
-            .env_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let albedo_view = terrain_scene
-            .albedo_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let bg2_entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&height_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&minmax_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: welford_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: reservoir_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&env_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: reservoir_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: earth_curvature_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: wgpu::BindingResource::TextureView(&albedo_view),
-                },
-            ];
-        let bg2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg2"),
-            layout: &self.layouts.accum,
-            entries: &bg2_entries,
-        });
-        let mut bg3_entries = vec![wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&out_view),
-        }];
-        for (i, view) in aov_views.iter().enumerate() {
-            bg3_entries.push(wgpu::BindGroupEntry {
-                binding: (i as u32) + 1,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-        }
-        let bg3 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg3"),
-            layout: &self.layouts.output,
-            entries: &bg3_entries,
-        });
+        let bg2 = device.bind_group("hybrid-pt-terrain-bg2", &self.layouts.accum, &bg2_entries);
+        let bg3_entries = output_entries(&out_view, &aov_views);
+        let bg3 = device.bind_group("hybrid-pt-terrain-bg3", &self.layouts.output, &bg3_entries);
         let categorical_dispatch = categorical.zip(categorical_resources.as_ref()).map(|((_, source), resources)| {
             let accum_layout = Self::create_terrain_accum_layout(device, true);
             let output_layout = Self::create_terrain_output_layout(device, true);
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("hybrid-pt-terrain-categorical-layout"),
-                bind_group_layouts: &[&self.layouts.uniforms, &self.layouts.scene, &accum_layout, &output_layout],
-                push_constant_ranges: &[],
-            });
+            let pipeline_layout = device.create_pipeline_layout(&descriptor::pipeline_layout(
+                "hybrid-pt-terrain-categorical-layout",
+                &[&self.layouts.uniforms, &self.layouts.scene, &accum_layout, &output_layout],
+            ));
             let shader = crate::core::shader_registry::create_labeled_shader_module(device, "hybrid-pt-terrain-categorical-kernel", source);
             let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(device, &wgpu::ComputePipelineDescriptor {
                 label: Some("hybrid-pt-terrain-categorical"),
@@ -1842,119 +1471,31 @@ impl HybridPathTracer {
             let ids = resources.ids.view().expect("traced albedo uses resident categorical IDs");
             let mut input_entries = bg2_entries.to_vec();
             input_entries.extend([
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(ids) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&resources.palette.view) },
+                binding::texture(17, ids),
+                binding::texture(18, &resources.palette.view),
             ]);
-            let input = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hybrid-pt-terrain-categorical-input"),
-                layout: &accum_layout,
-                entries: &input_entries,
-            });
-            let output_view = resources.output.create_view(&wgpu::TextureViewDescriptor::default());
+            let input = device.bind_group(
+                "hybrid-pt-terrain-categorical-input", &accum_layout, &input_entries,
+            );
+            let output_view = resources.output.default_view();
             let mut output_entries = bg3_entries.clone();
             output_entries.retain(|entry| entry.binding != 6);
-            output_entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&output_view) });
-            let output = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hybrid-pt-terrain-categorical-output"),
-                layout: &output_layout,
-                entries: &output_entries,
-            });
+            output_entries.push(binding::texture(8, &output_view));
+            let output = device.bind_group(
+                "hybrid-pt-terrain-categorical-output", &output_layout, &output_entries,
+            );
             (pipeline, input, output)
         });
-        let bg_gbuffer = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg-gbuffer"),
-            layout: &self.layouts.terrain_gbuffer,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&height_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&minmax_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: gbuffer_nr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: gbuffer_pos.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: earth_curvature_ubo.as_entire_binding(),
-                },
-            ],
-        });
-        let bg_empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg-empty"),
-            layout: &self.layouts.empty,
-            entries: &[],
-        });
-        // Temporal: prev + curr -> out.
-        let bg_temporal = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg-restir-temporal"),
-            layout: &self.layouts.restir_temporal,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: reservoir_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: reservoir_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: reservoir_out.as_entire_binding(),
-                },
-            ],
-        });
-        let bg_spatial_scene = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg-restir-spatial-scene"),
-            layout: &self.layouts.restir_spatial_scene,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: area_lights_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: dir_lights_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: gbuffer_nr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: gbuffer_pos.as_entire_binding(),
-                },
-            ],
-        });
-        // Spatial: out (temporal result) -> prev, which becomes the merged
-        // history the kernel shades from next frame.
-        let bg_spatial_reuse = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg-restir-spatial-reuse"),
-            layout: &self.layouts.restir_spatial_reuse,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: reservoir_out.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: reservoir_prev.as_entire_binding(),
-                },
-            ],
-        });
+        let (bg_gbuffer, bg_empty, bg_temporal, bg_spatial_scene, bg_spatial_reuse) =
+            restir_bind_groups!(
+                device, &self.layouts, "terrain",
+                views = [&height_view, &minmax_view],
+                uniforms = [&terrain_ubo, &earth_curvature_ubo],
+                gbuffer = [&gbuffer_nr, &gbuffer_pos],
+                lights = [&area_lights_buf, &dir_lights_buf],
+                reservoirs = [&reservoir_prev, &reservoir_curr, &reservoir_out],
+            );
 
-        // --- One-shot ReSTIR G-buffer pass (static scene + camera) ---
         let wg_x = width.div_ceil(8);
         let wg_y = height.div_ceil(8);
         // 1-D dispatches fold overflow workgroups into the y axis: the
@@ -1973,23 +1514,15 @@ impl HybridPathTracer {
         // The checkpoint already passed the original geometry prepass. Its
         // scratch output is consumed only by new accumulation frames.
         if !start.converged {
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hybrid-pt-terrain-gbuffer-enc"),
-            });
-            let gbuffer_scope = timing.begin(&mut enc, "hybrid_pt.terrain_gbuffer");
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hybrid-pt-terrain-gbuffer-cpass"),
-                    ..Default::default()
-                });
-                crate::core::shader_registry::record_shader_use("hybrid-pt-kernel");
-                cpass.set_pipeline(&self.pipeline_terrain_gbuffer);
-                cpass.set_bind_group(0, &bg0, &[]);
-                cpass.set_bind_group(1, &bg1, &[]);
-                cpass.set_bind_group(2, &bg_gbuffer, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            timing.end(&mut enc, gbuffer_scope, 1);
+            let mut enc = labeled_encoder(device, "hybrid-pt-terrain-gbuffer-enc");
+            encode_restir_dispatch(
+                &mut enc,
+                Some(&mut timing),
+                ("hybrid-pt-terrain-gbuffer-cpass", "hybrid_pt.terrain_gbuffer", "hybrid-pt-kernel"),
+                &self.pipeline_terrain_gbuffer,
+                &[&bg0, &bg1, &bg_gbuffer],
+                [wg_x, wg_y],
+            );
             queue.submit([enc.finish()]);
         }
         if !start.converged && desc.sdf_scene.is_some() {
@@ -2000,11 +1533,9 @@ impl HybridPathTracer {
             let pos_bytes = read_buffer(device, queue, &gbuffer_pos, px_count * 16)?;
             let pos: &[f32] = bytemuck::cast_slice(&pos_bytes);
             for px in pos.chunks_exact(4) {
-                if !px[3].is_finite() || px[3] < 0.0 {
-                    return Err(RenderError::render(
-                        "terrain PT SDF traversal did not converge or produced invalid geometry",
-                    ));
-                }
+                reject_if!(!px[3].is_finite() || px[3] < 0.0 => RenderError::render(
+                    "terrain PT SDF traversal did not converge or produced invalid geometry",
+                ));
             }
         }
 
@@ -2013,11 +1544,8 @@ impl HybridPathTracer {
         // frames and at the cap) or capped ---
         let mut frames = start.frames;
         let mut variance_at = start.variance_at;
-        let mut variance = if variance_at == 0 {
-            f32::INFINITY
-        } else {
-            start.variance
-        };
+        let mut variance = select_value!(variance_at == 0 =>
+            f32::INFINITY; otherwise start.variance);
         let mut converged = start.converged;
         let mut frames_dispatched = 0;
         if start.frames > 0 {
@@ -2031,104 +1559,25 @@ impl HybridPathTracer {
             base.frame_index = frames;
             base.aov_flags = if frames == 0 { 0xFF } else { 0 };
             queue.write_buffer(&base_ubo, 0, bytemuck::bytes_of(&base));
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hybrid-pt-terrain-frame"),
-            });
+            let mut enc = labeled_encoder(device, "hybrid-pt-terrain-frame");
             // Only the first dispatched frame carries timing scopes (one certificate pass per
             // label); each scope brackets exactly one dispatch of its
             // pipeline on the encoder that executes it.
             let time_this_frame = frames == start.frames;
-            let terrain_scope = if time_this_frame {
-                timing.begin(&mut enc, "hybrid_pt.terrain")
-            } else {
-                None
+            let trace = match categorical_dispatch.as_ref() {
+                Some((pipeline, input, output)) => (pipeline, input, output, "hybrid-pt-terrain-categorical-kernel"),
+                None => (&self.pipeline_terrain, &bg2, &bg3, "hybrid-pt-kernel"),
             };
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hybrid-pt-terrain-cpass"),
-                    ..Default::default()
-                });
-                let (pipeline, input, output) = if let Some((pipeline, input, output)) = categorical_dispatch.as_ref() {
-                    crate::core::shader_registry::record_shader_use("hybrid-pt-terrain-categorical-kernel");
-                    (pipeline, input, output)
-                } else {
-                    crate::core::shader_registry::record_shader_use("hybrid-pt-kernel");
-                    (&self.pipeline_terrain, &bg2, &bg3)
-                };
-                cpass.set_pipeline(pipeline);
-                cpass.set_bind_group(0, &bg0, &[]);
-                cpass.set_bind_group(1, &bg1, &[]);
-                cpass.set_bind_group(2, input, &[]);
-                cpass.set_bind_group(3, output, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            if time_this_frame {
-                timing.end(&mut enc, terrain_scope, 1);
-            }
-            let temporal_scope = if time_this_frame {
-                timing.begin(&mut enc, "hybrid_pt.restir_temporal")
-            } else {
-                None
-            };
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hybrid-pt-restir-temporal-cpass"),
-                    ..Default::default()
-                });
-                crate::core::shader_registry::record_shader_use("hybrid-pt-restir-temporal");
-                cpass.set_pipeline(&self.pipeline_restir_temporal);
-                cpass.set_bind_group(0, &bg0, &[]);
-                cpass.set_bind_group(1, &bg_empty, &[]);
-                cpass.set_bind_group(2, &bg_temporal, &[]);
-                cpass.dispatch_workgroups(px_wg_x, px_wg_y, 1);
-            }
-            if time_this_frame {
-                timing.end(&mut enc, temporal_scope, 1);
-            }
-            let spatial_scope = if time_this_frame {
-                timing.begin(&mut enc, "hybrid_pt.restir_spatial")
-            } else {
-                None
-            };
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hybrid-pt-restir-spatial-cpass"),
-                    ..Default::default()
-                });
-                crate::core::shader_registry::record_shader_use("hybrid-pt-restir-spatial");
-                cpass.set_pipeline(&self.pipeline_restir_spatial);
-                cpass.set_bind_group(0, &bg0, &[]);
-                cpass.set_bind_group(1, &bg_spatial_scene, &[]);
-                cpass.set_bind_group(2, &bg_spatial_reuse, &[]);
-                cpass.dispatch_workgroups(px_wg_x, px_wg_y, 1);
-            }
-            if time_this_frame {
-                timing.end(&mut enc, spatial_scope, 1);
-            }
-            let publish_scope = if time_this_frame {
-                timing.begin(&mut enc, "hybrid_pt.terrain_publish")
-            } else {
-                None
-            };
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hybrid-pt-terrain-publish-cpass"),
-                    ..Default::default()
-                });
-                crate::core::shader_registry::record_shader_use("hybrid-pt-kernel");
-                cpass.set_pipeline(&self.pipeline_terrain_publish);
-                cpass.set_bind_group(0, &bg0, &[]);
-                cpass.set_bind_group(1, &bg1, &[]);
-                cpass.set_bind_group(2, &bg2, &[]);
-                cpass.set_bind_group(3, &bg3, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            let submission = if time_this_frame {
-                timing.end(&mut enc, publish_scope, 1);
-                timing.submit(queue, enc)
-            } else {
-                queue.submit([enc.finish()])
-            };
+            encode_restir_frame!(
+                self, &mut enc, time_this_frame.then_some(&mut timing), "terrain", "",
+                trace = trace,
+                base = [&bg0, &bg1],
+                reuse = [&bg_empty, &bg_temporal, &bg_spatial_scene, &bg_spatial_reuse],
+                accumulation = [&bg2, &bg3],
+                grids = [[wg_x, wg_y], [px_wg_x, px_wg_y]],
+            );
+            let submission = select_value!(time_this_frame =>
+                timing.submit(queue, enc); otherwise queue.submit([enc.finish()]));
             // Complete each frame before accumulating another: large poster
             // tiles otherwise queue a whole convergence window of terrain
             // dispatches. The window still controls statistics readback below.
@@ -2171,15 +1620,11 @@ impl HybridPathTracer {
             }
         }
         if start.frames > 0 {
-            crate::core::certificate::record_input("continua_resumed", "true");
-            crate::core::certificate::record_input(
-                "continua_resume_frame",
-                start.frames.to_string(),
-            );
-            crate::core::certificate::record_input(
-                "continua_frames_dispatched",
-                frames_dispatched.to_string(),
-            );
+            repeat_calls! { run [function crate::core::certificate::record_input];
+                ("continua_resumed", "true"),
+                ("continua_resume_frame", start.frames.to_string()),
+                ("continua_frames_dispatched", frames_dispatched.to_string()),
+            };
         }
         device.poll(wgpu::Maintain::Wait);
         if !converged {
@@ -2240,9 +1685,7 @@ impl HybridPathTracer {
         if let Some(post) = aether_post.as_ref() {
             let mut post_timing =
                 crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hybrid-pt-aether-post-encoder"),
-            });
+            let mut encoder = labeled_encoder(device, "hybrid-pt-aether-post-encoder");
             let scope = post_timing.begin(&mut encoder, "hybrid_pt.aether_aerial");
             post.encode(
                 &mut encoder,
@@ -2269,11 +1712,8 @@ impl HybridPathTracer {
         let mut reservoir_m_min = u32::MAX;
         let mut reservoir_m_max = 0u32;
         for r in reservoirs {
-            if !(r.w_sum.is_finite() && r.weight.is_finite() && r.target_pdf.is_finite()) {
-                return Err(RenderError::Render(
-                    "terrain PT reservoir bookkeeping produced non-finite values".into(),
-                ));
-            }
+            reject_if!(!(r.w_sum.is_finite() && r.weight.is_finite() && r.target_pdf.is_finite()) =>
+                RenderError::render("terrain PT reservoir bookkeeping produced non-finite values"));
             if r.m > 0 && r.weight > 0.0 && r.target_pdf > 0.0 {
                 reservoir_valid_count += 1;
                 reservoir_m_min = reservoir_m_min.min(r.m);
@@ -2315,11 +1755,8 @@ impl HybridPathTracer {
         for px in accum.chunks_exact(4) {
             for c in 0..3 {
                 let v = px[c] / frames as f32;
-                if !v.is_finite() {
-                    return Err(RenderError::render(
-                        "terrain PT produced non-finite accumulated radiance",
-                    ));
-                }
+                reject_if!(!v.is_finite() =>
+                    RenderError::render("terrain PT produced non-finite accumulated radiance"));
                 radiance.push(v);
             }
         }
@@ -2336,41 +1773,14 @@ impl HybridPathTracer {
             &welford,
             &beauty,
         )?;
-        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-        for (i, px) in beauty.chunks_exact(8).enumerate() {
-            for c in 0..3 {
-                let bits = u16::from_le_bytes([px[c * 2], px[c * 2 + 1]]);
-                let v = f16::from_bits(bits).to_f32();
-                rgba[i * 4 + c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            rgba[i * 4 + 3] = 255;
-        }
-        let albedo_bytes = read_texture_pixels(
-            device,
-            queue,
-            aov_frames.get_texture(AovKind::Albedo).unwrap(),
-            width,
-            height,
-            8,
-        )?;
-        let normal_bytes = read_texture_pixels(
-            device,
-            queue,
-            aov_frames.get_texture(AovKind::Normal).unwrap(),
-            width,
-            height,
-            8,
-        )?;
-        let depth_bytes = read_texture_pixels(
-            device,
-            queue,
-            aov_frames.get_texture(AovKind::Depth).unwrap(),
-            width,
-            height,
-            4,
-        )?;
-        let albedo = f16_bytes_to_rgb(&albedo_bytes, width, height);
-        let normal = f16_bytes_to_rgb(&normal_bytes, width, height);
+        let rgba = decode_rgba16f_as_opaque_rgba8(&beauty, width, height, width as usize * 8);
+        repeat_calls! { bind [function read_texture_pixels; before (device, queue) then (?)];
+            albedo_bytes => (aov_frames.get_texture(AovKind::Albedo).unwrap(), width, height, 8),
+            normal_bytes => (aov_frames.get_texture(AovKind::Normal).unwrap(), width, height, 8),
+            depth_bytes => (aov_frames.get_texture(AovKind::Depth).unwrap(), width, height, 4),
+        };
+        let albedo = rgba16f_channels::<3>(&albedo_bytes);
+        let normal = rgba16f_channels::<3>(&normal_bytes);
         let depth: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&depth_bytes).to_vec();
         let class_indices = categorical_resources.as_ref().map(|resources|
             crate::core::hdr::read_r32uint_texture(device, queue, &resources.output, width, height)
@@ -2381,40 +1791,28 @@ impl HybridPathTracer {
         // readbacks; the tracked working set was gated before rendering. ---
         let metrics = global_tracker().get_metrics();
         let peak = metrics.peak_host_visible_bytes;
-        if peak > metrics.limit_bytes {
-            return Err(RenderError::Render(format!(
+        reject_if!(peak > metrics.limit_bytes =>
+            RenderError::Render(format!(
                 "terrain PT exceeded the host-visible budget: peak {peak} > limit {}",
                 metrics.limit_bytes
             )));
-        }
 
         // CENSOR F-04: record the timed scopes (gbuffer + frame 0's terrain/
         // temporal/spatial dispatches, draw_calls = 1 dispatch each); when
         // timestamps were unavailable, record the same labels in the same
         // order with 0.0 (draw_calls = accumulated frames, as before).
         if frames_dispatched > 0 && !timing.record_into_certificate() {
-            crate::core::certificate::record_pass("hybrid_pt.terrain_gbuffer", 0.0, 1);
-            crate::core::certificate::record_pass("hybrid_pt.terrain", 0.0, frames_dispatched);
-            crate::core::certificate::record_pass(
-                "hybrid_pt.restir_temporal",
-                0.0,
-                frames_dispatched,
-            );
-            crate::core::certificate::record_pass(
-                "hybrid_pt.restir_spatial",
-                0.0,
-                frames_dispatched,
-            );
-            crate::core::certificate::record_pass(
-                "hybrid_pt.terrain_publish",
-                0.0,
-                frames_dispatched,
-            );
+            repeat_calls! { run [function crate::core::certificate::record_pass];
+                ("hybrid_pt.terrain_gbuffer", 0.0, 1),
+                ("hybrid_pt.terrain", 0.0, frames_dispatched),
+                ("hybrid_pt.restir_temporal", 0.0, frames_dispatched),
+                ("hybrid_pt.restir_spatial", 0.0, frames_dispatched),
+                ("hybrid_pt.terrain_publish", 0.0, frames_dispatched),
+            };
         }
         if let Some(post_timing) = aether_post_timing {
-            if !post_timing.record_into_certificate() {
-                crate::core::certificate::record_pass("hybrid_pt.aether_aerial", 0.0, 1);
-            }
+            apply_if!(!post_timing.record_into_certificate() =>
+                crate::core::certificate::record_pass("hybrid_pt.aether_aerial", 0.0, 1));
         }
 
         context.check_live()?;
@@ -2436,11 +1834,8 @@ impl HybridPathTracer {
                 converged,
                 peak_host_visible_bytes: peak,
                 reservoir_valid_count,
-                reservoir_m_min: if reservoir_valid_count == 0 {
-                    0
-                } else {
-                    reservoir_m_min
-                },
+                reservoir_m_min: select_value!(reservoir_valid_count == 0 =>
+                    0; otherwise reservoir_m_min),
                 reservoir_m_max,
                 minmax_pyramid_bytes: terrain_scene.pyramid.byte_size,
                 gpu_resource_bytes,
@@ -2849,10 +2244,7 @@ mod tests {
         let (mut d, _, _, _, _, _) = contract_fixture(false);
         d.camera_model = camera_model;
         d.seamless_camera = true;
-        d.width = 8;
-        d.height = 8;
-        d.full_width = 8;
-        d.full_height = 8;
+        assign_fields!(d; value 8 => width, height, full_width, full_height);
         d
     }
 

@@ -1,4 +1,5 @@
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::gpu_types::RenderPassExt as _;
+use crate::core::resource_tracker::{tracked_sampled_texel, tracked_texture_2d, TrackedTexture};
 use crate::core::screen_space_effects::{CameraParams, ScreenSpaceEffectsManager};
 use crate::viewer::Viewer;
 
@@ -12,10 +13,8 @@ impl Viewer {
         zv: &wgpu::TextureView,
     ) {
         // Skip geometry pass when no geometry is loaded (e.g. terrain-only mode)
-        if self.geom_vb.is_none() {
-            return;
-        }
-        let cam_buf = self.geom_camera_buffer.as_ref().unwrap();
+        return_if!(self.geom_vb.is_none());
+        let cam_buf = self.geometry.geom_camera_buffer.as_ref().unwrap();
         let frame = self.current_frame_camera();
         let proj_base = frame.projection(self.config.width, self.config.height);
 
@@ -59,58 +58,56 @@ impl Viewer {
         self.taa_jitter.advance();
 
         self.ensure_geometry_bind_group_fallback();
-        let pipe = self.geom_pipeline.as_ref().unwrap();
+        self.encode_geometry_gbuffer(encoder, gi, zv, "viewer.geom");
+    }
+
+    pub(in crate::viewer) fn encode_geometry_gbuffer(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        gi: &ScreenSpaceEffectsManager,
+        zv: &wgpu::TextureView,
+        label: &str,
+    ) {
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
+        let pipe = self.geometry.geom_pipeline.as_ref().unwrap();
         let vb = self.geom_vb.as_ref().unwrap();
-        let bg_ref = self.geom_bind_group.as_ref().unwrap();
-        let geom_ib = self.geom_ib.as_ref();
-        let geom_index_count = self.geom_index_count;
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("viewer.geom"),
-            color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &gi.gbuffer().normal_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &gi.gbuffer().material_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &gi.gbuffer().depth_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
+        let bg_ref = self.geometry.geom_bind_group.as_ref().unwrap();
+        let mut pass = encoder.render_pass(
+            label,
+            &[
+                Some(color_attachment(
+                    &gi.gbuffer().normal_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                )),
+                Some(color_attachment(
+                    &gi.gbuffer().material_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                )),
+                Some(color_attachment(
+                    &gi.gbuffer().depth_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                )),
             ],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: zv,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
+            Some(depth_attachment(zv, wgpu::LoadOp::Clear(1.0))),
+        );
+        self.draw_bound_geometry(&mut pass, pipe, vb, bg_ref);
+    }
+
+    fn draw_bound_geometry<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        pipe: &'pass wgpu::RenderPipeline,
+        vb: &'pass wgpu::Buffer,
+        bg: &'pass wgpu::BindGroup,
+    ) {
         pass.set_pipeline(pipe);
-        pass.set_bind_group(0, bg_ref, &[]);
+        pass.set_bind_group(0, bg, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
-        if let Some(ib) = geom_ib {
+        if let Some(ib) = self.geom_ib.as_ref() {
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..geom_index_count, 0, 0..1);
+            pass.draw_indexed(0..self.geom_index_count, 0, 0..1);
         } else {
-            pass.draw(0..geom_index_count, 0..1);
+            pass.draw(0..self.geom_index_count, 0..1);
         }
     }
 
@@ -142,83 +139,49 @@ impl Viewer {
     }
 
     pub(in crate::viewer::render::main_loop) fn ensure_geometry_bind_group_fallback(&mut self) {
-        if self.geom_bind_group.is_none() {
-            let cam_buf = self.geom_camera_buffer.as_ref().unwrap();
-            let sampler = self.albedo_sampler.get_or_insert_with(|| {
-                self.device
-                    .create_sampler(&wgpu::SamplerDescriptor::default())
-            });
-            let white_tex = match crate::core::resource_tracker::tracked_create_texture(
-                &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("viewer.geom.albedo.fallback2"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("[viewer] failed to allocate fallback albedo texture: {e}");
-                    crate::core::degradation::record_degradation(
-                        "allocation_fallback",
-                        "viewer.geometry_albedo",
-                        "geometry bind group missing fallback albedo; geometry pass skipped this frame",
-                    );
-                    return;
-                }
-            };
-            self.queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &white_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &[255, 255, 255, 255],
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
+        if let Err(e) = self.prepare_geometry_fallback_albedo(
+            "viewer.geom.albedo.fallback2",
+            "viewer.gbuf.geom.bg.autogen",
+        ) {
+            eprintln!("[viewer] failed to allocate fallback albedo texture: {e}");
+            crate::core::degradation::record_degradation(
+                "allocation_fallback",
+                "viewer.geometry_albedo",
+                "geometry bind group missing fallback albedo; geometry pass skipped this frame",
             );
-            let view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.albedo_texture = Some(white_tex);
-            let bgl = self.geom_bind_group_layout.as_ref().unwrap();
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer.gbuf.geom.bg.autogen"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: cam_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
-            });
-            self.albedo_view = Some(view);
-            self.geom_bind_group = Some(bg);
         }
+    }
+
+    pub(in crate::viewer) fn prepare_geometry_fallback_albedo(
+        &mut self,
+        texture_label: &str,
+        group_label: &str,
+    ) -> crate::core::error::RenderResult<()> {
+        use crate::core::gpu_types::binding;
+        return_if!(self.geometry.geom_bind_group.is_some() => Ok(()));
+        let cam_buf = self.geometry.geom_camera_buffer.as_ref().unwrap();
+        let sampler = self.geometry.albedo_sampler.get_or_insert_with(|| {
+            self.device
+                .create_sampler(&wgpu::SamplerDescriptor::default())
+        });
+        let white_tex = tracked_sampled_texel(
+            &self.device,
+            &self.queue,
+            texture_label,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &[255; 4],
+        )?;
+        let view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.geometry.albedo_texture = Some(white_tex);
+        let layout = self.geometry.geom_bind_group_layout.as_ref().unwrap();
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(group_label),
+            layout,
+            entries: &binding::buffer_texture_sampler(&cam_buf, &view, sampler),
+        });
+        self.geometry.albedo_view = Some(view);
+        self.geometry.geom_bind_group = Some(bg);
+        Ok(())
     }
 
     pub(in crate::viewer::render::main_loop) fn render_object_overlay(
@@ -230,24 +193,17 @@ impl Viewer {
         width: u32,
         height: u32,
     ) {
-        if self.geom_vb.is_none() || self.object_transform_is_identity() {
-            return;
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
+        return_if! {
+            self.geom_vb.is_none() || self.object_transform_is_identity(),
+            self.geometry.geom_bind_group.is_none(),
         }
-        if self.geom_bind_group.is_none() {
-            return;
+        let_or! {
+            Some(cam_buf) = self.geometry.geom_camera_buffer.as_ref() => return,
+            Some(pipe) = self.geometry.object_overlay_pipeline.as_ref() => return,
+            Some(vb) = self.geom_vb.as_ref() => return,
+            Some(bg_ref) = self.geometry.geom_bind_group.as_ref() => return,
         }
-        let Some(cam_buf) = self.geom_camera_buffer.as_ref() else {
-            return;
-        };
-        let Some(pipe) = self.object_overlay_pipeline.as_ref() else {
-            return;
-        };
-        let Some(vb) = self.geom_vb.as_ref() else {
-            return;
-        };
-        let Some(bg_ref) = self.geom_bind_group.as_ref() else {
-            return;
-        };
 
         let frame = self.current_frame_camera();
         let model_view = frame.view() * self.anchored_object_model(frame);
@@ -256,36 +212,12 @@ impl Viewer {
         self.queue
             .write_buffer(cam_buf, 0, bytemuck::cast_slice(&cam_pack));
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("viewer.object_overlay"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: depth_load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, bg_ref, &[]);
-        pass.set_vertex_buffer(0, vb.slice(..));
-        if let Some(ib) = self.geom_ib.as_ref() {
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.geom_index_count, 0, 0..1);
-        } else {
-            pass.draw(0..self.geom_index_count, 0..1);
-        }
+        let mut pass = encoder.render_pass(
+            "viewer.object_overlay",
+            &[Some(color_attachment(target, wgpu::LoadOp::Load))],
+            Some(depth_attachment(depth, depth_load)),
+        );
+        self.draw_bound_geometry(&mut pass, pipe, vb, bg_ref);
     }
 
     pub(in crate::viewer::render::main_loop) fn create_object_overlay_depth(
@@ -293,22 +225,13 @@ impl Viewer {
         width: u32,
         height: u32,
     ) -> Option<TrackedTexture> {
-        match tracked_create_texture(
+        match tracked_texture_2d(
             &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("viewer.object_overlay.snapshot_depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+            "viewer.object_overlay.snapshot_depth",
+            width,
+            height,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
         ) {
             Ok(texture) => Some(texture),
             Err(err) => {

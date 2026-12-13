@@ -1,14 +1,15 @@
+use crate::core::{error::{OrError as _, RenderError, RenderResult}, gpu::read_mapped_vec};
+use crate::core::gpu_types::labeled_encoder;
 use super::{
     raster::CoverageRasterPlan, BinLayout, CoverageBinner, CoverageBins, CoverageGeometry,
     CoverageRasterResources, CoverageRasterizer, CoverageResolveResources, CoverageResolver,
     PrimitiveKind,
 };
-use crate::core::error::{RenderError, RenderResult};
 use crate::core::resource_tracker::{
-    extend_ledger_capture, tracked_create_buffer, AllocationOwner, TrackedBuffer,
+    extend_ledger_capture, tracked_readback_buffer, AllocationOwner, TrackedBuffer,
 };
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::{sync::{Arc, Mutex, Weak}, time::Instant};
+use wgpu::{Buffer, Device};
 
 const COVERAGE_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
 
@@ -174,9 +175,7 @@ pub(crate) fn render_compiled_coverage(
         render_prepared_coverage(device, queue, &compiled.geometry, &resources.frame, started)?;
     // Clear or rewrite the scratch outputs on every dispatch and keep the frame
     // resources only after a verified execution without a degradation.
-    if crate::core::degradation::active_capture_is_clean() {
-        *cache = Some(resources);
-    }
+    apply_if!(crate::core::degradation::active_capture_is_clean() => *cache = Some(resources));
     Ok(output)
 }
 
@@ -199,23 +198,15 @@ fn render_prepared_coverage(
     let tile_count_bytes = u64::from(bins.layout.tile_count)
         .checked_mul(u64::from(bins.layout.layer_count))
         .and_then(|count| count.checked_mul(4))
-        .ok_or_else(|| {
-            RenderError::Budget("vector_coverage_readback_budget: tile-count overflow".into())
-        })?;
+        .or_budget_error("vector_coverage_readback_budget: tile-count overflow")?;
     let readback_bytes = raster
         .coverage_bytes
         .checked_add(resolved.output_bytes)
         .and_then(|bytes| bytes.checked_add(16))
         .and_then(|bytes| bytes.checked_add(tile_count_bytes))
-        .ok_or_else(|| {
-            RenderError::Budget("vector_coverage_readback_budget: byte-count overflow".into())
-        })?;
-    let allocation_bytes = resolved
-        .allocation_bytes
-        .checked_add(readback_bytes)
-        .ok_or_else(|| {
-            RenderError::Budget("vector_coverage_readback_budget: total-byte overflow".into())
-        })?;
+        .or_budget_error("vector_coverage_readback_budget: byte-count overflow")?;
+    let allocation_bytes = resolved.allocation_bytes.checked_add(readback_bytes)
+        .or_budget_error("vector_coverage_readback_budget: total-byte overflow")?;
     if allocation_bytes > COVERAGE_MEMORY_BUDGET {
         return Err(RenderError::Budget(format!(
             "vector_coverage_readback_budget: required={allocation_bytes} \
@@ -223,32 +214,22 @@ fn render_prepared_coverage(
         )));
     }
 
-    let coverage_readback =
-        readback_buffer(device, "vf.Vector.Coverage.Readback", raster.coverage_bytes)?;
-    let resolved_readback = readback_buffer(
-        device,
-        "vf.Vector.Coverage.ResolvedReadback",
-        resolved.output_bytes,
-    )?;
-    let error_readback = readback_buffer(device, "vf.Vector.Coverage.ErrorReadback", 16)?;
-    let tile_count_readback = readback_buffer(
-        device,
-        "vf.Vector.Coverage.TileCountReadback",
-        tile_count_bytes.max(4),
-    )?;
+    repeat_calls! { bind [function readback_buffer; before (device) then (?)];
+        coverage_readback => ("vf.Vector.Coverage.Readback", raster.coverage_bytes),
+        resolved_readback => ("vf.Vector.Coverage.ResolvedReadback", resolved.output_bytes),
+        error_readback => ("vf.Vector.Coverage.ErrorReadback", 16),
+        tile_count_readback => ("vf.Vector.Coverage.TileCountReadback", tile_count_bytes.max(4)),
+    };
 
     let mut timing =
         crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
-    let mut bin_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vf.Vector.Coverage.BinEncoder"),
-    });
+    let mut bin_encoder = labeled_encoder(device, "vf.Vector.Coverage.BinEncoder");
     let bin_scope = timing.begin(&mut bin_encoder, "vector.coverage.bin");
     binner.encode(
         &mut bin_encoder,
         bins,
-        u32::try_from(geometry.primitives.len()).map_err(|_| {
-            RenderError::Budget("vector_coverage_render: primitive count exceeds u32".into())
-        })?,
+        u32::try_from(geometry.primitives.len())
+            .or_budget_error("vector_coverage_render: primitive count exceeds u32")?,
     );
     timing.end(&mut bin_encoder, bin_scope, 1);
     let bin_submission = queue.submit(Some(bin_encoder.finish()));
@@ -259,15 +240,12 @@ fn render_prepared_coverage(
     let mut retry_count = 0_u32;
     while written_memberships != bins.layout.measured_memberships && retry_count < 3 {
         retry_count += 1;
-        let mut retry_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vf.Vector.Coverage.BinRetryEncoder"),
-        });
+        let mut retry_encoder = labeled_encoder(device, "vf.Vector.Coverage.BinRetryEncoder");
         binner.encode(
             &mut retry_encoder,
             bins,
-            u32::try_from(geometry.primitives.len()).map_err(|_| {
-                RenderError::Budget("vector_coverage_render: primitive count exceeds u32".into())
-            })?,
+            u32::try_from(geometry.primitives.len())
+                .or_budget_error("vector_coverage_render: primitive count exceeds u32")?,
         );
         let retry_submission = queue.submit(Some(retry_encoder.finish()));
         device.poll(wgpu::Maintain::WaitForSubmissionIndex(retry_submission));
@@ -297,54 +275,38 @@ fn render_prepared_coverage(
 
     let mut raster_retry_count = 0_u32;
     loop {
-        let mut raster_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vf.Vector.Coverage.RasterEncoder"),
-        });
+        let mut raster_encoder = labeled_encoder(device, "vf.Vector.Coverage.RasterEncoder");
         let raster_scope = (raster_retry_count == 0)
             .then(|| timing.begin(&mut raster_encoder, "vector.coverage.raster"))
             .flatten();
         rasterizer.encode(&mut raster_encoder, raster, geometry);
-        if raster_retry_count == 0 {
-            timing.end(&mut raster_encoder, raster_scope, 1);
-        }
+        apply_if!(raster_retry_count == 0 => timing.end(&mut raster_encoder, raster_scope, 1));
         let raster_submission = queue.submit(Some(raster_encoder.finish()));
         device.poll(wgpu::Maintain::WaitForSubmissionIndex(raster_submission));
         let stage_words = read_error_words(device, queue, bins, &error_readback)?;
-        if raster.active_pixel_count == 0 || stage_words[3] & 1 != 0 {
-            break;
-        }
+        break_if!(raster.active_pixel_count == 0 || stage_words[3] & 1 != 0);
         raster_retry_count += 1;
-        if raster_retry_count >= 3 {
-            return Err(RenderError::Render(
-                "{\"status\":\"vector_coverage_raster_dispatch_missing\",\"attempts\":3}".into(),
-            ));
-        }
+        reject_if!(raster_retry_count >= 3 => RenderError::render(
+            "{\"status\":\"vector_coverage_raster_dispatch_missing\",\"attempts\":3}",
+        ));
     }
 
     let mut resolve_retry_count = 0_u32;
     loop {
-        let mut resolve_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vf.Vector.Coverage.ResolveEncoder"),
-        });
+        let mut resolve_encoder = labeled_encoder(device, "vf.Vector.Coverage.ResolveEncoder");
         let resolve_scope = (resolve_retry_count == 0)
             .then(|| timing.begin(&mut resolve_encoder, "vector.coverage.resolve"))
             .flatten();
         resolver.encode(&mut resolve_encoder, resolved);
-        if resolve_retry_count == 0 {
-            timing.end(&mut resolve_encoder, resolve_scope, 1);
-        }
+        apply_if!(resolve_retry_count == 0 => timing.end(&mut resolve_encoder, resolve_scope, 1));
         let resolve_submission = queue.submit(Some(resolve_encoder.finish()));
         device.poll(wgpu::Maintain::WaitForSubmissionIndex(resolve_submission));
         let stage_words = read_error_words(device, queue, bins, &error_readback)?;
-        if resolved.active_pixel_count == 0 || stage_words[3] & 2 != 0 {
-            break;
-        }
+        break_if!(resolved.active_pixel_count == 0 || stage_words[3] & 2 != 0);
         resolve_retry_count += 1;
-        if resolve_retry_count >= 3 {
-            return Err(RenderError::Render(
-                "{\"status\":\"vector_coverage_resolve_dispatch_missing\",\"attempts\":3}".into(),
-            ));
-        }
+        reject_if!(resolve_retry_count >= 3 => RenderError::render(
+            "{\"status\":\"vector_coverage_resolve_dispatch_missing\",\"attempts\":3}",
+        ));
     }
     if raster_retry_count != 0 {
         crate::core::degradation::record_degradation(
@@ -367,24 +329,12 @@ fn render_prepared_coverage(
         );
     }
 
-    let mut readback_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vf.Vector.Coverage.ReadbackEncoder"),
-    });
+    let mut readback_encoder = labeled_encoder(device, "vf.Vector.Coverage.ReadbackEncoder");
 
-    readback_encoder.copy_buffer_to_buffer(
-        &raster.coverage,
-        0,
-        &coverage_readback,
-        0,
-        raster.coverage_bytes,
-    );
-    readback_encoder.copy_buffer_to_buffer(
-        &resolved.output,
-        0,
-        &resolved_readback,
-        0,
-        resolved.output_bytes,
-    );
+    repeat_calls! { run [method readback_encoder => copy_buffer_to_buffer];
+        (&raster.coverage, 0, &coverage_readback, 0, raster.coverage_bytes),
+        (&resolved.output, 0, &resolved_readback, 0, resolved.output_bytes),
+    };
     readback_encoder.copy_buffer_to_buffer(&bins.overflow, 0, &error_readback, 0, 16);
     let readback_submission = timing.submit(&queue, readback_encoder);
     device.poll(wgpu::Maintain::WaitForSubmissionIndex(readback_submission));
@@ -396,10 +346,8 @@ fn render_prepared_coverage(
     }
 
     let error_words = map_buffer::<u32>(device, &error_readback)?;
-    let errors: [u32; 4] = error_words
-        .as_slice()
-        .try_into()
-        .map_err(|_| RenderError::Readback("LIMES error block is not four words".into()))?;
+    let errors: [u32; 4] = error_words.as_slice().try_into()
+        .or_message(RenderError::Readback, "LIMES error block is not four words")?;
     if errors[..3] != [0; 3] {
         return Err(RenderError::Render(format!(
             "{{\"status\":\"vector_coverage_overflow\",\"bin\":{},\
@@ -424,22 +372,21 @@ fn render_prepared_coverage(
         linear_rgba,
         rgba8,
         errors: structured_errors,
-        stats: CoverageRenderStats {
-            tile_columns: bins.layout.tile_columns,
-            tile_rows: bins.layout.tile_rows,
-            tile_capacity: bins.layout.tile_capacity,
-            measured_memberships: bins.layout.measured_memberships,
-            written_memberships,
-            populated_tiles: tile_counts.iter().filter(|&&count| count != 0).count(),
-            active_pixel_count: raster.active_pixel_count,
-            resolve_pixel_count: raster.resolve_pixel_count,
-            dispatch_retries: retry_count + raster_retry_count + resolve_retry_count,
-            allocation_bytes,
-            primitive_count,
-            line_count,
-            arc_count: primitive_count - line_count,
-            wall_ms: started.elapsed().as_secs_f64() * 1_000.0,
-            output_sha256,
+        stats: record_fields! { CoverageRenderStats;
+            (from bins . layout; tile_columns, tile_rows, tile_capacity, measured_memberships)
+            (fields
+                written_memberships,
+                populated_tiles: tile_counts.iter().filter(|&&count| count != 0).count(),
+                active_pixel_count: raster.active_pixel_count,
+                resolve_pixel_count: raster.resolve_pixel_count,
+                dispatch_retries: retry_count + raster_retry_count + resolve_retry_count,
+                allocation_bytes,
+                primitive_count,
+                line_count,
+                arc_count: primitive_count - line_count,
+                wall_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                output_sha256,
+            )
         },
     })
 }
@@ -451,9 +398,7 @@ fn read_bin_counts(
     readback: &wgpu::Buffer,
     byte_count: u64,
 ) -> RenderResult<Vec<u32>> {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vf.Vector.Coverage.BinVerifyEncoder"),
-    });
+    let mut encoder = labeled_encoder(device, "vf.Vector.Coverage.BinVerifyEncoder");
     encoder.copy_buffer_to_buffer(&bins.tile_counts, 0, readback, 0, byte_count);
     let submission = queue.submit(Some(encoder.finish()));
     device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
@@ -466,51 +411,27 @@ fn read_error_words(
     bins: &super::CoverageBins,
     readback: &wgpu::Buffer,
 ) -> RenderResult<[u32; 4]> {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vf.Vector.Coverage.StageVerifyEncoder"),
-    });
+    let mut encoder = labeled_encoder(device, "vf.Vector.Coverage.StageVerifyEncoder");
     encoder.copy_buffer_to_buffer(&bins.overflow, 0, readback, 0, 16);
     let submission = queue.submit(Some(encoder.finish()));
     device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
     map_buffer::<u32>(device, readback)?
         .try_into()
-        .map_err(|_| RenderError::Readback("LIMES stage block is not four words".into()))
+        .map_err(|_| RenderError::readback("LIMES stage block is not four words"))
 }
 
-fn readback_buffer(
-    device: &wgpu::Device,
-    label: &'static str,
-    size: u64,
-) -> RenderResult<TrackedBuffer> {
-    tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
-    )
+fn readback_buffer(device: &Device, label: &'static str, size: u64) -> RenderResult<TrackedBuffer> {
+    tracked_readback_buffer(device, label, size)
 }
 
-fn map_buffer<T: bytemuck::Pod>(
-    device: &wgpu::Device,
-    buffer: &wgpu::Buffer,
-) -> RenderResult<Vec<T>> {
+fn map_buffer<T: bytemuck::Pod>(device: &Device, buffer: &Buffer) -> RenderResult<Vec<T>> {
     let slice = buffer.slice(..);
-    let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        sender.send(result).ok();
-    });
+    let receiver = crate::core::gpu::map_read_oneshot(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
     pollster::block_on(receiver.receive())
-        .ok_or_else(|| RenderError::Readback("LIMES map callback was cancelled".into()))?
+        .ok_or_else(|| RenderError::readback("LIMES map callback was cancelled"))?
         .map_err(|error| RenderError::Readback(format!("LIMES map failed: {error}")))?;
-    let mapped = slice.get_mapped_range();
-    let result = bytemuck::cast_slice(&mapped).to_vec();
-    drop(mapped);
-    buffer.unmap();
-    Ok(result)
+    Ok(read_mapped_vec(buffer, &slice))
 }
 
 fn linear_to_straight_rgba8(linear: &[f32]) -> Vec<u8> {

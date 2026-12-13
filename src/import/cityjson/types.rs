@@ -1,22 +1,14 @@
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 
-use crate::import::building_materials::BuildingMaterial;
-use crate::import::osm_buildings::RoofType;
+use crate::import::{building_materials::BuildingMaterial, osm_buildings::RoofType};
 
 /// Error type for CityJSON parsing
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("CityJSON error: {message}")]
 pub struct CityJsonError {
     pub message: String,
 }
-
-impl std::fmt::Display for CityJsonError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CityJSON error: {}", self.message)
-    }
-}
-
-impl std::error::Error for CityJsonError {}
 
 impl CityJsonError {
     pub fn new(msg: impl Into<String>) -> Self {
@@ -86,32 +78,21 @@ impl BuildingGeom {
     }
 }
 
-/// CityJSON file metadata
-#[derive(Debug, Clone)]
-pub struct CityJsonMeta {
-    /// CityJSON version (e.g., "1.1")
-    pub version: String,
-    /// Coordinate reference system EPSG code
-    pub crs_epsg: Option<u32>,
-    /// Transform scale factors
-    pub scale: [f64; 3],
-    /// Transform translation offsets
-    pub translate: [f64; 3],
-    /// Geographic extent [minx, miny, minz, maxx, maxy, maxz]
-    pub extent: Option<[f64; 6]>,
-    /// Buildings omitted because none of their geometry types are supported.
-    pub skipped_buildings: Vec<HashMap<String, String>>,
-}
-
-impl Default for CityJsonMeta {
-    fn default() -> Self {
-        Self {
-            version: "1.1".to_string(),
-            crs_epsg: None,
-            scale: [1.0, 1.0, 1.0],
-            translate: [0.0, 0.0, 0.0],
-            extent: None,
-            skipped_buildings: Vec::new(),
-        }
+settings_with_defaults! {
+    /// CityJSON file metadata
+    #[derive(Debug, Clone)]
+    pub struct CityJsonMeta {
+        /// CityJSON version (e.g., "1.1")
+        pub version: String = "1.1".to_string(),
+        /// Coordinate reference system EPSG code
+        pub crs_epsg: Option<u32> = None,
+        /// Transform scale factors
+        pub scale: [f64; 3] = [1.0, 1.0, 1.0],
+        /// Transform translation offsets
+        pub translate: [f64; 3] = [0.0, 0.0, 0.0],
+        /// Geographic extent [minx, miny, minz, maxx, maxy, maxz]
+        pub extent: Option<[f64; 6]> = None,
+        /// Buildings omitted because none of their geometry types are supported.
+        pub skipped_buildings: Vec<HashMap<String, String>> = Vec::new(),
     }
 }

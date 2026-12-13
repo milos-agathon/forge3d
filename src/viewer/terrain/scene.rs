@@ -187,16 +187,10 @@ impl ViewerTerrainData {
         fov_deg: f32,
         target: DVec3,
     ) -> Result<(), crate::viewer::camera_controller::CameraFrameError> {
-        if ![phi_deg, theta_deg, radius, fov_deg]
-            .into_iter()
-            .all(f32::is_finite)
-        {
-            return Err(
-                crate::viewer::camera_controller::CameraFrameError::NonFinite {
-                    role: crate::viewer::camera_controller::CoordRole::Target,
-                },
-            );
-        }
+        reject_if!(![phi_deg, theta_deg, radius, fov_deg].into_iter().all(f32::is_finite) =>
+            crate::viewer::camera_controller::CameraFrameError::NonFinite {
+                role: crate::viewer::camera_controller::CoordRole::Target,
+            });
         crate::viewer::camera_controller::validate_camera_pose(
             anchor,
             DVec3::new(target.x, 0.0, target.z),
@@ -210,11 +204,7 @@ impl ViewerTerrainData {
         let eye = self.camera_eye();
         let target = self.camera_target();
         let view_dir = (target - eye).normalize_or_zero();
-        if view_dir.dot(DVec3::Y).abs() > 0.999 {
-            -Vec3::Z
-        } else {
-            Vec3::Y
-        }
+        select_value!(view_dir.dot(DVec3::Y).abs() > 0.999 => -Vec3::Z; otherwise Vec3::Y)
     }
 
     /// Set camera state from animation keyframe values.
@@ -230,9 +220,7 @@ impl ViewerTerrainData {
         self.cam_theta_deg = theta_deg;
         self.cam_radius = radius;
         self.cam_fov_deg = fov_deg;
-        if let Some(target) = target {
-            self.cam_target = DVec3::from_array(target);
-        }
+        apply_if!(let Some(target) = target => self.cam_target = DVec3::from_array(target))
     }
 }
 
@@ -245,13 +233,10 @@ impl ViewerTerrainScene {
 
     /// Reset terrain temporal state without replacing GPU resources.
     pub(crate) fn invalidate_temporal_history(&mut self) {
-        if let Some(taa) = self.taa_renderer.as_mut() {
-            taa.reset_history();
-        }
-        self.taa_jitter = if self.taa_jitter.enabled {
-            crate::core::jitter::JitterState::enabled()
-        } else {
-            crate::core::jitter::JitterState::new()
+        apply_if!(let Some(taa) = self.taa_renderer.as_mut() => taa.reset_history());
+        self.taa_jitter = select_value! {
+            self.taa_jitter.enabled => crate::core::jitter::JitterState::enabled();
+            otherwise crate::core::jitter::JitterState::new(),
         };
     }
 
@@ -289,7 +274,7 @@ impl ViewerTerrainScene {
     pub(crate) fn snapshot_depth_view(&self) -> Option<wgpu::TextureView> {
         self.snapshot_depth_texture
             .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            .map(|texture| texture.default_view())
     }
 }
 
@@ -412,6 +397,13 @@ pub struct ViewerTerrainScene {
     /// Accumulated wall-clock time (seconds) for scatter wind animation.
     pub(super) scatter_elapsed_time: f32,
 }
+
+// Heightfield grid coordinates followed by texture coordinates.
+const TERRAIN_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
+};
 
 mod core;
 mod overlays;

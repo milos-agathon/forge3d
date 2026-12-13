@@ -16,6 +16,7 @@
 //                 src/path_tracing/hybrid_compute/render_fused.rs,
 //                 src/splat/stream.rs
 
+use crate::core::{gpu_types::{DeviceSetup as _, labeled_encoder}, gpu::read_mapped_vec};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -29,12 +30,12 @@ use super::stream::{
     DecodedPage, InvCovGpu, PageAddress, PageKind, PageLoader, PageMeta, PagePayload, PageSource,
     PointGpu, Residency, ResidencyStats, SplatGpu, NOT_RESIDENT,
 };
-use crate::core::error::RenderError;
+use crate::core::error::{RenderError, RenderResult, OrError as _};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, tracked_host_allocation, AllocationOwner,
-    ResourceHandle, TrackedBuffer,
+    tracked_host_allocation, AllocationOwner, ResourceHandle, StorageBufferUsage, TrackedBuffer,
 };
 use crate::viewer::viewer_types::VolumetricUniformsStd140;
+use wgpu::{Device, Queue};
 
 /// Default primitives per page (and per residency slot).
 pub const DEFAULT_PAGE_CAPACITY: u32 = 4096;
@@ -59,33 +60,20 @@ pub enum PagingPolicy {
     Progressive,
 }
 
-/// Surface response parameters, laid out as `ShadingParamsGPU`
-/// (src/shaders/lighting.wgsl).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub struct ShadingParams {
-    pub brdf: u32,
-    pub metallic: f32,
-    pub roughness: f32,
-    pub sheen: f32,
-    pub clearcoat: f32,
-    pub subsurface: f32,
-    pub anisotropy: f32,
-    pub _pad: f32,
-}
-
-impl Default for ShadingParams {
-    fn default() -> Self {
-        Self {
-            brdf: 0, // BRDF_LAMBERT
-            metallic: 0.0,
-            roughness: 0.6,
-            sheen: 0.0,
-            clearcoat: 0.0,
-            subsurface: 0.0,
-            anisotropy: 0.0,
-            _pad: 0.0,
-        }
+settings_with_defaults! {
+    /// Surface response parameters, laid out as `ShadingParamsGPU`
+    /// (src/shaders/lighting.wgsl).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+    pub struct ShadingParams {
+        pub brdf: u32 = 0, // BRDF_LAMBERT
+        pub metallic: f32 = 0.0,
+        pub roughness: f32 = 0.6,
+        pub sheen: f32 = 0.0,
+        pub clearcoat: f32 = 0.0,
+        pub subsurface: f32 = 0.0,
+        pub anisotropy: f32 = 0.0,
+        pub _pad: f32 = 0.0,
     }
 }
 
@@ -229,21 +217,11 @@ pub fn splat_shading(mode: SplatColorMode, strength: f32, display: f32, exposure
 }
 
 /// Exponential height fog following the `VolumetricParams` convention.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct MediaParams {
     pub density: f32,
     pub height_falloff: f32,
     pub phase_g: f32,
-}
-
-impl Default for MediaParams {
-    fn default() -> Self {
-        Self {
-            density: 0.0,
-            height_falloff: 0.0,
-            phase_g: 0.0,
-        }
-    }
 }
 
 /// Parameters of the unified occlusion model and the residency pool.
@@ -323,73 +301,54 @@ impl Default for FusionParams {
 impl FusionParams {
     pub fn validate(&self) -> Result<(), RenderError> {
         let fail = |message: String| Err(RenderError::Render(message));
-        if !(self.kappa.is_finite() && self.kappa > 0.0) {
-            return fail(format!("splat kappa must be finite and > 0, got {}", self.kappa));
-        }
-        if !(self.lidar_radius.is_finite() && self.lidar_radius > 0.0) {
-            return fail(format!(
+        return_if! {
+            !(self.kappa.is_finite() && self.kappa > 0.0) =>
+                fail(format!("splat kappa must be finite and > 0, got {}", self.kappa)),
+            !(self.lidar_radius.is_finite() && self.lidar_radius > 0.0) => fail(format!(
                 "LiDAR sphelet radius must be finite and > 0, got {}",
                 self.lidar_radius
-            ));
-        }
-        if !(self.lidar_opacity > 0.0 && self.lidar_opacity <= 1.0) {
-            return fail(format!(
+            )),
+            !(self.lidar_opacity > 0.0 && self.lidar_opacity <= 1.0) => fail(format!(
                 "LiDAR opacity must be in (0, 1], got {}",
                 self.lidar_opacity
-            ));
-        }
-        if !(self.transmittance_epsilon > 0.0 && self.transmittance_epsilon < 0.5) {
-            return fail(format!(
-                "transmittance epsilon must be in (0, 0.5), got {}",
-                self.transmittance_epsilon
-            ));
-        }
-        if !(self.ibl_occlusion_distance.is_finite() && self.ibl_occlusion_distance > 0.0) {
-            return fail("environment occlusion distance must be finite and > 0".into());
-        }
-        if !(0.0..=5.0).contains(&self.sun_angular_radius_deg) {
-            return fail(format!(
+            )),
+            !(self.transmittance_epsilon > 0.0 && self.transmittance_epsilon < 0.5) =>
+                fail(format!(
+                    "transmittance epsilon must be in (0, 0.5), got {}",
+                    self.transmittance_epsilon
+                )),
+            !(self.ibl_occlusion_distance.is_finite() && self.ibl_occlusion_distance > 0.0) =>
+                fail("environment occlusion distance must be finite and > 0".into()),
+            !(0.0..=5.0).contains(&self.sun_angular_radius_deg) => fail(format!(
                 "sun angular radius must be in [0, 5] degrees, got {}",
                 self.sun_angular_radius_deg
-            ));
-        }
-        if !(self.restir_defensive > 0.0 && self.restir_defensive <= 1.0) {
-            return fail(format!(
+            )),
+            !(self.restir_defensive > 0.0 && self.restir_defensive <= 1.0) => fail(format!(
                 "ReSTIR defensive floor must be in (0, 1], got {}",
                 self.restir_defensive
-            ));
-        }
-        if !(self.splat_self_bias_sigmas >= 0.0 && self.splat_self_bias_sigmas.is_finite())
-            || !(self.lidar_self_bias_radii >= 0.0 && self.lidar_self_bias_radii.is_finite())
-        {
-            return fail("self-shadow bias factors must be finite and >= 0".into());
-        }
-        if !(0.0..=1.0).contains(&self.splat_captured_strength) {
-            return fail(format!(
+            )),
+            !(self.splat_self_bias_sigmas >= 0.0 && self.splat_self_bias_sigmas.is_finite())
+                || !(self.lidar_self_bias_radii >= 0.0 && self.lidar_self_bias_radii.is_finite()) =>
+                fail("self-shadow bias factors must be finite and >= 0".into()),
+            !(0.0..=1.0).contains(&self.splat_captured_strength) => fail(format!(
                 "splat captured strength must be in [0, 1], got {}",
                 self.splat_captured_strength
-            ));
-        }
-        if self.splat_color != SplatColorMode::Captured && self.splat_captured_strength != 1.0 {
-            return fail(format!(
-                "splat captured strength {} only applies to splat_color 'captured', not {:?}",
-                self.splat_captured_strength,
-                self.splat_color.name()
-            ));
-        }
-        if self.shading.brdf > 12 {
-            return fail(format!("unknown BRDF model index {}", self.shading.brdf));
-        }
-        if !(self.media.density >= 0.0 && self.media.density.is_finite())
-            || !self.media.height_falloff.is_finite()
-        {
-            return fail("fog density must be finite and >= 0 with a finite height falloff".into());
-        }
-        if self.page_capacity == 0 || self.page_capacity > 1 << 16 {
-            return fail(format!(
+            )),
+            self.splat_color != SplatColorMode::Captured && self.splat_captured_strength != 1.0 =>
+                fail(format!(
+                    "splat captured strength {} only applies to splat_color 'captured', not {:?}",
+                    self.splat_captured_strength,
+                    self.splat_color.name()
+                )),
+            self.shading.brdf > 12 =>
+                fail(format!("unknown BRDF model index {}", self.shading.brdf)),
+            !(self.media.density >= 0.0 && self.media.density.is_finite())
+                || !self.media.height_falloff.is_finite() =>
+                fail("fog density must be finite and >= 0 with a finite height falloff".into()),
+            self.page_capacity == 0 || self.page_capacity > 1 << 16 => fail(format!(
                 "page capacity must be in 1..=65536, got {}",
                 self.page_capacity
-            ));
+            )),
         }
         Ok(())
     }
@@ -428,10 +387,7 @@ pub struct FusedScene {
 impl FusedScene {
     /// Assemble the scene from its page sources. Every page must fit a
     /// residency slot; anything else is a diagnostic, never a truncation.
-    pub fn new(
-        sources: Vec<Arc<dyn PageSource>>,
-        params: FusionParams,
-    ) -> Result<Self, RenderError> {
+    pub fn new(sources: Vec<Arc<dyn PageSource>>, params: FusionParams) -> RenderResult<Self> {
         params.validate()?;
         let mut addresses = Vec::new();
         let mut metas = Vec::new();
@@ -449,33 +405,28 @@ impl FusedScene {
                         params.page_capacity
                     )));
                 }
-                if !meta.aabb.is_valid() {
-                    return Err(RenderError::Render(format!(
+                reject_if!(!meta.aabb.is_valid() =>
+                    RenderError::Render(format!(
                         "{}: page {local} has an invalid bounding box",
                         source.label()
                     )));
-                }
                 addresses.push((source_index as u32, local));
                 metas.push(meta);
             }
         }
-        if metas.len() as u64 * u64::from(params.page_capacity) > u64::from(u32::MAX) {
-            return Err(RenderError::Render(format!(
+        reject_if!(metas.len() as u64 * u64::from(params.page_capacity) > u64::from(u32::MAX) =>
+            RenderError::Render(format!(
                 "{} pages x {} primitives exceed the 32-bit primitive id space",
                 metas.len(),
                 params.page_capacity
             )));
-        }
         let has = |kind: PageKind| metas.iter().any(|meta| meta.kind == kind);
-        if has(PageKind::Splat) && params.splat_slots == 0 {
-            return Err(RenderError::Render(
+        reject_if! {
+            via RenderError::Render;
+            has(PageKind::Splat) && params.splat_slots == 0 =>
                 "the scene contains splat pages but the residency pool has no splat slots".into(),
-            ));
-        }
-        if has(PageKind::Points) && params.point_slots == 0 {
-            return Err(RenderError::Render(
+            has(PageKind::Points) && params.point_slots == 0 =>
                 "the scene contains point pages but the residency pool has no point slots".into(),
-            ));
         }
         let index_bytes = metas.len() * (std::mem::size_of::<PageMeta>() + 8);
         Ok(Self {
@@ -520,16 +471,15 @@ impl FusedScene {
     /// Leaves of the single top-level structure: (a) splat page proxies,
     /// (b) COPC octree node boxes, (c) terrain tiles.
     pub fn tlas_leaves(&self, terrain_tiles: &[Aabb]) -> Vec<TlasLeaf> {
-        let mut leaves: Vec<TlasLeaf> = (0..self.page_count())
-            .map(|page| TlasLeaf {
+        let mut leaves: Vec<TlasLeaf> =
+            crate::util::map_collect(0..self.page_count(), |page| TlasLeaf {
                 aabb: self.page_aabb(page),
                 kind: match self.metas[page as usize].kind {
                     PageKind::Splat => KIND_SPLAT,
                     PageKind::Points => KIND_LIDAR,
                 },
                 id: page,
-            })
-            .collect();
+            });
         leaves.extend(terrain_tiles.iter().enumerate().map(|(tile, aabb)| TlasLeaf {
             aabb: *aabb,
             kind: KIND_TERRAIN,
@@ -556,10 +506,7 @@ impl FusedScene {
 
     /// Human-readable source list for diagnostics.
     pub fn describe(&self) -> String {
-        self.sources
-            .iter()
-            .map(|source| source.label())
-            .collect::<Vec<_>>()
+        crate::util::map_vec(self.sources.iter(), |source| source.label())
             .join("; ")
     }
 }
@@ -614,20 +561,8 @@ pub struct FusedGpu {
     policy: PagingPolicy,
 }
 
-fn storage(
-    device: &wgpu::Device,
-    label: &'static str,
-    bytes: u64,
-) -> Result<TrackedBuffer, RenderError> {
-    tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(label),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )
+fn storage(device: &Device, label: &'static str, bytes: u64) -> RenderResult<TrackedBuffer> {
+    StorageBufferUsage::COPY_DST.allocate(device, label, bytes)
 }
 
 impl FusedGpu {
@@ -659,9 +594,7 @@ impl FusedGpu {
         let bvh_bytes =
             (u64::from(blas_base) + u64::from(total_slots) * u64::from(nodes_per_slot)) * node_bytes;
         let bvh = storage(device, "fusion-bvh", bvh_bytes)?;
-        if !tlas.is_empty() {
-            queue.write_buffer(&bvh, 0, bytemuck::cast_slice(&tlas));
-        }
+        apply_if!(!tlas.is_empty() => queue.write_buffer(&bvh, 0, bytemuck::cast_slice(&tlas)));
         drop(tlas);
 
         let page_count = scene.page_count();
@@ -671,25 +604,10 @@ impl FusedGpu {
         for page in 0..page_count.max(1) as usize {
             table[PAGE_TABLE_HEADER_WORDS + PAGE_TABLE_ENTRY_WORDS * page] = NOT_RESIDENT;
         }
-        let pages = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("fusion-page-table"),
-                contents: bytemuck::cast_slice(&table),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            },
-        )?;
-        let readback = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("fusion-page-table-readback"),
-                size: (table_words * 4) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
+        let pages = StorageBufferUsage::COPY_SRC_DST
+            .initialize(device, "fusion-page-table", bytemuck::cast_slice(&table))?;
+        let readback =
+            device.tracked_readback("fusion-page-table-readback", (table_words * 4) as u64)?;
 
         // A pool with no slots still binds one element so the layout stays
         // valid; it is never addressed because no page of that kind exists.
@@ -697,16 +615,14 @@ impl FusedGpu {
             let records = (u64::from(slots) * u64::from(params.page_capacity)).max(1);
             storage(device, label, records * stride as u64)
         };
-        let splats = pool(
-            "fusion-splat-soa",
-            params.splat_slots,
-            std::mem::size_of::<SplatGpu>(),
-        )?;
-        let inv_cov = pool(
-            "fusion-splat-inverse-covariance",
-            params.splat_slots,
-            std::mem::size_of::<InvCovGpu>(),
-        )?;
+        repeat_calls! { bind [function pool; then (?)];
+            splats => ("fusion-splat-soa", params.splat_slots, std::mem::size_of::<SplatGpu>()),
+            inv_cov => (
+                "fusion-splat-inverse-covariance",
+                params.splat_slots,
+                std::mem::size_of::<InvCovGpu>(),
+            ),
+        };
         let points = pool(
             "fusion-copc-point-pages",
             params.point_slots,
@@ -722,12 +638,9 @@ impl FusedGpu {
                 u32::from(!terrain_tiles.is_empty())
                     | (u32::from(params.terrain_smooth_normals) << 2),
             ],
-            optics: [
-                params.kappa,
-                params.lidar_opacity,
-                params.transmittance_epsilon,
-                params.ibl_occlusion_distance,
-            ],
+            optics: field_values!(params;
+                kappa, lidar_opacity, transmittance_epsilon, ibl_occlusion_distance,
+            ),
             sampling: [
                 params.sun_angular_radius_deg.to_radians().cos(),
                 params.restir_defensive,
@@ -742,14 +655,7 @@ impl FusedGpu {
             ],
             shading: params.shading,
         };
-        let uniforms = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("fusion-uniforms"),
-                contents: bytemuck::bytes_of(&uniforms_value),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniforms = device.tracked_updatable_uniform("fusion-uniforms", &uniforms_value)?;
         let media_value = VolumetricUniformsStd140 {
             density: params.media.density,
             height_falloff: params.media.height_falloff,
@@ -770,14 +676,7 @@ impl FusedGpu {
             frame_index: 0,
             _pad0: 0,
         };
-        let media = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("fusion-volumetric-params"),
-                contents: bytemuck::bytes_of(&media_value),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let media = device.tracked_uniform("fusion-volumetric-params", &media_value)?;
 
         let kinds = (0..page_count).map(|page| scene.meta(page).kind).collect();
         let pool_bytes = bvh.size()
@@ -862,29 +761,16 @@ impl FusedGpu {
         PAGE_TABLE_HEADER_WORDS + PAGE_TABLE_ENTRY_WORDS * page as usize
     }
 
-    fn read_table(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        bytes: u64,
-    ) -> Result<Vec<u32>, RenderError> {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("fusion-page-table-readback"),
-        });
+    fn read_table(&self, device: &Device, queue: &Queue, bytes: u64) -> RenderResult<Vec<u32>> {
+        let mut encoder = labeled_encoder(device, "fusion-page-table-readback");
         encoder.copy_buffer_to_buffer(&self.pages, 0, &self.readback, 0, bytes);
         queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
+        let rx = crate::core::gpu::map_read_channel(&slice);
         device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|_| RenderError::Readback("page-table map channel closed".into()))?
+        rx.recv().or_message(RenderError::Readback, "page-table map channel closed")?
             .map_err(|e| RenderError::Readback(format!("page-table map failed: {e:?}")))?;
-        let words = bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range()).to_vec();
-        self.readback.unmap();
-        Ok(words)
+        Ok(read_mapped_vec(&self.readback, &slice))
     }
 
     fn upload(&mut self, queue: &wgpu::Queue, decoded: &DecodedPage, slot: u32) {
@@ -937,9 +823,8 @@ impl FusedGpu {
         }
         match self.residency.admit(decoded.page, frame) {
             Some(admission) => {
-                if let Some(evicted) = admission.evicted {
-                    self.table[Self::entry(evicted)] = NOT_RESIDENT;
-                }
+                apply_if!(let Some(evicted) = admission.evicted =>
+                    self.table[Self::entry(evicted)] = NOT_RESIDENT);
                 self.upload(queue, &decoded, admission.slot);
                 self.table[Self::entry(decoded.page)] = admission.slot;
                 self.table_dirty = true;
@@ -978,14 +863,11 @@ impl FusedGpu {
             let mut requests: Vec<(u32, u32)> = Vec::new();
             for page in 0..self.residency.page_count() as u32 {
                 let base = Self::entry(page);
-                if words[base + 2] != 0 {
-                    self.residency.touch(page, frame);
-                }
-                if words[base + 1] != 0
-                    && self.residency.slot(page).is_none()
-                    && !self.pending.contains(&page)
-                {
-                    requests.push((words[base + 1], page));
+                apply_if!(words[base + 2] != 0 => self.residency.touch(page, frame));
+                apply_if! {
+                    words[base + 1] != 0
+                        && self.residency.slot(page).is_none()
+                        && !self.pending.contains(&page) => requests.push((words[base + 1], page)),
                 }
             }
             // Traversal priority: the pages most rays asked for come first.
@@ -996,11 +878,8 @@ impl FusedGpu {
             for (_, page) in requests {
                 if self.policy == PagingPolicy::Progressive {
                     let available = &mut capacity[self.residency.kind(page) as usize];
-                    if *available == 0 {
-                        report.deferred_pages += 1;
-                        self.stats.deferred_pages += 1;
-                        continue;
-                    }
+                    exit_if!(*available == 0 =>
+                        report.deferred_pages += 1, self.stats.deferred_pages += 1; continue);
                     *available -= 1;
                 }
                 self.loader.request(page, self.addresses[page as usize]);
@@ -1034,9 +913,7 @@ impl FusedGpu {
             }
         }
 
-        if self.table_dirty {
-            self.publish_table(queue);
-        }
+        apply_if!(self.table_dirty => self.publish_table(queue));
         Ok(report)
     }
 

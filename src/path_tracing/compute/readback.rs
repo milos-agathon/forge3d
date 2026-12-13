@@ -1,4 +1,86 @@
+use crate::core::{gpu::read_mapped_vec, gpu_types::labeled_encoder};
 use super::*;
+use crate::core::{gpu::wait_for_device_idle, resource_tracker::TrackedBuffer};
+
+pub(in super::super) fn readback_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+) -> Result<TrackedBuffer, RenderError> {
+    crate::core::resource_tracker::tracked_readback_buffer(device, label, size)
+}
+
+pub(in super::super) fn stage_readback(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    (buffer_label, encoder_label): (&str, &str),
+    size: u64,
+    copy: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer),
+) -> Result<(TrackedBuffer, wgpu::SubmissionIndex), RenderError> {
+    let staging = readback_buffer(device, buffer_label, size)?;
+    let mut encoder = labeled_encoder(device, encoder_label);
+    copy(&mut encoder, &staging);
+    let submission = queue.submit([encoder.finish()]);
+    Ok((staging, submission))
+}
+
+pub(in super::super) fn stage_texture_readback(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    labels: (&str, &str),
+    texture: &wgpu::Texture,
+    extent: wgpu::Extent3d,
+    padded_bytes_per_row: u32,
+) -> Result<(TrackedBuffer, wgpu::SubmissionIndex), RenderError> {
+    use crate::core::gpu_types::descriptor::image_copy_buffer;
+
+    let size = u64::from(padded_bytes_per_row) * u64::from(extent.height);
+    stage_readback(device, queue, labels, size, |encoder, staging| {
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            image_copy_buffer(staging, padded_bytes_per_row, extent.height),
+            extent,
+        );
+    })
+}
+
+pub(in super::super) fn copy_readback_rows(
+    data: &[u8],
+    padded: usize,
+    unpadded: usize,
+    height: usize,
+    capacity: usize,
+) -> Vec<u8> {
+    let mut rows = Vec::with_capacity(capacity);
+    for y in 0..height {
+        let start = y * padded;
+        rows.extend_from_slice(&data[start..start + unpadded]);
+    }
+    rows
+}
+
+pub(in super::super) fn map_idle_readback<'a>(
+    device: &wgpu::Device,
+    buffer: &'a wgpu::Buffer,
+) -> wgpu::BufferSlice<'a> {
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    wait_for_device_idle(device);
+    slice
+}
+
+pub(in super::super) fn map_readback<'a>(
+    device: &wgpu::Device,
+    buffer: &'a wgpu::Buffer,
+) -> Result<wgpu::BufferSlice<'a>, RenderError> {
+    let slice = buffer.slice(..);
+    let rx = crate::core::gpu::map_read_channel(&slice);
+    wait_for_device_idle(device);
+    rx.recv()
+        .map_err(|_| RenderError::readback("map_async channel closed"))?
+        .map_err(|e| RenderError::Readback(format!("MapAsync failed: {:?}", e)))?;
+    Ok(slice)
+}
 
 pub(super) fn read_output_rgba8(
     texture: &wgpu::Texture,
@@ -7,25 +89,47 @@ pub(super) fn read_output_rgba8(
 ) -> Result<Vec<u8>, RenderError> {
     let data = read_texture_bytes(texture, width, height, 8)?;
     let padded_bpr = align_copy_bpr(width * 8) as usize;
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-    let dst_stride = (width as usize) * 4;
+    Ok(decode_rgba16f_as_opaque_rgba8(
+        &data, width, height, padded_bpr,
+    ))
+}
 
-    for y in 0..(height as usize) {
-        let row = &data[y * padded_bpr..y * padded_bpr + (width as usize) * 8];
-        for x in 0..(width as usize) {
-            let o = x * 8;
-            let r = f16::from_bits(u16::from_le_bytes([row[o], row[o + 1]])).to_f32();
-            let g = f16::from_bits(u16::from_le_bytes([row[o + 2], row[o + 3]])).to_f32();
-            let b = f16::from_bits(u16::from_le_bytes([row[o + 4], row[o + 5]])).to_f32();
-            let ix = y * dst_stride + x * 4;
-            out[ix] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[ix + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[ix + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[ix + 3] = 255;
-        }
+fn rgba16f_pixels<const N: usize>(data: &[u8]) -> impl Iterator<Item = [f32; N]> + '_ {
+    data.chunks_exact(8).map(|pixel| {
+        std::array::from_fn(|i| f16::from_le_bytes([pixel[i * 2], pixel[i * 2 + 1]]).to_f32())
+    })
+}
+
+pub(in super::super) fn rgba16f_channels<const N: usize>(data: &[u8]) -> Vec<f32> {
+    let mut values = Vec::with_capacity(data.len() / 8 * N);
+    values.extend(rgba16f_pixels::<N>(data).flatten());
+    values
+}
+
+fn rgb16f_rows(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    padded_bpr: usize,
+) -> impl Iterator<Item = [f32; 3]> + '_ {
+    (0..height as usize).flat_map(move |y| {
+        let start = y * padded_bpr;
+        rgba16f_pixels(&data[start..start + width as usize * 8])
+    })
+}
+
+pub(in super::super) fn decode_rgba16f_as_opaque_rgba8(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    padded_bpr: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for rgb in rgb16f_rows(data, width, height, padded_bpr) {
+        let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        out.extend_from_slice(&[r, g, b, 255]);
     }
-
-    Ok(out)
+    out
 }
 
 pub(super) fn read_aov(
@@ -39,46 +143,26 @@ pub(super) fn read_aov(
         wgpu::TextureFormat::Rgba16Float => (8, true),
         wgpu::TextureFormat::R32Float => (4, false),
         wgpu::TextureFormat::R8Unorm => (1, false),
-        _ => return Err(RenderError::Readback("Unsupported AOV format".into())),
+        _ => return Err(RenderError::readback("Unsupported AOV format")),
     };
     let data = read_texture_bytes(texture, width, height, bytes_per_pixel)?;
     let padded_bpr = align_copy_bpr(width * bytes_per_pixel) as usize;
 
     if convert_rgba16f_to_rgb_f32 {
-        let mut out = vec![0u8; (width as usize) * (height as usize) * 12];
-        let dst_stride = (width as usize) * 12;
-        for y in 0..(height as usize) {
-            let row = &data[y * padded_bpr..y * padded_bpr + (width as usize) * 8];
-            for x in 0..(width as usize) {
-                let o = x * 8;
-                let r = f16::from_bits(u16::from_le_bytes([row[o], row[o + 1]])).to_f32();
-                let g = f16::from_bits(u16::from_le_bytes([row[o + 2], row[o + 3]])).to_f32();
-                let b = f16::from_bits(u16::from_le_bytes([row[o + 4], row[o + 5]])).to_f32();
-                let ix = y * dst_stride + x * 12;
-                out[ix..ix + 4].copy_from_slice(&r.to_le_bytes());
-                out[ix + 4..ix + 8].copy_from_slice(&g.to_le_bytes());
-                out[ix + 8..ix + 12].copy_from_slice(&b.to_le_bytes());
-            }
-        }
-        Ok(out)
-    } else if bytes_per_pixel == 4 {
-        let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-        let dst_stride = (width as usize) * 4;
-        for y in 0..(height as usize) {
-            let src = &data[y * padded_bpr..y * padded_bpr + (width as usize) * 4];
-            let dst = &mut out[y * dst_stride..y * dst_stride + (width as usize) * 4];
-            dst.copy_from_slice(src);
+        let mut out = Vec::with_capacity((width as usize) * (height as usize) * 12);
+        for rgb in rgb16f_rows(&data, width, height, padded_bpr) {
+            extend_slices!(out, for value in rgb => &value.to_le_bytes());
         }
         Ok(out)
     } else {
-        let mut out = vec![0u8; (width as usize) * (height as usize)];
-        let dst_stride = width as usize;
-        for y in 0..(height as usize) {
-            let src = &data[y * padded_bpr..y * padded_bpr + width as usize];
-            let dst = &mut out[y * dst_stride..y * dst_stride + width as usize];
-            dst.copy_from_slice(src);
-        }
-        Ok(out)
+        let row_bytes = width as usize * bytes_per_pixel as usize;
+        Ok(copy_readback_rows(
+            &data,
+            padded_bpr,
+            row_bytes,
+            height as usize,
+            row_bytes * height as usize,
+        ))
     }
 }
 
@@ -88,59 +172,29 @@ fn read_texture_bytes(
     height: u32,
     bytes_per_pixel: u32,
 ) -> Result<Vec<u8>, RenderError> {
+    use crate::core::gpu_types::extent_2d;
     let g = try_ctx()?;
     let row_bytes = width * bytes_per_pixel;
     let padded_bpr = align_copy_bpr(row_bytes);
-    let read_buf = tracked_create_buffer(
+    let (read_buf, _) = stage_readback(
         &g.device,
-        &wgpu::BufferDescriptor {
-            label: Some("pt-readback"),
-            size: (padded_bpr as u64) * (height as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        &g.queue,
+        ("pt-readback", "pt-readback-encoder"),
+        (padded_bpr as u64) * (height as u64),
+        |encoder, staging| {
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::ImageCopyBuffer {
+                buffer: staging,
+                layout: crate::core::gpu_types::descriptor::nonzero_image_data_layout(padded_bpr, height),
+            },
+            extent_2d(width, height),
+        );
         },
     )?;
-
-    let mut enc = g
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pt-readback-encoder"),
-        });
-    enc.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::ImageCopyBuffer {
-            buffer: &read_buf,
-            layout: wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(NonZeroU32::new(padded_bpr).unwrap().into()),
-                rows_per_image: Some(NonZeroU32::new(height).unwrap().into()),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    g.queue.submit([enc.finish()]);
     crate::core::gpu::wait_for_device_idle(&g.device);
 
-    let slice = read_buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    crate::core::gpu::wait_for_device_idle(&g.device);
-    rx.recv()
-        .map_err(|_| RenderError::Readback("map_async channel closed".into()))?
-        .map_err(|e| RenderError::Readback(format!("MapAsync failed: {:?}", e)))?;
+    let slice = map_readback(&g.device, &read_buf)?;
 
-    let data = slice.get_mapped_range().to_vec();
-    read_buf.unmap();
-    Ok(data)
+    Ok(read_mapped_vec(&read_buf, &slice))
 }

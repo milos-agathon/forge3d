@@ -1,13 +1,10 @@
 // T41-BEGIN:scene-module
 #![allow(deprecated)]
 mod core;
-#[cfg(feature = "extension-module")]
 pub(crate) mod label_compositor;
-#[cfg(feature = "extension-module")]
 mod text_upload;
 mod postfx_cpu;
 mod private_impl;
-#[cfg(feature = "extension-module")]
 mod py_api;
 mod render_paths;
 mod ssao;
@@ -20,15 +17,10 @@ use self::ssao::SsaoResources;
 use self::types::InstancedBatch;
 pub use self::types::SceneGlobals;
 use self::types::Text3DInstance;
-#[cfg(feature = "extension-module")]
-use crate::core::device_caps::DeviceCaps;
-use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
+use crate::core::{device_caps::DeviceCaps, resource_tracker::{TrackedBuffer, TrackedTexture}};
 use bytemuck::{Pod, Zeroable};
-#[cfg(feature = "extension-module")]
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
-#[cfg(feature = "extension-module")]
 use pyo3::{prelude::*, types::PyBytes};
-#[cfg(feature = "extension-module")]
 use std::path::PathBuf;
 
 const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -36,7 +28,6 @@ const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // Keep in sync with src/shaders/ssao.wgsl SsaoSettings.ao_min default comment.
 const SSAO_AO_MIN_DEFAULT: f32 = 0.35;
 
-#[cfg(feature = "extension-module")]
 #[derive(Debug)]
 struct SceneAtmosphereState {
     config: crate::core::atmosphere::AtmosphereConfig,
@@ -106,7 +97,6 @@ pub struct Scene {
     // AETHER settings are provenance-resolved here, but this legacy Scene
     // renderer has no spectral-atmosphere consumer. Its pixel entry points
     // fail closed while configured; active rendering lives on TerrainRenderer.
-    #[cfg(feature = "extension-module")]
     atmosphere_state: Option<SceneAtmosphereState>,
 
     // Bloom state tracking (P1.2)

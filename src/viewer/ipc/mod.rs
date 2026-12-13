@@ -14,6 +14,19 @@ pub use server::{start_ipc_server, IpcServerConfig, IpcServerHandle};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    const SCATTER_NORMALS: [[f64; 3]; 3] = [[0.0, 1.0, 0.0]; 3];
+
+    fn scatter_request(mut batch: Value, mut level: Value, [x, y, z]: [f64; 3]) -> IpcRequest {
+        level["positions"] = json!([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        level["indices"] = json!([0, 1, 2]);
+        batch["levels"] = json!([level]);
+        batch["transforms"] =
+            json!([[1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z, 0.0, 0.0, 0.0, 1.0,]]);
+        let json = json!({"cmd": "set_terrain_scatter", "batches": [batch]});
+        parse_ipc_request(&json.to_string()).unwrap()
+    }
 
     #[test]
     fn test_parse_load_obj() {
@@ -195,28 +208,15 @@ mod tests {
 
     #[test]
     fn test_parse_set_terrain_scatter() {
-        let json = r#"{
-            "cmd":"set_terrain_scatter",
-            "batches":[
-                {
-                    "name":"trees",
-                    "color":[0.2,0.6,0.3,1.0],
-                    "max_draw_distance":180.0,
-                    "terrain_blend":{"enabled":true,"bury_depth":0.5,"fade_distance":2.0},
-                    "terrain_contact":{"enabled":true,"distance":1.5,"strength":0.3,"vertical_weight":0.75},
-                    "transforms":[[1.0,0.0,0.0,3.0,0.0,1.0,0.0,4.0,0.0,0.0,1.0,5.0,0.0,0.0,0.0,1.0]],
-                    "levels":[
-                        {
-                            "positions":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
-                            "normals":[[0.0,1.0,0.0],[0.0,1.0,0.0],[0.0,1.0,0.0]],
-                            "indices":[0,1,2],
-                            "max_distance":90.0
-                        }
-                    ]
-                }
-            ]
-        }"#;
-        let req = parse_ipc_request(json).unwrap();
+        let req = scatter_request(
+            json!({
+                "name": "trees", "color": [0.2, 0.6, 0.3, 1.0], "max_draw_distance": 180.0,
+                "terrain_blend": {"enabled": true, "bury_depth": 0.5, "fade_distance": 2.0},
+                "terrain_contact": {"enabled": true, "distance": 1.5, "strength": 0.3, "vertical_weight": 0.75},
+            }),
+            json!({"normals": SCATTER_NORMALS, "max_distance": 90.0}),
+            [3.0, 4.0, 5.0],
+        );
         match &req {
             IpcRequest::SetTerrainScatter { batches } => {
                 assert_eq!(batches.len(), 1);
@@ -250,36 +250,15 @@ mod tests {
     #[cfg(feature = "enable-gpu-instancing")]
     #[test]
     fn test_parse_set_terrain_scatter_preserves_valid_wind() {
-        let json = r#"{
-            "cmd":"set_terrain_scatter",
-            "batches":[
-                {
-                    "name":"trees",
-                    "transforms":[[1.0,0.0,0.0,3.0,0.0,1.0,0.0,4.0,0.0,0.0,1.0,5.0,0.0,0.0,0.0,1.0]],
-                    "levels":[
-                        {
-                            "positions":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
-                            "normals":[[0.0,1.0,0.0],[0.0,1.0,0.0],[0.0,1.0,0.0]],
-                            "indices":[0,1,2]
-                        }
-                    ],
-                    "wind":{
-                        "enabled":true,
-                        "direction_deg":45.0,
-                        "speed":1.25,
-                        "amplitude":2.0,
-                        "rigidity":0.3,
-                        "bend_start":0.2,
-                        "bend_extent":0.8,
-                        "gust_strength":0.5,
-                        "gust_frequency":0.4,
-                        "fade_start":20.0,
-                        "fade_end":80.0
-                    }
-                }
-            ]
-        }"#;
-        let req = parse_ipc_request(json).unwrap();
+        let req = scatter_request(
+            json!({"name": "trees", "wind": {
+                "enabled": true, "direction_deg": 45.0, "speed": 1.25, "amplitude": 2.0,
+                "rigidity": 0.3, "bend_start": 0.2, "bend_extent": 0.8,
+                "gust_strength": 0.5, "gust_frequency": 0.4, "fade_start": 20.0, "fade_end": 80.0,
+            }}),
+            json!({"normals": SCATTER_NORMALS}),
+            [3.0, 4.0, 5.0],
+        );
         let cmd = ipc_request_to_viewer_cmd(&req).unwrap().unwrap();
         match cmd {
             crate::viewer::viewer_enums::ViewerCmd::SetTerrainScatter { batches } => {
@@ -303,28 +282,11 @@ mod tests {
     #[cfg(feature = "enable-gpu-instancing")]
     #[test]
     fn test_parse_set_terrain_scatter_rejects_invalid_wind() {
-        let json = r#"{
-            "cmd":"set_terrain_scatter",
-            "batches":[
-                {
-                    "name":"trees",
-                    "transforms":[[1.0,0.0,0.0,3.0,0.0,1.0,0.0,4.0,0.0,0.0,1.0,5.0,0.0,0.0,0.0,1.0]],
-                    "levels":[
-                        {
-                            "positions":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
-                            "normals":[[0.0,1.0,0.0],[0.0,1.0,0.0],[0.0,1.0,0.0]],
-                            "indices":[0,1,2]
-                        }
-                    ],
-                    "wind":{
-                        "enabled":true,
-                        "amplitude":2.0,
-                        "bend_extent":0.0
-                    }
-                }
-            ]
-        }"#;
-        let req = parse_ipc_request(json).unwrap();
+        let req = scatter_request(
+            json!({"name": "trees", "wind": {"enabled": true, "amplitude": 2.0, "bend_extent": 0.0}}),
+            json!({"normals": SCATTER_NORMALS}),
+            [3.0, 4.0, 5.0],
+        );
         let err = ipc_request_to_viewer_cmd(&req).unwrap_err();
         assert!(err.contains("scatter batch 0"));
         assert!(err.contains("bend_extent"));
@@ -544,31 +506,14 @@ mod tests {
     #[cfg(feature = "enable-gpu-instancing")]
     #[test]
     fn test_parse_set_terrain_scatter_with_hlod() {
-        let json = r#"{
-            "cmd":"set_terrain_scatter",
-            "batches":[
-                {
-                    "name":"trees",
-                    "color":[0.2,0.6,0.3,1.0],
-                    "max_draw_distance":180.0,
-                    "transforms":[[1.0,0.0,0.0,3.0,0.0,1.0,0.0,4.0,0.0,0.0,1.0,5.0,0.0,0.0,0.0,1.0]],
-                    "levels":[
-                        {
-                            "positions":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
-                            "normals":[[0.0,1.0,0.0],[0.0,1.0,0.0],[0.0,1.0,0.0]],
-                            "indices":[0,1,2],
-                            "max_distance":90.0
-                        }
-                    ],
-                    "hlod":{
-                        "hlod_distance":100.0,
-                        "cluster_radius":25.0,
-                        "simplify_ratio":0.5
-                    }
-                }
-            ]
-        }"#;
-        let req = parse_ipc_request(json).unwrap();
+        let req = scatter_request(
+            json!({
+                "name": "trees", "color": [0.2, 0.6, 0.3, 1.0], "max_draw_distance": 180.0,
+                "hlod": {"hlod_distance": 100.0, "cluster_radius": 25.0, "simplify_ratio": 0.5},
+            }),
+            json!({"normals": SCATTER_NORMALS, "max_distance": 90.0}),
+            [3.0, 4.0, 5.0],
+        );
         match &req {
             IpcRequest::SetTerrainScatter { batches } => {
                 assert_eq!(batches.len(), 1);
@@ -599,22 +544,7 @@ mod tests {
     #[cfg(feature = "enable-gpu-instancing")]
     #[test]
     fn test_parse_set_terrain_scatter_without_hlod_backward_compat() {
-        let json = r#"{
-            "cmd":"set_terrain_scatter",
-            "batches":[
-                {
-                    "name":"rocks",
-                    "transforms":[[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]],
-                    "levels":[
-                        {
-                            "positions":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
-                            "indices":[0,1,2]
-                        }
-                    ]
-                }
-            ]
-        }"#;
-        let req = parse_ipc_request(json).unwrap();
+        let req = scatter_request(json!({"name": "rocks"}), json!({}), [0.0; 3]);
         match &req {
             IpcRequest::SetTerrainScatter { batches } => {
                 assert_eq!(batches.len(), 1);

@@ -1,5 +1,7 @@
 //! Copy unjittered visibility from the production geometry path. The same
 //! G-buffer is then cleared and populated by the jittered lighting frame.
+use crate::core::{error::OrError as _, resource_tracker::tracked_updatable_uniform_buffer};
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _, RenderPassExt as _};
 use super::super::draw::{PreparedMaterials, RenderTargets, UploadedHeightInputs};
 use super::*;
 
@@ -23,81 +25,29 @@ impl CartographyDepth {
     ) -> Result<Self> {
         let device = scene.device.as_ref();
         let (width, height) = params.size_px;
-        let linear = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("concordia.cartography.linear_depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let linear = device.tracked_sampled_transfer(
+            "concordia.cartography.linear_depth", [width, height], wgpu::TextureFormat::R32Float,
         )?;
         let linear_view = linear.create_view(&Default::default());
-        let surface_kind = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("concordia.cartography.surface_kind"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let surface_kind = device.tracked_sampled_upload(
+            "concordia.cartography.surface_kind", [width, height], wgpu::TextureFormat::R8Uint,
         )?;
         let surface_kind_view = Arc::new(surface_kind.create_view(&Default::default()));
         let (_, view, projection) = super::camera_matrices(params);
         let values =
             TerrainScene::build_uniforms_with_matrices(params, params.decoded(), view, projection);
-        let terrain_uniform = Arc::new(tracked_create_buffer_init(
+        let terrain_uniform = Arc::new(tracked_updatable_uniform_buffer(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.cartography.terrain_uniform"),
-                contents: bytemuck::cast_slice(&values),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+            "concordia.cartography.terrain_uniform",
+            bytemuck::cast_slice(&values),
         )?);
-        let frame_uniform = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.cartography.frame_uniform"),
-                contents: bytemuck::bytes_of(&FrameUniforms::zeroed()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+        let frame_uniform = device.tracked_updatable_uniform(
+            "concordia.cartography.frame_uniform", &FrameUniforms::zeroed(),
         )?;
-        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.cartography.frame_group"),
-            layout: &frame.frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(frame.cloud.shadow_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(frame.cloud.shadow_sampler()),
-                },
-            ],
-        });
+        let frame_bind_group = device.bind_buffer_texture(
+            "concordia.cartography.frame_group", &frame.frame_layout,
+            &frame_uniform, frame.cloud.shadow_view(), frame.cloud.shadow_sampler(),
+        );
         Ok(Self {
             linear,
             linear_view,
@@ -135,28 +85,21 @@ impl CartographyDepth {
         sun_visibility: bool,
         timing: &mut Option<crate::core::gpu_timing::GpuTimingManager>,
     ) -> Result<u32> {
+        use crate::core::gpu_types::extent_2d;
         let (_, view, projection) = super::camera_matrices(params);
         let mut values =
             TerrainScene::build_uniforms_with_matrices(params, params.decoded(), view, projection);
-        if let Some(blend) = scene.height_detail_blend_override {
-            values[39] = -(blend.clamp(0.0, 1.0) + 1.0);
-        }
-        scene
-            .queue
-            .write_buffer(&self.terrain_uniform, 0, bytemuck::cast_slice(&values));
-        let frame = targets
-            .concordia
-            .as_mut()
-            .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?;
+        apply_if!(let Some(blend) = scene.height_detail_blend_override =>
+            values[39] = -(blend.clamp(0.0, 1.0) + 1.0));
+        scene.queue.write_slice(&self.terrain_uniform, &values);
+        let frame = targets.concordia.as_mut().or_failure("CONCORDIA frame state is unavailable")?;
         let current = frame.current_uniforms;
         let mut base = current;
         base.proj = projection.to_cols_array_2d();
         base.inv_proj = projection.inverse().to_cols_array_2d();
         base.geometry[2] = 0.0;
         base.geometry[3] = 0.0;
-        scene
-            .queue
-            .write_buffer(&self.frame_uniform, 0, bytemuck::bytes_of(&base));
+        scene.queue.write_value(&self.frame_uniform, &base);
         frame.current_uniforms = base;
         std::mem::swap(&mut frame.frame_bind_group, &mut self.frame_bind_group);
         clear_shared_geometry(encoder, targets)?;
@@ -203,31 +146,17 @@ impl CartographyDepth {
             scene.scatter_renderer_sample_count = scatter_cache.0;
             scene.scatter_concordia = scatter_cache.1;
         }
-        let frame = targets
-            .concordia
-            .as_mut()
-            .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?;
+        let frame = targets.concordia.as_mut().or_failure("CONCORDIA frame state is unavailable")?;
         frame.current_uniforms = current;
         std::mem::swap(&mut frame.frame_bind_group, &mut self.frame_bind_group);
         result?;
-        encoder.copy_texture_to_texture(
-            frame.gbuffer().depth_texture.as_image_copy(),
-            self.linear.as_image_copy(),
-            wgpu::Extent3d {
-                width: params.size_px.0,
-                height: params.size_px.1,
-                depth_or_array_layers: 1,
-            },
-        );
-        encoder.copy_texture_to_texture(
-            frame._surface_kind.as_image_copy(),
-            self.surface_kind.as_image_copy(),
-            wgpu::Extent3d {
-                width: params.size_px.0,
-                height: params.size_px.1,
-                depth_or_array_layers: 1,
-            },
-        );
+        repeat_calls! {
+            run [method encoder => copy_texture_to_texture;
+                after (extent_2d(params.size_px.0, params.size_px.1))
+            ];
+            (frame.gbuffer().depth_texture.as_image_copy(), self.linear.as_image_copy()),
+            (frame._surface_kind.as_image_copy(), self.surface_kind.as_image_copy()),
+        };
         Ok(1)
     }
 }
@@ -236,10 +165,7 @@ pub(super) fn clear_shared_geometry(
     encoder: &mut wgpu::CommandEncoder,
     targets: &RenderTargets,
 ) -> Result<()> {
-    let frame = targets
-        .concordia
-        .as_ref()
-        .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?;
+    let frame = targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?;
     let mut attachments = frame.gbuffer().geometry_attachments(
         &targets.internal_view,
         wgpu::LoadOp::Load,
@@ -247,12 +173,6 @@ pub(super) fn clear_shared_geometry(
         &frame.surface_kind_view,
     );
     attachments[0] = None;
-    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("concordia.gbuffer.clear"),
-        color_attachments: &attachments,
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
+    let _clear = encoder.color_pass("concordia.gbuffer.clear", &attachments);
     Ok(())
 }

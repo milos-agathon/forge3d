@@ -21,24 +21,15 @@ const PUBLIC_KEY_BYTES: [u8; 32] = [
 /// Returns `true` when the signature is valid, `false` otherwise.
 /// All error paths (bad key bytes, malformed signature) collapse to `false`.
 pub fn verify_signature(message: &[u8], signature_bytes: &[u8]) -> bool {
-    let Ok(key) = VerifyingKey::from_bytes(&PUBLIC_KEY_BYTES) else {
-        return false;
-    };
-    if signature_bytes.len() != 64 {
-        return false;
-    }
-    let Ok(sig) = Signature::from_slice(signature_bytes) else {
-        return false;
-    };
+    let_or!(Ok(key) = VerifyingKey::from_bytes(&PUBLIC_KEY_BYTES) => return false);
+    return_if!(signature_bytes.len() != 64 => false);
+    let_or!(Ok(sig) = Signature::from_slice(signature_bytes) => return false);
     key.verify(message, &sig).is_ok()
 }
 
 /// Return the hex-encoded public key so Python can read it for diagnostics.
 pub fn public_key_hex() -> String {
-    PUBLIC_KEY_BYTES
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect()
+    crate::util::map_collect(PUBLIC_KEY_BYTES.iter(), |b| format!("{:02x}", b))
 }
 
 #[cfg(test)]

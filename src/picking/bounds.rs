@@ -4,19 +4,18 @@
 
 use super::ray::Ray;
 
-/// Axis-Aligned Bounding Box
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AABB {
-    pub min: [f32; 3],
-    pub max: [f32; 3],
+crate::core::record_with_constructor! {
+    /// Axis-Aligned Bounding Box
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct AABB {
+        pub min: [f32; 3],
+        pub max: [f32; 3],
+    }
+    /// Create a new AABB from min and max points
+    pub fn new(fields);
 }
 
 impl AABB {
-    /// Create a new AABB from min and max points
-    pub fn new(min: [f32; 3], max: [f32; 3]) -> Self {
-        Self { min, max }
-    }
-
     /// Create an empty (invalid) AABB
     pub fn empty() -> Self {
         Self {
@@ -40,9 +39,7 @@ impl AABB {
 
     /// Expand AABB to include another AABB
     pub fn expand_aabb(&mut self, other: &AABB) {
-        if !other.is_valid() {
-            return;
-        }
+        return_if!(!other.is_valid());
         for i in 0..3 {
             self.min[i] = self.min[i].min(other.min[i]);
             self.max[i] = self.max[i].max(other.max[i]);
@@ -51,20 +48,12 @@ impl AABB {
 
     /// Get center of AABB
     pub fn center(&self) -> [f32; 3] {
-        [
-            (self.min[0] + self.max[0]) * 0.5,
-            (self.min[1] + self.max[1]) * 0.5,
-            (self.min[2] + self.max[2]) * 0.5,
-        ]
+        [0, 1, 2].map(|i| (self.min[i] + self.max[i]) * 0.5)
     }
 
     /// Get extents (half-widths) of AABB
     pub fn extents(&self) -> [f32; 3] {
-        [
-            (self.max[0] - self.min[0]) * 0.5,
-            (self.max[1] - self.min[1]) * 0.5,
-            (self.max[2] - self.min[2]) * 0.5,
-        ]
+        [0, 1, 2].map(|i| (self.max[i] - self.min[i]) * 0.5)
     }
 
     /// Test ray-AABB intersection using slab method
@@ -76,24 +65,19 @@ impl AABB {
         for i in 0..3 {
             if ray.direction[i].abs() < 1e-10 {
                 // Ray parallel to slab
-                if ray.origin[i] < self.min[i] || ray.origin[i] > self.max[i] {
-                    return (false, 0.0, 0.0);
-                }
+                return_if!(ray.origin[i] < self.min[i] || ray.origin[i] > self.max[i] =>
+                    (false, 0.0, 0.0));
             } else {
                 let inv_d = 1.0 / ray.direction[i];
                 let mut t1 = (self.min[i] - ray.origin[i]) * inv_d;
                 let mut t2 = (self.max[i] - ray.origin[i]) * inv_d;
 
-                if t1 > t2 {
-                    std::mem::swap(&mut t1, &mut t2);
-                }
+                apply_if!(t1 > t2 => std::mem::swap(&mut t1, &mut t2));
 
                 t_near = t_near.max(t1);
                 t_far = t_far.min(t2);
 
-                if t_near > t_far || t_far < 0.0 {
-                    return (false, 0.0, 0.0);
-                }
+                return_if!(t_near > t_far || t_far < 0.0 => (false, 0.0, 0.0));
             }
         }
 
@@ -121,33 +105,28 @@ impl AABB {
     }
 }
 
-/// Bounds information for a pickable layer
-#[derive(Debug, Clone)]
-pub struct LayerBounds {
-    /// Layer identifier
-    pub layer_id: u32,
-    /// Layer name
-    pub name: String,
-    /// World-space bounding box
-    pub aabb: AABB,
-    /// Whether the layer is visible
-    pub visible: bool,
-    /// Whether the layer is pickable
-    pub pickable: bool,
+crate::core::record_with_constructor! {
+    /// Bounds information for a pickable layer
+    #[derive(Debug, Clone)]
+    pub struct LayerBounds {
+        /// Layer identifier
+        pub layer_id: u32,
+        /// Layer name
+        pub name: String,
+    }
+    => defaults {
+        /// World-space bounding box
+        pub aabb: AABB = AABB::empty(),
+        /// Whether the layer is visible
+        pub visible: bool = true,
+        /// Whether the layer is pickable
+        pub pickable: bool = true,
+    }
+    /// Create new layer bounds
+    pub fn new(fields);
 }
 
 impl LayerBounds {
-    /// Create new layer bounds
-    pub fn new(layer_id: u32, name: String) -> Self {
-        Self {
-            layer_id,
-            name,
-            aabb: AABB::empty(),
-            visible: true,
-            pickable: true,
-        }
-    }
-
     /// Update bounds from vertex positions
     pub fn update_from_vertices(&mut self, positions: &[[f32; 3]]) {
         self.aabb = AABB::empty();
@@ -190,19 +169,13 @@ impl BoundsManager {
     /// Get all visible and pickable layers that intersect with a ray
     /// Returns layers sorted by distance (nearest first)
     pub fn get_candidate_layers(&self, ray: &Ray) -> Vec<(u32, f32)> {
-        let mut candidates: Vec<(u32, f32)> = self
-            .layers
-            .iter()
-            .filter(|l| l.visible && l.pickable && l.aabb.is_valid())
-            .filter_map(|l| {
+        let mut candidates: Vec<(u32, f32)> = crate::util::filter_map_collect(
+            self.layers.iter().filter(|l| l.visible && l.pickable && l.aabb.is_valid()),
+            |l| {
                 let (hit, t_near, _) = l.aabb.ray_intersect(ray);
-                if hit {
-                    Some((l.layer_id, t_near))
-                } else {
-                    None
-                }
-            })
-            .collect();
+                option_if!(hit => (l.layer_id, t_near))
+            },
+        );
 
         candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         candidates

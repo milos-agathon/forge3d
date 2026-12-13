@@ -46,11 +46,10 @@ impl LambertConformal2Sp {
     }
 
     pub fn forward(&self, lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-        if lat_deg.abs() >= 90.0 || !lon_deg.is_finite() {
-            return Err(ProjError::Domain(format!(
+        reject_if!(lat_deg.abs() >= 90.0 || !lon_deg.is_finite() =>
+            ProjError::Domain(format!(
                 "lambert conformal input out of range: lon={lon_deg}, lat={lat_deg}"
             )));
-        }
         let c = self.constants();
         let t = epsg_t(lat_deg.to_radians(), self.ellipsoid.e());
         let r = c.af * t.powf(c.n);
@@ -66,11 +65,8 @@ impl LambertConformal2Sp {
         let de = easting - self.easting_f;
         let dn = c.r_f - (northing - self.northing_f);
         let r = c.n.signum() * de.hypot(dn);
-        if r == 0.0 {
-            return Err(ProjError::Domain(
-                "lambert conformal inverse undefined at the cone apex".to_string(),
-            ));
-        }
+        reject_if!(r == 0.0 =>
+            ProjError::Domain("lambert conformal inverse undefined at the cone apex".to_string()));
         let t = (r / c.af).powf(1.0 / c.n);
         let theta = de.atan2(dn);
         let lat = lat_from_epsg_t(t, self.ellipsoid.e())?;

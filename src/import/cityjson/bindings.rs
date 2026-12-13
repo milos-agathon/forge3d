@@ -12,17 +12,14 @@ pub fn parse_cityjson_py(data: &Bound<'_, PyBytes>) -> PyResult<PyObject> {
     Python::with_gil(|py| {
         let result = pyo3::types::PyDict::new_bound(py);
         let meta_dict = pyo3::types::PyDict::new_bound(py);
-        meta_dict.set_item("version", &meta.version)?;
-        meta_dict.set_item("skipped_buildings", &meta.skipped_buildings)?;
-        meta_dict.set_item("crs_epsg", meta.crs_epsg)?;
-        meta_dict.set_item("scale", (meta.scale[0], meta.scale[1], meta.scale[2]))?;
-        meta_dict.set_item(
-            "translate",
-            (meta.translate[0], meta.translate[1], meta.translate[2]),
-        )?;
-        if let Some(ext) = &meta.extent {
-            meta_dict.set_item("extent", (ext[0], ext[1], ext[2], ext[3], ext[4], ext[5]))?;
-        }
+        set_dict_fields!(meta_dict, ref meta; version, skipped_buildings);
+        set_dict_fields!(meta_dict; items
+            "crs_epsg" => meta.crs_epsg,
+            "scale" => (meta.scale[0], meta.scale[1], meta.scale[2]),
+            "translate" => (meta.translate[0], meta.translate[1], meta.translate[2]),
+        );
+        apply_if!(let Some(ext) = &meta.extent =>
+            meta_dict.set_item("extent", (ext[0], ext[1], ext[2], ext[3], ext[4], ext[5]))?);
         result.set_item("metadata", meta_dict)?;
 
         let buildings_list = pyo3::types::PyList::empty_bound(py);
@@ -31,9 +28,7 @@ pub fn parse_cityjson_py(data: &Bound<'_, PyBytes>) -> PyResult<PyObject> {
             bdict.set_item("id", &building.id)?;
             bdict.set_item("vertex_count", building.vertex_count())?;
             bdict.set_item("triangle_count", building.triangle_count())?;
-            bdict.set_item("lod", building.lod)?;
-            bdict.set_item("height", building.height)?;
-            bdict.set_item("ground_height", building.ground_height)?;
+            set_dict_fields!(bdict, building; lod, height, ground_height);
             bdict.set_item(
                 "roof_type",
                 format!("{:?}", building.roof_type).to_lowercase(),
@@ -48,15 +43,13 @@ pub fn parse_cityjson_py(data: &Bound<'_, PyBytes>) -> PyResult<PyObject> {
                     building.material.albedo[2],
                 ),
             )?;
-            mat_dict.set_item("roughness", building.material.roughness)?;
-            mat_dict.set_item("metallic", building.material.metallic)?;
+            set_dict_fields!(mat_dict, building.material; roughness, metallic);
             bdict.set_item("material", mat_dict)?;
 
             bdict.set_item("positions", building.positions.clone())?;
             bdict.set_item("indices", building.indices.clone())?;
-            if let Some(ref normals) = building.normals {
-                bdict.set_item("normals", normals.clone())?;
-            }
+            apply_if!(let Some(ref normals) = building.normals =>
+                bdict.set_item("normals", normals.clone())?);
 
             buildings_list.append(bdict)?;
         }

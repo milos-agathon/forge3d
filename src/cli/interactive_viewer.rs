@@ -52,37 +52,16 @@ pub fn run_interactive_viewer_cli_with_args(
             }
             "--fov" => {
                 if let Some(val) = args.next() {
-                    if let Ok(parsed) = val.parse::<f32>() {
-                        initial_fov = parsed.clamp(1.0, 179.0);
-                    }
+                    apply_if!(let Ok(parsed) = val.parse::<f32>() =>
+                        initial_fov = parsed.clamp(1.0, 179.0));
                     cmds.push(format!(":fov {}", val));
                 }
             }
             "--cam-lookat" => {
                 if let Some(spec) = args.next() {
                     let parts: Vec<&str> = spec.split(',').collect();
-                    if parts.len() == 6 || parts.len() == 9 {
-                        let ex = parts[0];
-                        let ey = parts[1];
-                        let ez = parts[2];
-                        let tx = parts[3];
-                        let ty = parts[4];
-                        let tz = parts[5];
-                        if parts.len() == 9 {
-                            let ux = parts[6];
-                            let uy = parts[7];
-                            let uz = parts[8];
-                            cmds.push(format!(
-                                ":cam-lookat {} {} {} {} {} {} {} {} {}",
-                                ex, ey, ez, tx, ty, tz, ux, uy, uz
-                            ));
-                        } else {
-                            cmds.push(format!(
-                                ":cam-lookat {} {} {} {} {} {}",
-                                ex, ey, ez, tx, ty, tz
-                            ));
-                        }
-                    }
+                    apply_if!(matches!(parts.len(), 6 | 9) =>
+                        cmds.push(format!(":cam-lookat {}", parts.join(" "))));
                 }
             }
             "--gi" => {
@@ -90,126 +69,39 @@ pub fn run_interactive_viewer_cli_with_args(
                 let _ = args.next();
             }
             "--snapshot" => {
-                if let Some(path) = args.next() {
-                    cmds.push(format!("snapshot {}", path));
-                }
+                apply_if!(let Some(path) = args.next() => cmds.push(format!("snapshot {}", path)))
             }
-            "--obj" => {
-                if let Some(path) = args.next() {
-                    cmds.push(format!(":obj {}", path));
-                }
+            "--obj" | "--gltf" | "--terrain" | "--lit-sun" | "--lit-ibl" | "--ibl"
+            | "--sky-turbidity" | "--sky-ground" | "--sky-exposure" | "--sky-sun"
+            | "--fog-density" | "--fog-g" | "--fog-steps" | "--fog-temporal" => {
+                apply_if!(let Some(value) = args.next() =>
+                    cmds.push(format!(":{} {value}", &arg[2..])));
             }
-            "--gltf" => {
-                if let Some(path) = args.next() {
-                    cmds.push(format!(":gltf {}", path));
-                }
+            "--viz" | "--sky" | "--oit" => {
+                apply_if!(let Some(value) = args.next() =>
+                    cmds.push(format!(":{} {}", &arg[2..], value.to_lowercase())));
             }
-            "--terrain" => {
-                if let Some(path) = args.next() {
-                    cmds.push(format!(":terrain {}", path));
-                }
-            }
-            "--viz" => {
-                if let Some(mode) = args.next() {
-                    cmds.push(format!(":viz {}", mode.to_lowercase()));
+            "--fog" | "--fog-shadow" => {
+                if let Some(value) = args.next() {
+                    let on = matches!(value.as_str(), "on" | "1" | "true");
+                    cmds.push(format!(":{} {}", &arg[2..], if on { "on" } else { "off" }));
                 }
             }
             "--brdf" => {
                 if let Some(model) = args.next() {
                     let m = model.to_lowercase();
-                    if [
-                        "lambert",
-                        "lam",
-                        "phong",
-                        "ggx",
-                        "disney",
-                        "disney-principled",
-                        "principled",
-                    ]
-                    .contains(&m.as_str())
-                    {
-                        cmds.push(format!(":brdf {}", m));
+                    apply_if! {
+                        [
+                            "lambert",
+                            "lam",
+                            "phong",
+                            "ggx",
+                            "disney",
+                            "disney-principled",
+                            "principled",
+                        ]
+                        .contains(&m.as_str()) => cmds.push(format!(":brdf {}", m)),
                     }
-                }
-            }
-            "--lit-sun" => {
-                if let Some(val) = args.next() {
-                    cmds.push(format!(":lit-sun {}", val));
-                }
-            }
-            "--lit-ibl" => {
-                if let Some(val) = args.next() {
-                    cmds.push(format!(":lit-ibl {}", val));
-                }
-            }
-            "--ibl" => {
-                if let Some(path) = args.next() {
-                    cmds.push(format!(":ibl {}", path));
-                }
-            }
-            "--sky" => {
-                if let Some(mode) = args.next() {
-                    let m = mode.to_lowercase();
-                    cmds.push(format!(":sky {}", m));
-                }
-            }
-            "--sky-turbidity" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":sky-turbidity {}", v));
-                }
-            }
-            "--sky-ground" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":sky-ground {}", v));
-                }
-            }
-            "--sky-exposure" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":sky-exposure {}", v));
-                }
-            }
-            "--sky-sun" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":sky-sun {}", v));
-                }
-            }
-            "--fog" => {
-                if let Some(arg) = args.next() {
-                    let on = matches!(arg.as_str(), "on" | "1" | "true");
-                    cmds.push(format!(":fog {}", if on { "on" } else { "off" }));
-                }
-            }
-            "--fog-density" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":fog-density {}", v));
-                }
-            }
-            "--fog-g" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":fog-g {}", v));
-                }
-            }
-            "--fog-steps" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":fog-steps {}", v));
-                }
-            }
-            "--fog-shadow" => {
-                if let Some(arg) = args.next() {
-                    let on = matches!(arg.as_str(), "on" | "1" | "true");
-                    cmds.push(format!(":fog-shadow {}", if on { "on" } else { "off" }));
-                }
-            }
-            "--fog-temporal" => {
-                if let Some(v) = args.next() {
-                    cmds.push(format!(":fog-temporal {}", v));
-                }
-            }
-            // P0.1/M1: OIT (Order-Independent Transparency)
-            "--oit" => {
-                if let Some(mode) = args.next() {
-                    let m = mode.to_lowercase();
-                    cmds.push(format!(":oit {}", m));
                 }
             }
             // GI parameter flags are handled via GiCliConfig; skip here.
@@ -245,9 +137,7 @@ pub fn run_interactive_viewer_cli_with_args(
         }
     }
 
-    if !cmds.is_empty() {
-        set_initial_commands(cmds);
-    }
+    apply_if!(!cmds.is_empty() => set_initial_commands(cmds));
 
     // Check for IPC mode
     let mut ipc_host: Option<String> = None;

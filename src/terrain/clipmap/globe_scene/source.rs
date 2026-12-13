@@ -1,11 +1,9 @@
-use crate::terrain::cog::py_bindings::PyCogDataset;
-use crate::terrain::cog::HeightTileRequest;
-use crate::terrain::tiling::TileId;
+use crate::core::error::string_context;
+use crate::terrain::{cog::{py_bindings::PyCogDataset, HeightTileRequest}, tiling::TileId};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 use super::DEFAULT_START_ALTITUDE_M;
 
@@ -31,13 +29,10 @@ pub(super) fn normalize_source(source: &str) -> Result<String, String> {
     let absolute = if path.is_absolute() {
         PathBuf::from(path)
     } else {
-        std::env::current_dir()
-            .map_err(|error| format!("cannot resolve current directory: {error}"))?
+        std::env::current_dir().map_err(string_context("cannot resolve current directory"))?
             .join(path)
     };
-    let absolute = absolute
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve local COG: {error}"))?;
+    let absolute = absolute.canonicalize().map_err(string_context("cannot resolve local COG"))?;
     let raw = absolute.to_string_lossy();
     // `canonicalize` returns an extended-length path on Windows.  Such a path
     // is valid for Win32 APIs, but `file:///\\?\C:/...` is not a valid file URI
@@ -78,22 +73,20 @@ pub(super) struct OverviewSeed {
 impl OverviewSeed {
     pub fn sample_height(&self, lon: f64, lat: f64) -> Result<f32, String> {
         let (west, south, east, north) = self.bounds;
-        if !lon.is_finite()
-            || !lat.is_finite()
-            || lon < west
-            || lon > east
-            || lat < south
-            || lat > north
-        {
-            return Err(format!(
+        reject_if! {
+            !lon.is_finite()
+                || !lat.is_finite()
+                || lon < west
+                || lon > east
+                || lat < south
+                || lat > north => format!(
                 "coordinate ({lon}, {lat}) is outside overview bounds {:?}",
                 self.bounds
-            ));
+            ),
         }
         let size = self.size as usize;
-        if self.heights.len() != size * size || size < 2 {
-            return Err("overview height dimensions are inconsistent".to_string());
-        }
+        reject_if!(self.heights.len() != size * size || size < 2 =>
+            "overview height dimensions are inconsistent".to_string());
         let x = ((lon - west) / (east - west) * (size - 1) as f64)
             .clamp(0.0, (size - 1) as f64);
         let y = ((north - lat) / (north - south) * (size - 1) as f64)
@@ -111,9 +104,7 @@ impl OverviewSeed {
         let top = h00 + (h10 - h00) * tx;
         let bottom = h01 + (h11 - h01) * tx;
         let height = top + (bottom - top) * ty;
-        if !height.is_finite() {
-            return Err("overview target height is not finite".to_string());
-        }
+        reject_if!(!height.is_finite() => "overview target height is not finite".to_string());
         Ok(height)
     }
 }
@@ -150,16 +141,10 @@ impl OverviewSeedCache {
         tile: TileId,
         load: impl FnOnce() -> Result<OverviewSeed, String>,
     ) -> Result<(), String> {
-        if self.seeds.contains_key(&tile) {
-            return Ok(());
-        }
+        return_if!(self.seeds.contains_key(&tile) => Ok(()));
         let seed = load()?;
-        if seed.tile != tile {
-            return Err(format!(
-                "overview loader returned tile {:?} for requested tile {:?}",
-                seed.tile, tile
-            ));
-        }
+        reject_if!(seed.tile != tile =>
+            format!("overview loader returned tile {:?} for requested tile {:?}", seed.tile, tile));
         self.seeds.insert(tile, seed);
         Ok(())
     }
@@ -179,13 +164,12 @@ pub(super) fn read_covered_seed(
             output_height: size,
         })
         .map_err(|error| format!("COG height read failed: {error:?}"))?;
-    if !read.coverage.iter().all(|value| *value == u8::MAX)
-        || !read
-            .heights
-            .iter()
-            .all(|value| value.is_finite() && value.abs() <= 65_536.0)
-    {
-        return Ok(None);
+    return_if! {
+        !read.coverage.iter().all(|value| *value == u8::MAX)
+            || !read
+                .heights
+                .iter()
+                .all(|value| value.is_finite() && value.abs() <= 65_536.0) => Ok(None),
     }
     let bounds = crate::terrain::planetary_tiles::global_tile_lonlat_bounds(tile)?;
     Ok(Some(OverviewSeed {
@@ -207,19 +191,16 @@ pub(super) fn context_tiles(
     target_lod: u32,
 ) -> Vec<TileId> {
     let (west, south, east, north) = source_bounds;
-    if ![west, south, east, north].iter().all(|value| value.is_finite())
-        || west >= east
-        || south >= north
-    {
-        return Vec::new();
+    return_if! {
+        ![west, south, east, north].iter().all(|value| value.is_finite())
+            || west >= east
+            || south >= north => Vec::new(),
     }
     for lod in (0..=target_lod.saturating_sub(CONTEXT_MIN_LOD_GAP)).rev() {
         let first = target_tile(west, north, lod);
         let last = target_tile(east, south, lod);
         let count = (u64::from(last.x - first.x) + 1) * (u64::from(last.y - first.y) + 1);
-        if count > CONTEXT_TILE_BUDGET as u64 {
-            continue;
-        }
+        continue_if!(count > CONTEXT_TILE_BUDGET as u64);
         let center = target_tile(target_lon, target_lat, lod);
         let mut tiles: Vec<TileId> = (first.y..=last.y)
             .flat_map(|y| (first.x..=last.x).map(move |x| TileId::new(lod, x, y)))
@@ -255,18 +236,10 @@ pub(super) fn load_covered_overview(
 ) -> Result<(OverviewSeed, u32), String> {
     for lod in MIN_SOURCE_LOD..=MAX_SOURCE_LOD {
         let tile = target_tile(lon, lat, lod);
-        let Some(probe) = read_covered_seed(dataset, tile, MIN_OVERVIEW_SIZE)? else {
-            continue;
-        };
+        let_or!(Some(probe) = read_covered_seed(dataset, tile, MIN_OVERVIEW_SIZE)? => continue);
         let size = overview_size_for_extent(tile_extent_m(probe.bounds, lat));
-        let seed = if size > MIN_OVERVIEW_SIZE {
-            match read_covered_seed(dataset, tile, size)? {
-                Some(seed) => seed,
-                None => continue,
-            }
-        } else {
-            probe
-        };
+        let seed = select_value!(size > MIN_OVERVIEW_SIZE =>
+            value_or!(read_covered_seed(dataset, tile, size)?, seed => continue); otherwise probe);
         return Ok((seed, lod));
     }
     Err(format!(

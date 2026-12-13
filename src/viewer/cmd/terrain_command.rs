@@ -1,6 +1,5 @@
-use crate::viewer::terrain;
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::core::error::{OrError as _, error_string};
+use crate::viewer::{terrain, viewer_enums::ViewerCmd, Viewer};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
@@ -15,19 +14,18 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             }
             if viewer.terrain_viewer.is_none() {
                 eprintln!("[DEBUG LoadTerrain] Staging new terrain_viewer");
-                let mut candidate = match terrain::ViewerTerrainScene::new(
-                    std::sync::Arc::clone(&viewer.device),
-                    std::sync::Arc::clone(&viewer.queue),
-                    std::sync::Arc::clone(&viewer.adapter),
-                    viewer.config.format,
-                ) {
-                    Ok(scene) => scene,
-                    Err(e) => {
+                let mut candidate = value_or!(
+                    terrain::ViewerTerrainScene::new(
+                        std::sync::Arc::clone(&viewer.device),
+                        std::sync::Arc::clone(&viewer.queue),
+                        std::sync::Arc::clone(&viewer.adapter),
+                        viewer.config.format,
+                    ), scene, e => {
                         eprintln!("[terrain] Failed to create viewer: {}", e);
                         viewer.reject_command(format!("terrain_scene_construction_failed: {e}"));
                         return true;
-                    }
-                };
+                    },
+                );
                 if let Err(error) = candidate.load_terrain(path) {
                     viewer.reject_command(format!(
                         "terrain_execution_failed: path={path} error={error} unchanged_state=true"
@@ -50,26 +48,21 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 }
             }
             viewer.attach_terrain_lighting();
-            true
         }
         ViewerCmd::SetMedia {
             medium,
             version,
             options,
         } => {
-            let outcome = viewer
-                .terrain_viewer
-                .as_mut()
-                .ok_or_else(|| "set_media requires a loaded terrain scene".to_string())
+            let outcome = viewer.terrain_viewer.as_mut()
+                .or_string_error("set_media requires a loaded terrain scene")
                 .and_then(|terrain| {
                     terrain
-                        .set_media(medium.clone(), *version, *options)
-                        .map_err(|error| error.to_string())
+                        .set_media(medium.clone(), *version, *options).map_err(error_string)
                 });
             if let Err(error) = outcome {
                 viewer.reject_command(format!("media_attachment_rejected: {error}"));
-            }
-            true
+            };
         }
         ViewerCmd::SetTerrainCamera {
             phi_deg,
@@ -100,8 +93,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             };
             if let Err(error) = outcome {
                 viewer.reject_command(error);
-            }
-            true
+            };
         }
         ViewerCmd::SetTerrainSun {
             azimuth_deg,
@@ -109,16 +101,15 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             intensity,
             source,
         } => {
-            if ![*azimuth_deg, *elevation_deg]
-                .into_iter()
-                .all(f32::is_finite)
-                || intensity.is_some_and(|v| !v.is_finite())
-            {
-                viewer.reject_command(
+            exit_if!(
+                ![*azimuth_deg, *elevation_deg]
+                    .into_iter()
+                    .all(f32::is_finite)
+                    || intensity.is_some_and(|v| !v.is_finite()) => viewer.reject_command(
                     "terrain_sun_rejected: non-finite manual sun unchanged_state=true",
                 );
-                return true;
-            }
+                return true,
+            );
             viewer.apply_manual_sun_with_source(
                 *azimuth_deg,
                 *elevation_deg,
@@ -131,7 +122,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 elevation_deg,
                 viewer.sky_lighting.daylight_intensity()
             );
-            true
         }
         ViewerCmd::SetTerrain {
             phi,
@@ -189,15 +179,11 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                         .as_ref()
                         .map(|value| glam::DVec3::from(*value))
                         .unwrap_or(terrain.cam_target);
-                    if target.is_none() && zscale.is_some() && target_was_default {
-                        candidate_target.y =
-                            f64::from(terrain.height_range() * candidate_zscale * 0.5);
-                    }
+                    apply_if!(target.is_none() && zscale.is_some() && target_was_default =>
+                        candidate_target.y = f64::from(terrain.height_range() * candidate_zscale * 0.5));
                     let (candidate_sun_azimuth, candidate_sun_elevation, candidate_sun_intensity) =
-                        manual_sun.unwrap_or((
-                            terrain.sun_azimuth_deg,
-                            terrain.sun_elevation_deg,
-                            terrain.sun_intensity,
+                        manual_sun.unwrap_or(field_values!(tuple terrain;
+                            sun_azimuth_deg, sun_elevation_deg, sun_intensity,
                         ));
                     let candidate_ambient = ambient
                         .as_ref()
@@ -255,12 +241,8 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     terrain.z_scale = candidate_zscale;
                     terrain.shadow_intensity = candidate_shadow;
                     terrain.water_level = candidate_water_level;
-                    if let Some(value) = background {
-                        terrain.background_color = *value;
-                    }
-                    if let Some(value) = water_color {
-                        terrain.water_color = *value;
-                    }
+                    apply_if!(let Some(value) = background => terrain.background_color = *value);
+                    apply_if!(let Some(value) = water_color => terrain.water_color = *value)
                 }
             }
             if let Some((azimuth, elevation, intensity)) = manual_sun {
@@ -272,16 +254,14 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 .and_then(|tv| tv.get_params())
             {
                 println!("[terrain] {}", params);
-            }
-            true
+            };
         }
         ViewerCmd::GetTerrainParams => {
             if let Some(ref terrain_viewer) = viewer.terrain_viewer {
                 if let Some(params) = terrain_viewer.get_params() {
                     println!("[terrain] {}", params);
                 }
-            }
-            true
+            };
         }
         ViewerCmd::SetTerrainScatter { batches } => {
             #[cfg(feature = "enable-gpu-instancing")]
@@ -303,8 +283,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 eprintln!(
                     "[terrain] Scatter batches require Cargo feature 'enable-gpu-instancing'"
                 );
-            }
-            true
+            };
         }
         ViewerCmd::ClearTerrainScatter => {
             #[cfg(feature = "enable-gpu-instancing")]
@@ -319,8 +298,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 eprintln!(
                     "[terrain] Scatter batches require Cargo feature 'enable-gpu-instancing'"
                 );
-            }
-            true
+            };
         }
         ViewerCmd::SetTerrainPbr {
             enabled,
@@ -392,8 +370,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                         cfg.turbidity, cfg.ground_albedo, cfg.sky_exposure
                     );
                 }
-            }
-            true
+            };
         }
         ViewerCmd::LoadOverlay {
             name,
@@ -402,10 +379,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             opacity,
             z_order,
         } => {
-            println!(
-                "[overlay] LoadOverlay command received: name='{}' path='{}'",
-                name, path
-            );
+            println!("[overlay] LoadOverlay command received: name='{name}' path='{path}'");
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 let opacity = opacity.unwrap_or(1.0);
                 let z_order = z_order.unwrap_or(0);
@@ -419,14 +393,14 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     z_order,
                 ) {
                     Ok(id) => println!("[overlay] Loaded '{}' from {} (id={})", name, path, id),
-                    Err(e) => viewer.reject_command(format!("failed to load raster overlay '{name}': {e}")),
+                    Err(e) => viewer
+                        .reject_command(format!("failed to load raster overlay '{name}': {e}")),
                 }
             } else {
                 eprintln!(
                     "[overlay] No terrain loaded - load terrain first (terrain_viewer is None)"
                 );
-            }
-            true
+            };
         }
         ViewerCmd::RemoveOverlay { id } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
@@ -435,50 +409,43 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 } else {
                     eprintln!("[overlay] Overlay id={} not found", id);
                 }
-            }
-            true
+            };
         }
         ViewerCmd::SetOverlayVisible { id, visible } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_overlay_visible(*id, *visible);
                 println!("[overlay] id={} visible={}", id, visible);
-            }
-            true
+            };
         }
         ViewerCmd::SetOverlayOpacity { id, opacity } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_overlay_opacity(*id, *opacity);
                 println!("[overlay] id={} opacity={:.2}", id, opacity);
-            }
-            true
+            };
         }
         ViewerCmd::SetGlobalOverlayOpacity { opacity } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_global_overlay_opacity(*opacity);
                 println!("[overlay] global opacity={:.2}", opacity);
-            }
-            true
+            };
         }
         ViewerCmd::SetOverlaysEnabled { enabled } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_overlays_enabled(*enabled);
                 println!("[overlay] enabled={}", enabled);
-            }
-            true
+            };
         }
         ViewerCmd::SetOverlaySolid { solid } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_overlay_solid(*solid);
                 println!("[overlay] solid={}", solid);
-            }
-            true
+            };
         }
         ViewerCmd::SetOverlayPreserveColors { preserve_colors } => {
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 terrain_viewer.set_overlay_preserve_colors(*preserve_colors);
                 println!("[overlay] preserve_colors={}", preserve_colors);
-            }
-            true
+            };
         }
         ViewerCmd::ListOverlays => {
             if let Some(ref terrain_viewer) = viewer.terrain_viewer {
@@ -490,11 +457,11 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 }
             } else {
                 println!("[overlay] No terrain loaded");
-            }
-            true
+            };
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }
 
 #[cfg(test)]

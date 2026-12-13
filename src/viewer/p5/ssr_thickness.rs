@@ -2,15 +2,9 @@
 // P5.3 SSR thickness ablation capture methods
 // Split from ssr.rs as part of the viewer refactoring
 
-use anyhow::bail;
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
 
-use crate::core::screen_space_effects::ScreenSpaceEffect as SSE;
-use crate::p5::meta as p5_meta;
-use crate::p5::ssr::SsrScenePreset;
-use crate::p5::ssr_analysis;
-use crate::util::image_write;
+use crate::{p5::{meta as p5_meta, ssr_analysis}, util::image_write};
 
 use super::super::Viewer;
 
@@ -20,16 +14,7 @@ impl Viewer {
         let out_dir = Path::new("reports/p5");
         fs::create_dir_all(out_dir)?;
 
-        {
-            if let Some(ref mut gi_mgr) = self.gi {
-                if !gi_mgr.is_enabled(SSE::SSR) {
-                    gi_mgr.enable_effect(&self.device, SSE::SSR)?;
-                }
-            } else {
-                bail!("GI manager not available");
-            }
-            self.sync_ssr_params_to_gi();
-        }
+        self.prepare_ssr_capture()?;
 
         let _far = self.viz_depth_max_override.unwrap_or(self.view_config.zfar);
         let capture_w = self.config.width.max(1);
@@ -39,52 +24,31 @@ impl Viewer {
 
         // 1) Reference (SSR disabled)
         self.ssr_params.set_enabled(false);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(None)?;
-        let reference_bytes = self.capture_gi_output_tonemapped_rgba8()?;
+        let reference_bytes = self.capture_ssr_ablation_output()?;
 
         // 2) SSR enabled, thin thickness variant
         self.ssr_params.set_enabled(true);
         self.ssr_params.set_thickness(0.0);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(None)?;
-        let _unused_off_bytes = self.capture_gi_output_tonemapped_rgba8()?;
+        let _unused_off_bytes = self.capture_ssr_ablation_output()?;
 
         // 3) SSR enabled, restored thickness
-        let restored_thickness = if original_thickness <= 0.0 {
-            0.08
-        } else {
-            original_thickness
-        };
+        let restored_thickness = select_value!(original_thickness <= 0.0 =>
+            0.08; otherwise original_thickness);
         let thin_thickness = (restored_thickness * 0.15).max(0.005);
 
         self.ssr_params.set_thickness(thin_thickness);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(None)?;
-        let off_bytes = self.capture_gi_output_tonemapped_rgba8()?;
+        let off_bytes = self.capture_ssr_ablation_output()?;
 
         self.ssr_params.set_thickness(restored_thickness);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(None)?;
-        let on_bytes = self.capture_gi_output_tonemapped_rgba8()?;
+        let on_bytes = self.capture_ssr_ablation_output()?;
 
         self.ssr_params.set_thickness(original_thickness);
         self.ssr_params.set_enabled(original_enable);
-        self.sync_ssr_params_to_gi();
-        self.reexecute_gi(None)?;
+        self.reexecute_ssr_capture(None)?;
 
         let out_w = capture_w * 2;
         let out_h = capture_h;
-        let mut composed = vec![0u8; (out_w * out_h * 4) as usize];
-        let row_bytes = (capture_w as usize) * 4;
-        for y in 0..(capture_h as usize) {
-            let dst_off = y * row_bytes * 2;
-            let src_off = y * row_bytes;
-            composed[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&off_bytes[src_off..src_off + row_bytes]);
-            composed[dst_off + row_bytes..dst_off + row_bytes * 2]
-                .copy_from_slice(&on_bytes[src_off..src_off + row_bytes]);
-        }
+        let composed = super::comparison_strip(capture_w, capture_h, [&off_bytes, &on_bytes]);
 
         let out_path = out_dir.join(OUTPUT_NAME);
         image_write::write_png_rgba8_small(&out_path, &composed, out_w, out_h)?;
@@ -98,15 +62,9 @@ impl Viewer {
             thin_thickness,
             restored_thickness
         );
-        println!(
-            "[P5.3] Edge streak counts -> off: {} | on: {}",
-            streaks_off, streaks_on
-        );
+        println!("[P5.3] Edge streak counts -> off: {streaks_off} | on: {streaks_on}");
 
-        let preset = match self.ssr_scene_preset.clone() {
-            Some(p) => p,
-            None => SsrScenePreset::load_or_default("assets/p5/p5_ssr_scene.json")?,
-        };
+        let preset = self.ssr_scene_preset_or_default()?;
         let (undershoot_before, undershoot_after) = ssr_analysis::compute_undershoot_metric(
             &preset,
             &reference_bytes,
@@ -123,10 +81,14 @@ impl Viewer {
             let ssr_entry = meta
                 .entry("ssr".to_string())
                 .or_insert(serde_json::json!({}));
-            if let Some(obj) = ssr_entry.as_object_mut() {
-                p5_meta::patch_thickness_ablation(obj, undershoot_before, undershoot_after);
-            }
+            apply_if!(let Some(obj) = ssr_entry.as_object_mut() =>
+                p5_meta::patch_thickness_ablation(obj, undershoot_before, undershoot_after));
         })?;
         Ok(())
+    }
+
+    fn capture_ssr_ablation_output(&mut self) -> anyhow::Result<Vec<u8>> {
+        self.reexecute_ssr_capture(None)?;
+        self.capture_gi_output_tonemapped_rgba8()
     }
 }

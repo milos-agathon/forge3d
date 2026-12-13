@@ -1,4 +1,6 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
+use crate::terrain::render_params::TerrainRenderParams;
 
 fn settings_key(params: &crate::terrain::render_params::TerrainRenderParams) -> String {
     let s = &params.decoded().screen_space;
@@ -43,10 +45,7 @@ fn settings_key(params: &crate::terrain::render_params::TerrainRenderParams) -> 
 }
 
 impl ConcordiaFrame {
-    pub(super) fn matches(
-        &self,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-    ) -> bool {
+    pub(super) fn matches(&self, params: &TerrainRenderParams) -> bool {
         self.settings_key == settings_key(params)
     }
 
@@ -62,19 +61,14 @@ impl ConcordiaFrame {
         };
         let enabled = settings.getattr("enabled")?.extract::<bool>()?
             && settings.getattr("shadows_enabled")?.extract::<bool>()?;
-        if !enabled {
-            return Ok(false);
-        }
+        return_if!(!enabled => Ok(false));
         let value = |name: &str| -> Result<f32> {
             let value = settings.getattr(name)?.extract::<f32>()?;
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return Err(anyhow!("clouds.{name} must be finite and in [0,1]"));
-            }
+            reject_if!(!value.is_finite() || !(0.0..=1.0).contains(&value) =>
+                anyhow!("clouds.{name} must be finite and in [0,1]"));
             Ok(value)
         };
-        if !time_seconds.is_finite() {
-            return Err(anyhow!("time_seconds must be finite"));
-        }
+        reject_if!(!time_seconds.is_finite() => anyhow!("time_seconds must be finite"));
         use crate::core::cloud_shadows::CloudShadowQuality;
         let quality = match settings.getattr("quality")?.extract::<String>()?.as_str() {
             "low" => CloudShadowQuality::Low,
@@ -86,37 +80,18 @@ impl ConcordiaFrame {
         if self.cloud.quality != quality {
             self.cloud.resize(device, quality)?;
             self.cloud.create_bind_group(device);
-            self.frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("concordia.frame.bind_group"),
-                layout: &self.frame_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.frame_uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(self.cloud.shadow_view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(self.cloud.shadow_sampler()),
-                    },
-                ],
-            });
+            self.frame_bind_group = device.bind_buffer_texture(
+                "concordia.frame.bind_group", &self.frame_layout,
+                &self.frame_uniform, self.cloud.shadow_view(), self.cloud.shadow_sampler(),
+            );
         }
         self.cloud.set_cloud_coverage(value("coverage")?);
         self.cloud.set_cloud_density(value("density")?);
         self.cloud.set_shadow_intensity(value("shadow_strength")?);
         let offset = |name: &str| -> Result<f32> {
-            let value = if settings.hasattr(name)? {
-                settings.getattr(name)?.extract::<f32>()?
-            } else {
-                0.0
-            };
-            if !value.is_finite() {
-                return Err(anyhow!("clouds.{name} must be finite"));
-            }
+            let value = select_value!(settings.hasattr(name)? =>
+                settings.getattr(name)?.extract::<f32>()?; otherwise 0.0);
+            reject_if!(!value.is_finite() => anyhow!("clouds.{name} must be finite"));
             Ok(value)
         };
         self.cloud.uniforms._padding = [offset("shadow_offset_x")?, offset("shadow_offset_y")?];

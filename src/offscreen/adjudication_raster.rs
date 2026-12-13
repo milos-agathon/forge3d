@@ -3,6 +3,8 @@
 // Geometry, materials, camera, sun and environment come from ReferenceSceneDesc.
 // Resolve remains in py_functions::adjudication and uses core::tonemap for both paths.
 
+#[cfg(all(feature = "enable-gpu-instancing", feature = "enable-pbr", feature = "enable-tbn"))]
+use crate::core::gpu_types::{labeled_encoder, RenderPassExt as _};
 use crate::core::error::RenderError;
 use crate::path_tracing::reference_scene::ReferenceSceneDesc;
 use wgpu::{Device, Queue};
@@ -54,8 +56,8 @@ pub fn render_raster_reference_incremental(
     )))]
     {
         let _ = (device, queue, desc, width, height, timing, cache);
-        Err(RenderError::Render(
-            "adjudication raster requires enable-gpu-instancing, enable-pbr and enable-tbn".into(),
+        Err(RenderError::render(
+            "adjudication raster requires enable-gpu-instancing, enable-pbr and enable-tbn",
         ))
     }
 }
@@ -67,7 +69,7 @@ pub fn render_raster_reference_incremental(
 ))]
 mod production {
     use super::*;
-    use crate::core::material::PbrMaterial;
+    use crate::core::{color_composite::linear_to_srgb, material::PbrMaterial};
     use crate::offscreen::forward::{ForwardCacheDeclaration, ForwardRecorder, ForwardTargets};
     use crate::render::mesh_instanced::{MeshInstancedRenderer, VertexPN};
     use glam::{Mat4, Vec3};
@@ -89,8 +91,7 @@ mod production {
     }
 
     fn segment(bytes: &mut Vec<u8>, value: &[u8]) {
-        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(value);
+        extend_slices!(bytes; &(value.len() as u64).to_le_bytes(), value);
     }
 
     /// The default CSM ortho expansion is terrain-scale (>=250 world units
@@ -208,18 +209,14 @@ mod production {
     ) -> Option<(usize, f32)> {
         let mut best = None;
         for (i, s) in desc.spheres.iter().take(3).enumerate() {
-            if Some(i) == exclude {
-                continue;
-            }
+            continue_if!(Some(i) == exclude);
             let c = Vec3::from(s.center);
             let oc = origin - c;
             let b = oc.dot(dir);
             let disc = b * b - (oc.length_squared() - s.radius * s.radius);
             if disc > 0.0 {
                 let t = -b - disc.sqrt();
-                if t > 1e-3 && best.map_or(true, |(_, bt)| t < bt) {
-                    best = Some((i, t));
-                }
+                apply_if!(t > 1e-3 && best.map_or(true, |(_, bt)| t < bt) => best = Some((i, t)))
             }
         }
         best
@@ -241,12 +238,9 @@ mod production {
         let l_amb = Vec3::from(desc.ambient_color);
         let a_s = Vec3::from(desc.spheres[idx].albedo);
         let ndl = n.dot(light).max(0.0);
-        let v_sun = if ndl > 0.0 && ray_hit_sphere(desc, hit + n * 1e-3, light, Some(idx)).is_some()
-        {
-            0.0
-        } else {
-            1.0
-        };
+        let v_sun = flag_value!(
+            float unless ndl > 0.0 && ray_hit_sphere(desc, hit + n * 1e-3, light, Some(idx)).is_some()
+        );
         // Sky coverage ~ up-facing fraction; the plane fills the down side.
         let e_sky = l_amb * std::f32::consts::PI * (0.5 + 0.5 * n.y).clamp(0.0, 1.0);
         // The sphere's down hemisphere sees the plane below it: a point low
@@ -296,35 +290,33 @@ mod production {
         let mut plane_exit = vec![Vec3::ZERO; (BAKE_RES * BAKE_RES) as usize];
 
         // Pass 1: sky occlusion and local plane exit per texel.
-        for j in 0..BAKE_RES {
-            for i in 0..BAKE_RES {
-                let p = Vec3::new(
-                    PLANE_UV_MIN + (i as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
-                    0.0,
-                    PLANE_UV_MIN + (j as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
-                );
-                let mut w_sky = 0.0f32;
-                for k in 0..BAKE_RAYS {
-                    let ct = 1.0 - (k as f32 + 0.5) / BAKE_RAYS as f32;
-                    let phi = k as f32 * 2.399_963_2;
-                    let st = (1.0 - ct * ct).sqrt();
-                    let d = Vec3::new(st * phi.cos(), ct, st * phi.sin());
-                    if ray_hit_sphere(desc, p, d, None).is_none() {
-                        // cos-weighted irradiance under uniform-in-solid-angle
-                        // sampling: occ = (2/N)·Σ ct·(1-F).
-                        w_sky += ct * diffuse_weight(p, d);
-                    }
+        for (j, i) in crate::util::grid_indices(0..BAKE_RES, 0..BAKE_RES) {
+            let p = Vec3::new(
+                PLANE_UV_MIN + (i as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
+                0.0,
+                PLANE_UV_MIN + (j as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
+            );
+            let mut w_sky = 0.0f32;
+            for k in 0..BAKE_RAYS {
+                let ct = 1.0 - (k as f32 + 0.5) / BAKE_RAYS as f32;
+                let phi = k as f32 * 2.399_963_2;
+                let st = (1.0 - ct * ct).sqrt();
+                let d = Vec3::new(st * phi.cos(), ct, st * phi.sin());
+                if ray_hit_sphere(desc, p, d, None).is_none() {
+                    // cos-weighted irradiance under uniform-in-solid-angle
+                    // sampling: occ = (2/N)·Σ ct·(1-F).
+                    w_sky += ct * diffuse_weight(p, d);
                 }
-                let o = (j * BAKE_RES + i) as usize;
-                let occ = 2.0 * w_sky / BAKE_RAYS as f32;
-                occ_f[o] = occ;
-                // Local plane exit: lit sun term where unshadowed, plus the
-                // occluded ambient — the pool points carry a dim exit.
-                let v_sun =
-                    ray_hit_sphere(desc, p + Vec3::Y * 1e-3, light, None).is_none() as i32 as f32;
-                plane_exit[o] = a_plane * (l_sun * light.y.max(0.0) * v_sun + e_amb * occ)
-                    / std::f32::consts::PI;
             }
+            let o = (j * BAKE_RES + i) as usize;
+            let occ = 2.0 * w_sky / BAKE_RAYS as f32;
+            occ_f[o] = occ;
+            // Local plane exit: lit sun term where unshadowed, plus the
+            // occluded ambient — the pool points carry a dim exit.
+            let v_sun =
+                ray_hit_sphere(desc, p + Vec3::Y * 1e-3, light, None).is_none() as i32 as f32;
+            plane_exit[o] = a_plane * (l_sun * light.y.max(0.0) * v_sun + e_amb * occ)
+                / std::f32::consts::PI;
         }
         let plane_exit_at = |p: Vec3| -> Vec3 {
             let u = ((p.x - PLANE_UV_MIN) / PLANE_UV_EXTENT * BAKE_RES as f32)
@@ -345,51 +337,40 @@ mod production {
         let mut occlusion = vec![0u8; (BAKE_RES * BAKE_RES) as usize];
         let mut emissive = vec![0u8; (BAKE_RES * BAKE_RES * 4) as usize];
         let mut exit_lin = vec![Vec3::ZERO; (BAKE_RES * BAKE_RES) as usize];
-        let srgb = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            (255.0
-                * if v <= 0.0031308 {
-                    12.92 * v
-                } else {
-                    1.055 * v.powf(1.0 / 2.4) - 0.055
-                })
-            .round() as u8
-        };
-        for j in 0..BAKE_RES {
-            for i in 0..BAKE_RES {
-                let p = Vec3::new(
-                    PLANE_UV_MIN + (i as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
-                    0.0,
-                    PLANE_UV_MIN + (j as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
-                );
-                let mut e_bounce = Vec3::ZERO;
-                for k in 0..BAKE_RAYS {
-                    let ct = 1.0 - (k as f32 + 0.5) / BAKE_RAYS as f32;
-                    let phi = k as f32 * 2.399_963_2;
-                    let st = (1.0 - ct * ct).sqrt();
-                    let d = Vec3::new(st * phi.cos(), ct, st * phi.sin());
-                    if let Some((idx, t)) = ray_hit_sphere(desc, p, d, None) {
-                        let h = p + d * t;
-                        let n = (h - Vec3::from(desc.spheres[idx].center)).normalize();
-                        // cos-weighted irradiance: E = (2π/N)·Σ L·ct·(1-F)
-                        e_bounce +=
-                            sphere_exit_radiance(desc, a_plane_exit, h, n, idx, &plane_exit_at)
-                                * (ct * diffuse_weight(p, d));
-                    }
+        let srgb = |v: f32| (255.0 * linear_to_srgb(v.clamp(0.0, 1.0))).round() as u8;
+        for (j, i) in crate::util::grid_indices(0..BAKE_RES, 0..BAKE_RES) {
+            let p = Vec3::new(
+                PLANE_UV_MIN + (i as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
+                0.0,
+                PLANE_UV_MIN + (j as f32 + 0.5) / BAKE_RES as f32 * PLANE_UV_EXTENT,
+            );
+            let mut e_bounce = Vec3::ZERO;
+            for k in 0..BAKE_RAYS {
+                let ct = 1.0 - (k as f32 + 0.5) / BAKE_RAYS as f32;
+                let phi = k as f32 * 2.399_963_2;
+                let st = (1.0 - ct * ct).sqrt();
+                let d = Vec3::new(st * phi.cos(), ct, st * phi.sin());
+                if let Some((idx, t)) = ray_hit_sphere(desc, p, d, None) {
+                    let h = p + d * t;
+                    let n = (h - Vec3::from(desc.spheres[idx].center)).normalize();
+                    // cos-weighted irradiance: E = (2π/N)·Σ L·ct·(1-F)
+                    e_bounce +=
+                        sphere_exit_radiance(desc, a_plane_exit, h, n, idx, &plane_exit_at)
+                            * (ct * diffuse_weight(p, d));
                 }
-                // Radiance = a·E_bounce/π = a·(2/N)·Σ L_exit·ct·(1-F)
-                let em = a_plane * e_bounce * (2.0 / BAKE_RAYS as f32);
-                let o = (j * BAKE_RES + i) as usize;
-                occlusion[o] = (occ_f[o].clamp(0.0, 1.0) * 255.0).round() as u8;
-                let e = o * 4;
-                emissive[e] = srgb(em.x);
-                emissive[e + 1] = srgb(em.y);
-                emissive[e + 2] = srgb(em.z);
-                emissive[e + 3] = 255;
-                // The plane's full outgoing radiance (linear) — what a sphere
-                // overhead receives as its ground bounce.
-                exit_lin[o] = plane_exit[o] + em;
             }
+            // Radiance = a·E_bounce/π = a·(2/N)·Σ L_exit·ct·(1-F)
+            let em = a_plane * e_bounce * (2.0 / BAKE_RAYS as f32);
+            let o = (j * BAKE_RES + i) as usize;
+            occlusion[o] = (occ_f[o].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let e = o * 4;
+            emissive[e] = srgb(em.x);
+            emissive[e + 1] = srgb(em.y);
+            emissive[e + 2] = srgb(em.z);
+            emissive[e + 3] = 255;
+            // The plane's full outgoing radiance (linear) — what a sphere
+            // overhead receives as its ground bounce.
+            exit_lin[o] = plane_exit[o] + em;
         }
         let mut radiance = vec![0u8; (BAKE_RES * BAKE_RES * 4) as usize];
         for o in 0..(BAKE_RES * BAKE_RES) as usize {
@@ -411,23 +392,20 @@ mod production {
         timing: Option<&mut crate::core::gpu_timing::OneShotTiming>,
         cache: Option<&RasterCacheOptions>,
     ) -> Result<(Vec<f32>, crate::core::anamnesis::CacheReport), RenderError> {
+        use crate::core::gpu_types::depth_attachment;
         let valid_size = |size: u32| {
             size.checked_mul(SSAA)
                 .filter(|size| *size > 0 && *size <= device.limits().max_texture_dimension_2d)
         };
         let (Some(rw), Some(rh)) = (valid_size(width), valid_size(height)) else {
-            return Err(RenderError::Render(
-                "adjudication size exceeds the device texture contract".into(),
-            ));
+            return Err(RenderError::render("adjudication size exceeds the device texture contract"));
         };
-        if desc
-            .metadata_fields(width, height, 1)
-            .iter()
-            .any(|(_, value)| !value.is_finite())
-        {
-            return Err(RenderError::Render(
-                "adjudication scene values must be finite".into(),
-            ));
+        reject_if! {
+            desc
+                .metadata_fields(width, height, 1)
+                .iter()
+                .any(|(_, value)| !value.is_finite()) =>
+                    RenderError::render("adjudication scene values must be finite"),
         }
         let (origin, forward, _, up) = desc.camera_basis();
         let view = Mat4::look_at_rh(origin, origin + forward, up);
@@ -449,28 +427,21 @@ mod production {
             Mat4::perspective_rh(desc.fov_y_rad(), width as f32 / height as f32, near, far);
         let (sphere_vertices, sphere_indices) =
             crate::offscreen::sphere::generate_uv_sphere(192, 96, 1.0);
-        let sphere: Vec<_> = sphere_vertices
-            .iter()
-            .map(|v| VertexPN {
-                position: v.position,
-                normal: v.normal,
-            })
-            .collect();
+        let sphere: Vec<_> = crate::util::map_collect(sphere_vertices.iter(), |v| VertexPN {
+            position: v.position,
+            normal: v.normal,
+        });
         // The instanced path emits material UVs from mesh-local xz. The plane
         // is built in its baked-UV domain so occlusion/emissive maps index
         // world space; the instance transform maps local -> world.
-        let plane_vertices: Vec<_> = plane
-            .vertices
-            .iter()
-            .map(|p| VertexPN {
-                position: [
-                    (p[0] - PLANE_UV_MIN) / PLANE_UV_EXTENT,
-                    0.0,
-                    (p[2] - PLANE_UV_MIN) / PLANE_UV_EXTENT,
-                ],
-                normal: [0.0, 1.0, 0.0],
-            })
-            .collect();
+        let plane_vertices: Vec<_> = crate::util::map_collect(plane.vertices.iter(), |p| VertexPN {
+            position: [
+                (p[0] - PLANE_UV_MIN) / PLANE_UV_EXTENT,
+                0.0,
+                (p[2] - PLANE_UV_MIN) / PLANE_UV_EXTENT,
+            ],
+            normal: [0.0, 1.0, 0.0],
+        });
         let plane_transform = Mat4::from_translation(Vec3::new(PLANE_UV_MIN, 0.0, PLANE_UV_MIN))
             * Mat4::from_scale(Vec3::new(PLANE_UV_EXTENT, 1.0, PLANE_UV_EXTENT));
         let plane_indices: Vec<_> = plane.indices.iter().flatten().copied().collect();
@@ -484,14 +455,10 @@ mod production {
         let mut meshes = Vec::new();
         let mut input_bytes = Vec::new();
         let mut uniform_bytes = Vec::new();
-        segment(
-            &mut uniform_bytes,
-            bytemuck::cast_slice(&view.to_cols_array()),
-        );
-        segment(
-            &mut uniform_bytes,
-            bytemuck::cast_slice(&projection.to_cols_array()),
-        );
+        repeat_calls! { run [function segment; before (&mut uniform_bytes)];
+            (bytemuck::cast_slice(&view.to_cols_array())),
+            (bytemuck::cast_slice(&projection.to_cols_array())),
+        };
         for (_, value) in desc.metadata_fields(width, height, 1) {
             segment(&mut uniform_bytes, &value.to_le_bytes());
         }
@@ -500,11 +467,8 @@ mod production {
             let (vertices, indices, transform) = if index == 3 {
                 (&plane_vertices, &plane_indices, plane_transform)
             } else {
-                if material_desc.radius <= 0.0 {
-                    return Err(RenderError::Render(
-                        "adjudication spheres require positive radii".into(),
-                    ));
-                }
+                reject_if!(material_desc.radius <= 0.0 =>
+                    RenderError::render("adjudication spheres require positive radii"));
                 (
                     &sphere,
                     &sphere_indices,
@@ -516,29 +480,19 @@ mod production {
                 )
             };
             let material = PbrMaterial {
-                base_color: [
-                    material_desc.albedo[0],
-                    material_desc.albedo[1],
-                    material_desc.albedo[2],
-                    1.0,
-                ],
+                base_color: crate::util::with_w(material_desc.albedo, 1.0),
                 roughness: material_desc.roughness,
                 metallic: 0.0,
                 // The plane carries the baked bounce in its emissive map;
                 // the texture is multiplied by this factor in the shader.
-                emissive: if index == 3 {
-                    [1.0, 1.0, 1.0]
-                } else {
-                    [0.0; 3]
-                },
+                emissive: select_value!(index == 3 => [1.0, 1.0, 1.0]; otherwise [0.0; 3]),
                 ..Default::default()
             };
-            segment(&mut input_bytes, bytemuck::cast_slice(vertices));
-            segment(&mut input_bytes, bytemuck::cast_slice(indices));
-            segment(
-                &mut input_bytes,
-                bytemuck::cast_slice(&transform.to_cols_array()),
-            );
+            repeat_calls! { run [function segment; before (&mut input_bytes)];
+                (bytemuck::cast_slice(vertices)),
+                (bytemuck::cast_slice(indices)),
+                (bytemuck::cast_slice(&transform.to_cols_array())),
+            };
             segment(&mut uniform_bytes, bytemuck::bytes_of(&material));
             let mut mesh = MeshInstancedRenderer::new(
                 device,
@@ -621,9 +575,7 @@ mod production {
             mesh.reset_shadow_draw_batch_uniforms();
             meshes.push(mesh);
         }
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("adjudication-production-shadows"),
-        });
+        let mut encoder = labeled_encoder(device, "adjudication-production-shadows");
         for receiver in &meshes {
             let csm = receiver
                 .pbr_pipeline()
@@ -638,19 +590,11 @@ mod production {
                 .take(csm.uniforms.cascade_count as usize)
                 .enumerate()
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("adjudication-production-shadow-cascade"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                let mut pass = encoder.render_pass(
+                    "adjudication-production-shadow-cascade",
+                    &[],
+                    Some(depth_attachment(depth_view, wgpu::LoadOp::Clear(1.0))),
+                );
                 let light_matrix =
                     Mat4::from_cols_array_2d(&csm.uniforms.cascades[index].light_view_proj);
                 for caster in &meshes {
@@ -693,12 +637,9 @@ mod production {
         });
         let targets = ForwardTargets::new(device, rw, rh, wgpu::TextureFormat::Rgba32Float)?;
         let draws = Draws { meshes, queue };
-        let clear = wgpu::Color {
-            r: sky[0] as f64,
-            g: sky[1] as f64,
-            b: sky[2] as f64,
-            a: 1.0,
-        };
+        let clear = crate::core::gpu_types::descriptor::rgb(
+            sky[0] as f64, sky[1] as f64, sky[2] as f64,
+        );
         let (ss_pixels, report) = crate::offscreen::forward::render_forward_hdr_recorded(
             device,
             queue,
@@ -713,21 +654,19 @@ mod production {
             .collect();
         let normalization = weights.iter().sum::<f32>().powi(2);
         let mut hdr = vec![0.0; width as usize * height as usize * 4];
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let offset = (y * width as usize + x) * 4;
-                for (sy, wy) in weights.iter().enumerate() {
-                    for (sx, wx) in weights.iter().enumerate() {
-                        let source =
-                            ((y * SSAA as usize + sy) * rw as usize + x * SSAA as usize + sx) * 4;
-                        for channel in 0..3 {
-                            hdr[offset + channel] +=
-                                ss_pixels[source + channel] * wy * wx / normalization;
-                        }
+        for (y, x) in crate::util::grid_indices(0..height as usize, 0..width as usize) {
+            let offset = (y * width as usize + x) * 4;
+            for (sy, wy) in weights.iter().enumerate() {
+                for (sx, wx) in weights.iter().enumerate() {
+                    let source =
+                        ((y * SSAA as usize + sy) * rw as usize + x * SSAA as usize + sx) * 4;
+                    for channel in 0..3 {
+                        hdr[offset + channel] +=
+                            ss_pixels[source + channel] * wy * wx / normalization;
                     }
                 }
-                hdr[offset + 3] = 1.0;
             }
+            hdr[offset + 3] = 1.0;
         }
         Ok((hdr, report))
     }
@@ -881,9 +820,8 @@ mod tests {
         }
 
         // Depth pass — identical loop to production::render.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("adjudication-shadow-dump"),
-        });
+        let mut encoder =
+            crate::core::gpu_types::labeled_encoder(&device, "adjudication-shadow-dump");
         {
             let receiver = &meshes[0];
             let csm = receiver
@@ -899,19 +837,14 @@ mod tests {
                 .take(csm.uniforms.cascade_count as usize)
                 .enumerate()
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("adjudication-shadow-dump-pass"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                let mut pass = encoder.render_pass(
+                    "adjudication-shadow-dump-pass",
+                    &[],
+                    Some(crate::core::gpu_types::depth_attachment(
+                        depth_view,
+                        wgpu::LoadOp::Clear(1.0),
+                    )),
+                );
                 let light_matrix =
                     Mat4::from_cols_array_2d(&csm.uniforms.cascades[index].light_view_proj);
                 for caster in &meshes {
@@ -936,17 +869,15 @@ mod tests {
         let bpr = crate::core::gpu::align_copy_bpr(map_size * 4);
         let readback = crate::core::resource_tracker::tracked_create_buffer(
             &device,
-            &wgpu::BufferDescriptor {
-                label: Some("adjudication-shadow-readback"),
-                size: (bpr * map_size * layers) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
+            &crate::core::gpu_types::unmapped_buffer_descriptor(
+                "adjudication-shadow-readback",
+                (bpr * map_size * layers) as u64,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ),
         )
         .unwrap();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("adjudication-shadow-readback"),
-        });
+        let mut encoder =
+            crate::core::gpu_types::labeled_encoder(&device, "adjudication-shadow-readback");
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
                 texture: &csm.shadow_maps,

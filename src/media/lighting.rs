@@ -5,11 +5,8 @@ use super::model::normalize;
 use super::{MediaError, Rgb};
 
 pub fn power_heuristic(pdf_a: f32, pdf_b: f32) -> Result<(f32, f32), MediaError> {
-    if !pdf_a.is_finite() || !pdf_b.is_finite() || pdf_a < 0.0 || pdf_b < 0.0 {
-        return Err(MediaError::InvalidTransport(
-            "MIS PDFs must be finite and non-negative".into(),
-        ));
-    }
+    reject_if!(!pdf_a.is_finite() || !pdf_b.is_finite() || pdf_a < 0.0 || pdf_b < 0.0 =>
+        MediaError::transport("MIS PDFs must be finite and non-negative"));
     let scale = pdf_a.max(pdf_b);
     if scale == 0.0 {
         Ok((0.5, 0.5))
@@ -31,7 +28,7 @@ impl DirectionalSun {
     pub fn new(direction_to_sun: [f32; 3], radiance: [f32; 3]) -> Result<Self, MediaError> {
         Ok(Self {
             direction_to_sun: normalize(direction_to_sun).ok_or_else(|| {
-                MediaError::InvalidTransport("sun direction must be finite and nonzero".into())
+                MediaError::transport("sun direction must be finite and nonzero")
             })?,
             radiance: Rgb::new(radiance, "sun radiance")?,
         })
@@ -68,19 +65,12 @@ pub struct EnvironmentDistribution {
 impl EnvironmentDistribution {
     pub fn new(width: u32, height: u32, radiance: Vec<Rgb>) -> Result<Self, MediaError> {
         let count = (width as usize).checked_mul(height as usize);
-        if width == 0 || height == 0 || count != Some(radiance.len()) {
-            return Err(MediaError::InvalidEnvironment(
+        reject_if! {
+            via MediaError::InvalidEnvironment;
+            width == 0 || height == 0 || count != Some(radiance.len()) =>
                 "dimensions must be nonzero and match texel count".into(),
-            ));
-        }
-        if radiance
-            .iter()
-            .flat_map(|rgb| rgb.components())
-            .any(|v| !v.is_finite() || v < 0.0)
-        {
-            return Err(MediaError::InvalidEnvironment(
+            radiance.iter().flat_map(|rgb| rgb.components()).any(|v| !v.is_finite() || v < 0.0) =>
                 "radiance must be finite and non-negative".into(),
-            ));
         }
         let mut weights = vec![0.0f64; radiance.len()];
         let mut solid_angles = vec![0.0f64; radiance.len()];
@@ -97,15 +87,9 @@ impl EnvironmentDistribution {
             }
         }
         let total: f64 = row_weights.iter().sum();
-        if !total.is_finite() || total <= 0.0 {
-            return Err(MediaError::InvalidEnvironment(
-                "importance weights have zero or non-finite total".into(),
-            ));
-        }
-        let probabilities = weights
-            .iter()
-            .map(|weight| weight / total)
-            .collect::<Vec<_>>();
+        reject_if!(!total.is_finite() || total <= 0.0 =>
+            MediaError::InvalidEnvironment("importance weights have zero or non-finite total".into()));
+        let probabilities = crate::util::map_vec(weights.iter(), |weight| weight / total);
         if probabilities.iter().zip(&solid_angles).any(|(p, omega)| {
             let pdf = p / omega;
             let represented = pdf as f32;
@@ -124,11 +108,8 @@ impl EnvironmentDistribution {
             let mut cumulative = 0.0;
             for x in 0..width as usize {
                 let index = y * width as usize + x;
-                cumulative += if row_weights[y] > 0.0 {
-                    weights[index] / row_weights[y]
-                } else {
-                    1.0 / width as f64
-                };
+                cumulative += select_value!(row_weights[y] > 0.0 =>
+                    weights[index] / row_weights[y]; otherwise 1.0 / width as f64);
                 conditional_cdf[index] = cumulative.min(1.0);
             }
             conditional_cdf[(y + 1) * width as usize - 1] = 1.0;
@@ -154,11 +135,8 @@ impl EnvironmentDistribution {
     }
 
     pub fn sample(&self, u: [f32; 4]) -> Result<EnvironmentSample, MediaError> {
-        if !u.iter().all(|v| v.is_finite() && (0.0..1.0).contains(v)) {
-            return Err(MediaError::InvalidEnvironment(
-                "samples must lie in [0, 1)".into(),
-            ));
-        }
+        reject_if!(!u.iter().all(|v| v.is_finite() && (0.0..1.0).contains(v)) =>
+            MediaError::InvalidEnvironment("samples must lie in [0, 1)".into()));
         let y = select_cdf(&self.marginal_cdf, u[0] as f64);
         let row = &self.conditional_cdf[y * self.width as usize..(y + 1) * self.width as usize];
         let x = select_cdf(row, u[1] as f64);
@@ -182,17 +160,13 @@ impl EnvironmentDistribution {
     }
 
     pub fn pdf(&self, direction: [f32; 3]) -> f32 {
-        let Some(direction) = normalize(direction) else {
-            return 0.0;
-        };
+        let_or!(Some(direction) = normalize(direction) => return 0.0);
         let [x, y] = self.direction_texel(direction);
         self.texel_pdf(x, y)
     }
 
     pub fn radiance(&self, direction: [f32; 3]) -> Rgb {
-        let Some(direction) = normalize(direction) else {
-            return Rgb::ZERO;
-        };
+        let_or!(Some(direction) = normalize(direction) => return Rgb::ZERO);
         let [x, y] = self.direction_texel(direction);
         self.radiance[y as usize * self.width as usize + x as usize]
     }

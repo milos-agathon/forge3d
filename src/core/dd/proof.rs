@@ -55,9 +55,7 @@ fn eval_selected(op: DdOperation, pair: OperandPair, variant: TwoProdVariant) ->
                 hi: pair.a.hi.abs(),
                 lo: pair.a.lo.abs(),
             };
-            if value.hi == 0.0 {
-                return (DD::ZERO, 0.0);
-            }
+            return_if!(value.hi == 0.0 => (DD::ZERO, 0.0));
             let inverse = dd_inverse_sqrt_refine(value.hi, dd_inverse_sqrt_seed(value.hi));
             let root = DD {
                 hi: dd_barrier(value.hi * inverse),
@@ -102,25 +100,19 @@ pub(super) fn reduce_chunk(
 ) {
     for (local, output) in outputs.iter().enumerate() {
         let index = (offset + local as u64) as u32;
-        let pair = if phase == 0 {
-            adversarial_pair(index, op.code())
-        } else {
-            generated_pair(index, op.code())
-        };
+        let pair = select_value!(phase == 0 =>
+            adversarial_pair(index, op.code()); otherwise generated_pair(index, op.code()));
         let (mirror, exact) = eval_selected(op, pair, variant);
-        if !output.primary.hi.is_finite()
-            || !output.primary.lo.is_finite()
-            || !mirror.hi.is_finite()
-            || !mirror.lo.is_finite()
-            || !exact.is_finite()
-        {
-            *mismatch_count += 1;
+        exit_if!(
+            !output.primary.hi.is_finite()
+                || !output.primary.lo.is_finite()
+                || !mirror.hi.is_finite()
+                || !mirror.lo.is_finite()
+                || !exact.is_finite() => *mismatch_count += 1,
             *max_err_u2 = f64::INFINITY;
-            continue;
-        }
-        if !bits_equal(output.primary, mirror) {
-            *mismatch_count += 1;
-        }
+            continue,
+        );
+        apply_if!(!bits_equal(output.primary, mirror) => *mismatch_count += 1);
         let scale = exact.abs().max(f64::MIN_POSITIVE);
         let err = (output.primary.to_f64() - exact).abs() / scale / DD_U.powi(2);
         if err.is_finite() {

@@ -1,9 +1,10 @@
 use super::*;
-use crate::core::resource_tracker::tracked_create_buffer_init;
+use crate::core::gpu_types::DeviceSetup as _;
+use crate::core::resource_tracker::StorageBufferUsage;
 
 impl TerrainScene {
     pub(super) fn create_shadow_bind_group(&self) -> Result<wgpu::BindGroup> {
-        use crate::core::shadow_mapping::CsmUniforms;
+        use crate::core::{gpu_types::binding, shadow_mapping::CsmUniforms};
 
         let renderer = self
             .csm_renderer
@@ -38,13 +39,10 @@ impl TerrainScene {
             _padding2: [0.0; 26],
         };
 
-        let terrain_csm_buffer = tracked_create_buffer_init(
+        let terrain_csm_buffer = StorageBufferUsage::NO_COPY.initialize(
             &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.shadow.csm_uniforms"),
-                contents: bytemuck::bytes_of(&terrain_csm_uniforms),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
+            "terrain.shadow.csm_uniforms",
+            bytemuck::bytes_of(&terrain_csm_uniforms),
         )?;
 
         let shadow_texture_view = renderer.shadow_texture_view();
@@ -53,31 +51,16 @@ impl TerrainScene {
             .as_ref()
             .unwrap_or(&self.noop_shadow.moment_maps_view);
 
-        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.shadow.main_bind_group"),
-            layout: &self.shadow_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: terrain_csm_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&renderer.shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(moment_view_ref),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.noop_shadow.moment_sampler),
-                },
+        Ok(self.device.bind_group(
+            "terrain.shadow.main_bind_group",
+            &self.shadow_bind_group_layout,
+            &[
+                binding::resource(0, terrain_csm_buffer.as_entire_binding()),
+                binding::texture(1, &shadow_texture_view),
+                binding::sampler(2, &renderer.shadow_sampler),
+                binding::texture(3, moment_view_ref),
+                binding::sampler(4, &self.noop_shadow.moment_sampler),
             ],
-        }))
+        ))
     }
 }

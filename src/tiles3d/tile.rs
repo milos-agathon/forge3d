@@ -5,19 +5,14 @@ use glam::DMat4;
 use serde::{Deserialize, Serialize};
 
 /// Refinement strategy for child tiles
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum TileRefine {
     /// Replace parent tile with children
+    #[default]
     Replace,
     /// Add children to parent tile
     Add,
-}
-
-impl Default for TileRefine {
-    fn default() -> Self {
-        Self::Replace
-    }
 }
 
 /// Content description for a tile
@@ -31,7 +26,7 @@ pub struct TileContent {
 }
 
 /// A single tile in the 3D Tiles hierarchy
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Tile {
     /// Bounding volume enclosing the tile
     #[serde(rename = "boundingVolume")]
@@ -70,14 +65,12 @@ impl Tile {
         self.bounding_volume.transform(&world_transform)
     }
 
-    /// Get effective refinement strategy (inherits from parent if not specified)
-    pub fn effective_refine(&self, parent_refine: TileRefine) -> TileRefine {
-        self.refine.unwrap_or(parent_refine)
-    }
+    delegate_methods! {
+        /// Get effective refinement strategy (inherits from parent if not specified)
+        pub fn effective_refine(&self, parent_refine: TileRefine) -> TileRefine => refine.unwrap_or;
 
-    /// Check if this tile has renderable content
-    pub fn has_content(&self) -> bool {
-        self.content.is_some()
+        /// Check if this tile has renderable content
+        pub fn has_content(&self) -> bool => content.is_some;
     }
 
     /// Get the content URI if present
@@ -101,20 +94,6 @@ impl Tile {
                 .map(|c| c.max_depth())
                 .max()
                 .unwrap_or(0)
-        }
-    }
-}
-
-impl Default for Tile {
-    fn default() -> Self {
-        Self {
-            bounding_volume: BoundingVolume::default(),
-            geometric_error: 0.0,
-            refine: None,
-            content: None,
-            children: Vec::new(),
-            transform: None,
-            viewer_request_volume: None,
         }
     }
 }

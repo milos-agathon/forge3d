@@ -10,15 +10,18 @@ fn contract(inputs: &str, output: &str) -> EntryContract {
     .remove(0)
 }
 
+fn prove_case(source: &str, inputs: &str, output: &str) -> Proof {
+    prove_wgsl(source, "main", &contract(inputs, output)).unwrap()
+}
+
+fn has_alarm(proof: &Proof, kind: &str) -> bool {
+    proof.alarms.iter().any(|alarm| alarm.kind == kind)
+}
+
 #[test]
 fn validated_ir_rejects_a_contract_that_allows_zero_denominator() {
     let source = "fn main(denom: f32) -> f32 { return 1.0 / denom; }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:denom:-1:1\"", "-3.4e38:3.4e38"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:denom:-1:1\"", "-3.4e38:3.4e38");
     assert_eq!(proof.alarms[0].kind, "possible_nan_or_inf");
     assert_eq!(proof.alarms[0].line, 1);
 }
@@ -27,7 +30,7 @@ fn validated_ir_rejects_a_contract_that_allows_zero_denominator() {
 fn strict_positive_branch_excludes_zero_denominator() {
     let source =
         "fn main(denom: f32) -> f32 { if denom > 0.0 { return 1.0 / denom; } return 0.0; }";
-    let proof = prove_wgsl(source, "main", &contract("\"value:denom:0:1\"", "0:3.4e38")).unwrap();
+    let proof = prove_case(source, "\"value:denom:0:1\"", "0:3.4e38");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -35,17 +38,13 @@ fn strict_positive_branch_excludes_zero_denominator() {
 fn positive_fraction_does_not_bypass_subnormal_ftz() {
     let source =
         "fn main(value: f32, delta: f32) -> f32 { return value / (value + delta * delta); }";
-    let proof = prove_wgsl(
+    let proof = prove_case(
         source,
-        "main",
-        &contract("\"value:value:1e-45:1e-45\", \"value:delta:0:0\"", "0:1"),
-    )
-    .unwrap();
+        "\"value:value:1e-45:1e-45\", \"value:delta:0:0\"",
+        "0:1",
+    );
     assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"),
+        has_alarm(&proof, "possible_nan_or_inf"),
         "{:?}",
         proof.alarms
     );
@@ -55,20 +54,8 @@ fn positive_fraction_does_not_bypass_subnormal_ftz() {
 fn positive_fraction_preserves_native_division_ulp_margin_near_one() {
     let source =
         "fn main(value: f32, delta: f32) -> f32 { return value / (value + delta * delta); }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:value:1:1\", \"value:delta:0:0\"", "0:1"),
-    )
-    .unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "output_range"),
-        "{:?}",
-        proof.alarms
-    );
+    let proof = prove_case(source, "\"value:value:1:1\", \"value:delta:0:0\"", "0:1");
+    assert!(has_alarm(&proof, "output_range"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -87,33 +74,20 @@ fn explicitly_allowed_nan_output_still_rejects_infinity() {
         &parsed.entries[0],
     )
     .unwrap();
-    assert!(inf.alarms.iter().any(|alarm| alarm.kind == "output_range"));
+    assert!(has_alarm(&inf, "output_range"));
 }
 
 #[test]
 fn non_convergent_loop_emits_widening_alarm() {
     let source = "fn main(value: f32) -> f32 { var x = value; loop { x = x + 1.0; } return x; }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:value:0:0\"", "-3.4e38:3.4e38"),
-    )
-    .unwrap();
-    assert!(proof
-        .alarms
-        .iter()
-        .any(|alarm| alarm.kind == "loop_widening"));
+    let proof = prove_case(source, "\"value:value:0:0\"", "-3.4e38:3.4e38");
+    assert!(has_alarm(&proof, "loop_widening"));
 }
 
 #[test]
 fn vector_arithmetic_is_proved_from_component_ranges() {
     let source = "fn main(value: vec3<f32>) -> vec3<f32> { return value + vec3<f32>(1.0); }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:value:0:1\"", "0.999999:2.000001"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:value:0:1\"", "0.999999:2.000001");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -127,7 +101,7 @@ return 1.0 / max(magnitude, 0.25);
 }
 fn main(x: f32) -> f32 { return safe_rcp(x); }
 "#;
-    let proof = prove_wgsl(source, "main", &contract("\"value:x:-1:1\"", "0:4.00001")).unwrap();
+    let proof = prove_case(source, "\"value:x:-1:1\"", "0:4.00001");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -137,15 +111,11 @@ fn deterministic_division_accepts_a_positive_max_guard() {
         "{}\nfn main(lo: f32, hi: f32) -> f32 {{\n    let range = max(hi - lo, 0.000001);\n    return det_div(1.0, range);\n}}",
         include_str!("../../shaders/includes/determinism.wgsl")
     );
-    let proof = prove_wgsl(
+    let proof = prove_case(
         &source,
-        "main",
-        &contract(
-            "\"value:lo:-1000:1000\", \"value:hi:-1000:1000\"",
-            "-1:1000001",
-        ),
-    )
-    .unwrap();
+        "\"value:lo:-1000:1000\", \"value:hi:-1000:1000\"",
+        "-1:1000001",
+    );
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -180,12 +150,7 @@ fn main() -> f32 { return 1.0 / uniforms.values.y; }
 fn false_equality_edge_excludes_zero_for_division() {
     let source =
         "fn main(denom: f32) -> f32 { if denom == 0.0 { return 0.0; } return 1.0 / denom; }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:denom:-1:1\"", "-1e38:1e38"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:denom:-1:1\"", "-1e38:1e38");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -196,7 +161,7 @@ fn bounded_loop_reaches_a_fixed_point() {
         for (var i = 0u; i < 3u; i = i + 1u) { value = value * 0.5; }
         return value;
     }"#;
-    let proof = prove_wgsl(source, "main", &contract("\"value:x:0:1\"", "0:1.000001")).unwrap();
+    let proof = prove_case(source, "\"value:x:0:1\"", "0:1.000001");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -209,14 +174,7 @@ fn dynamic_buffer_access_uses_the_declared_length() {
     let safe = prove_wgsl(source, "main", &parse(3)).unwrap();
     assert!(safe.alarms.is_empty(), "{:?}", safe.alarms);
     let proof = prove_wgsl(source, "main", &parse(4)).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "possible_oob"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -228,14 +186,7 @@ fn texture_load_uses_declared_dimensions_and_sample_range() {
     let safe = prove_wgsl(source, "main", &parse(3)).unwrap();
     assert!(safe.alarms.is_empty(), "{:?}", safe.alarms);
     let proof = prove_wgsl(source, "main", &parse(4)).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "possible_oob"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -263,14 +214,7 @@ fn main(layer: u32) -> vec4<f32> {
         "",
     );
     let proof = prove_wgsl(&unguarded, "main", &contract).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "possible_oob"), "{:?}", proof.alarms);
 
     for axis in ["x", "y"] {
         let wrong_dimension_guard = guarded.replace(
@@ -279,10 +223,7 @@ fn main(layer: u32) -> vec4<f32> {
         );
         let proof = prove_wgsl(&wrong_dimension_guard, "main", &contract).unwrap();
         assert!(
-            proof
-                .alarms
-                .iter()
-                .any(|alarm| alarm.kind == "possible_oob"),
+            has_alarm(&proof, "possible_oob"),
             "{axis}-dimension guard incorrectly proved the array layer: {:?}",
             proof.alarms
         );
@@ -309,10 +250,7 @@ fn main(layer: u32) -> vec4<f32> {
         );
         let proof = prove_wgsl(&wrong_dimension_clamp, "main", &contract).unwrap();
         assert!(
-            proof
-                .alarms
-                .iter()
-                .any(|alarm| alarm.kind == "possible_oob"),
+            has_alarm(&proof, "possible_oob"),
             "{axis}-dimension clamp incorrectly proved the array layer: {:?}",
             proof.alarms
         );
@@ -395,14 +333,7 @@ fn entry_point_output_ranges_are_checked() {
     let source = "@fragment fn main(@location(0) value: f32) -> @location(0) f32 { return value; }";
     let parsed = parse_contract("[module]\npath = \"tests/data/shader_proofs/fixture.wgsl\"\nowner = \"test\"\nexpiry = \"2027-01-17\"\n\n[[entry]]\nname = \"main\"\nproof_status = \"proven\"\ninputs = [\"value:value:0:2\"]\noutputs = [\"location0:0:1\"]\n").unwrap();
     let proof = prove_wgsl(source, "main", &parsed.entries[0]).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "output_range"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "output_range"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -417,25 +348,13 @@ fn private_global_initializer_seeds_entry_output() {
 
     let mutant = source.replace("= 3u", "= 4u");
     let proof = prove_wgsl(&mutant, "main", &parsed.entries[0]).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "output_range"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "output_range"), "{:?}", proof.alarms);
 }
 
 #[test]
 fn vector_math_broadcasts_scalar_bounds() {
     let source = "fn main(value: vec3<f32>, factor: f32) -> vec3<f32> { return clamp(mix(value, vec3<f32>(1.0), factor), vec3<f32>(0.0), vec3<f32>(1.0)); }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:value:-1:1\", \"value:factor:0:1\"", "0:1"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:value:-1:1\", \"value:factor:0:1\"", "0:1");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -507,10 +426,7 @@ fn image_store_checks_coordinates_and_written_range() {
     assert!(safe.alarms.is_empty(), "{:?}", safe.alarms);
     let unsafe_proof = prove_wgsl(source, "main", &parse(4)).unwrap();
     assert!(
-        unsafe_proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
+        has_alarm(&unsafe_proof, "possible_oob"),
         "{:?}",
         unsafe_proof.alarms
     );
@@ -527,29 +443,16 @@ fn texture_level_queries_are_bounded_integers() {
 #[test]
 fn integer_shift_ranges_keep_bit_trick_seeds_finite() {
     let source = "fn main(x: f32) -> f32 { let xc = max(x, 1.17549435e-38); return bitcast<f32>(0x5f3759dfu - (bitcast<u32>(xc) >> 1u)); }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:x:0.000001:65536\"", "-3.4e38:3.4e38"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:x:0.000001:65536\"", "-3.4e38:3.4e38");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
 #[test]
 fn exceptional_math_results_are_rejected() {
     let source = "fn main(x: f32) -> f32 { return sqrt(x); }";
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:x:-1:1\"", "-3.4e38:3.4e38"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:x:-1:1\"", "-3.4e38:3.4e38");
     assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"),
+        has_alarm(&proof, "possible_nan_or_inf"),
         "{:?}",
         proof.alarms
     );
@@ -558,7 +461,7 @@ fn exceptional_math_results_are_rejected() {
 #[test]
 fn sqrt_of_nonnegative_interval_is_finite() {
     let source = "fn main(x: f32) -> f32 { return sqrt(x); }";
-    let proof = prove_wgsl(source, "main", &contract("\"value:x:0:4\"", "0:2.00001")).unwrap();
+    let proof = prove_case(source, "\"value:x:0:4\"", "0:2.00001");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -566,12 +469,11 @@ fn sqrt_of_nonnegative_interval_is_finite() {
 fn normalize_uses_any_definitely_nonzero_component() {
     let source =
         "fn main(x: f32, y: f32) -> vec3<f32> { return normalize(vec3<f32>(x, y, -1.0)); }";
-    let proof = prove_wgsl(
+    let proof = prove_case(
         source,
-        "main",
-        &contract("\"value:x:-16:16\", \"value:y:-16:16\"", "-1.001:1.001"),
-    )
-    .unwrap();
+        "\"value:x:-16:16\", \"value:y:-16:16\"",
+        "-1.001:1.001",
+    );
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -627,12 +529,7 @@ fn main(a: vec3<f32>) -> vec3<f32> {
     if n < 0.000001 { return vec3<f32>(0.0); }
     return normalize(a);
 }"#;
-    let proof = prove_wgsl(
-        source,
-        "main",
-        &contract("\"value:a:-1:1\"", "-1.001:1.001"),
-    )
-    .unwrap();
+    let proof = prove_case(source, "\"value:a:-1:1\"", "-1.001:1.001");
     assert!(proof.alarms.is_empty(), "{:?}", proof.alarms);
 }
 
@@ -658,10 +555,7 @@ fn det_acos(x: f32) -> f32 { return acos(x); }
     )
     .unwrap();
     assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"),
+        has_alarm(&proof, "possible_nan_or_inf"),
         "{:?}",
         proof.alarms
     );
@@ -747,10 +641,7 @@ fn main(seed: u32) -> f32 {
     let parsed = parse_contract("[module]\npath = \"tests/data/shader_proofs/fixture.wgsl\"\nowner = \"test\"\nexpiry = \"2027-01-17\"\n\n[[entry]]\nname = \"main\"\nproof_status = \"proven\"\ninputs = [\"value:seed:0:15\"]\noutputs = [\"return:0:1\"]\n").unwrap();
     let proof = prove_wgsl(source, "main", &parsed.entries[0]).unwrap();
     assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"),
+        has_alarm(&proof, "possible_nan_or_inf"),
         "{:?}",
         proof.alarms
     );
@@ -769,14 +660,7 @@ fn main(index: i32) -> f32 {
 "#;
     let parsed = parse_contract("[module]\npath = \"tests/data/shader_proofs/fixture.wgsl\"\nowner = \"test\"\nexpiry = \"2027-01-17\"\n\n[[entry]]\nname = \"main\"\nproof_status = \"proven\"\ninputs = [\"value:index:-1:3\", \"buffer:values:0:1:dynamic\"]\noutputs = [\"return:0:1\"]\n").unwrap();
     let proof = prove_wgsl(source, "main", &parsed.entries[0]).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "possible_oob"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -793,14 +677,7 @@ fn main(coord: vec2<i32>) -> vec4<f32> {
 "#;
     let parsed = parse_contract("[module]\npath = \"tests/data/shader_proofs/fixture.wgsl\"\nowner = \"test\"\nexpiry = \"2027-01-17\"\n\n[[entry]]\nname = \"main\"\nproof_status = \"proven\"\ninputs = [\"value:coord:-1:3\", \"texture:image:0:1:2:min4:min4\"]\noutputs = [\"return:0:1\"]\n").unwrap();
     let proof = prove_wgsl(source, "main", &parsed.entries[0]).unwrap();
-    assert!(
-        proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(has_alarm(&proof, "possible_oob"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -814,14 +691,7 @@ fn main(gid: vec3<u32>, width: u32, height: u32) {
 "#;
     let parsed = parse_contract("[module]\npath = \"tests/data/shader_proofs/fixture.wgsl\"\nowner = \"test\"\nexpiry = \"2027-01-17\"\n\n[[entry]]\nname = \"main\"\nproof_status = \"proven\"\ninputs = [\"value:gid:0:16384\", \"value:width:1:16384\", \"value:height:1:16384\", \"texture:image:0:1:2:width:height\"]\noutputs = [\"image:0:1\"]\n").unwrap();
     let proof = prove_wgsl(source, "main", &parsed.entries[0]).unwrap();
-    assert!(
-        !proof
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"),
-        "{:?}",
-        proof.alarms
-    );
+    assert!(!has_alarm(&proof, "possible_oob"), "{:?}", proof.alarms);
 }
 
 #[test]
@@ -917,7 +787,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             assert_ne!(mutant, source);
             let unsafe_proof = prove_wgsl(&mutant, "main", &parsed.entries[0]).unwrap();
             assert!(
-                unsafe_proof.alarms.iter().any(|a| a.kind == "output_range"),
+                has_alarm(&unsafe_proof, "output_range"),
                 "{index} / {replacement}: {:?}",
                 unsafe_proof.alarms
             );

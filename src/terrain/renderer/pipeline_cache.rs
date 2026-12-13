@@ -1,6 +1,9 @@
+use super::aov::AovPipelineKey;
 use super::*;
+use crate::core::gpu_types::{descriptor, DeviceSetup as _};
 use crate::lighting::types::ShadowTechnique;
 use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
+use wgpu::{BindGroupLayout, Device};
 
 pub(super) fn needs_fxc_specialization(adapter: &wgpu::Adapter) -> bool {
     crate::core::gpu::deterministic_mode() && adapter.get_info().backend == wgpu::Backend::Dx12
@@ -37,12 +40,18 @@ impl ForwardShader {
                 dispatch = format!("let technique = {}u;", filter.as_u32());
                 ("let technique = csm_uniforms.technique;", dispatch.as_str())
             } else {
-                ("return csm_uniforms.cascade_count != 0u && !orbis_globe_active();", "return false;")
+                (
+                    "return csm_uniforms.cascade_count != 0u && !orbis_globe_active();",
+                    "return false;",
+                )
             };
             for (expression, constant) in [
                 ("height_pages.header.enabled", "0u"),
                 ("textureNumLevels(height_tex)", "1u"),
-                ("u_overlay.params3.w > ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5", "false"),
+                (
+                    "u_overlay.params3.w > ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5",
+                    "false",
+                ),
                 ("u_overlay.params7.y > 0.5", "false"),
                 // FXC otherwise traces streamed feedback writes into later fragment derivatives.
                 ("u_overlay.params7.w > 1.5", "false"),
@@ -50,7 +59,10 @@ impl ForwardShader {
                 ("u32(u_overlay.params1.y + 0.5)", "0u"),
                 ("terrain_vt_uniforms.config0.x > 0u", "false"),
                 shadow,
-                ("density_raw > 0.0 && fog_uniforms.media_params.x < 0.5", "false"),
+                (
+                    "density_raw > 0.0 && fog_uniforms.media_params.x < 0.5",
+                    "false",
+                ),
                 ("fog_uniforms.sky_params0.x > 0.5", "false"),
                 ("u_overlay.params4.x > 0.5", "false"),
                 ("reflection_probe_grid.grid_origin,", "vec4<f32>(0.0),"),
@@ -66,7 +78,118 @@ impl ForwardShader {
     }
 }
 
+pub(super) enum ForwardGeometry {
+    Grid(ForwardShader),
+    Clipmap,
+}
+
+// The physical pipeline layouts share these slots in WGSL group order.
+pub(super) type TerrainLayouts<'a> = [&'a wgpu::BindGroupLayout; 7];
+
+fn with_extra_group<'a>(
+    base: TerrainLayouts<'a>,
+    extra: &'a wgpu::BindGroupLayout,
+) -> [&'a wgpu::BindGroupLayout; 8] {
+    let mut groups = [extra; 8];
+    groups[..base.len()].copy_from_slice(&base);
+    groups
+}
+
+fn clipmap_vertex_buffers() -> [wgpu::VertexBufferLayout<'static>; 2] {
+    [
+        crate::terrain::clipmap::ClipmapVertex::desc(),
+        crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
+    ]
+}
+
+fn terrain_vertex<'a>(
+    shader: &'a wgpu::ShaderModule,
+    clipmap: bool,
+    buffers: &'a [wgpu::VertexBufferLayout<'a>; 2],
+) -> wgpu::VertexState<'a> {
+    select_value! {
+        clipmap => descriptor::vertex_stage(shader, "vs_clipmap_main", buffers);
+        otherwise descriptor::vertex_stage(shader, "vs_main", &[]),
+    }
+}
+
+enum TerrainDepth {
+    Write,
+    Equal,
+}
+
+fn terrain_pipeline<'a>(
+    label: &'a str,
+    layout: &'a wgpu::PipelineLayout,
+    vertex: wgpu::VertexState<'a>,
+    fragment: wgpu::FragmentState<'a>,
+    sample_count: u32,
+    depth: TerrainDepth,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    let (depth_write_enabled, depth_compare) = match depth {
+        TerrainDepth::Write => (true, wgpu::CompareFunction::Less),
+        TerrainDepth::Equal => (false, wgpu::CompareFunction::Equal),
+    };
+    wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex,
+        fragment: Some(fragment),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(descriptor::depth_test(
+            TERRAIN_DEPTH_FORMAT,
+            depth_write_enabled,
+            depth_compare,
+        )),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            ..Default::default()
+        },
+        multiview: None,
+    }
+}
+
+// Every blit uses the same fullscreen pass. Each entry supplies the shader,
+// registry labels and depth contract for one renderer entry point.
+macro_rules! blit_pipelines {
+    ($(
+        $(#[$attr:meta])* $vis:vis $name:ident {
+            pipeline: $pipeline:literal,
+            shader: $shader:literal,
+            source: $source:expr,
+            depth: $depth:expr,
+        }
+    )+) => {
+        $(
+            $(#[$attr])*
+            $vis fn $name(
+                device: &wgpu::Device,
+                bind_group_layout: &wgpu::BindGroupLayout,
+                color_format: wgpu::TextureFormat,
+                sample_count: u32,
+            ) -> wgpu::RenderPipeline {
+                Self::create_fullscreen_blit_pipeline(
+                    device, bind_group_layout, color_format, sample_count,
+                    $pipeline, $shader, $source, $depth,
+                )
+            }
+        )+
+    };
+}
+
 impl TerrainScene {
+    pub(super) fn terrain_layouts<'a>(&'a self, light: &'a BindGroupLayout) -> TerrainLayouts<'a> {
+        [
+            &self.bind_group_layout,
+            light,
+            &self.ibl_bind_group_layout,
+            &self.shadow_bind_group_layout,
+            &self.fog_bind_group_layout, // @group(4): dedicated shared atmosphere (bindings 0-2)
+            &self.water_reflection_bind_group_layout,
+            &self.material_layer_bind_group_layout,
+        ]
+    }
+
     fn create_fullscreen_blit_pipeline(
         device: &wgpu::Device,
         bind_group_layout: &wgpu::BindGroupLayout,
@@ -77,17 +200,14 @@ impl TerrainScene {
         shader_source: &str,
         depth_stencil: Option<wgpu::DepthStencilState>,
     ) -> wgpu::RenderPipeline {
+        use crate::core::gpu_types::descriptor;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
             shader_label,
             shader_source,
         );
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain.blit.pipeline_layout"),
-            bind_group_layouts: &[bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.layout_for("terrain.blit.pipeline_layout", bind_group_layout);
 
         crate::core::shader_registry::with_error_scope(device, pipeline_label, || {
             crate::core::shader_registry::create_render_pipeline_scoped(
@@ -95,20 +215,12 @@ impl TerrainScene {
                 &wgpu::RenderPipelineDescriptor {
                     label: Some(pipeline_label),
                     layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "vs_main",
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: "fs_main",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: color_format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
+                    vertex: descriptor::vertex_stage(&shader, "vs_main", &[]),
+                    fragment: Some(descriptor::fragment_stage(
+                        &shader,
+                        "fs_main",
+                        &[Some(wgpu::ColorTargetState::from(color_format))],
+                    )),
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil,
                     multisample: wgpu::MultisampleState {
@@ -124,10 +236,7 @@ impl TerrainScene {
     /// Assemble the forward terrain module. `shader_sources` owns the include
     /// expansion (WGSL has no preprocessor) and the two virtual-texture atlas
     /// variants; this layer only picks the variant the device can execute.
-    pub(super) fn preprocess_terrain_shader(
-        device: &wgpu::Device,
-        include_aov_depth: bool,
-    ) -> String {
+    pub(super) fn preprocess_terrain_shader(device: &Device, include_aov_depth: bool) -> String {
         Self::preprocess_terrain_shader_with_orbis(device, include_aov_depth, false)
     }
 
@@ -136,11 +245,8 @@ impl TerrainScene {
         include_aov_depth: bool,
         include_orbis_probe: bool,
     ) -> String {
-        let mut source = if Self::terrain_atlas_is_bindless(device) {
-            crate::shader_sources::terrain_bindless()
-        } else {
-            crate::shader_sources::terrain()
-        };
+        let mut source = select_value!(Self::terrain_atlas_is_bindless(device) =>
+            crate::shader_sources::terrain_bindless(); otherwise crate::shader_sources::terrain());
 
         if !include_orbis_probe {
             for section in ["BINDINGS", "PROBE"] {
@@ -215,13 +321,12 @@ impl TerrainScene {
     /// the identical triple collapses to a single certificate entry.
     fn terrain_atlas_is_bindless(device: &wgpu::Device) -> bool {
         let bindless = super::virtual_texture::bindless_bc_supported(device);
-        if !bindless {
-            crate::core::degradation::record_degradation(
-                "rendering_fallback",
-                "terrain_vt_bindless_atlas",
-                "adapter lacks descriptor indexing; using the single-atlas compatibility path",
-            );
-        }
+        apply_if!(!bindless =>
+        crate::core::degradation::record_degradation(
+            "rendering_fallback",
+            "terrain_vt_bindless_atlas",
+            "adapter lacks descriptor indexing; using the single-atlas compatibility path",
+        ));
         bindless
     }
 
@@ -267,231 +372,96 @@ impl TerrainScene {
         }
     }
 
-    pub(super) fn create_render_pipeline(
+    pub(super) fn create_forward_pipeline(
         device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        light_buffer_layout: &wgpu::BindGroupLayout,
-        ibl_bind_group_layout: &wgpu::BindGroupLayout,
-        shadow_bind_group_layout: &wgpu::BindGroupLayout,
-        fog_bind_group_layout: &wgpu::BindGroupLayout,
-        water_reflection_bind_group_layout: &wgpu::BindGroupLayout,
-        material_layer_bind_group_layout: &wgpu::BindGroupLayout,
+        layouts: TerrainLayouts<'_>,
         color_format: wgpu::TextureFormat,
         sample_count: u32,
-        forward_shader: ForwardShader,
+        geometry: ForwardGeometry,
     ) -> Result<wgpu::RenderPipeline> {
-        let shader_source =
-            forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?;
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            forward_shader.label(),
-            &shader_source,
+        let (shader, layout_label, pipeline_label) = match geometry {
+            ForwardGeometry::Grid(forward_shader) => {
+                let shader_source =
+                    forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?;
+                let shader = crate::core::shader_registry::create_labeled_shader_module(
+                    device,
+                    forward_shader.label(),
+                    &shader_source,
+                );
+                (
+                    shader,
+                    "terrain_pbr_pom.pipeline_layout",
+                    "terrain_pbr_pom.pipeline",
+                )
+            }
+            ForwardGeometry::Clipmap => {
+                let shader_source = Self::preprocess_terrain_shader(device, false);
+                let shader = crate::core::shader_registry::create_labeled_shader_module(
+                    device,
+                    "terrain_pbr_pom.clipmap.shader",
+                    &shader_source,
+                );
+                (
+                    shader,
+                    "terrain_pbr_pom.clipmap.pipeline_layout",
+                    "terrain_pbr_pom.clipmap.pipeline",
+                )
+            }
+        };
+        let layout =
+            device.create_pipeline_layout(&descriptor::pipeline_layout(layout_label, &layouts));
+        let buffers = clipmap_vertex_buffers();
+        let vertex = terrain_vertex(
+            &shader,
+            matches!(geometry, ForwardGeometry::Clipmap),
+            &buffers,
         );
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain_pbr_pom.pipeline_layout"),
-            bind_group_layouts: &[
-                bind_group_layout,         // @group(0): terrain uniforms/textures (bindings 0-11)
-                light_buffer_layout,       // @group(1): lights (bindings 3-5)
-                ibl_bind_group_layout,     // @group(2): IBL (bindings 0-4)
-                &shadow_bind_group_layout, // @group(3): shadows (bindings 0-4)
-                fog_bind_group_layout,     // @group(4): dedicated shared atmosphere (bindings 0-2)
-                water_reflection_bind_group_layout, // @group(5): water reflections (bindings 0-2)
-                material_layer_bind_group_layout, // @group(6): material layers + probes
-            ],
-            push_constant_ranges: &[],
-        });
-
         crate::core::shader_registry::try_create_render_pipeline_scoped(
             device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("terrain_pbr_pom.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: TERRAIN_DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    ..Default::default()
-                },
-                multiview: None,
-            },
-        )
-        .map_err(Into::into)
-    }
-
-    pub(super) fn create_clipmap_render_pipeline(
-        device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        light_buffer_layout: &wgpu::BindGroupLayout,
-        ibl_bind_group_layout: &wgpu::BindGroupLayout,
-        shadow_bind_group_layout: &wgpu::BindGroupLayout,
-        fog_bind_group_layout: &wgpu::BindGroupLayout,
-        water_reflection_bind_group_layout: &wgpu::BindGroupLayout,
-        material_layer_bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> Result<wgpu::RenderPipeline> {
-        // `vs_clipmap_main` lives in the shared terrain_pbr_pom.wgsl module, so
-        // the clipmap geometry path shades through the exact same PBR fragment
-        // stage as the procedural-grid path.
-        let shader_source = Self::preprocess_terrain_shader(device, false);
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "terrain_pbr_pom.clipmap.shader",
-            &shader_source,
-        );
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain_pbr_pom.clipmap.pipeline_layout"),
-            bind_group_layouts: &[
-                bind_group_layout,
-                light_buffer_layout,
-                ibl_bind_group_layout,
-                &shadow_bind_group_layout,
-                fog_bind_group_layout,
-                water_reflection_bind_group_layout,
-                material_layer_bind_group_layout,
-            ],
-            push_constant_ranges: &[],
-        });
-
-        crate::core::shader_registry::try_create_render_pipeline_scoped(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("terrain_pbr_pom.clipmap.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_clipmap_main",
-                    buffers: &[
-                        crate::terrain::clipmap::ClipmapVertex::desc(),
-                        crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
-                    ],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: TERRAIN_DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    ..Default::default()
-                },
-                multiview: None,
-            },
+            &terrain_pipeline(
+                pipeline_label,
+                &layout,
+                vertex,
+                descriptor::fragment_stage(&shader, "fs_main", &[Some(color_format.into())]),
+                sample_count,
+                TerrainDepth::Write,
+            ),
         )
         .map_err(Into::into)
     }
 
     #[cfg(feature = "enable-globe")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_orbis_coverage_pipeline(
         device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        light_buffer_layout: &wgpu::BindGroupLayout,
-        ibl_bind_group_layout: &wgpu::BindGroupLayout,
-        shadow_bind_group_layout: &wgpu::BindGroupLayout,
-        fog_bind_group_layout: &wgpu::BindGroupLayout,
-        water_reflection_bind_group_layout: &wgpu::BindGroupLayout,
-        material_layer_bind_group_layout: &wgpu::BindGroupLayout,
+        layouts: TerrainLayouts<'_>,
         color_format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
+        use crate::core::gpu_types::descriptor;
         let source = Self::preprocess_terrain_shader(device, false);
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
             "orbis.terrain_coverage.shader",
             &source,
         );
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("orbis.terrain_coverage.pipeline_layout"),
-            bind_group_layouts: &[
-                bind_group_layout,
-                light_buffer_layout,
-                ibl_bind_group_layout,
-                shadow_bind_group_layout,
-                fog_bind_group_layout,
-                water_reflection_bind_group_layout,
-                material_layer_bind_group_layout,
-            ],
-            push_constant_ranges: &[],
-        });
+        let layout = device.pipeline_layout("orbis.terrain_coverage.pipeline_layout", &layouts);
         let targets = [
-            Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
+            Some(wgpu::ColorTargetState::from(color_format)),
             None,
             None,
             None,
             None,
-            Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::R8Unorm,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
+            Some(wgpu::ColorTargetState::from(wgpu::TextureFormat::R8Unorm)),
         ];
         crate::core::shader_registry::create_render_pipeline_scoped(
             device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("orbis.terrain_coverage.pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_clipmap_main",
-                    buffers: &[
-                        crate::terrain::clipmap::ClipmapVertex::desc(),
-                        crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
-                    ],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_orbis_coverage",
-                    targets: &targets,
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: TERRAIN_DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+            &terrain_pipeline(
+                "orbis.terrain_coverage.pipeline",
+                &layout,
+                terrain_vertex(&shader, true, &clipmap_vertex_buffers()),
+                descriptor::fragment_stage(&shader, "fs_orbis_coverage", &targets),
+                1,
+                TerrainDepth::Write,
+            ),
         )
     }
 
@@ -505,144 +475,86 @@ impl TerrainScene {
             "terrain_visbuffer_write.shader",
             &shader_source,
         );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain.visbuffer.write.pipeline_layout"),
-            bind_group_layouts: &[bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout =
+            device.layout_for("terrain.visbuffer.write.pipeline_layout", bind_group_layout);
         crate::core::shader_registry::with_error_scope(
             device,
             "terrain.visbuffer.write.pipeline",
             || {
                 crate::core::shader_registry::create_render_pipeline_scoped(
                     device,
-                    &wgpu::RenderPipelineDescriptor {
-                        label: Some("terrain.visbuffer.write.pipeline"),
-                        layout: Some(&pipeline_layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: "vs_clipmap_main",
-                            buffers: &[
-                                crate::terrain::clipmap::ClipmapVertex::desc(),
-                                crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
-                            ],
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: "fs_visibility",
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::R32Uint,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: TERRAIN_DEPTH_FORMAT,
-                            depth_write_enabled: true,
-                            depth_compare: wgpu::CompareFunction::Less,
-                            stencil: wgpu::StencilState::default(),
-                            bias: wgpu::DepthBiasState::default(),
-                        }),
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview: None,
-                    },
+                    &terrain_pipeline(
+                        "terrain.visbuffer.write.pipeline",
+                        &pipeline_layout,
+                        descriptor::vertex_stage(
+                            &shader,
+                            "vs_clipmap_main",
+                            &clipmap_vertex_buffers(),
+                        ),
+                        descriptor::fragment_stage(
+                            &shader,
+                            "fs_visibility",
+                            &[Some(wgpu::TextureFormat::R32Uint.into())],
+                        ),
+                        1,
+                        TerrainDepth::Write,
+                    ),
                 )
             },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_clipmap_visibility_resolve_pipeline(
         device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        light_buffer_layout: &wgpu::BindGroupLayout,
-        ibl_bind_group_layout: &wgpu::BindGroupLayout,
-        shadow_bind_group_layout: &wgpu::BindGroupLayout,
-        fog_bind_group_layout: &wgpu::BindGroupLayout,
-        water_reflection_bind_group_layout: &wgpu::BindGroupLayout,
-        material_layer_bind_group_layout: &wgpu::BindGroupLayout,
+        layouts: TerrainLayouts<'_>,
         visibility_resolve_bind_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
+        use crate::core::gpu_types::descriptor;
         let shader_source = Self::preprocess_visibility_resolve_shader(device);
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
             "terrain_visbuffer_resolve.shader",
             &shader_source,
         );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain.visbuffer.resolve.pipeline_layout"),
-            bind_group_layouts: &[
-                bind_group_layout,
-                light_buffer_layout,
-                ibl_bind_group_layout,
-                shadow_bind_group_layout,
-                fog_bind_group_layout,
-                water_reflection_bind_group_layout,
-                material_layer_bind_group_layout,
-                visibility_resolve_bind_group_layout,
-            ],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.create_pipeline_layout(&descriptor::pipeline_layout(
+            "terrain.visbuffer.resolve.pipeline_layout",
+            &with_extra_group(layouts, visibility_resolve_bind_group_layout),
+        ));
         crate::core::shader_registry::with_error_scope(
             device,
             "terrain.visbuffer.resolve.pipeline",
             || {
                 crate::core::shader_registry::create_render_pipeline_scoped(
                     device,
-                    &wgpu::RenderPipelineDescriptor {
-                        label: Some("terrain.visbuffer.resolve.pipeline"),
-                        layout: Some(&pipeline_layout),
-                        vertex: wgpu::VertexState {
+                    &terrain_pipeline(
+                        "terrain.visbuffer.resolve.pipeline",
+                        &pipeline_layout,
+                        wgpu::VertexState {
                             module: &shader,
                             entry_point: "vs_clipmap_main",
-                            buffers: &[
-                                crate::terrain::clipmap::ClipmapVertex::desc(),
-                                crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
-                            ],
+                            buffers: &clipmap_vertex_buffers(),
                         },
-                        fragment: Some(wgpu::FragmentState {
+                        wgpu::FragmentState {
                             module: &shader,
                             entry_point: "fs_visibility_geometry",
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: color_format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: TERRAIN_DEPTH_FORMAT,
-                            depth_write_enabled: false,
-                            depth_compare: wgpu::CompareFunction::Equal,
-                            stencil: wgpu::StencilState::default(),
-                            bias: wgpu::DepthBiasState::default(),
-                        }),
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview: None,
-                    },
+                            targets: &[Some(color_format.into())],
+                        },
+                        1,
+                        TerrainDepth::Equal,
+                    ),
                 )
             },
         )
     }
 
-    pub(super) fn create_blit_pipeline(
-        device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        Self::create_fullscreen_blit_pipeline(
-            device,
-            bind_group_layout,
-            color_format,
-            sample_count,
-            "terrain.blit.pipeline",
-            "terrain.blit.shader",
-            include_str!("../../shaders/terrain_blit.wgsl"),
-            None,
-        )
+    blit_pipelines! {
+        pub(super) create_blit_pipeline {
+            pipeline: "terrain.blit.pipeline",
+            shader: "terrain.blit.shader",
+            source: include_str!("../../shaders/terrain_blit.wgsl"),
+            depth: None,
+        }
     }
 
     pub(super) fn create_media_tonemap_pipeline(
@@ -654,53 +566,15 @@ impl TerrainScene {
         wgpu::Sampler,
         wgpu::Sampler,
     ) {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nephele.media.tonemap.bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        use crate::core::gpu_types::{descriptor, layout};
+        let bind_group_layout = layout::for_stage!(
+            device, "nephele.media.tonemap.bind_group_layout", wgpu::ShaderStages::FRAGMENT;
+            0 => unfilterable_texture_2d,
+            1 => sampler(wgpu::SamplerBindingType::NonFiltering),
+            2 => uniform,
+            3 => filterable_texture(wgpu::TextureViewDimension::D3),
+            4 => filtering_sampler,
+        );
         let source = format!(
             "{}\n{}\n{}",
             include_str!("../../shaders/includes/determinism.wgsl"),
@@ -712,142 +586,52 @@ impl TerrainScene {
             "nephele.media.tonemap.shader",
             &source,
         );
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nephele.media.tonemap.pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
+        let layout = device.layout_for("nephele.media.tonemap.pipeline_layout", &bind_group_layout);
+        let pipeline = descriptor::fullscreen_main(
             device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("nephele.media.tonemap.pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+            "nephele.media.tonemap.pipeline",
+            &layout,
+            &shader,
+            color_format,
         );
-        let hdr_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("nephele.media.tonemap.hdr_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("nephele.media.tonemap.lut_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let hdr_sampler = device.create_sampler(&descriptor::labeled_sampler(
+            "nephele.media.tonemap.hdr_sampler",
+        ));
+        let lut_sampler = device.linear_sampler(
+            "nephele.media.tonemap.lut_sampler",
+            wgpu::FilterMode::Nearest,
+        );
         (bind_group_layout, pipeline, hdr_sampler, lut_sampler)
     }
 
-    pub(super) fn create_depth_blit_pipeline(
-        device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
+    blit_pipelines! {
         // This pass clears depth for the terrain scene and draws only color, so it needs a
         // depth-compatible pipeline that never overwrites the cleared depth buffer.
-        Self::create_fullscreen_blit_pipeline(
-            device,
-            bind_group_layout,
-            color_format,
-            sample_count,
-            "terrain.blit.depth.pipeline",
-            "terrain.blit.depth.shader",
-            include_str!("../../shaders/terrain_blit.wgsl"),
-            Some(wgpu::DepthStencilState {
-                format: TERRAIN_DEPTH_FORMAT,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-        )
-    }
-
-    #[cfg(feature = "enable-globe")]
-    pub(in crate::terrain::renderer) fn create_orbis_globe_background_pipeline(
-        device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        Self::create_fullscreen_blit_pipeline(
-            device,
-            bind_group_layout,
-            color_format,
-            sample_count,
-            "orbis.globe.background.pipeline",
-            "orbis.globe.background.shader",
-            crate::shader_sources::orbis_globe_background(),
-            None,
-        )
-    }
-
-    pub(super) fn create_aether_depth_blit_pipeline(
-        device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        let source = crate::shader_sources::aether_blit();
-        Self::create_fullscreen_blit_pipeline(
-            device,
-            bind_group_layout,
-            color_format,
-            sample_count,
-            "terrain.aether.blit.depth.pipeline",
-            "terrain.aether.blit.shader",
-            &source,
-            Some(wgpu::DepthStencilState {
-                format: TERRAIN_DEPTH_FORMAT,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-        )
-    }
-
-    pub(super) fn create_normal_blit_pipeline(
-        device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        Self::create_fullscreen_blit_pipeline(
-            device,
-            bind_group_layout,
-            color_format,
-            sample_count,
-            "terrain.blit.normal.pipeline",
-            "terrain.blit.normal.shader",
-            include_str!("../../shaders/terrain_normal_blit.wgsl"),
-            None,
-        )
+        pub(super) create_depth_blit_pipeline {
+            pipeline: "terrain.blit.depth.pipeline",
+            shader: "terrain.blit.depth.shader",
+            source: include_str!("../../shaders/terrain_blit.wgsl"),
+            depth: Some(descriptor::depth_test(TERRAIN_DEPTH_FORMAT, false, wgpu::CompareFunction::Always)),
+        }
+        #[cfg(feature = "enable-globe")]
+        pub(in crate::terrain::renderer) create_orbis_globe_background_pipeline {
+            pipeline: "orbis.globe.background.pipeline",
+            shader: "orbis.globe.background.shader",
+            source: crate::shader_sources::orbis_globe_background(),
+            depth: None,
+        }
+        pub(super) create_aether_depth_blit_pipeline {
+            pipeline: "terrain.aether.blit.depth.pipeline",
+            shader: "terrain.aether.blit.shader",
+            source: &crate::shader_sources::aether_blit(),
+            depth: Some(descriptor::depth_test(TERRAIN_DEPTH_FORMAT, false, wgpu::CompareFunction::Always)),
+        }
+        pub(super) create_normal_blit_pipeline {
+            pipeline: "terrain.blit.normal.pipeline",
+            shader: "terrain.blit.normal.shader",
+            source: include_str!("../../shaders/terrain_normal_blit.wgsl"),
+            depth: None,
+        }
     }
 
     /// M1: Create AOV-enabled render pipeline with multiple render targets
@@ -858,20 +642,17 @@ impl TerrainScene {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn create_aov_render_pipeline(
         device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        light_buffer_layout: &wgpu::BindGroupLayout,
-        ibl_bind_group_layout: &wgpu::BindGroupLayout,
-        shadow_bind_group_layout: &wgpu::BindGroupLayout,
-        fog_bind_group_layout: &wgpu::BindGroupLayout,
-        water_reflection_bind_group_layout: &wgpu::BindGroupLayout,
-        material_layer_bind_group_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        sample_count: u32,
-        output_mask: u8,
-        include_source_id: bool,
-        clipmap_geometry: bool,
-        categorical_history: bool,
+        layouts: TerrainLayouts<'_>,
+        AovPipelineKey {
+            sample_count,
+            color_format,
+            output_mask,
+            include_source_id,
+            clipmap_geometry,
+            categorical_history,
+        }: AovPipelineKey,
     ) -> Result<wgpu::RenderPipeline> {
+        use crate::core::gpu_types::{descriptor, layout};
         let mut shader_source = Self::preprocess_terrain_shader(device, true);
         let history_layout = if categorical_history {
             anyhow::ensure!(
@@ -879,19 +660,10 @@ impl TerrainScene {
                 "categorical history requires terrain bind group 7"
             );
             shader_source = crate::shader_sources::with_terrain_categorical_history(shader_source)?;
-            Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("terrain.categorical_history"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            }))
+            Some(device.bind_group_layout(
+                "terrain.categorical_history",
+                &[layout::uint_texture_2d(0, wgpu::ShaderStages::FRAGMENT)],
+            ))
         } else {
             None
         };
@@ -901,107 +673,44 @@ impl TerrainScene {
             &shader_source,
         );
 
-        let mut bind_group_layouts = vec![
-            bind_group_layout,
-            light_buffer_layout,
-            ibl_bind_group_layout,
-            shadow_bind_group_layout,
-            fog_bind_group_layout,
-            water_reflection_bind_group_layout,
-            material_layer_bind_group_layout,
-        ];
-        bind_group_layouts.extend(history_layout.as_ref());
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain_pbr_pom.aov.pipeline_layout"),
-            bind_group_layouts: &bind_group_layouts,
-            push_constant_ranges: &[],
-        });
+        let groups;
+        let layout_entries: &[_] = if let Some(history) = history_layout.as_ref() {
+            groups = with_extra_group(layouts, history);
+            &groups
+        } else {
+            &layouts
+        };
+        let pipeline_layout =
+            device.pipeline_layout("terrain_pbr_pom.aov.pipeline_layout", layout_entries);
 
         // M1: AOV pipeline with beauty plus only the requested auxiliary
         // targets. `None` preserves WGSL location numbering without allocating,
         // clearing, writing, or resolving an unused RGBA16F texture.
-        // Target 0: Beauty (tonemapped color)
-        // Target 1: Albedo (base color before lighting)
-        // Target 2: Normal (normalized world-space normal, signed float)
-        // Target 3: Depth (linear depth normalized)
-        // Target 4 (optional, VERITAS): per-pixel VT source id (R32Uint)
-        let mut targets = vec![
-            // Target 0: Beauty
-            Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            // Target 1: Albedo
-            (output_mask & super::aov::AOV_ALBEDO_BIT != 0).then_some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            // Target 2: Normal
-            (output_mask & super::aov::AOV_NORMAL_BIT != 0).then_some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            // Target 3: Depth
-            (output_mask & super::aov::AOV_DEPTH_BIT != 0).then_some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-        ];
-        if include_source_id {
-            targets.push(Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::R32Uint,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }));
-        }
-        let clipmap_vertex_buffers = [
-            crate::terrain::clipmap::ClipmapVertex::desc(),
-            crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
-        ];
-        let (vertex_entry, vertex_buffers): (&str, &[wgpu::VertexBufferLayout]) =
-            if clipmap_geometry {
-                ("vs_clipmap_main", &clipmap_vertex_buffers)
-            } else {
-                ("vs_main", &[])
-            };
-        let pipeline_label = if clipmap_geometry {
-            "terrain_pbr_pom.aov.clipmap.pipeline"
-        } else {
-            "terrain_pbr_pom.aov.pipeline"
-        };
+        let mut targets = vec![Some(color_format.into())];
+        targets.extend(
+            [
+                super::aov::AOV_ALBEDO_BIT,
+                super::aov::AOV_NORMAL_BIT,
+                super::aov::AOV_DEPTH_BIT,
+            ]
+            .map(|bit| (output_mask & bit != 0).then_some(wgpu::TextureFormat::Rgba16Float.into())),
+        );
+        apply_if!(include_source_id =>
+            targets.push(Some(wgpu::ColorTargetState::from(wgpu::TextureFormat::R32Uint,))));
+        let buffers = clipmap_vertex_buffers();
+        let vertex = terrain_vertex(&shader, clipmap_geometry, &buffers);
+        let pipeline_label = select_value!(clipmap_geometry =>
+            "terrain_pbr_pom.aov.clipmap.pipeline"; otherwise "terrain_pbr_pom.aov.pipeline");
         crate::core::shader_registry::try_create_render_pipeline_scoped(
             device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some(pipeline_label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: vertex_entry,
-                    buffers: vertex_buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_aov_main",
-                    targets: &targets,
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: TERRAIN_DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    ..Default::default()
-                },
-                multiview: None,
-            },
+            &terrain_pipeline(
+                pipeline_label,
+                &pipeline_layout,
+                vertex,
+                descriptor::fragment_stage(&shader, "fs_aov_main", &targets),
+                sample_count,
+                TerrainDepth::Write,
+            ),
         )
         .map_err(Into::into)
     }
@@ -1022,28 +731,13 @@ impl TerrainScene {
             "concordia.geometry.shader",
             &source,
         );
-        let light = self
-            .light_buffer
-            .lock()
-            .map_err(|_| anyhow!("light buffer mutex poisoned"))?;
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("concordia.geometry.layout"),
-            bind_group_layouts: &[
-                &self.bind_group_layout,
-                light.bind_group_layout(),
-                &self.ibl_bind_group_layout,
-                &self.shadow_bind_group_layout,
-                &self.fog_bind_group_layout,
-                &self.water_reflection_bind_group_layout,
-                &self.material_layer_bind_group_layout,
-                frame_layout,
-            ],
-            push_constant_ranges: &[],
-        });
-        let buffers = [
-            crate::terrain::clipmap::ClipmapVertex::desc(),
-            crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance::desc(),
-        ];
+        let light = lock_resource(&self.light_buffer, "light buffer mutex poisoned")?;
+        let groups = with_extra_group(
+            self.terrain_layouts(light.bind_group_layout()),
+            frame_layout,
+        );
+        let layout = device.pipeline_layout("concordia.geometry.layout", &groups);
+        let buffers = clipmap_vertex_buffers();
         let clipmap = is_clipmap_camera_mode(&params.camera_mode);
         Ok(crate::core::shader_registry::with_error_scope(
             device,
@@ -1051,36 +745,20 @@ impl TerrainScene {
             || {
                 crate::core::shader_registry::create_render_pipeline_scoped(
                     device,
-                    &wgpu::RenderPipelineDescriptor {
-                        label: Some("concordia.geometry.pipeline"),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: if clipmap {
-                                "vs_clipmap_main"
-                            } else {
-                                "vs_main"
-                            },
-                            buffers: if clipmap { &buffers } else { &[] },
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: "fs_concordia",
-                            targets: &crate::core::gbuffer::GBuffer::geometry_targets(
+                    &terrain_pipeline(
+                        "concordia.geometry.pipeline",
+                        &layout,
+                        terrain_vertex(&shader, clipmap, &buffers),
+                        descriptor::fragment_stage(
+                            &shader,
+                            "fs_concordia",
+                            &crate::core::gbuffer::GBuffer::geometry_targets(
                                 wgpu::TextureFormat::Rgba16Float,
                             ),
-                        }),
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: TERRAIN_DEPTH_FORMAT,
-                            depth_write_enabled: true,
-                            depth_compare: wgpu::CompareFunction::Less,
-                            stencil: Default::default(),
-                            bias: Default::default(),
-                        }),
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview: None,
-                    },
+                        ),
+                        1,
+                        TerrainDepth::Write,
+                    ),
                 )
             },
         ))
@@ -1094,16 +772,32 @@ mod forward_shader_tests {
     #[test]
     fn local_shadow_variants_validate_for_both_material_atlases() {
         use ShadowTechnique::*;
-        for source in [crate::shader_sources::terrain(), crate::shader_sources::terrain_bindless()] {
-            assert_eq!(ForwardShader::General.specialize(source.clone()).unwrap(), source);
-            for filter in [None, Some(Hard), Some(PCF), Some(PCSS), Some(VSM), Some(EVSM), Some(MSM)] {
+        for source in [
+            crate::shader_sources::terrain(),
+            crate::shader_sources::terrain_bindless(),
+        ] {
+            assert_eq!(
+                ForwardShader::General.specialize(source.clone()).unwrap(),
+                source
+            );
+            for filter in [
+                None,
+                Some(Hard),
+                Some(PCF),
+                Some(PCSS),
+                Some(VSM),
+                Some(EVSM),
+                Some(MSM),
+            ] {
                 let shader = ForwardShader::Local(filter);
                 let local = shader.specialize(source.clone()).unwrap();
                 if let Some(filter) = filter {
                     assert!(local.contains(&format!("let technique = {}u;", filter.as_u32())));
                     assert!(!local.contains("let technique = csm_uniforms.technique;"));
                 } else {
-                    assert!(!local.contains("return csm_uniforms.cascade_count != 0u && !orbis_globe_active();"));
+                    assert!(!local.contains(
+                        "return csm_uniforms.cascade_count != 0u && !orbis_globe_active();"
+                    ));
                 }
                 let module = naga::front::wgsl::parse_str(&local).expect("local terrain WGSL");
                 naga::valid::Validator::new(

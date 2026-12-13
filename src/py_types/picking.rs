@@ -1,22 +1,15 @@
 use super::super::*;
 
 // Feature B: Picking system Python bindings
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "PickResult")]
+#[pyclass(get_all, module = "forge3d._forge3d", name = "PickResult")]
 pub struct PyPickResult {
-    #[pyo3(get)]
     pub feature_id: u32,
-    #[pyo3(get)]
     pub screen_x: u32,
-    #[pyo3(get)]
     pub screen_y: u32,
-    #[pyo3(get)]
     pub world_pos: Option<(f64, f64, f64)>,
-    #[pyo3(get)]
     pub layer_name: Option<String>,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyPickResult {
     #[new]
@@ -38,7 +31,6 @@ impl PyPickResult {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<crate::picking::PickResult> for PyPickResult {
     fn from(r: crate::picking::PickResult) -> Self {
         Self {
@@ -52,22 +44,15 @@ impl From<crate::picking::PickResult> for PyPickResult {
 }
 
 // Plan 2: Terrain query result Python bindings
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "TerrainQueryResult")]
+#[pyclass(get_all, module = "forge3d._forge3d", name = "TerrainQueryResult")]
 pub struct PyTerrainQueryResult {
-    #[pyo3(get)]
     pub elevation: f32,
-    #[pyo3(get)]
     pub slope: f32,
-    #[pyo3(get)]
     pub aspect: f32,
-    #[pyo3(get)]
     pub world_pos: (f64, f64, f64),
-    #[pyo3(get)]
     pub normal: (f32, f32, f32),
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyTerrainQueryResult {
     #[new]
@@ -89,7 +74,6 @@ impl PyTerrainQueryResult {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<crate::picking::TerrainQueryResult> for PyTerrainQueryResult {
     fn from(r: crate::picking::TerrainQueryResult) -> Self {
         Self {
@@ -103,29 +87,19 @@ impl From<crate::picking::TerrainQueryResult> for PyTerrainQueryResult {
 }
 
 // Plan 3: Rich pick result with full attributes
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "RichPickResult")]
+#[pyclass(get_all, module = "forge3d._forge3d", name = "RichPickResult")]
 #[derive(Clone)]
 pub struct PyRichPickResult {
-    #[pyo3(get)]
     pub feature_id: u32,
-    #[pyo3(get)]
     pub layer_name: String,
-    #[pyo3(get)]
     pub world_pos: (f64, f64, f64),
-    #[pyo3(get)]
     pub attributes: std::collections::HashMap<String, String>,
-    #[pyo3(get)]
     pub hit_distance: f32,
-    #[pyo3(get)]
     pub terrain_elevation: Option<f32>,
-    #[pyo3(get)]
     pub terrain_slope: Option<f32>,
-    #[pyo3(get)]
     pub terrain_aspect: Option<f32>,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyRichPickResult {
     #[new]
@@ -155,7 +129,6 @@ impl PyRichPickResult {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<crate::picking::RichPickResult> for PyRichPickResult {
     fn from(r: crate::picking::RichPickResult) -> Self {
         let (terrain_elevation, terrain_slope, terrain_aspect) = if let Some(info) = r.terrain_info
@@ -179,15 +152,12 @@ impl From<crate::picking::RichPickResult> for PyRichPickResult {
 }
 
 // Plan 3: Lasso state class (string-based for simplicity)
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "LassoState")]
+#[pyclass(get_all, module = "forge3d._forge3d", name = "LassoState")]
 #[derive(Clone)]
 pub struct PyLassoState {
-    #[pyo3(get)]
     pub state: String,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyLassoState {
     #[new]
@@ -240,27 +210,18 @@ impl PyLassoState {
 }
 
 // Plan 3: Heightfield hit result
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "HeightfieldHit")]
+#[pyclass(get_all, module = "forge3d._forge3d", name = "HeightfieldHit")]
 #[derive(Clone)]
 pub struct PyHeightfieldHit {
-    #[pyo3(get)]
     pub position: (f32, f32, f32),
-    #[pyo3(get)]
     pub t: f32,
-    #[pyo3(get)]
     pub uv: (f32, f32),
-    #[pyo3(get)]
     pub elevation: f32,
-    #[pyo3(get)]
     pub normal: (f32, f32, f32),
-    #[pyo3(get)]
     pub slope: f32,
-    #[pyo3(get)]
     pub aspect: f32,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyHeightfieldHit {
     fn __repr__(&self) -> String {
@@ -271,7 +232,6 @@ impl PyHeightfieldHit {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<crate::picking::HeightfieldHit> for PyHeightfieldHit {
     fn from(h: crate::picking::HeightfieldHit) -> Self {
         Self {

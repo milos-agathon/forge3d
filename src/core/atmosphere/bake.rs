@@ -28,32 +28,18 @@ pub enum AtmosphereError {
     UnsupportedPrecomputedConfig(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LutDimensions {
-    pub transmittance_mu: u32,
-    pub transmittance_height: u32,
-    pub scattering_mu_view: u32,
-    pub scattering_mu_sun: u32,
-    pub scattering_height: u32,
-    pub scattering_nu: u32,
-    pub aerial_distance: u32,
-    pub aerial_mu_view: u32,
-    pub aerial_height: u32,
-}
-
-impl Default for LutDimensions {
-    fn default() -> Self {
-        Self {
-            transmittance_mu: 32,
-            transmittance_height: 8,
-            scattering_mu_view: 17,
-            scattering_mu_sun: 17,
-            scattering_height: 8,
-            scattering_nu: 16,
-            aerial_distance: 8,
-            aerial_mu_view: 8,
-            aerial_height: 8,
-        }
+settings_with_defaults! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LutDimensions {
+        pub transmittance_mu: u32 = 32,
+        pub transmittance_height: u32 = 8,
+        pub scattering_mu_view: u32 = 17,
+        pub scattering_mu_sun: u32 = 17,
+        pub scattering_height: u32 = 8,
+        pub scattering_nu: u32 = 16,
+        pub aerial_distance: u32 = 8,
+        pub aerial_mu_view: u32 = 8,
+        pub aerial_height: u32 = 8,
     }
 }
 
@@ -73,26 +59,16 @@ impl LutDimensions {
     }
 
     fn validate(self) -> Result<(), AtmosphereError> {
-        let axes = [
-            self.transmittance_mu,
-            self.transmittance_height,
-            self.scattering_mu_view,
-            self.scattering_mu_sun,
-            self.scattering_height,
-            self.scattering_nu,
-            self.aerial_distance,
-            self.aerial_mu_view,
-            self.aerial_height,
-        ];
-        if axes.iter().any(|&axis| axis < 2) {
-            return Err(AtmosphereError::InvalidConfig(
+        let axes = field_values!(self;
+            transmittance_mu, transmittance_height, scattering_mu_view, scattering_mu_sun,
+            scattering_height, scattering_nu, aerial_distance, aerial_mu_view, aerial_height,
+        );
+        reject_if! {
+            via AtmosphereError::InvalidConfig;
+            axes.iter().any(|&axis| axis < 2) =>
                 "every atmosphere LUT axis must contain at least two samples".into(),
-            ));
-        }
-        if axes.iter().any(|&axis| axis > 256) {
-            return Err(AtmosphereError::InvalidConfig(
+            axes.iter().any(|&axis| axis > 256) =>
                 "atmosphere LUT axes are capped at 256 samples".into(),
-            ));
         }
         Ok(())
     }
@@ -128,103 +104,48 @@ impl LutDimensions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct AtmosphereConfig {
-    pub turbidity: f32,
-    pub ozone_du: f32,
-    pub mie_g: f32,
-    pub bottom_radius_m: f32,
-    pub top_radius_m: f32,
-    pub rayleigh_scale_height_m: f32,
-    pub mie_scale_height_m: f32,
-    pub max_aerial_distance_m: f32,
-    pub ground_albedo: f32,
-    pub scattering_orders: u32,
-    pub dimensions: LutDimensions,
-}
-
-impl Default for AtmosphereConfig {
-    fn default() -> Self {
-        Self {
-            turbidity: 2.0,
-            ozone_du: PRECOMPUTED_OZONE_DU,
-            mie_g: PRECOMPUTED_MIE_G,
-            bottom_radius_m: 6_360_000.0,
-            top_radius_m: 6_460_000.0,
-            rayleigh_scale_height_m: 8_000.0,
-            mie_scale_height_m: 1_200.0,
-            max_aerial_distance_m: 160_000.0,
-            ground_albedo: 0.3,
-            scattering_orders: 4,
-            dimensions: LutDimensions::default(),
-        }
+settings_with_defaults! {
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct AtmosphereConfig {
+        pub turbidity: f32 = 2.0,
+        pub ozone_du: f32 = PRECOMPUTED_OZONE_DU,
+        pub mie_g: f32 = PRECOMPUTED_MIE_G,
+        pub bottom_radius_m: f32 = 6_360_000.0,
+        pub top_radius_m: f32 = 6_460_000.0,
+        pub rayleigh_scale_height_m: f32 = 8_000.0,
+        pub mie_scale_height_m: f32 = 1_200.0,
+        pub max_aerial_distance_m: f32 = 160_000.0,
+        pub ground_albedo: f32 = 0.3,
+        pub scattering_orders: u32 = 4,
+        pub dimensions: LutDimensions = LutDimensions::default(),
     }
 }
 
 impl AtmosphereConfig {
     pub fn validate(&self) -> Result<(), AtmosphereError> {
-        let finite = [
-            self.turbidity,
-            self.ozone_du,
-            self.mie_g,
-            self.bottom_radius_m,
-            self.top_radius_m,
-            self.rayleigh_scale_height_m,
-            self.mie_scale_height_m,
-            self.max_aerial_distance_m,
-            self.ground_albedo,
-        ];
-        if finite.iter().any(|v| !v.is_finite()) {
-            return Err(AtmosphereError::InvalidConfig(
-                "all scalar parameters must be finite".into(),
-            ));
-        }
-        if !(1.0..=10.0).contains(&self.turbidity) {
-            return Err(AtmosphereError::InvalidConfig(
-                "turbidity must be in [1, 10]".into(),
-            ));
-        }
-        if !(0.0..=600.0).contains(&self.ozone_du) {
-            return Err(AtmosphereError::InvalidConfig(
-                "ozone must be in [0, 600] DU".into(),
-            ));
-        }
-        if !(0.0..=0.99).contains(&self.mie_g) {
-            return Err(AtmosphereError::InvalidConfig(
-                "mie_g must be in [0, 0.99]".into(),
-            ));
-        }
-        if self.bottom_radius_m <= 0.0 || self.top_radius_m <= self.bottom_radius_m {
-            return Err(AtmosphereError::InvalidConfig(
+        let finite = field_values!(self;
+            turbidity, ozone_du, mie_g, bottom_radius_m, top_radius_m, rayleigh_scale_height_m,
+            mie_scale_height_m, max_aerial_distance_m, ground_albedo,
+        );
+        reject_if! {
+            via AtmosphereError::InvalidConfig;
+            finite.iter().any(|v| !v.is_finite()) => "all scalar parameters must be finite".into(),
+            !(1.0..=10.0).contains(&self.turbidity) => "turbidity must be in [1, 10]".into(),
+            !(0.0..=600.0).contains(&self.ozone_du) => "ozone must be in [0, 600] DU".into(),
+            !(0.0..=0.99).contains(&self.mie_g) => "mie_g must be in [0, 0.99]".into(),
+            self.bottom_radius_m <= 0.0 || self.top_radius_m <= self.bottom_radius_m =>
                 "top radius must exceed a positive bottom radius".into(),
-            ));
-        }
-        if self.rayleigh_scale_height_m <= 0.0
-            || self.mie_scale_height_m <= 0.0
-            || self.max_aerial_distance_m <= 0.0
-        {
-            return Err(AtmosphereError::InvalidConfig(
+            self.rayleigh_scale_height_m <= 0.0
+                || self.mie_scale_height_m <= 0.0
+                || self.max_aerial_distance_m <= 0.0 =>
                 "scale heights and aerial distance must be positive".into(),
-            ));
-        }
-        if !(0.0..=1.0).contains(&self.ground_albedo) {
-            return Err(AtmosphereError::InvalidConfig(
-                "ground albedo must be in [0, 1]".into(),
-            ));
-        }
-        if !(2..=8).contains(&self.scattering_orders) {
-            return Err(AtmosphereError::InvalidConfig(
-                "scattering_orders must be in [2, 8]".into(),
-            ));
+            !(0.0..=1.0).contains(&self.ground_albedo) => "ground albedo must be in [0, 1]".into(),
+            !(2..=8).contains(&self.scattering_orders) => "scattering_orders must be in [2, 8]".into(),
         }
         self.dimensions.validate()?;
         let bytes = self.dimensions.payload_bytes()?;
-        if bytes > HOST_VISIBLE_LIMIT_BYTES {
-            return Err(AtmosphereError::BudgetExceeded {
-                requested: bytes,
-                limit: HOST_VISIBLE_LIMIT_BYTES,
-            });
-        }
+        reject_if!(bytes > HOST_VISIBLE_LIMIT_BYTES =>
+            AtmosphereError::BudgetExceeded { requested: bytes, limit: HOST_VISIBLE_LIMIT_BYTES });
         Ok(())
     }
 
@@ -254,29 +175,15 @@ pub struct AtmosphereLutMetadata {
 }
 
 impl AtmosphereLutMetadata {
-    pub fn config(&self) -> &AtmosphereConfig {
-        &self.config
-    }
-    pub fn dimensions(&self) -> LutDimensions {
-        self.dimensions
-    }
-    pub fn wavelengths_nm(&self) -> &[f32; NUM_WAVELENGTHS] {
-        &self.wavelengths_nm
-    }
-    pub fn scattering_orders(&self) -> u32 {
-        self.scattering_orders
-    }
-    pub fn scattering_lut_semantics(&self) -> &'static str {
-        self.scattering_lut_semantics
-    }
-    pub fn storage_format(&self) -> &'static str {
-        self.storage_format
-    }
-    pub fn is_precomputed(&self) -> bool {
-        self.precomputed
-    }
-    pub fn precomputed_turbidity_bracket(&self) -> Option<[f32; 2]> {
-        self.precomputed_turbidity_bracket
+    field_getters! {
+        pub fn config(&self) -> &AtmosphereConfig = &config;
+        pub fn dimensions(&self) -> LutDimensions = dimensions;
+        pub fn wavelengths_nm(&self) -> &[f32; NUM_WAVELENGTHS] = &wavelengths_nm;
+        pub fn scattering_orders(&self) -> u32 = scattering_orders;
+        pub fn scattering_lut_semantics(&self) -> &'static str = scattering_lut_semantics;
+        pub fn storage_format(&self) -> &'static str = storage_format;
+        pub fn is_precomputed(&self) -> bool = precomputed;
+        pub fn precomputed_turbidity_bracket(&self) -> Option<[f32; 2]> = precomputed_turbidity_bracket;
     }
 }
 
@@ -332,33 +239,25 @@ impl LutData {
                 n.checked_mul(u64::from(axis))
             })
             .ok_or(AtmosphereError::DimensionOverflow)?;
-        if texels.len() as u64 != expected {
-            return Err(AtmosphereError::InvalidConfig(format!(
-                "RGBA16F payload has {} components, expected {expected}",
-                texels.len()
-            )));
-        }
-        if texels.iter().any(|v| !v.is_finite()) {
-            return Err(AtmosphereError::InvalidConfig(
+        reject_if! {
+            via AtmosphereError::InvalidConfig;
+            texels.len() as u64 != expected =>
+                format!("RGBA16F payload has {} components, expected {expected}", texels.len()),
+            texels.iter().any(|v| !v.is_finite()) =>
                 "LUT payload contains a non-finite half value".into(),
-            ));
         }
         Ok(Self { dimensions, texels })
     }
     pub fn byte_size(&self) -> u64 {
         (self.texels.len() * 2) as u64
     }
-    pub fn dimensions(&self) -> [u32; 3] {
-        self.dimensions
-    }
-    pub fn texels(&self) -> &[f16] {
-        &self.texels
+    field_getters! {
+        pub fn dimensions(&self) -> [u32; 3] = dimensions;
+        pub fn texels(&self) -> &[f16] = &texels;
     }
     pub fn as_le_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.texels.len() * 2);
-        for v in &self.texels {
-            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
+        extend_slices!(bytes, for v in &self.texels => &v.to_bits().to_le_bytes());
         bytes
     }
     pub fn rgba_f32(&self) -> Vec<f32> {
@@ -376,20 +275,18 @@ impl LutData {
             frac[a] = p - lo[a] as f32;
         }
         let mut out = [0.0; 4];
-        for z in 0..2 {
-            for y in 0..2 {
-                for x in 0..2 {
-                    let w = (if x == 0 { 1.0 - frac[0] } else { frac[0] })
-                        * (if y == 0 { 1.0 - frac[1] } else { frac[1] })
-                        * (if z == 0 { 1.0 - frac[2] } else { frac[2] });
-                    let v = self.fetch_rgba(
-                        if x == 0 { lo[0] } else { hi[0] },
-                        if y == 0 { lo[1] } else { hi[1] },
-                        if z == 0 { lo[2] } else { hi[2] },
-                    );
-                    for c in 0..4 {
-                        out[c] += w * v[c];
-                    }
+        for (z, y) in crate::util::grid_indices(0..2, 0..2) {
+            for x in 0..2 {
+                let w = (if x == 0 { 1.0 - frac[0] } else { frac[0] })
+                    * (if y == 0 { 1.0 - frac[1] } else { frac[1] })
+                    * (if z == 0 { 1.0 - frac[2] } else { frac[2] });
+                let v = self.fetch_rgba(
+                    if x == 0 { lo[0] } else { hi[0] },
+                    if y == 0 { lo[1] } else { hi[1] },
+                    if z == 0 { lo[2] } else { hi[2] },
+                );
+                for c in 0..4 {
+                    out[c] += w * v[c];
                 }
             }
         }
@@ -423,23 +320,13 @@ pub struct AtmosphereLuts {
 }
 
 impl AtmosphereLuts {
-    pub fn metadata(&self) -> &AtmosphereLutMetadata {
-        &self.metadata
-    }
-    pub fn transmittance(&self) -> &LutData {
-        &self.transmittance
-    }
-    pub fn single_scattering(&self) -> &LutData {
-        &self.single_scattering
-    }
-    pub fn accumulated_scattering(&self) -> &LutData {
-        &self.multiple_scattering
-    }
-    pub fn aerial_perspective(&self) -> &LutData {
-        &self.aerial_perspective
-    }
-    pub fn order_deltas(&self) -> &[f32] {
-        &self.order_deltas
+    field_getters! {
+        pub fn metadata(&self) -> &AtmosphereLutMetadata = &metadata;
+        pub fn transmittance(&self) -> &LutData = &transmittance;
+        pub fn single_scattering(&self) -> &LutData = &single_scattering;
+        pub fn accumulated_scattering(&self) -> &LutData = &multiple_scattering;
+        pub fn aerial_perspective(&self) -> &LutData = &aerial_perspective;
+        pub fn order_deltas(&self) -> &[f32] = &order_deltas;
     }
     pub fn byte_size(&self) -> u64 {
         self.transmittance.byte_size()
@@ -449,41 +336,25 @@ impl AtmosphereLuts {
     }
     fn visit_deterministic_bytes(&self, mut visit: impl FnMut(&[u8])) {
         visit(b"AETHER-LUT-v2\0");
-        for d in [
-            self.metadata.dimensions.transmittance_mu,
-            self.metadata.dimensions.transmittance_height,
-            self.metadata.dimensions.scattering_mu_view,
-            self.metadata.dimensions.scattering_mu_sun,
-            self.metadata.dimensions.scattering_height,
-            self.metadata.dimensions.scattering_nu,
-            self.metadata.dimensions.aerial_distance,
-            self.metadata.dimensions.aerial_mu_view,
-            self.metadata.dimensions.aerial_height,
-        ] {
+        for d in field_values!(self.metadata.dimensions;
+            transmittance_mu, transmittance_height, scattering_mu_view, scattering_mu_sun,
+            scattering_height, scattering_nu, aerial_distance, aerial_mu_view, aerial_height,
+        ) {
             visit(&d.to_le_bytes());
         }
-        for d in [
-            self.transmittance.dimensions,
-            self.single_scattering.dimensions,
-            self.multiple_scattering.dimensions,
-            self.aerial_perspective.dimensions,
-        ]
+        for d in field_values!(self;
+            transmittance.dimensions, single_scattering.dimensions, multiple_scattering.dimensions,
+            aerial_perspective.dimensions,
+        )
         .into_iter()
         .flatten()
         {
             visit(&d.to_le_bytes());
         }
-        for v in [
-            self.metadata.config.turbidity,
-            self.metadata.config.ozone_du,
-            self.metadata.config.mie_g,
-            self.metadata.config.bottom_radius_m,
-            self.metadata.config.top_radius_m,
-            self.metadata.config.rayleigh_scale_height_m,
-            self.metadata.config.mie_scale_height_m,
-            self.metadata.config.max_aerial_distance_m,
-            self.metadata.config.ground_albedo,
-        ] {
+        for v in field_values!(self.metadata.config;
+            turbidity, ozone_du, mie_g, bottom_radius_m, top_radius_m, rayleigh_scale_height_m,
+            mie_scale_height_m, max_aerial_distance_m, ground_albedo,
+        ) {
             visit(&v.to_bits().to_le_bytes());
         }
         visit(&self.metadata.config.scattering_orders.to_le_bytes());
@@ -570,23 +441,21 @@ impl AtmosphereLuts {
         let hi: [usize; 4] = std::array::from_fn(|a| (lo[a] + 1).min(ext[a] - 1));
         let f: [f32; 4] = std::array::from_fn(|a| coordinates[a] - lo[a] as f32);
         let mut out = [0.0; 4];
-        for n in 0..2 {
-            for h in 0..2 {
-                for s in 0..2 {
-                    for v in 0..2 {
-                        let sides = [v, s, h, n];
-                        let mut w = 1.0;
-                        let mut i = [0usize; 4];
-                        for a in 0..4 {
-                            i[a] = if sides[a] == 0 { lo[a] } else { hi[a] };
-                            w *= if sides[a] == 0 { 1.0 - f[a] } else { f[a] };
-                        }
-                        let value =
-                            self.multiple_scattering
-                                .fetch_rgba(i[0], i[1], i[2] * ext[3] + i[3]);
-                        for c in 0..4 {
-                            out[c] += w * value[c];
-                        }
+        for (n, h) in crate::util::grid_indices(0..2, 0..2) {
+            for s in 0..2 {
+                for v in 0..2 {
+                    let sides = [v, s, h, n];
+                    let mut w = 1.0;
+                    let mut i = [0usize; 4];
+                    for a in 0..4 {
+                        i[a] = if sides[a] == 0 { lo[a] } else { hi[a] };
+                        w *= if sides[a] == 0 { 1.0 - f[a] } else { f[a] };
+                    }
+                    let value =
+                        self.multiple_scattering
+                            .fetch_rgba(i[0], i[1], i[2] * ext[3] + i[3]);
+                    for c in 0..4 {
+                        out[c] += w * value[c];
                     }
                 }
             }
@@ -640,11 +509,8 @@ impl AtmosphereLuts {
         let t = self.sample_aerial_perspective(observer_altitude_m, view[1], distance)[3]
             .clamp(0.0, 1.0);
         let tb = self.sample_transmittance(observer_altitude_m, view[1])[3].clamp(0.0, 1.0);
-        let f = if 1.0 - tb > 1.0e-6 {
-            ((1.0 - t) / (1.0 - tb)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let f = select_value!(1.0 - tb > 1.0e-6 =>
+            ((1.0 - t) / (1.0 - tb)).clamp(0.0, 1.0); otherwise 0.0);
         let s =
             self.sample_multiple_scattering(observer_altitude_m, sun[1], view[1], dot(view, sun));
         Ok(std::array::from_fn(|c| {
@@ -661,28 +527,21 @@ pub struct ReferenceEnvironment {
 }
 
 fn tracker_handle(bytes: u64, label: &str) -> Result<ResourceHandle, AtmosphereError> {
-    if bytes > HOST_VISIBLE_LIMIT_BYTES {
-        return Err(AtmosphereError::BudgetExceeded {
-            requested: bytes,
-            limit: HOST_VISIBLE_LIMIT_BYTES,
-        });
-    }
+    reject_if!(bytes > HOST_VISIBLE_LIMIT_BYTES =>
+        AtmosphereError::BudgetExceeded { requested: bytes, limit: HOST_VISIBLE_LIMIT_BYTES });
     tracked_host_allocation(bytes, label)
         .map_err(|error| AtmosphereError::TrackerBudget(error.to_string()))
 }
 
 fn precomputed_bracket(t: f32) -> Result<(usize, usize, f32), AtmosphereError> {
-    if !(TURBIDITY_BANK[0]..=TURBIDITY_BANK[4]).contains(&t) {
-        return Err(AtmosphereError::UnsupportedPrecomputedConfig(format!(
+    reject_if!(!(TURBIDITY_BANK[0]..=TURBIDITY_BANK[4]).contains(&t) =>
+        AtmosphereError::UnsupportedPrecomputedConfig(format!(
             "turbidity {t}; shipped range is [1, 10]"
         )));
-    }
     for i in 0..4 {
         let a = TURBIDITY_BANK[i];
         let b = TURBIDITY_BANK[i + 1];
-        if t <= b {
-            return Ok((i, i + 1, (t - a) / (b - a)));
-        }
+        return_if!(t <= b => Ok((i, i + 1, (t - a) / (b - a))));
     }
     Ok((4, 4, 0.0))
 }
@@ -692,13 +551,12 @@ pub fn load_precomputed_atmosphere_luts(
 ) -> Result<AtmosphereLuts, AtmosphereError> {
     config.validate()?;
     let defaults = AtmosphereConfig::default();
-    if config.dimensions != LutDimensions::precomputed() {
-        return Err(AtmosphereError::UnsupportedPrecomputedConfig(format!(
+    reject_if!(config.dimensions != LutDimensions::precomputed() =>
+        AtmosphereError::UnsupportedPrecomputedConfig(format!(
             "dimensions={:?}; shipped dimensions are {:?}",
             config.dimensions,
             LutDimensions::precomputed()
         )));
-    }
     let exact = |a: f32, b: f32| a.to_bits() == b.to_bits();
     let fixed = [
         (config.ozone_du, defaults.ozone_du, "ozone_du"),
@@ -730,17 +588,15 @@ pub fn load_precomputed_atmosphere_luts(
             "ground_albedo",
         ),
     ];
-    if let Some((a, b, n)) = fixed.into_iter().find(|(a, b, _)| !exact(*a, *b)) {
+    apply_if!(let Some((a, b, n)) = fixed.into_iter().find(|(a, b, _)| !exact(*a, *b)) =>
         return Err(AtmosphereError::UnsupportedPrecomputedConfig(format!(
             "{n}={a}; shipped value is {b}"
-        )));
-    }
-    if config.scattering_orders != 4 {
-        return Err(AtmosphereError::UnsupportedPrecomputedConfig(format!(
+        ))));
+    reject_if!(config.scattering_orders != 4 =>
+        AtmosphereError::UnsupportedPrecomputedConfig(format!(
             "scattering_orders={}; shipped value is 4",
             config.scattering_orders
         )));
-    }
     let (lower, upper, factor) = precomputed_bracket(config.turbidity)?;
     let handle = tracker_handle(config.dimensions.payload_bytes()?, "aether-precomputed-lut")?;
     let p = precomputed::interpolate(lower, upper, factor);
@@ -777,11 +633,8 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn normalized(v: [f32; 3]) -> Result<[f32; 3], AtmosphereError> {
-    if v.iter().any(|x| !x.is_finite()) || dot(v, v) <= 1.0e-12 {
-        return Err(AtmosphereError::InvalidConfig(
-            "direction vectors must be finite and non-zero".into(),
-        ));
-    }
+    reject_if!(v.iter().any(|x| !x.is_finite()) || dot(v, v) <= 1.0e-12 =>
+        AtmosphereError::InvalidConfig("direction vectors must be finite and non-zero".into()));
     let r = dot(v, v).sqrt().recip();
     Ok([v[0] * r, v[1] * r, v[2] * r])
 }
@@ -803,9 +656,7 @@ fn distance_to_top(c: &AtmosphereConfig, h: f32, mu: f32) -> f32 {
     (-radial + discriminant.max(0.0).sqrt()).max(0.0)
 }
 fn distance_to_ground(c: &AtmosphereConfig, h: f32, mu: f32) -> Option<f32> {
-    if mu >= 0.0 {
-        return None;
-    }
+    return_if!(mu >= 0.0 => None);
     let r = c.bottom_radius_m + h.clamp(0.0, c.atmosphere_height_m());
     let radial = r * mu;
     let d = radial * radial - (r - c.bottom_radius_m) * (r + c.bottom_radius_m);
@@ -861,11 +712,7 @@ fn extinction_at_density(c: &AtmosphereConfig, density: [f32; 3], wavelength_nm:
 /// This avoids losing the near endpoint of an optically thick cell, while the
 /// small-extinction branch preserves the analytic `ds` limit.
 fn attenuated_cell_length(extinction: f32, ds: f32) -> f32 {
-    if extinction <= 1.0e-12 {
-        ds
-    } else {
-        -(-extinction * ds).exp_m1() / extinction
-    }
+    select_value!(extinction <= 1.0e-12 => ds; otherwise -(-extinction * ds).exp_m1() / extinction)
 }
 
 fn transmittance_segment(c: &AtmosphereConfig, h: f32, mu: f32, d: f32) -> [f32; NUM_WAVELENGTHS] {
@@ -922,13 +769,9 @@ fn integrate_ground_bounce_scattering(
     distance_limit: f32,
     steps: usize,
 ) -> [f32; NUM_WAVELENGTHS] {
-    if c.ground_albedo <= 0.0 || mu_sun <= 0.0 {
-        return [0.0; NUM_WAVELENGTHS];
-    }
+    return_if!(c.ground_albedo <= 0.0 || mu_sun <= 0.0 => [0.0; NUM_WAVELENGTHS]);
     let length = distance_to_boundary(c, h, mu_view).min(distance_limit);
-    if length <= 0.0 {
-        return [0.0; NUM_WAVELENGTHS];
-    }
+    return_if!(length <= 0.0 => [0.0; NUM_WAVELENGTHS]);
     let ground_t = transmittance_segment(c, 0.0, mu_sun, distance_to_top(c, 0.0, mu_sun));
     let ground: [f32; NUM_WAVELENGTHS] =
         std::array::from_fn(|w| c.ground_albedo * mu_sun * ground_t[w] / std::f32::consts::PI);
@@ -958,14 +801,13 @@ fn integrate_ground_bounce_scattering(
 }
 
 fn validate_observer(c: &AtmosphereConfig, h: f32) -> Result<(), AtmosphereError> {
-    if !h.is_finite() || !(0.0..=c.atmosphere_height_m()).contains(&h) {
-        Err(AtmosphereError::InvalidConfig(format!(
+    result_if!(
+        unless !h.is_finite() || !(0.0..=c.atmosphere_height_m()).contains(&h) => (),
+        AtmosphereError::InvalidConfig(format!(
             "observer altitude must be in [0, {}] metres",
             c.atmosphere_height_m()
-        )))
-    } else {
-        Ok(())
-    }
+        )),
+    )
 }
 
 pub fn reference_sky_radiance(
@@ -994,11 +836,10 @@ pub fn reference_aerial_radiance(
 ) -> Result<[f32; 3], AtmosphereError> {
     c.validate()?;
     validate_observer(c, h)?;
-    if surface.iter().any(|v| !v.is_finite()) || !distance.is_finite() || distance < 0.0 {
-        return Err(AtmosphereError::InvalidConfig(
+    reject_if!(surface.iter().any(|v| !v.is_finite()) || !distance.is_finite() || distance < 0.0 =>
+        AtmosphereError::InvalidConfig(
             "surface RGB and aerial distance must be finite and nonnegative".into(),
         ));
-    }
     let v = normalized(view_dir)?;
     let s = normalized(sun_dir)?;
     let d = distance.min(c.max_aerial_distance_m);
@@ -1080,11 +921,8 @@ fn ray_sample_vectors(
     let ms = mu_sun.clamp(-1.0, 1.0);
     let vx = (1.0 - mv * mv).max(0.0).sqrt();
     let sh = (1.0 - ms * ms).max(0.0).sqrt();
-    let requested = if vx > 1.0e-6 {
-        (nu.clamp(-1.0, 1.0) - mv * ms) / vx
-    } else {
-        0.0
-    };
+    let requested = select_value!(vx > 1.0e-6 =>
+        (nu.clamp(-1.0, 1.0) - mv * ms) / vx; otherwise 0.0);
     let sx = requested.clamp(-sh, sh);
     let sz = (sh * sh - sx * sx).max(0.0).sqrt();
     let outgoing = [vx, mv, 0.0];
@@ -1111,83 +949,82 @@ fn ray_sample_altitude_and_sun_cosine(
     )
 }
 
-#[cfg(feature = "atmosphere-bake")]
-fn ray_sample_geometry(
-    c: &AtmosphereConfig,
-    h: f32,
-    mu_view: f32,
-    mu_sun: f32,
-    nu: f32,
-    distance: f32,
-) -> RaySampleGeometry {
-    let (outgoing, sun, _, up, altitude_m) =
-        ray_sample_vectors(c, h, mu_view, mu_sun, nu, distance);
-    let tangent = [up[1], -up[0], 0.0];
-    RaySampleGeometry {
-        altitude_m: altitude_m.clamp(0.0, c.atmosphere_height_m()),
-        mu_sun: dot(sun, up).clamp(-1.0, 1.0),
-        outgoing,
-        sun,
-        up,
-        tangent,
+cfg_items! { feature = "atmosphere-bake";
+    fn ray_sample_geometry(
+        c: &AtmosphereConfig,
+        h: f32,
+        mu_view: f32,
+        mu_sun: f32,
+        nu: f32,
+        distance: f32,
+    ) -> RaySampleGeometry {
+        let (outgoing, sun, _, up, altitude_m) =
+            ray_sample_vectors(c, h, mu_view, mu_sun, nu, distance);
+        let tangent = [up[1], -up[0], 0.0];
+        RaySampleGeometry {
+            altitude_m: altitude_m.clamp(0.0, c.atmosphere_height_m()),
+            mu_sun: dot(sun, up).clamp(-1.0, 1.0),
+            outgoing,
+            sun,
+            up,
+            tangent,
+        }
     }
+
+    const ANGULAR_GAUSS_LEGENDRE: [(f32, f32, f32); 16] = [
+        (-0.989_400_9, 0.145_209_48, 0.027_152_46),
+        (-0.944_575, 0.328_295_65, 0.062_253_524),
+        (-0.865_631_2, 0.500_682_2, 0.095_158_51),
+        (-0.755_404_4, 0.655_258_9, 0.124_628_97),
+        (-0.617_876_23, 0.786_275_4, 0.149_595_99),
+        (-0.458_016_78, 0.888_943_55, 0.169_156_52),
+        (-0.281_603_54, 0.959_530_83, 0.182_603_42),
+        (-0.095_012_51, 0.995_476_07, 0.189_450_6),
+        (0.095_012_51, 0.995_476_07, 0.189_450_6),
+        (0.281_603_54, 0.959_530_83, 0.182_603_42),
+        (0.458_016_78, 0.888_943_55, 0.169_156_52),
+        (0.617_876_23, 0.786_275_4, 0.149_595_99),
+        (0.755_404_4, 0.655_258_9, 0.124_628_97),
+        (0.865_631_2, 0.500_682_2, 0.095_158_51),
+        (0.944_575, 0.328_295_65, 0.062_253_524),
+        (0.989_400_9, 0.145_209_48, 0.027_152_46),
+    ];
+
+    const ANGULAR_AZIMUTHS: [[f32; 2]; 32] = [
+        [0.995_184_7, 0.098_017_14],
+        [0.956_940_35, 0.290_284_66],
+        [0.881_921_3, 0.471_396_74],
+        [0.773_010_43, 0.634_393_3],
+        [0.634_393_3, 0.773_010_43],
+        [0.471_396_74, 0.881_921_3],
+        [0.290_284_66, 0.956_940_35],
+        [0.098_017_14, 0.995_184_7],
+        [-0.098_017_14, 0.995_184_7],
+        [-0.290_284_66, 0.956_940_35],
+        [-0.471_396_74, 0.881_921_3],
+        [-0.634_393_3, 0.773_010_43],
+        [-0.773_010_43, 0.634_393_3],
+        [-0.881_921_3, 0.471_396_74],
+        [-0.956_940_35, 0.290_284_66],
+        [-0.995_184_7, 0.098_017_14],
+        [-0.995_184_7, -0.098_017_14],
+        [-0.956_940_35, -0.290_284_66],
+        [-0.881_921_3, -0.471_396_74],
+        [-0.773_010_43, -0.634_393_3],
+        [-0.634_393_3, -0.773_010_43],
+        [-0.471_396_74, -0.881_921_3],
+        [-0.290_284_66, -0.956_940_35],
+        [-0.098_017_14, -0.995_184_7],
+        [0.098_017_14, -0.995_184_7],
+        [0.290_284_66, -0.956_940_35],
+        [0.471_396_74, -0.881_921_3],
+        [0.634_393_3, -0.773_010_43],
+        [0.773_010_43, -0.634_393_3],
+        [0.881_921_3, -0.471_396_74],
+        [0.956_940_35, -0.290_284_66],
+        [0.995_184_7, -0.098_017_14],
+    ];
 }
-
-#[cfg(feature = "atmosphere-bake")]
-const ANGULAR_GAUSS_LEGENDRE: [(f32, f32, f32); 16] = [
-    (-0.989_400_9, 0.145_209_48, 0.027_152_46),
-    (-0.944_575, 0.328_295_65, 0.062_253_524),
-    (-0.865_631_2, 0.500_682_2, 0.095_158_51),
-    (-0.755_404_4, 0.655_258_9, 0.124_628_97),
-    (-0.617_876_23, 0.786_275_4, 0.149_595_99),
-    (-0.458_016_78, 0.888_943_55, 0.169_156_52),
-    (-0.281_603_54, 0.959_530_83, 0.182_603_42),
-    (-0.095_012_51, 0.995_476_07, 0.189_450_6),
-    (0.095_012_51, 0.995_476_07, 0.189_450_6),
-    (0.281_603_54, 0.959_530_83, 0.182_603_42),
-    (0.458_016_78, 0.888_943_55, 0.169_156_52),
-    (0.617_876_23, 0.786_275_4, 0.149_595_99),
-    (0.755_404_4, 0.655_258_9, 0.124_628_97),
-    (0.865_631_2, 0.500_682_2, 0.095_158_51),
-    (0.944_575, 0.328_295_65, 0.062_253_524),
-    (0.989_400_9, 0.145_209_48, 0.027_152_46),
-];
-
-#[cfg(feature = "atmosphere-bake")]
-const ANGULAR_AZIMUTHS: [[f32; 2]; 32] = [
-    [0.995_184_7, 0.098_017_14],
-    [0.956_940_35, 0.290_284_66],
-    [0.881_921_3, 0.471_396_74],
-    [0.773_010_43, 0.634_393_3],
-    [0.634_393_3, 0.773_010_43],
-    [0.471_396_74, 0.881_921_3],
-    [0.290_284_66, 0.956_940_35],
-    [0.098_017_14, 0.995_184_7],
-    [-0.098_017_14, 0.995_184_7],
-    [-0.290_284_66, 0.956_940_35],
-    [-0.471_396_74, 0.881_921_3],
-    [-0.634_393_3, 0.773_010_43],
-    [-0.773_010_43, 0.634_393_3],
-    [-0.881_921_3, 0.471_396_74],
-    [-0.956_940_35, 0.290_284_66],
-    [-0.995_184_7, 0.098_017_14],
-    [-0.995_184_7, -0.098_017_14],
-    [-0.956_940_35, -0.290_284_66],
-    [-0.881_921_3, -0.471_396_74],
-    [-0.773_010_43, -0.634_393_3],
-    [-0.634_393_3, -0.773_010_43],
-    [-0.471_396_74, -0.881_921_3],
-    [-0.290_284_66, -0.956_940_35],
-    [-0.098_017_14, -0.995_184_7],
-    [0.098_017_14, -0.995_184_7],
-    [0.290_284_66, -0.956_940_35],
-    [0.471_396_74, -0.881_921_3],
-    [0.634_393_3, -0.773_010_43],
-    [0.773_010_43, -0.634_393_3],
-    [0.881_921_3, -0.471_396_74],
-    [0.956_940_35, -0.290_284_66],
-    [0.995_184_7, -0.098_017_14],
-];
 
 /// Positive-weight 16x32 tensor-product sphere rule.  The previous octahedral
 /// rule sampled only |mu|=0.577, so the bright blue near-horizon field was
@@ -1200,82 +1037,78 @@ fn angular_quadrature() -> &'static [([f32; 3], f32)] {
     static QUADRATURE: std::sync::OnceLock<Vec<([f32; 3], f32)>> = std::sync::OnceLock::new();
     QUADRATURE.get_or_init(|| {
         let azimuth_weight = std::f32::consts::TAU / ANGULAR_AZIMUTHS.len() as f32;
-        ANGULAR_GAUSS_LEGENDRE
-            .into_iter()
-            .flat_map(|(mu, radial, mu_weight)| {
-                ANGULAR_AZIMUTHS.into_iter().map(move |azimuth| {
-                    (
-                        [radial * azimuth[0], mu, radial * azimuth[1]],
-                        mu_weight * azimuth_weight,
-                    )
-                })
+        crate::util::flat_map_collect(ANGULAR_GAUSS_LEGENDRE.into_iter(), |(mu, radial, mu_weight)| {
+            ANGULAR_AZIMUTHS.into_iter().map(move |azimuth| {
+                (
+                    [radial * azimuth[0], mu, radial * azimuth[1]],
+                    mu_weight * azimuth_weight,
+                )
             })
-            .collect()
+        })
     })
 }
 
-#[cfg(feature = "atmosphere-bake")]
-fn scattering_index(d: LutDimensions, h: usize, n: usize, s: usize, v: usize) -> usize {
-    (((h * d.scattering_nu as usize + n) * d.scattering_mu_sun as usize + s)
-        * d.scattering_mu_view as usize)
-        + v
-}
+cfg_items! { feature = "atmosphere-bake";
+    fn scattering_index(d: LutDimensions, h: usize, n: usize, s: usize, v: usize) -> usize {
+        (((h * d.scattering_nu as usize + n) * d.scattering_mu_sun as usize + s)
+            * d.scattering_mu_view as usize)
+            + v
+    }
 
-#[cfg(feature = "atmosphere-bake")]
-fn sample_spectral_scattering(
-    values: &[[f32; NUM_WAVELENGTHS]],
-    d: LutDimensions,
-    atmosphere_height: f32,
-    h: f32,
-    mu_sun: f32,
-    mu_view: f32,
-    nu: f32,
-) -> [f32; NUM_WAVELENGTHS] {
-    let p = [
-        scattering_height_to_unit(h, atmosphere_height) * (d.scattering_height - 1) as f32,
-        scattering_nu_to_unit(nu) * (d.scattering_nu - 1) as f32,
-        scattering_mu_to_unit(mu_sun) * (d.scattering_mu_sun - 1) as f32,
-        scattering_mu_to_unit(mu_view) * (d.scattering_mu_view - 1) as f32,
-    ];
-    let ext = [
-        d.scattering_height as usize,
-        d.scattering_nu as usize,
-        d.scattering_mu_sun as usize,
-        d.scattering_mu_view as usize,
-    ];
-    let lo = p.map(|x| x.floor() as usize);
-    let hi: [usize; 4] = std::array::from_fn(|a| (lo[a] + 1).min(ext[a] - 1));
-    let f: [f32; 4] = std::array::from_fn(|a| p[a] - lo[a] as f32);
-    let mut out = [0.0; NUM_WAVELENGTHS];
-    for hs in 0..2 {
-        for ns in 0..2 {
-            for ss in 0..2 {
-                for vs in 0..2 {
-                    let sides = [hs, ns, ss, vs];
-                    let mut w = 1.0;
-                    let mut i = [0usize; 4];
-                    for a in 0..4 {
-                        i[a] = if sides[a] == 0 { lo[a] } else { hi[a] };
-                        w *= if sides[a] == 0 { 1.0 - f[a] } else { f[a] };
-                    }
-                    let q = values[scattering_index(d, i[0], i[1], i[2], i[3])];
-                    for k in 0..NUM_WAVELENGTHS {
-                        out[k] += w * q[k];
+    fn sample_spectral_scattering(
+        values: &[[f32; NUM_WAVELENGTHS]],
+        d: LutDimensions,
+        atmosphere_height: f32,
+        h: f32,
+        mu_sun: f32,
+        mu_view: f32,
+        nu: f32,
+    ) -> [f32; NUM_WAVELENGTHS] {
+        let p = [
+            scattering_height_to_unit(h, atmosphere_height) * (d.scattering_height - 1) as f32,
+            scattering_nu_to_unit(nu) * (d.scattering_nu - 1) as f32,
+            scattering_mu_to_unit(mu_sun) * (d.scattering_mu_sun - 1) as f32,
+            scattering_mu_to_unit(mu_view) * (d.scattering_mu_view - 1) as f32,
+        ];
+        let ext = [
+            d.scattering_height as usize,
+            d.scattering_nu as usize,
+            d.scattering_mu_sun as usize,
+            d.scattering_mu_view as usize,
+        ];
+        let lo = p.map(|x| x.floor() as usize);
+        let hi: [usize; 4] = std::array::from_fn(|a| (lo[a] + 1).min(ext[a] - 1));
+        let f: [f32; 4] = std::array::from_fn(|a| p[a] - lo[a] as f32);
+        let mut out = [0.0; NUM_WAVELENGTHS];
+        for hs in 0..2 {
+            for ns in 0..2 {
+                for ss in 0..2 {
+                    for vs in 0..2 {
+                        let sides = [hs, ns, ss, vs];
+                        let mut w = 1.0;
+                        let mut i = [0usize; 4];
+                        for a in 0..4 {
+                            i[a] = if sides[a] == 0 { lo[a] } else { hi[a] };
+                            w *= if sides[a] == 0 { 1.0 - f[a] } else { f[a] };
+                        }
+                        let q = values[scattering_index(d, i[0], i[1], i[2], i[3])];
+                        for k in 0..NUM_WAVELENGTHS {
+                            out[k] += w * q[k];
+                        }
                     }
                 }
             }
         }
+        out
     }
-    out
-}
 
-#[cfg(feature = "atmosphere-bake")]
-fn quadrature_direction(g: RaySampleGeometry, local: [f32; 3]) -> [f32; 3] {
-    [
-        g.tangent[0] * local[0] + g.up[0] * local[1],
-        g.tangent[1] * local[0] + g.up[1] * local[1],
-        local[2],
-    ]
+    fn quadrature_direction(g: RaySampleGeometry, local: [f32; 3]) -> [f32; 3] {
+        [
+            g.tangent[0] * local[0] + g.up[0] * local[1],
+            g.tangent[1] * local[0] + g.up[1] * local[1],
+            local[2],
+        ]
+    }
 }
 
 /// Normalize each discrete phase kernel against the directions actually used
@@ -1296,364 +1129,351 @@ fn phase_quadrature_normalization(g: RaySampleGeometry, mie_g: f32) -> [f32; 2] 
     normalization.map(|value| value.max(1.0e-8))
 }
 
-#[cfg(feature = "atmosphere-bake")]
-fn ground_boundary_source(
-    c: &AtmosphereConfig,
-    d: LutDimensions,
-    incident: Option<&[[f32; NUM_WAVELENGTHS]]>,
-    sun: [f32; 3],
-    include_direct_sun: bool,
-) -> [f32; NUM_WAVELENGTHS] {
-    if c.ground_albedo <= 0.0 {
-        return [0.0; NUM_WAVELENGTHS];
-    }
-    let mut irradiance = [0.0; NUM_WAVELENGTHS];
-    if let Some(incident) = incident {
-        let cosine_weight_sum = angular_quadrature()
-            .iter()
-            .filter(|(local, _)| local[1] > 0.0)
-            .map(|(local, omega)| local[1] * omega)
-            .sum::<f32>();
-        let cosine_weight_normalization = std::f32::consts::PI / cosine_weight_sum;
-        for &(local, omega) in angular_quadrature() {
-            if local[1] <= 0.0 {
-                continue;
-            }
-            let sample = sample_spectral_scattering(
-                incident,
-                d,
-                c.atmosphere_height_m(),
-                0.0,
-                sun[1].clamp(-1.0, 1.0),
-                local[1],
-                dot(local, sun),
-            );
-            for w in 0..NUM_WAVELENGTHS {
-                irradiance[w] += sample[w] * local[1] * omega * cosine_weight_normalization;
-            }
-        }
-    }
-    let mut radiance = irradiance.map(|v| v * c.ground_albedo / std::f32::consts::PI);
-    // The order-2 boundary also receives the unscattered solar beam. Later
-    // orders must not add it again: they receive its propagated contribution
-    // through `previous`, just like every other order-n source term.
-    if include_direct_sun && sun[1] > 0.0 {
-        let mu_sun = sun[1].clamp(0.0, 1.0);
-        let direct_transmittance =
-            transmittance_segment(c, 0.0, mu_sun, distance_to_top(c, 0.0, mu_sun));
-        for w in 0..NUM_WAVELENGTHS {
-            radiance[w] +=
-                c.ground_albedo * mu_sun * direct_transmittance[w] / std::f32::consts::PI;
-        }
-    }
-    radiance
-}
-
-#[cfg(feature = "atmosphere-bake")]
-#[allow(clippy::too_many_arguments)]
-fn ground_boundary_along_ray(
-    c: &AtmosphereConfig,
-    d: LutDimensions,
-    incident: Option<&[[f32; NUM_WAVELENGTHS]]>,
-    h: f32,
-    mu_view: f32,
-    mu_sun: f32,
-    nu: f32,
-    include_direct_sun: bool,
-) -> [f32; NUM_WAVELENGTHS] {
-    let Some(length) = distance_to_ground(c, h, mu_view) else {
-        return [0.0; NUM_WAVELENGTHS];
-    };
-    let end = ray_sample_geometry(c, h, mu_view, mu_sun, nu, length);
-    let sun_local = [dot(end.sun, end.tangent), dot(end.sun, end.up), end.sun[2]];
-    let boundary = ground_boundary_source(c, d, incident, sun_local, include_direct_sun);
-    let transmittance = transmittance_segment(c, h, mu_view, length);
-    std::array::from_fn(|w| transmittance[w] * boundary[w])
-}
-
-#[cfg(feature = "atmosphere-bake")]
-struct ScatteringOrderSample {
-    /// Atmospheric volume contribution stored in the public scattering LUT.
-    volume: [f32; NUM_WAVELENGTHS],
-    /// Total discrete-ordinates field propagated into the next order. This is
-    /// the volume term plus any attenuated Lambertian ground endpoint.
-    transport: [f32; NUM_WAVELENGTHS],
-}
-
-#[cfg(feature = "atmosphere-bake")]
-const SCATTERING_ORDER_STEPS: usize = 16;
-
-#[cfg(feature = "atmosphere-bake")]
-fn scattering_order_cell_edge(length: f32, index: usize, ground_bound: bool) -> f32 {
-    let unit = index as f32 / SCATTERING_ORDER_STEPS as f32;
-    if ground_bound {
-        // Reverse quadratic: resolve the dense layer at the ground endpoint.
-        length * (1.0 - (1.0 - unit) * (1.0 - unit))
-    } else {
-        // Forward quadratic: resolve the dense layer at the camera endpoint.
-        length * unit * unit
-    }
-}
-
-#[cfg(feature = "atmosphere-bake")]
-#[allow(clippy::too_many_arguments)]
-fn integrate_scattering_order(
-    c: &AtmosphereConfig,
-    d: LutDimensions,
-    previous: &[[f32; NUM_WAVELENGTHS]],
-    h: f32,
-    mu_view: f32,
-    mu_sun: f32,
-    nu: f32,
-) -> ScatteringOrderSample {
-    let length = distance_to_boundary(c, h, mu_view);
-    let mut volume = [0.0; NUM_WAVELENGTHS];
-    if length > 0.0 {
-        let ground_bound = distance_to_ground(c, h, mu_view).is_some();
-        let mie = c.mie();
-        let mut columns = [0.0; 3];
-        for i in 0..SCATTERING_ORDER_STEPS {
-            let start = scattering_order_cell_edge(length, i, ground_bound);
-            let end = scattering_order_cell_edge(length, i + 1, ground_bound);
-            let ds = end - start;
-            let distance = 0.5 * (start + end);
-            let g = ray_sample_geometry(c, h, mu_view, mu_sun, nu, distance);
-            let rho = density_at(c, g.altitude_m);
-            let view_start = transmittance_from_columns(c, columns);
-            let phase_normalization = phase_quadrature_normalization(g, mie.g);
-            let mut angular_source = [0.0; NUM_WAVELENGTHS];
+cfg_items! { feature = "atmosphere-bake";
+    fn ground_boundary_source(
+        c: &AtmosphereConfig,
+        d: LutDimensions,
+        incident: Option<&[[f32; NUM_WAVELENGTHS]]>,
+        sun: [f32; 3],
+        include_direct_sun: bool,
+    ) -> [f32; NUM_WAVELENGTHS] {
+        return_if!(c.ground_albedo <= 0.0 => [0.0; NUM_WAVELENGTHS]);
+        let mut irradiance = [0.0; NUM_WAVELENGTHS];
+        if let Some(incident) = incident {
+            let cosine_weight_sum = angular_quadrature()
+                .iter()
+                .filter(|(local, _)| local[1] > 0.0)
+                .map(|(local, omega)| local[1] * omega)
+                .sum::<f32>();
+            let cosine_weight_normalization = std::f32::consts::PI / cosine_weight_sum;
             for &(local, omega) in angular_quadrature() {
-                let incoming = quadrature_direction(g, local);
-                let l = sample_spectral_scattering(
-                    previous,
+                continue_if!(local[1] <= 0.0);
+                let sample = sample_spectral_scattering(
+                    incident,
                     d,
                     c.atmosphere_height_m(),
-                    g.altitude_m,
-                    g.mu_sun,
-                    dot(incoming, g.up),
-                    dot(incoming, g.sun),
+                    0.0,
+                    sun[1].clamp(-1.0, 1.0),
+                    local[1],
+                    dot(local, sun),
                 );
-                let cosine = dot(incoming, g.outgoing);
                 for w in 0..NUM_WAVELENGTHS {
-                    let wl = WAVELENGTHS_NM[w];
-                    let scatter = rayleigh_scattering_coefficient(wl)
-                        * rho[0]
-                        * rayleigh_phase(cosine)
-                        / phase_normalization[0]
-                        + mie.scattering(wl) * rho[1] * mie_phase_cornette_shanks(cosine, mie.g)
-                            / phase_normalization[1];
-                    angular_source[w] += scatter * l[w] * omega;
+                    irradiance[w] += sample[w] * local[1] * omega * cosine_weight_normalization;
                 }
             }
+        }
+        let mut radiance = irradiance.map(|v| v * c.ground_albedo / std::f32::consts::PI);
+        // The order-2 boundary also receives the unscattered solar beam. Later
+        // orders must not add it again: they receive its propagated contribution
+        // through `previous`, just like every other order-n source term.
+        if include_direct_sun && sun[1] > 0.0 {
+            let mu_sun = sun[1].clamp(0.0, 1.0);
+            let direct_transmittance =
+                transmittance_segment(c, 0.0, mu_sun, distance_to_top(c, 0.0, mu_sun));
             for w in 0..NUM_WAVELENGTHS {
-                let cell_length =
-                    attenuated_cell_length(extinction_at_density(c, rho, WAVELENGTHS_NM[w]), ds);
-                volume[w] += view_start[w] * angular_source[w] * cell_length;
-            }
-            for k in 0..3 {
-                columns[k] += rho[k] * ds;
+                radiance[w] +=
+                    c.ground_albedo * mu_sun * direct_transmittance[w] / std::f32::consts::PI;
             }
         }
+        radiance
     }
-    let boundary = ground_boundary_along_ray(c, d, Some(previous), h, mu_view, mu_sun, nu, false);
-    ScatteringOrderSample {
-        volume,
-        transport: std::array::from_fn(|w| volume[w] + boundary[w]),
-    }
-}
 
-#[cfg(feature = "atmosphere-bake")]
-fn rgba_from_spectral(s: &[f32; NUM_WAVELENGTHS], alpha: f32) -> [f16; 4] {
-    let rgb = spectral_to_linear_rgb(s);
-    [
-        f16::from_f32(rgb[0].clamp(0.0, f16::MAX.to_f32())),
-        f16::from_f32(rgb[1].clamp(0.0, f16::MAX.to_f32())),
-        f16::from_f32(rgb[2].clamp(0.0, f16::MAX.to_f32())),
-        f16::from_f32(alpha.clamp(0.0, f16::MAX.to_f32())),
-    ]
-}
-#[cfg(feature = "atmosphere-bake")]
-fn append_rgba(out: &mut Vec<f16>, rgba: [f16; 4]) {
-    out.extend_from_slice(&rgba);
-}
-
-#[cfg(feature = "atmosphere-bake")]
-pub fn bake_atmosphere_luts(config: AtmosphereConfig) -> Result<AtmosphereLuts, AtmosphereError> {
-    config.validate()?;
-    let d = config.dimensions;
-    let payload_bytes = d.payload_bytes()?;
-    let scatter_count_u64 = u64::from(d.scattering_mu_view)
-        * u64::from(d.scattering_mu_sun)
-        * u64::from(d.scattering_height)
-        * u64::from(d.scattering_nu);
-    let scratch = scatter_count_u64
-        .checked_mul(NUM_WAVELENGTHS as u64)
-        .and_then(|v| v.checked_mul(4))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or(AtmosphereError::DimensionOverflow)?;
-    let combined = payload_bytes
-        .checked_add(scratch)
-        .ok_or(AtmosphereError::DimensionOverflow)?;
-    if combined > HOST_VISIBLE_LIMIT_BYTES {
-        return Err(AtmosphereError::BudgetExceeded {
-            requested: combined,
-            limit: HOST_VISIBLE_LIMIT_BYTES,
-        });
+    #[allow(clippy::too_many_arguments)]
+    fn ground_boundary_along_ray(
+        c: &AtmosphereConfig,
+        d: LutDimensions,
+        incident: Option<&[[f32; NUM_WAVELENGTHS]]>,
+        h: f32,
+        mu_view: f32,
+        mu_sun: f32,
+        nu: f32,
+        include_direct_sun: bool,
+    ) -> [f32; NUM_WAVELENGTHS] {
+        let_or!(Some(length) = distance_to_ground(c, h, mu_view) => return [0.0; NUM_WAVELENGTHS]);
+        let end = ray_sample_geometry(c, h, mu_view, mu_sun, nu, length);
+        let sun_local = [dot(end.sun, end.tangent), dot(end.sun, end.up), end.sun[2]];
+        let boundary = ground_boundary_source(c, d, incident, sun_local, include_direct_sun);
+        let transmittance = transmittance_segment(c, h, mu_view, length);
+        std::array::from_fn(|w| transmittance[w] * boundary[w])
     }
-    let _scratch = tracker_handle(scratch, "aether-bake-spectral-scratch")?;
-    let allocation = tracker_handle(payload_bytes, "aether-bake-lut-payload")?;
-    let mut trans =
-        Vec::with_capacity(d.transmittance_mu as usize * d.transmittance_height as usize * 4);
-    for hi in 0..d.transmittance_height {
-        let h = config.atmosphere_height_m() * hi as f32 / (d.transmittance_height - 1) as f32;
-        for mi in 0..d.transmittance_mu {
-            let mu = -1.0 + 2.0 * mi as f32 / (d.transmittance_mu - 1) as f32;
-            let s = transmittance_segment(&config, h, mu, distance_to_boundary(&config, h, mu));
-            append_rgba(
-                &mut trans,
-                rgba_from_spectral(&s, s.iter().sum::<f32>() / NUM_WAVELENGTHS as f32),
-            );
+
+    struct ScatteringOrderSample {
+        /// Atmospheric volume contribution stored in the public scattering LUT.
+        volume: [f32; NUM_WAVELENGTHS],
+        /// Total discrete-ordinates field propagated into the next order. This is
+        /// the volume term plus any attenuated Lambertian ground endpoint.
+        transport: [f32; NUM_WAVELENGTHS],
+    }
+
+    const SCATTERING_ORDER_STEPS: usize = 16;
+
+    fn scattering_order_cell_edge(length: f32, index: usize, ground_bound: bool) -> f32 {
+        let unit = index as f32 / SCATTERING_ORDER_STEPS as f32;
+        if ground_bound {
+            // Reverse quadratic: resolve the dense layer at the ground endpoint.
+            length * (1.0 - (1.0 - unit) * (1.0 - unit))
+        } else {
+            // Forward quadratic: resolve the dense layer at the camera endpoint.
+            length * unit * unit
         }
     }
-    let count = scatter_count_u64 as usize;
-    let mut single = Vec::with_capacity(count);
-    let mut previous = Vec::with_capacity(count);
-    for hi in 0..d.scattering_height {
-        let h = scattering_height_from_unit(
-            hi as f32 / (d.scattering_height - 1) as f32,
-            config.atmosphere_height_m(),
-        );
-        for ni in 0..d.scattering_nu {
-            let nu = scattering_nu_from_unit(ni as f32 / (d.scattering_nu - 1) as f32);
-            for si in 0..d.scattering_mu_sun {
-                let ms = scattering_mu_from_unit(si as f32 / (d.scattering_mu_sun - 1) as f32);
-                for vi in 0..d.scattering_mu_view {
-                    let mv = scattering_mu_from_unit(vi as f32 / (d.scattering_mu_view - 1) as f32);
-                    let volume =
-                        integrate_single_scattering(&config, h, mv, ms, nu, f32::MAX, 64).0;
-                    let direct_ground =
-                        ground_boundary_along_ray(&config, d, None, h, mv, ms, nu, true);
-                    single.push(volume);
-                    previous.push(std::array::from_fn(|w| volume[w] + direct_ground[w]));
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_scattering_order(
+        c: &AtmosphereConfig,
+        d: LutDimensions,
+        previous: &[[f32; NUM_WAVELENGTHS]],
+        h: f32,
+        mu_view: f32,
+        mu_sun: f32,
+        nu: f32,
+    ) -> ScatteringOrderSample {
+        let length = distance_to_boundary(c, h, mu_view);
+        let mut volume = [0.0; NUM_WAVELENGTHS];
+        if length > 0.0 {
+            let ground_bound = distance_to_ground(c, h, mu_view).is_some();
+            let mie = c.mie();
+            let mut columns = [0.0; 3];
+            for i in 0..SCATTERING_ORDER_STEPS {
+                let start = scattering_order_cell_edge(length, i, ground_bound);
+                let end = scattering_order_cell_edge(length, i + 1, ground_bound);
+                let ds = end - start;
+                let distance = 0.5 * (start + end);
+                let g = ray_sample_geometry(c, h, mu_view, mu_sun, nu, distance);
+                let rho = density_at(c, g.altitude_m);
+                let view_start = transmittance_from_columns(c, columns);
+                let phase_normalization = phase_quadrature_normalization(g, mie.g);
+                let mut angular_source = [0.0; NUM_WAVELENGTHS];
+                for &(local, omega) in angular_quadrature() {
+                    let incoming = quadrature_direction(g, local);
+                    let l = sample_spectral_scattering(
+                        previous,
+                        d,
+                        c.atmosphere_height_m(),
+                        g.altitude_m,
+                        g.mu_sun,
+                        dot(incoming, g.up),
+                        dot(incoming, g.sun),
+                    );
+                    let cosine = dot(incoming, g.outgoing);
+                    for w in 0..NUM_WAVELENGTHS {
+                        let wl = WAVELENGTHS_NM[w];
+                        let scatter = rayleigh_scattering_coefficient(wl)
+                            * rho[0]
+                            * rayleigh_phase(cosine)
+                            / phase_normalization[0]
+                            + mie.scattering(wl) * rho[1] * mie_phase_cornette_shanks(cosine, mie.g)
+                                / phase_normalization[1];
+                        angular_source[w] += scatter * l[w] * omega;
+                    }
+                }
+                for w in 0..NUM_WAVELENGTHS {
+                    let cell_length =
+                        attenuated_cell_length(extinction_at_density(c, rho, WAVELENGTHS_NM[w]), ds);
+                    volume[w] += view_start[w] * angular_source[w] * cell_length;
+                }
+                for k in 0..3 {
+                    columns[k] += rho[k] * ds;
                 }
             }
         }
+        let boundary = ground_boundary_along_ray(c, d, Some(previous), h, mu_view, mu_sun, nu, false);
+        ScatteringOrderSample {
+            volume,
+            transport: std::array::from_fn(|w| volume[w] + boundary[w]),
+        }
     }
-    let mut accumulated = single.clone();
-    let first = previous
-        .iter()
-        .flat_map(|sample| sample.iter())
-        .map(|value| value.abs())
-        .sum::<f32>()
-        / (count * NUM_WAVELENGTHS) as f32;
-    let mut deltas = vec![first];
-    for _order in 2..=config.scattering_orders {
-        let mut next = vec![[0.0; NUM_WAVELENGTHS]; count];
-        for hi in 0..d.scattering_height as usize {
+
+    fn rgba_from_spectral(s: &[f32; NUM_WAVELENGTHS], alpha: f32) -> [f16; 4] {
+        let rgb = spectral_to_linear_rgb(s);
+        [
+            f16::from_f32(rgb[0].clamp(0.0, f16::MAX.to_f32())),
+            f16::from_f32(rgb[1].clamp(0.0, f16::MAX.to_f32())),
+            f16::from_f32(rgb[2].clamp(0.0, f16::MAX.to_f32())),
+            f16::from_f32(alpha.clamp(0.0, f16::MAX.to_f32())),
+        ]
+    }
+    fn append_rgba(out: &mut Vec<f16>, rgba: [f16; 4]) {
+        out.extend_from_slice(&rgba);
+    }
+
+    pub fn bake_atmosphere_luts(config: AtmosphereConfig) -> Result<AtmosphereLuts, AtmosphereError> {
+        config.validate()?;
+        let d = config.dimensions;
+        let payload_bytes = d.payload_bytes()?;
+        let scatter_count_u64 = u64::from(d.scattering_mu_view)
+            * u64::from(d.scattering_mu_sun)
+            * u64::from(d.scattering_height)
+            * u64::from(d.scattering_nu);
+        let scratch = scatter_count_u64
+            .checked_mul(NUM_WAVELENGTHS as u64)
+            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(AtmosphereError::DimensionOverflow)?;
+        let combined = payload_bytes
+            .checked_add(scratch)
+            .ok_or(AtmosphereError::DimensionOverflow)?;
+        if combined > HOST_VISIBLE_LIMIT_BYTES {
+            return Err(AtmosphereError::BudgetExceeded {
+                requested: combined,
+                limit: HOST_VISIBLE_LIMIT_BYTES,
+            });
+        }
+        let _scratch = tracker_handle(scratch, "aether-bake-spectral-scratch")?;
+        let allocation = tracker_handle(payload_bytes, "aether-bake-lut-payload")?;
+        let mut trans =
+            Vec::with_capacity(d.transmittance_mu as usize * d.transmittance_height as usize * 4);
+        for hi in 0..d.transmittance_height {
+            let h = config.atmosphere_height_m() * hi as f32 / (d.transmittance_height - 1) as f32;
+            for mi in 0..d.transmittance_mu {
+                let mu = -1.0 + 2.0 * mi as f32 / (d.transmittance_mu - 1) as f32;
+                let s = transmittance_segment(&config, h, mu, distance_to_boundary(&config, h, mu));
+                append_rgba(
+                    &mut trans,
+                    rgba_from_spectral(&s, s.iter().sum::<f32>() / NUM_WAVELENGTHS as f32),
+                );
+            }
+        }
+        let count = scatter_count_u64 as usize;
+        let mut single = Vec::with_capacity(count);
+        let mut previous = Vec::with_capacity(count);
+        for hi in 0..d.scattering_height {
             let h = scattering_height_from_unit(
                 hi as f32 / (d.scattering_height - 1) as f32,
                 config.atmosphere_height_m(),
             );
-            for ni in 0..d.scattering_nu as usize {
+            for ni in 0..d.scattering_nu {
                 let nu = scattering_nu_from_unit(ni as f32 / (d.scattering_nu - 1) as f32);
-                for si in 0..d.scattering_mu_sun as usize {
+                for si in 0..d.scattering_mu_sun {
                     let ms = scattering_mu_from_unit(si as f32 / (d.scattering_mu_sun - 1) as f32);
-                    for vi in 0..d.scattering_mu_view as usize {
-                        let mv =
-                            scattering_mu_from_unit(vi as f32 / (d.scattering_mu_view - 1) as f32);
-                        let index = scattering_index(d, hi, ni, si, vi);
-                        let sample =
-                            integrate_scattering_order(&config, d, &previous, h, mv, ms, nu);
-                        next[index] = sample.transport;
-                        for w in 0..NUM_WAVELENGTHS {
-                            accumulated[index][w] += sample.volume[w];
-                        }
+                    for vi in 0..d.scattering_mu_view {
+                        let mv = scattering_mu_from_unit(vi as f32 / (d.scattering_mu_view - 1) as f32);
+                        let volume =
+                            integrate_single_scattering(&config, h, mv, ms, nu, f32::MAX, 64).0;
+                        let direct_ground =
+                            ground_boundary_along_ray(&config, d, None, h, mv, ms, nu, true);
+                        single.push(volume);
+                        previous.push(std::array::from_fn(|w| volume[w] + direct_ground[w]));
                     }
                 }
             }
         }
-        let delta = next
+        let mut accumulated = single.clone();
+        let first = previous
             .iter()
             .flat_map(|sample| sample.iter())
             .map(|value| value.abs())
             .sum::<f32>()
             / (count * NUM_WAVELENGTHS) as f32;
-        deltas.push(delta);
-        previous = next;
-    }
-    let mut single_rgba = Vec::with_capacity(count * 4);
-    let mut total_rgba = Vec::with_capacity(count * 4);
-    for (s, t) in single.iter().zip(accumulated.iter()) {
-        append_rgba(
-            &mut single_rgba,
-            rgba_from_spectral(s, s.iter().sum::<f32>() / NUM_WAVELENGTHS as f32),
-        );
-        append_rgba(
-            &mut total_rgba,
-            rgba_from_spectral(t, t.iter().sum::<f32>() / NUM_WAVELENGTHS as f32),
-        );
-    }
-    let aerial_count =
-        d.aerial_distance as usize * d.aerial_mu_view as usize * d.aerial_height as usize;
-    let mut aerial = Vec::with_capacity(aerial_count * 4);
-    for hi in 0..d.aerial_height {
-        let h = config.atmosphere_height_m() * hi as f32 / (d.aerial_height - 1) as f32;
-        for vi in 0..d.aerial_mu_view {
-            let mu = -1.0 + 2.0 * vi as f32 / (d.aerial_mu_view - 1) as f32;
-            for di in 0..d.aerial_distance {
-                let distance =
-                    config.max_aerial_distance_m * di as f32 / (d.aerial_distance - 1) as f32;
-                let t = transmittance_segment(
-                    &config,
-                    h,
-                    mu,
-                    distance_to_boundary(&config, h, mu).min(distance),
+        let mut deltas = vec![first];
+        for _order in 2..=config.scattering_orders {
+            let mut next = vec![[0.0; NUM_WAVELENGTHS]; count];
+            for hi in 0..d.scattering_height as usize {
+                let h = scattering_height_from_unit(
+                    hi as f32 / (d.scattering_height - 1) as f32,
+                    config.atmosphere_height_m(),
                 );
-                let mean = t.iter().sum::<f32>() / NUM_WAVELENGTHS as f32;
-                append_rgba(
-                    &mut aerial,
-                    [f16::ZERO, f16::ZERO, f16::ZERO, f16::from_f32(mean)],
-                );
+                for ni in 0..d.scattering_nu as usize {
+                    let nu = scattering_nu_from_unit(ni as f32 / (d.scattering_nu - 1) as f32);
+                    for si in 0..d.scattering_mu_sun as usize {
+                        let ms = scattering_mu_from_unit(si as f32 / (d.scattering_mu_sun - 1) as f32);
+                        for vi in 0..d.scattering_mu_view as usize {
+                            let mv =
+                                scattering_mu_from_unit(vi as f32 / (d.scattering_mu_view - 1) as f32);
+                            let index = scattering_index(d, hi, ni, si, vi);
+                            let sample =
+                                integrate_scattering_order(&config, d, &previous, h, mv, ms, nu);
+                            next[index] = sample.transport;
+                            for w in 0..NUM_WAVELENGTHS {
+                                accumulated[index][w] += sample.volume[w];
+                            }
+                        }
+                    }
+                }
+            }
+            let delta = next
+                .iter()
+                .flat_map(|sample| sample.iter())
+                .map(|value| value.abs())
+                .sum::<f32>()
+                / (count * NUM_WAVELENGTHS) as f32;
+            deltas.push(delta);
+            previous = next;
+        }
+        let mut single_rgba = Vec::with_capacity(count * 4);
+        let mut total_rgba = Vec::with_capacity(count * 4);
+        for (s, t) in single.iter().zip(accumulated.iter()) {
+            append_rgba(
+                &mut single_rgba,
+                rgba_from_spectral(s, s.iter().sum::<f32>() / NUM_WAVELENGTHS as f32),
+            );
+            append_rgba(
+                &mut total_rgba,
+                rgba_from_spectral(t, t.iter().sum::<f32>() / NUM_WAVELENGTHS as f32),
+            );
+        }
+        let aerial_count =
+            d.aerial_distance as usize * d.aerial_mu_view as usize * d.aerial_height as usize;
+        let mut aerial = Vec::with_capacity(aerial_count * 4);
+        for hi in 0..d.aerial_height {
+            let h = config.atmosphere_height_m() * hi as f32 / (d.aerial_height - 1) as f32;
+            for vi in 0..d.aerial_mu_view {
+                let mu = -1.0 + 2.0 * vi as f32 / (d.aerial_mu_view - 1) as f32;
+                for di in 0..d.aerial_distance {
+                    let distance =
+                        config.max_aerial_distance_m * di as f32 / (d.aerial_distance - 1) as f32;
+                    let t = transmittance_segment(
+                        &config,
+                        h,
+                        mu,
+                        distance_to_boundary(&config, h, mu).min(distance),
+                    );
+                    let mean = t.iter().sum::<f32>() / NUM_WAVELENGTHS as f32;
+                    append_rgba(
+                        &mut aerial,
+                        [f16::ZERO, f16::ZERO, f16::ZERO, f16::from_f32(mean)],
+                    );
+                }
             }
         }
+        Ok(AtmosphereLuts {
+            metadata: AtmosphereLutMetadata {
+                config: config.clone(),
+                dimensions: d,
+                wavelengths_nm: WAVELENGTHS_NM,
+                scattering_orders: config.scattering_orders,
+                scattering_lut_semantics: ACCUMULATED_SCATTERING_LUT_SEMANTICS,
+                storage_format: "rgba16float",
+                precomputed: false,
+                precomputed_turbidity_bracket: None,
+            },
+            transmittance: LutData::new([d.transmittance_mu, d.transmittance_height, 1], trans)?,
+            single_scattering: LutData::new(
+                [
+                    d.scattering_mu_view,
+                    d.scattering_mu_sun,
+                    d.scattering_height * d.scattering_nu,
+                ],
+                single_rgba,
+            )?,
+            multiple_scattering: LutData::new(
+                [
+                    d.scattering_mu_view,
+                    d.scattering_mu_sun,
+                    d.scattering_height * d.scattering_nu,
+                ],
+                total_rgba,
+            )?,
+            aerial_perspective: LutData::new(
+                [d.aerial_distance, d.aerial_mu_view, d.aerial_height],
+                aerial,
+            )?,
+            order_deltas: deltas,
+            _sealed_deterministic_sha256: [0; 32],
+            _host_visible_allocation: allocation,
+        }
+        .seal())
     }
-    Ok(AtmosphereLuts {
-        metadata: AtmosphereLutMetadata {
-            config: config.clone(),
-            dimensions: d,
-            wavelengths_nm: WAVELENGTHS_NM,
-            scattering_orders: config.scattering_orders,
-            scattering_lut_semantics: ACCUMULATED_SCATTERING_LUT_SEMANTICS,
-            storage_format: "rgba16float",
-            precomputed: false,
-            precomputed_turbidity_bracket: None,
-        },
-        transmittance: LutData::new([d.transmittance_mu, d.transmittance_height, 1], trans)?,
-        single_scattering: LutData::new(
-            [
-                d.scattering_mu_view,
-                d.scattering_mu_sun,
-                d.scattering_height * d.scattering_nu,
-            ],
-            single_rgba,
-        )?,
-        multiple_scattering: LutData::new(
-            [
-                d.scattering_mu_view,
-                d.scattering_mu_sun,
-                d.scattering_height * d.scattering_nu,
-            ],
-            total_rgba,
-        )?,
-        aerial_perspective: LutData::new(
-            [d.aerial_distance, d.aerial_mu_view, d.aerial_height],
-            aerial,
-        )?,
-        order_deltas: deltas,
-        _sealed_deterministic_sha256: [0; 32],
-        _host_visible_allocation: allocation,
-    }
-    .seal())
 }
 
 #[cfg(test)]

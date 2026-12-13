@@ -1,7 +1,6 @@
 use glam::{DVec3, Mat4};
 
-use crate::viewer::viewer_types::{ActiveCameraKind, FrameCamera};
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_types::{ActiveCameraKind, FrameCamera}, Viewer};
 
 impl Viewer {
     /// Single point-cloud activity predicate shared by camera ownership,

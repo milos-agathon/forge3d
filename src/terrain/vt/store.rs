@@ -6,18 +6,16 @@
 //! out of the process address space until requested, work on Unix and Windows,
 //! and never require copying the complete virtual image into a `Vec<u8>`.
 
+use crate::core::{error::OrError as _, provenance::sha256};
 use super::procedural::MaterializationPlan;
-use crate::core::provenance::sha256;
 use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle};
 use crate::terrain::categorical_pyramid::CategoricalPyramid;
+use crate::util::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64};
 use ndarray::ArrayView2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs::{File, OpenOptions}, sync::{Arc, Mutex}};
+use std::{io::{ErrorKind, Write}, path::{Path, PathBuf}};
 
 const MAGIC: &[u8; 8] = b"F3DVT1\0\0";
 /// v2 records the materialization plan in header bytes 80..92 and drops the
@@ -34,12 +32,14 @@ const DEFAULT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAGE_AXIS: u32 = 1 << 16;
 pub const HEIGHT_FAMILY: u8 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PageKey {
-    pub family: u8,
-    pub mip: u8,
-    pub x: u32,
-    pub y: u32,
+little_endian_record! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    pub struct PageKey {
+        0 => pub family: u8,
+        1 => pub mip: u8,
+        4 => pub x: u32,
+        8 => pub y: u32,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,24 +62,16 @@ impl PageFormat {
         }
     }
 
-    pub fn wgpu(self) -> wgpu::TextureFormat {
-        match self {
-            Self::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
-            Self::Bc5Unorm => wgpu::TextureFormat::Bc5RgUnorm,
-            Self::Bc7Unorm => wgpu::TextureFormat::Bc7RgbaUnorm,
-            Self::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-            Self::R32Float => wgpu::TextureFormat::R32Float,
-        }
-    }
-
-    fn tag(self) -> u8 {
-        match self {
-            Self::Bc7Srgb => 1,
-            Self::Bc5Unorm => 2,
-            Self::Bc7Unorm => 3,
-            Self::Rgba8Srgb => 4,
-            Self::R32Float => 5,
-        }
+    enum_properties! {
+        [Bc7Srgb, Bc5Unorm, Bc7Unorm, Rgba8Srgb, R32Float];
+        pub fn wgpu(self) -> wgpu::TextureFormat = [
+            wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+            wgpu::TextureFormat::Bc5RgUnorm,
+            wgpu::TextureFormat::Bc7RgbaUnorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::R32Float,
+        ];
+        fn tag(self) -> u8 = [1, 2, 3, 4, 5];
     }
 
     fn from_tag(tag: u8) -> Result<Self, String> {
@@ -119,12 +111,8 @@ impl CategoricalPage {
 impl PageBytes {
     pub fn new(format: PageFormat, width: u32, height: u32, data: Vec<u8>) -> Result<Self, String> {
         let expected = format.block_bytes(width, height);
-        if data.len() as u64 != expected {
-            return Err(format!(
-                "{format:?} page payload mismatch: got {} bytes, expected {expected}",
-                data.len()
-            ));
-        }
+        reject_if!(data.len() as u64 != expected =>
+            format!("{format:?} page payload mismatch: got {} bytes, expected {expected}", data.len()));
         Ok(Self {
             format,
             width,
@@ -323,18 +311,16 @@ impl MemoryPageStore {
     }
 
     pub(crate) fn from_source(rgba: &[u8], virtual_size: (u32,u32), family_count: u32, masked_color: bool) -> Result<Self,String> {
-        if virtual_size.0 == 0 || virtual_size.1 == 0 {
-            return Err("VT ingest virtual size must be > 0 in both dimensions".to_string());
-        }
+        reject_if!(virtual_size.0 == 0 || virtual_size.1 == 0 =>
+            "VT ingest virtual size must be > 0 in both dimensions".to_string());
         let expected = virtual_size.0 as usize * virtual_size.1 as usize * INGEST_BYTES_PER_PIXEL;
-        if rgba.len() != expected {
-            return Err(format!(
+        reject_if!(rgba.len() != expected =>
+            format!(
                 "VT ingest size mismatch: expected {expected} RGBA8 bytes for {}x{}, got {}",
                 virtual_size.0,
                 virtual_size.1,
                 rgba.len()
             ));
-        }
         Ok(Self::from_mips(
             build_mip_chain(rgba, virtual_size, masked_color),
             virtual_size,
@@ -451,23 +437,15 @@ impl MemoryPageStore {
     }
 
     fn has_tile(&self, key: PageKey) -> bool {
-        if self.metadata.tile_size == 0 {
-            return false;
-        }
+        return_if!(self.metadata.tile_size == 0 => false);
         let (pages_x, pages_y) = self.metadata.pages_at_mip(u32::from(key.mip));
         key.x < pages_x && key.y < pages_y
     }
 
     fn tile_bytes(&self, key: PageKey) -> Result<Vec<u8>, String> {
-        if self.metadata.tile_size == 0 {
-            return Err(
-                "in-RAM VT store has no committed tiling; rebind_tile_geometry must run first"
-                    .to_string(),
-            );
-        }
-        if !self.has_tile(key) {
-            return Err(format!("in-RAM VT store has no page {key:?}"));
-        }
+        reject_if!(self.metadata.tile_size == 0 =>
+            "in-RAM VT store has no committed tiling; rebind_tile_geometry must run first".to_string());
+        reject_if!(!self.has_tile(key) => format!("in-RAM VT store has no page {key:?}"));
         let mip = self.level(key.mip);
         let slot_size = self.metadata.slot_size() as usize;
         let tile_size = i64::from(self.metadata.tile_size);
@@ -491,17 +469,13 @@ impl MemoryPageStore {
 
 impl VirtualTextureStore for MemoryPageStore {
     fn page(&self, key: PageKey) -> Result<PageBytes, String> {
-        if self.categorical {
-            return Err(format!("VT store page {key:?} contains categorical class IDs"));
-        }
+        reject_if!(self.categorical => format!("VT store page {key:?} contains categorical class IDs"));
         let size = self.metadata.slot_size();
         PageBytes::new(PageFormat::Rgba8Srgb, size, size, self.tile_bytes(key)?)
     }
 
     fn categorical_page(&self, key: PageKey) -> Result<CategoricalPage, String> {
-        if !self.categorical {
-            return Err(format!("VT store has no categorical page {key:?}"));
-        }
+        reject_if!(!self.categorical => format!("VT store has no categorical page {key:?}"));
         let size = self.metadata.slot_size();
         let data = self.tile_bytes(key)?;
         Ok(CategoricalPage {
@@ -552,15 +526,11 @@ impl VirtualTextureStore for MemoryPageStore {
         tile_size: u32,
         tile_border: u32,
     ) -> Result<Option<Arc<dyn VirtualTextureStore>>, String> {
-        if tile_size == 0 {
-            return Err("VT atlas tile size must be > 0".to_string());
-        }
-        if self.metadata.tile_size == tile_size && self.metadata.tile_border == tile_border {
-            return Ok(None);
-        }
+        reject_if!(tile_size == 0 => "VT atlas tile size must be > 0".to_string());
+        return_if!(self.metadata.tile_size == tile_size && self.metadata.tile_border == tile_border =>
+            Ok(None));
         let mut metadata = self.metadata.clone();
-        metadata.tile_size = tile_size;
-        metadata.tile_border = tile_border;
+        assign_fields!(metadata; locals => tile_size, tile_border);
         Ok(Some(Arc::new(Self {
             mips: Arc::clone(&self.mips),
             metadata,
@@ -587,28 +557,26 @@ fn build_mip_chain(data: &[u8], size: (u32, u32), masked_color: bool) -> Vec<Mem
         let next_height = previous.height.max(1).div_ceil(2);
         let mut next_data =
             vec![0u8; next_width as usize * next_height as usize * INGEST_BYTES_PER_PIXEL];
-        for y in 0..next_height {
-            for x in 0..next_width {
-                let mut accum = [0u32; INGEST_BYTES_PER_PIXEL];
-                let mut sample_count = 0u32;
-                let mut footprint = 0u32;
-                for src_y in (y * 2)..((y * 2 + 2).min(previous.height)) {
-                    for src_x in (x * 2)..((x * 2 + 2).min(previous.width)) {
-                        let src = (src_y as usize * previous.width as usize + src_x as usize)
-                            * INGEST_BYTES_PER_PIXEL;
-                        footprint += 1;
-                        if masked_color && previous.data[src+3] == 0 { continue; }
-                        for channel in 0..INGEST_BYTES_PER_PIXEL {
-                            accum[channel] += u32::from(previous.data[src + channel]);
-                        }
-                        sample_count += 1;
+        for (y, x) in crate::util::grid_indices(0..next_height, 0..next_width) {
+            let mut accum = [0u32; INGEST_BYTES_PER_PIXEL];
+            let mut sample_count = 0u32;
+            let mut footprint = 0u32;
+            for src_y in (y * 2)..((y * 2 + 2).min(previous.height)) {
+                for src_x in (x * 2)..((x * 2 + 2).min(previous.width)) {
+                    let src = (src_y as usize * previous.width as usize + src_x as usize)
+                        * INGEST_BYTES_PER_PIXEL;
+                    footprint += 1;
+                    if masked_color && previous.data[src+3] == 0 { continue; }
+                    for channel in 0..INGEST_BYTES_PER_PIXEL {
+                        accum[channel] += u32::from(previous.data[src + channel]);
                     }
+                    sample_count += 1;
                 }
-                let dst = (y as usize * next_width as usize + x as usize) * INGEST_BYTES_PER_PIXEL;
-                if sample_count * 2 < footprint { continue; }
-                for channel in 0..INGEST_BYTES_PER_PIXEL {
-                    next_data[dst + channel] = (accum[channel] / sample_count.max(1)) as u8;
-                }
+            }
+            let dst = (y as usize * next_width as usize + x as usize) * INGEST_BYTES_PER_PIXEL;
+            if sample_count * 2 < footprint { continue; }
+            for channel in 0..INGEST_BYTES_PER_PIXEL {
+                next_data[dst + channel] = (accum[channel] / sample_count.max(1)) as u8;
             }
         }
         chain.push(MemoryMip {
@@ -671,20 +639,15 @@ impl PageCache {
 
     fn insert(&mut self, key: PageKey, page: PageBytes) {
         let bytes = page.data.len() as u64;
-        if bytes > self.budget_bytes {
-            return;
-        }
+        return_if!(bytes > self.budget_bytes);
         if let Some((previous, stamp)) = self.entries.remove(&key) {
             self.order.remove(&stamp);
             self.used_bytes = self.used_bytes.saturating_sub(previous.data.len() as u64);
         }
         while self.used_bytes + bytes > self.budget_bytes {
-            let Some((_, victim)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((removed, _)) = self.entries.remove(&victim) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len() as u64);
-            }
+            let_or!(Some((_, victim)) = self.order.pop_first() => break);
+            apply_if!(let Some((removed, _)) = self.entries.remove(&victim) =>
+                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len() as u64));
         }
         self.tick += 1;
         let stamp = self.tick;
@@ -722,10 +685,8 @@ impl MmapPageStore {
         let mut header = [0u8; HEADER_SIZE];
         read_exact_at(&file, &mut header, 0)?;
         let decoded = decode_header(&header)?;
-        let directory_bytes_len = decoded
-            .page_count
-            .checked_mul(DIRECTORY_ENTRY_SIZE as u64)
-            .ok_or_else(|| "VT directory length overflow".to_string())?;
+        let directory_bytes_len = decoded.page_count.checked_mul(DIRECTORY_ENTRY_SIZE as u64)
+            .or_string_error("VT directory length overflow")?;
         let mut directory_bytes = vec![
             0u8;
             usize::try_from(directory_bytes_len).map_err(|_| {
@@ -736,20 +697,15 @@ impl MmapPageStore {
         let mut directory: Vec<DirectoryEntry> = Vec::with_capacity(decoded.page_count as usize);
         for chunk in directory_bytes.chunks_exact(DIRECTORY_ENTRY_SIZE) {
             let entry = decode_directory_entry(chunk)?;
-            if entry.offset < decoded.data_offset {
-                return Err(format!(
-                    "VT page {:?} points inside the header/directory",
-                    entry.key
-                ));
-            }
+            reject_if!(entry.offset < decoded.data_offset =>
+                format!("VT page {:?} points inside the header/directory", entry.key));
             validate_page_axes(entry.key)?;
             if let Some(previous) = directory.last() {
-                if Self::order_key(entry.key) <= Self::order_key(previous.key) {
-                    return Err(format!(
+                reject_if!(Self::order_key(entry.key) <= Self::order_key(previous.key) =>
+                    format!(
                         "VT page directory is not strictly sorted by (family, mip, morton2) at {:?}",
                         entry.key
                     ));
-                }
             }
             directory.push(entry);
         }
@@ -772,18 +728,15 @@ impl MmapPageStore {
         Ok(store)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+    field_getters! {
+        pub fn path(&self) -> &Path = &path;
 
-    pub fn materialization_plan(&self) -> MaterializationPlan {
-        self.plan
+        pub fn materialization_plan(&self) -> MaterializationPlan = plan;
     }
 
     pub fn verify(&self) -> Result<(), String> {
-        for index in 0..self.directory.len() {
-            self.read_page_uncached(self.directory[index].key)?;
-        }
+        try_each!(index in 0..self.directory.len() =>
+            self.read_page_uncached(self.directory[index].key));
         Ok(())
     }
 
@@ -792,9 +745,7 @@ impl MmapPageStore {
     }
 
     fn entry(&self, key: PageKey) -> Option<&DirectoryEntry> {
-        if key.x >= MAX_PAGE_AXIS || key.y >= MAX_PAGE_AXIS {
-            return None;
-        }
+        return_if!(key.x >= MAX_PAGE_AXIS || key.y >= MAX_PAGE_AXIS => None);
         self.directory
             .binary_search_by_key(&Self::order_key(key), |entry| Self::order_key(entry.key))
             .ok()
@@ -805,44 +756,34 @@ impl MmapPageStore {
         // No aliasing and no synthesis: a key the directory does not hold does
         // not exist. Callers turn this into a counted miss (see
         // `TerrainMaterialVTRuntime::store_resolve`), never a substitution.
-        let Some(entry) = self.entry(key) else {
-            return Err(format!("VT page not found: {key:?}"));
-        };
+        let_or!(Some(entry) = self.entry(key) => return Err(format!("VT page not found: {key:?}")));
         let mut data = vec![0u8; entry.length as usize];
         read_exact_at(&self.file, &mut data, entry.offset)?;
-        if entry.length != entry.raw_length {
-            return Err(format!(
+        reject_if!(entry.length != entry.raw_length =>
+            format!(
                 "VT page {:?} uses unsupported secondary compression (stored={}, raw={})",
                 key, entry.length, entry.raw_length
             ));
-        }
         let actual = sha256(&data);
-        if actual != entry.digest {
-            return Err(format!(
+        reject_if!(actual != entry.digest =>
+            format!(
                 "VT page SHA-256 mismatch for {:?}: expected {}, got {}",
                 key,
                 crate::core::provenance::to_hex(&entry.digest),
                 crate::core::provenance::to_hex(&actual)
             ));
-        }
         PageBytes::new(entry.format, entry.width, entry.height, data)
     }
 }
 
 impl VirtualTextureStore for MmapPageStore {
     fn page(&self, key: PageKey) -> Result<PageBytes, String> {
-        if let Some(page) = self
-            .cache
-            .lock()
-            .map_err(|_| "VT page cache mutex poisoned".to_string())?
-            .get(key)
-        {
-            return Ok(page);
+        apply_if! {
+            let Some(page) = self.cache.lock().or_string_error("VT page cache mutex poisoned")?
+                .get(key) => return Ok(page),
         }
         let page = self.read_page_uncached(key)?;
-        self.cache
-            .lock()
-            .map_err(|_| "VT page cache mutex poisoned".to_string())?
+        self.cache.lock().or_string_error("VT page cache mutex poisoned")?
             .insert(key, page.clone());
         Ok(page)
     }
@@ -870,90 +811,89 @@ impl VirtualTextureStore for MmapPageStore {
     }
 }
 
-#[cfg(feature = "cog_streaming")]
-pub struct CogPageStore {
-    reader: Arc<crate::terrain::cog::CogHeightReader>,
-    metadata: StoreMetadata,
-    digest: [u8; 32],
-}
+cfg_items! { feature = "cog_streaming";
+    pub struct CogPageStore {
+        reader: Arc<crate::terrain::cog::CogHeightReader>,
+        metadata: StoreMetadata,
+        digest: [u8; 32],
+    }
 
-#[cfg(feature = "cog_streaming")]
-impl CogPageStore {
-    pub fn from_reader(reader: Arc<crate::terrain::cog::CogHeightReader>, tile_size: u32) -> Self {
-        let (width, height) = reader
-            .header()
-            .full_resolution()
-            .map(|ifd| (u64::from(ifd.width), u64::from(ifd.height)))
-            .unwrap_or((1, 1));
-        let mut identity = Vec::new();
-        identity.extend_from_slice(&width.to_le_bytes());
-        identity.extend_from_slice(&height.to_le_bytes());
-        identity.extend_from_slice(&tile_size.to_le_bytes());
-        Self {
-            reader,
-            metadata: StoreMetadata {
-                virtual_width: width,
-                virtual_height: height,
-                tile_size,
-                tile_border: 0,
-                family_count: 1,
-                procedural: false,
-                procedural_seed: 0,
-            },
-            digest: sha256(&identity),
+    impl CogPageStore {
+        pub fn from_reader(reader: Arc<crate::terrain::cog::CogHeightReader>, tile_size: u32) -> Self {
+            let (width, height) = reader
+                .header()
+                .full_resolution()
+                .map(|ifd| (u64::from(ifd.width), u64::from(ifd.height)))
+                .unwrap_or((1, 1));
+            let mut identity = Vec::new();
+            identity.extend_from_slice(&width.to_le_bytes());
+            identity.extend_from_slice(&height.to_le_bytes());
+            identity.extend_from_slice(&tile_size.to_le_bytes());
+            Self {
+                reader,
+                metadata: StoreMetadata {
+                    virtual_width: width,
+                    virtual_height: height,
+                    tile_size,
+                    tile_border: 0,
+                    family_count: 1,
+                    procedural: false,
+                    procedural_seed: 0,
+                },
+                digest: sha256(&identity),
+            }
         }
     }
-}
 
-#[cfg(feature = "cog_streaming")]
-impl VirtualTextureStore for CogPageStore {
-    fn page(&self, key: PageKey) -> Result<PageBytes, String> {
-        if key.family != HEIGHT_FAMILY {
-            return Err(format!(
-                "CogPageStore serves height family {HEIGHT_FAMILY}, got {}",
-                key.family
-            ));
+    impl VirtualTextureStore for CogPageStore {
+        fn page(&self, key: PageKey) -> Result<PageBytes, String> {
+            if key.family != HEIGHT_FAMILY {
+                return Err(format!(
+                    "CogPageStore serves height family {HEIGHT_FAMILY}, got {}",
+                    key.family
+                ));
+            }
+            let heights = self
+                .reader
+                .read_height_tile(crate::terrain::cog::HeightTileRequest {
+                    tile_id: crate::terrain::tiling::TileId::new(
+                        u32::from(key.mip),
+                        key.x,
+                        key.y,
+                    ),
+                    output_width: self.metadata.tile_size,
+                    output_height: self.metadata.tile_size,
+                })
+                .map_err(|error| error.to_string())?;
+            let side = (heights.len() as f64).sqrt() as u32;
+            if u64::from(side) * u64::from(side) != heights.len() as u64 {
+                return Err("COG height tile is not square".to_string());
+            }
+            PageBytes::new(
+                PageFormat::R32Float,
+                side,
+                side,
+                bytemuck::cast_slice(&heights).to_vec(),
+            )
         }
-        let heights = self
-            .reader
-            .read_height_tile(crate::terrain::cog::HeightTileRequest {
-                tile_id: crate::terrain::tiling::TileId::new(
-                    u32::from(key.mip),
-                    key.x,
-                    key.y,
-                ),
-                output_width: self.metadata.tile_size,
-                output_height: self.metadata.tile_size,
-            })
-            .map_err(|error| error.to_string())?;
-        let side = (heights.len() as f64).sqrt() as u32;
-        if u64::from(side) * u64::from(side) != heights.len() as u64 {
-            return Err("COG height tile is not square".to_string());
+
+        fn metadata(&self) -> &StoreMetadata {
+            &self.metadata
         }
-        PageBytes::new(
-            PageFormat::R32Float,
-            side,
-            side,
-            bytemuck::cast_slice(&heights).to_vec(),
-        )
-    }
 
-    fn metadata(&self) -> &StoreMetadata {
-        &self.metadata
-    }
+        fn content_hash(&self) -> [u8; 32] {
+            self.digest
+        }
 
-    fn content_hash(&self) -> [u8; 32] {
-        self.digest
-    }
+        fn page_count(&self) -> u64 {
+            0
+        }
 
-    fn page_count(&self) -> u64 {
-        0
-    }
-
-    /// The reader synthesizes any height tile of the pyramid on demand, so the
-    /// only key it cannot serve is one from another family.
-    fn contains(&self, key: PageKey) -> bool {
-        key.family == HEIGHT_FAMILY
+        /// The reader synthesizes any height tile of the pyramid on demand, so the
+        /// only key it cannot serve is one from another family.
+        fn contains(&self, key: PageKey) -> bool {
+            key.family == HEIGHT_FAMILY
+        }
     }
 }
 
@@ -967,15 +907,7 @@ pub fn write_packed_store(
     plan.validate(metadata)?;
     let path = path.as_ref();
     let mut pages = pages.into_iter().collect::<Vec<_>>();
-    pages.sort_by_key(|page| {
-        (
-            page.key.family,
-            page.key.mip,
-            morton2(page.key.x, page.key.y),
-            page.key.y,
-            page.key.x,
-        )
-    });
+    pages.sort_by_key(|page| (MmapPageStore::order_key(page.key), page.key.y, page.key.x));
     let page_count = pages.len() as u64;
     let directory_offset = HEADER_SIZE as u64;
     let data_offset = directory_offset
@@ -997,18 +929,11 @@ pub fn write_packed_store(
             ));
         }
         validate_page_axes(page.key)?;
-        let order = (
-            page.key.family,
-            page.key.mip,
-            morton2(page.key.x, page.key.y),
-        );
-        if previous_order == Some(order) {
-            return Err(format!("duplicate VT page-directory key {:?}", page.key));
-        }
+        let order = MmapPageStore::order_key(page.key);
+        reject_if!(previous_order == Some(order) =>
+            format!("duplicate VT page-directory key {:?}", page.key));
         previous_order = Some(order);
-        if !encodings.contains(&page.bytes.format) {
-            encodings.push(page.bytes.format);
-        }
+        apply_if!(!encodings.contains(&page.bytes.format) => encodings.push(page.bytes.format));
         let entry = DirectoryEntry {
             key: page.key,
             format: page.bytes.format,
@@ -1026,10 +951,8 @@ pub fn write_packed_store(
     // store that does not already keep it.
     let packed = pages.iter().map(|page| page.key).collect::<HashSet<_>>();
     validate_materialization(plan, metadata, |key| packed.contains(&key))?;
-    let distinct_page_digests = pages
-        .iter()
-        .map(|page| page.bytes.sha256)
-        .collect::<HashSet<_>>()
+    let distinct_page_digests =
+        crate::util::map_collect::<_, _, HashSet<_>>(pages.iter(), |page| page.bytes.sha256)
         .len() as u64;
     let header = encode_header(metadata, plan, page_count, directory_offset, data_offset)?;
     let mut file = OpenOptions::new()
@@ -1061,13 +984,10 @@ pub fn write_packed_store(
         distinct_page_digests,
         encodings,
         directory_sha256: crate::core::provenance::to_hex(&sha256(&directory)),
-        pages: pages
-            .iter()
-            .map(|page| ManifestPageDigest {
-                key: page.key,
-                sha256: crate::core::provenance::to_hex(&page.bytes.sha256),
-            })
-            .collect(),
+        pages: crate::util::map_collect(pages.iter(), |page| ManifestPageDigest {
+            key: page.key,
+            sha256: crate::core::provenance::to_hex(&page.bytes.sha256),
+        }),
     })
 }
 
@@ -1097,11 +1017,7 @@ fn encode_header(
     put_u32(
         &mut bytes,
         28,
-        if metadata.procedural {
-            FLAG_PROCEDURAL
-        } else {
-            0
-        },
+        select_value!(metadata.procedural => FLAG_PROCEDURAL; otherwise 0),
     );
     put_u64(&mut bytes, 32, metadata.virtual_width);
     put_u64(&mut bytes, 40, metadata.virtual_height);
@@ -1116,17 +1032,11 @@ fn encode_header(
 }
 
 fn decode_header(bytes: &[u8; HEADER_SIZE]) -> Result<DecodedHeader, String> {
-    if &bytes[0..8] != MAGIC {
-        return Err("invalid forge3d VT store magic".to_string());
-    }
-    if get_u32(bytes, 8) != VERSION {
-        return Err(format!(
-            "unsupported forge3d VT store version {}",
-            get_u32(bytes, 8)
-        ));
-    }
-    if get_u32(bytes, 12) as usize != HEADER_SIZE {
-        return Err("invalid forge3d VT header size".to_string());
+    reject_if! {
+        &bytes[0..8] != MAGIC => "invalid forge3d VT store magic".to_string(),
+        get_u32(bytes, 8) != VERSION =>
+            format!("unsupported forge3d VT store version {}", get_u32(bytes, 8)),
+        get_u32(bytes, 12) as usize != HEADER_SIZE => "invalid forge3d VT header size".to_string(),
     }
     let metadata = StoreMetadata {
         tile_size: get_u32(bytes, 16),
@@ -1149,26 +1059,21 @@ fn decode_header(bytes: &[u8; HEADER_SIZE]) -> Result<DecodedHeader, String> {
         directory_offset: get_u64(bytes, 56),
         data_offset: get_u64(bytes, 64),
     };
-    if decoded.directory_offset < HEADER_SIZE as u64
-        || decoded.data_offset < decoded.directory_offset
-    {
-        return Err("invalid forge3d VT store offsets".to_string());
-    }
+    reject_if!(decoded.directory_offset < HEADER_SIZE as u64
+        || decoded.data_offset < decoded.directory_offset =>
+        "invalid forge3d VT store offsets".to_string());
     Ok(decoded)
 }
 
 fn encode_directory_entry(entry: &DirectoryEntry) -> Result<[u8; DIRECTORY_ENTRY_SIZE], String> {
     let mut bytes = [0u8; DIRECTORY_ENTRY_SIZE];
-    bytes[0] = entry.key.family;
-    bytes[1] = entry.key.mip;
+    entry.key.write_record(&mut bytes);
     bytes[2] = entry.format.tag();
-    put_u32(&mut bytes, 4, entry.key.x);
-    put_u32(&mut bytes, 8, entry.key.y);
     let width = u16::try_from(entry.width).map_err(|_| "VT page width exceeds u16".to_string())?;
     let height =
         u16::try_from(entry.height).map_err(|_| "VT page height exceeds u16".to_string())?;
-    bytes[12..14].copy_from_slice(&width.to_le_bytes());
-    bytes[14..16].copy_from_slice(&height.to_le_bytes());
+    put_u16(&mut bytes, 12, width);
+    put_u16(&mut bytes, 14, height);
     put_u64(&mut bytes, 16, entry.offset);
     put_u32(&mut bytes, 24, entry.length);
     put_u32(&mut bytes, 28, entry.raw_length);
@@ -1177,19 +1082,12 @@ fn encode_directory_entry(entry: &DirectoryEntry) -> Result<[u8; DIRECTORY_ENTRY
 }
 
 fn decode_directory_entry(bytes: &[u8]) -> Result<DirectoryEntry, String> {
-    if bytes.len() != DIRECTORY_ENTRY_SIZE {
-        return Err("invalid VT directory entry length".to_string());
-    }
+    reject_if!(bytes.len() != DIRECTORY_ENTRY_SIZE => "invalid VT directory entry length".to_string());
     Ok(DirectoryEntry {
-        key: PageKey {
-            family: bytes[0],
-            mip: bytes[1],
-            x: get_u32(bytes, 4),
-            y: get_u32(bytes, 8),
-        },
+        key: PageKey::read_record(bytes),
         format: PageFormat::from_tag(bytes[2])?,
-        width: u32::from(u16::from_le_bytes(bytes[12..14].try_into().unwrap())),
-        height: u32::from(u16::from_le_bytes(bytes[14..16].try_into().unwrap())),
+        width: u32::from(get_u16(bytes, 12)),
+        height: u32::from(get_u16(bytes, 14)),
         offset: get_u64(bytes, 16),
         length: get_u32(bytes, 24),
         raw_length: get_u32(bytes, 28),
@@ -1198,27 +1096,22 @@ fn decode_directory_entry(bytes: &[u8]) -> Result<DirectoryEntry, String> {
 }
 
 fn validate_metadata(metadata: &StoreMetadata) -> Result<(), String> {
-    if metadata.virtual_width == 0 || metadata.virtual_height == 0 {
-        return Err("VT virtual dimensions must be non-zero".to_string());
-    }
-    if metadata.tile_size == 0 || !metadata.tile_size.is_power_of_two() {
-        return Err("VT tile_size must be a non-zero power of two".to_string());
-    }
-    if !metadata.slot_size().is_multiple_of(4) {
-        return Err("VT tile_size + 2*tile_border must be BC block aligned".to_string());
-    }
-    if metadata.family_count == 0 || metadata.family_count > 4 {
-        return Err("VT family_count must be in 1..=4".to_string());
+    reject_if! {
+        metadata.virtual_width == 0 || metadata.virtual_height == 0 =>
+            "VT virtual dimensions must be non-zero".to_string(),
+        metadata.tile_size == 0 || !metadata.tile_size.is_power_of_two() =>
+            "VT tile_size must be a non-zero power of two".to_string(),
+        !metadata.slot_size().is_multiple_of(4) =>
+            "VT tile_size + 2*tile_border must be BC block aligned".to_string(),
+        metadata.family_count == 0 || metadata.family_count > 4 =>
+            "VT family_count must be in 1..=4".to_string(),
     }
     Ok(())
 }
 
 fn validate_page_axes(key: PageKey) -> Result<(), String> {
-    if key.x >= MAX_PAGE_AXIS || key.y >= MAX_PAGE_AXIS {
-        return Err(format!(
-            "VT page {key:?} exceeds the {MAX_PAGE_AXIS}-page Morton addressing limit"
-        ));
-    }
+    reject_if!(key.x >= MAX_PAGE_AXIS || key.y >= MAX_PAGE_AXIS =>
+        format!("VT page {key:?} exceeds the {MAX_PAGE_AXIS}-page Morton addressing limit"));
     Ok(())
 }
 
@@ -1235,12 +1128,10 @@ fn validate_materialization(
     for band in plan.bands(metadata) {
         let want = band.page_count();
         let got = band.keys().filter(|key| contains(*key)).count() as u64;
-        if got != want {
-            return Err(format!(
-                "VT store declares min_materialized_mip {} but family {} mip {} has {got}/{want} pages",
-                plan.coarse_min_mip, band.family, band.mip
-            ));
-        }
+        reject_if!(got != want => format!(
+            "VT store declares min_materialized_mip {} but family {} mip {} has {got}/{want} pages",
+            plan.coarse_min_mip, band.family, band.mip
+        ));
     }
     Ok(())
 }
@@ -1286,22 +1177,6 @@ fn read_exact_with(
         }
     }
     Ok(())
-}
-
-fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn get_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-fn get_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
 #[cfg(test)]

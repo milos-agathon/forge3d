@@ -1,3 +1,4 @@
+use crate::core::gpu_types::labeled_encoder;
 use anyhow::{ensure, Result};
 
 use super::debug::{log_gpu_info_once, log_render_request, read_debug_dot_products};
@@ -7,7 +8,7 @@ use super::resources::{
     TimestampResources, UniformResources,
 };
 
-pub(super) fn render_brdf_tile(
+pub(crate) fn render_brdf_tile(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     request: BrdfTileRenderRequest,
@@ -23,9 +24,7 @@ pub(super) fn render_brdf_tile(
     let resources = UniformResources::new(device, &pipeline, &request)?;
     let timestamps = TimestampResources::new(device)?;
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("offscreen.brdf_tile.encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "offscreen.brdf_tile.encoder");
     timestamps.write_begin(&mut encoder);
     encode_render_pass(
         &mut encoder,
@@ -44,9 +43,8 @@ pub(super) fn render_brdf_tile(
     // render and the pass's live GPU duration (0.0 only when TIMESTAMP_QUERY is
     // absent or the readback is implausible; never fabricated).
     crate::core::shader_registry::record_shader_use("brdf_tile.shader");
-    let gpu_ms = match timestamps.read_gpu_ms(device, queue) {
-        Some(ms) => ms,
-        None => {
+    let gpu_ms = value_or!(
+        timestamps.read_gpu_ms(device, queue), ms => {
             if timestamps.enabled() {
                 crate::core::degradation::record_degradation(
                     "timing_unavailable",
@@ -55,8 +53,8 @@ pub(super) fn render_brdf_tile(
                 );
             }
             0.0
-        }
-    };
+        },
+    );
     crate::core::certificate::record_pass("brdf.tile", gpu_ms, 1);
 
     let buffer = crate::renderer::readback::read_texture_tight(
@@ -67,9 +65,8 @@ pub(super) fn render_brdf_tile(
         wgpu::TextureFormat::Rgba8Unorm,
     )?;
 
-    if request.debug_dot_products {
-        read_debug_dot_products(device, queue, &resources.debug_buffer);
-    }
+    apply_if!(request.debug_dot_products =>
+        read_debug_dot_products(device, queue, &resources.debug_buffer));
 
     ensure!(
         buffer.len() == request.expected_buffer_size(),

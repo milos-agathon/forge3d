@@ -14,9 +14,7 @@ impl Viewer {
         encoder: &mut wgpu::CommandEncoder,
         gi: &mut ScreenSpaceEffectsManager,
     ) {
-        if !self.fog_enabled {
-            return;
-        }
+        return_if!(!self.fog_enabled);
 
         let frame = self.current_frame_camera();
         let proj = frame.projection(self.config.width, self.config.height);
@@ -27,9 +25,7 @@ impl Viewer {
             csm.update_cascades(&self.queue, &frustum);
         }
 
-        if self.fog_use_shadows {
-            self.render_fog_shadow_cascades(encoder, frame);
-        }
+        apply_if!(self.fog_use_shadows => self.render_fog_shadow_cascades(encoder, frame));
 
         let inv_view = view_mat.inverse();
         let inv_proj = proj.inverse();
@@ -48,7 +44,7 @@ impl Viewer {
             _pad_end: 0.0,
         };
         self.queue
-            .write_buffer(&self.fog_camera, 0, bytemuck::bytes_of(&fog_cam));
+            .write_buffer(&self.fog_resources.fog_camera, 0, bytemuck::bytes_of(&fog_cam));
 
         let sun_dir_ws = glam::Vec3::from_array(self.sky_lighting.light_direction()).normalize();
         let steps = if self.fog_half_res_enabled {
@@ -79,7 +75,7 @@ impl Viewer {
             _pad0: 0,
         };
         self.queue
-            .write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params_packed));
+            .write_buffer(&self.fog_resources.fog_params, 0, bytemuck::bytes_of(&fog_params_packed));
 
         let mut fog_shadow_mat = Mat4::IDENTITY;
         if self.fog_use_shadows {
@@ -91,7 +87,7 @@ impl Viewer {
             }
         }
         self.queue.write_buffer(
-            &self.fog_shadow_matrix,
+            &self.fog_resources.fog_shadow_matrix,
             0,
             bytemuck::bytes_of(&mat4_to_array(fog_shadow_mat)),
         );
@@ -127,6 +123,7 @@ impl Viewer {
         encoder: &mut wgpu::CommandEncoder,
         frame: crate::viewer::viewer_types::FrameCamera,
     ) {
+        use crate::core::gpu_types::depth_attachment;
         let Some(vb) = self.geom_vb.as_ref() else {
             // Terrain shadows use their own viewer-specific pipeline. A
             // terrain-only scene has no generic geometry buffer to draw here.
@@ -151,17 +148,11 @@ impl Viewer {
                         .write_buffer(csm_cam_buf, 0, bytemuck::bytes_of(&shadow_uniforms));
                     let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("viewer.csm.depth"),
-                        color_attachments: &[],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
+                        depth_stencil_attachment: Some(depth_attachment(
+                            depth_view,
+                            wgpu::LoadOp::Clear(1.0),
+                        )),
+                        ..Default::default()
                     });
                     shadow_pass.set_pipeline(csm_pipe);
                     shadow_pass.set_bind_group(0, self.csm_depth_bind_group.as_ref().unwrap(), &[]);

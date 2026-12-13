@@ -25,11 +25,8 @@ pub struct MercatorA {
 
 impl MercatorA {
     pub fn forward(&self, lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-        if lat_deg.abs() >= 90.0 || !lon_deg.is_finite() {
-            return Err(ProjError::Domain(format!(
-                "mercator input out of range: lon={lon_deg}, lat={lat_deg}"
-            )));
-        }
+        reject_if!(lat_deg.abs() >= 90.0 || !lon_deg.is_finite() =>
+            ProjError::Domain(format!("mercator input out of range: lon={lon_deg}, lat={lat_deg}")));
         let e = self.ellipsoid.e();
         let lat = lat_deg.to_radians();
         let es = e * lat.sin();
@@ -54,11 +51,10 @@ impl MercatorA {
 
 /// Spherical Web Mercator forward (EPSG 1024 / CRS 3857).
 pub fn web_mercator_forward(lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-    if !(-WEB_MERCATOR_MAX_LAT..=WEB_MERCATOR_MAX_LAT).contains(&lat_deg) {
-        return Err(ProjError::Domain(format!(
+    reject_if!(!(-WEB_MERCATOR_MAX_LAT..=WEB_MERCATOR_MAX_LAT).contains(&lat_deg) =>
+        ProjError::Domain(format!(
             "invalid_latitude_range: Web Mercator supports latitudes within +/-{WEB_MERCATOR_MAX_LAT}"
         )));
-    }
     let x = WEB_MERCATOR_RADIUS * lon_deg.to_radians();
     let y = WEB_MERCATOR_RADIUS
         * (core::f64::consts::FRAC_PI_4 + lat_deg.to_radians() / 2.0)
@@ -69,11 +65,8 @@ pub fn web_mercator_forward(lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)
 
 /// Spherical Web Mercator inverse.
 pub fn web_mercator_inverse(x: f64, y: f64) -> ProjResult<(f64, f64)> {
-    if !x.is_finite() || !y.is_finite() {
-        return Err(ProjError::Domain(
-            "web mercator inverse input must be finite".to_string(),
-        ));
-    }
+    reject_if!(!x.is_finite() || !y.is_finite() =>
+        ProjError::Domain("web mercator inverse input must be finite".to_string()));
     let lon = (x / WEB_MERCATOR_RADIUS).to_degrees();
     let lat =
         (2.0 * (y / WEB_MERCATOR_RADIUS).exp().atan() - core::f64::consts::FRAC_PI_2).to_degrees();

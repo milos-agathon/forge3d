@@ -1,4 +1,6 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
+use wgpu::Texture;
 
 impl IBLRenderer {
     pub fn override_specular_mip_levels(&mut self, levels: u32) {
@@ -29,9 +31,7 @@ impl IBLRenderer {
     }
 
     pub fn set_quality(&mut self, quality: IBLQuality) {
-        if self.quality == quality {
-            return;
-        }
+        return_if!(self.quality == quality);
         self.quality = quality;
         self.base_resolution = quality.base_environment_size();
         self.uniforms.env_size = self.base_resolution;
@@ -45,13 +45,7 @@ impl IBLRenderer {
         self.quality
     }
 
-    pub fn textures(
-        &self,
-    ) -> (
-        Option<&wgpu::Texture>,
-        Option<&wgpu::Texture>,
-        Option<&wgpu::Texture>,
-    ) {
+    pub fn textures(&self) -> (Option<&Texture>, Option<&Texture>, Option<&Texture>) {
         (
             self.irradiance_map.as_ref().map(|t| t.inner()),
             self.specular_map.as_ref().map(|t| t.inner()),
@@ -67,12 +61,10 @@ impl IBLRenderer {
         self.pbr_bind_group.as_ref()
     }
 
-    pub fn sampler(&self) -> &wgpu::Sampler {
-        &self.env_sampler
-    }
+    field_getters! {
+        pub fn sampler(&self) -> &wgpu::Sampler = &env_sampler;
 
-    pub fn is_initialized(&self) -> bool {
-        self.is_initialized
+        pub fn is_initialized(&self) -> bool = is_initialized;
     }
 
     pub(super) fn write_uniforms(&self, queue: &wgpu::Queue) {
@@ -80,31 +72,16 @@ impl IBLRenderer {
     }
 
     pub(super) fn create_pbr_bind_group(&mut self, device: &wgpu::Device) {
+        use crate::core::gpu_types::binding;
         if let (Some(spec), Some(irr), Some(brdf)) =
             (&self.specular_view, &self.irradiance_view, &self.brdf_view)
         {
-            self.pbr_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ibl.runtime.pbr.bind_group"),
-                layout: &self.pbr_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(spec),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(irr),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.env_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(brdf),
-                    },
-                ],
-            }));
+            self.pbr_bind_group = Some(device.bind_group("ibl.runtime.pbr.bind_group", &self.pbr_layout, &[
+                binding::texture(0, spec),
+                binding::texture(1, irr),
+                binding::sampler(2, &self.env_sampler),
+                binding::texture(3, brdf),
+            ]));
         }
     }
 

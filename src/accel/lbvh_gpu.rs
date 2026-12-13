@@ -3,16 +3,13 @@
 // This file exists to implement GPU-accelerated BVH construction using WGSL compute shaders with memory budget compliance.
 // RELEVANT FILES:src/shaders/lbvh_*.wgsl,src/accel/types.rs,src/accel/mod.rs
 
+use crate::core::{gpu_types::DeviceSetup as _, resource_tracker::TrackedBuffer};
 use crate::accel::types::{Aabb, BuildOptions, BuildStats, BvhHandle, BvhNode, Triangle};
 use crate::accel::{BvhBackend, GpuBvhData};
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
-};
 use anyhow::Result;
 use bytemuck::{cast_slice, Pod, Zeroable};
-use std::sync::Arc;
-use std::time::Instant;
-use wgpu::{Buffer, BufferUsages, ComputePipeline, Device, Queue};
+use std::{sync::Arc, time::Instant};
+use wgpu::{Buffer, ComputePipeline, Device, Queue};
 
 mod buffers;
 mod build;
@@ -76,4 +73,21 @@ pub struct GpuBvhBuilder {
     _refit_leaves_pipeline: ComputePipeline,
     _refit_internal_pipeline: ComputePipeline,
     refit_iterative_pipeline: ComputePipeline,
+}
+
+impl GpuBvhBuilder {
+    fn bind_buffers<const N: usize>(
+        &self,
+        label: &str,
+        layout: &wgpu::BindGroupLayout,
+        buffers: [(u32, &Buffer); N],
+    ) -> wgpu::BindGroup {
+        use crate::core::gpu_types::binding;
+
+        self.device.bind_group(
+            label,
+            layout,
+            &buffers.map(|(index, buffer)| binding::resource(index, buffer.as_entire_binding())),
+        )
+    }
 }

@@ -4,9 +4,8 @@
 
 use glam::{Mat4, Vec2, Vec3};
 use wgpu::{
-    vertex_attr_array, AddressMode, BindGroup, BindGroupLayout, BlendComponent, BlendFactor,
-    BlendOperation, BlendState, BufferAddress, Device, Queue, RenderPipeline, Sampler,
-    TextureFormat, TextureView,
+    BindGroup, BindGroupLayout, Device, Queue, RenderPipeline,
+    Sampler, TextureFormat, TextureView,
 };
 
 use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
@@ -25,61 +24,33 @@ pub enum WaterSurfaceMode {
     Animated,
 }
 
-/// Water surface configuration parameters
-#[derive(Debug, Clone)]
-pub struct WaterSurfaceParams {
-    pub mode: WaterSurfaceMode,
-    pub size: f32,
-    pub height: f32,
-    pub alpha: f32,
-    pub base_color: Vec3,
-    pub hue_shift: f32,
-    pub tint_color: Vec3,
-    pub tint_strength: f32,
-    pub wave_amplitude: f32,
-    pub wave_frequency: f32,
-    pub wave_speed: f32,
-    pub ripple_scale: f32,
-    pub ripple_speed: f32,
-    pub flow_direction: Vec2,
-    pub reflection_strength: f32,
-    pub refraction_strength: f32,
-    pub fresnel_power: f32,
-    pub roughness: f32,
-    pub foam_enabled: bool,
-    pub foam_width_px: f32,
-    pub foam_intensity: f32,
-    pub foam_noise_scale: f32,
-    pub debug_mode: u32,
-}
-
-impl Default for WaterSurfaceParams {
-    fn default() -> Self {
-        Self {
-            mode: WaterSurfaceMode::Transparent,
-            size: 1000.0,
-            height: 0.0,
-            alpha: 0.7,
-            base_color: Vec3::new(0.1, 0.3, 0.6),
-            hue_shift: 0.0,
-            tint_color: Vec3::new(0.0, 0.8, 1.0),
-            tint_strength: 0.2,
-            wave_amplitude: 0.1,
-            wave_frequency: 2.0,
-            wave_speed: 1.0,
-            ripple_scale: 1.0,
-            ripple_speed: 0.5,
-            flow_direction: Vec2::new(1.0, 0.0),
-            reflection_strength: 0.8,
-            refraction_strength: 0.3,
-            fresnel_power: 5.0,
-            roughness: 0.1,
-            foam_enabled: false,
-            foam_width_px: 2.0,
-            foam_intensity: 0.85,
-            foam_noise_scale: 20.0,
-            debug_mode: 0,
-        }
+settings_with_defaults! {
+    /// Water surface configuration parameters
+    #[derive(Debug, Clone)]
+    pub struct WaterSurfaceParams {
+        pub mode: WaterSurfaceMode = WaterSurfaceMode::Transparent,
+        pub size: f32 = 1000.0,
+        pub height: f32 = 0.0,
+        pub alpha: f32 = 0.7,
+        pub base_color: Vec3 = Vec3::new(0.1, 0.3, 0.6),
+        pub hue_shift: f32 = 0.0,
+        pub tint_color: Vec3 = Vec3::new(0.0, 0.8, 1.0),
+        pub tint_strength: f32 = 0.2,
+        pub wave_amplitude: f32 = 0.1,
+        pub wave_frequency: f32 = 2.0,
+        pub wave_speed: f32 = 1.0,
+        pub ripple_scale: f32 = 1.0,
+        pub ripple_speed: f32 = 0.5,
+        pub flow_direction: Vec2 = Vec2::new(1.0, 0.0),
+        pub reflection_strength: f32 = 0.8,
+        pub refraction_strength: f32 = 0.3,
+        pub fresnel_power: f32 = 5.0,
+        pub roughness: f32 = 0.1,
+        pub foam_enabled: bool = false,
+        pub foam_width_px: f32 = 2.0,
+        pub foam_intensity: f32 = 0.85,
+        pub foam_noise_scale: f32 = 20.0,
+        pub debug_mode: u32 = 0,
     }
 }
 
@@ -102,51 +73,31 @@ pub struct WaterSurfaceUniforms {
 impl Default for WaterSurfaceUniforms {
     fn default() -> Self {
         let params = WaterSurfaceParams::default();
-        let mut uniforms = Self {
+        // Keep the configured foam intensity until the first live update.
+        Self::from_params(&params, 1.0, params.foam_intensity)
+    }
+}
+
+impl WaterSurfaceUniforms {
+    fn from_params(p: &WaterSurfaceParams, enabled: f32, foam_intensity: f32) -> Self {
+        let world = Mat4::from_translation(Vec3::new(0.0, p.height, 0.0));
+        Self {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-            world_transform: Mat4::IDENTITY.to_cols_array_2d(),
-            surface_params: [params.size, params.height, 1.0, params.alpha],
-            color_params: [
-                params.base_color.x,
-                params.base_color.y,
-                params.base_color.z,
-                params.hue_shift,
-            ],
-            wave_params: [
-                params.wave_amplitude,
-                params.wave_frequency,
-                params.wave_speed,
-                0.0,
-            ],
-            tint_params: [
-                params.tint_color.x,
-                params.tint_color.y,
-                params.tint_color.z,
-                params.tint_strength,
-            ],
+            world_transform: world.to_cols_array_2d(),
+            surface_params: [p.size, p.height, enabled, p.alpha],
+            color_params: p.base_color.extend(p.hue_shift).to_array(),
+            wave_params: [p.wave_amplitude, p.wave_frequency, p.wave_speed, 0.0],
+            tint_params: p.tint_color.extend(p.tint_strength).to_array(),
             lighting_params: [
-                params.reflection_strength,
-                params.refraction_strength,
-                params.fresnel_power,
-                params.roughness,
+                p.reflection_strength,
+                p.refraction_strength,
+                p.fresnel_power,
+                p.roughness,
             ],
-            animation_params: [
-                params.ripple_scale,
-                params.ripple_speed,
-                params.flow_direction.x,
-                params.flow_direction.y,
-            ],
-            foam_params: [
-                params.foam_width_px,
-                params.foam_intensity,
-                params.foam_noise_scale,
-                0.0,
-            ],
+            animation_params: [p.ripple_scale, p.ripple_speed, p.flow_direction.x, p.flow_direction.y],
+            foam_params: [p.foam_width_px, foam_intensity, p.foam_noise_scale, 0.0],
             debug_params: [0.0; 4],
-        };
-        uniforms.world_transform =
-            Mat4::from_translation(Vec3::new(0.0, params.height, 0.0)).to_cols_array_2d();
-        uniforms
+        }
     }
 }
 

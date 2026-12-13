@@ -4,15 +4,12 @@
 
 use anyhow::Context;
 use serde_json::json;
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
 
 use crate::core::screen_space_effects::ScreenSpaceEffect as SSE;
 
-use super::super::image_analysis::{compute_ssim, rgba16_to_luma};
+use super::super::{image_analysis::{compute_ssim, rgba16_to_luma}, Viewer};
 use super::super::viewer_constants::{P52_MAX_MEGAPIXELS, P5_SSGI_DIFFUSE_SCALE};
-use super::super::viewer_image_utils::downscale_rgba8_bilinear;
-use super::super::Viewer;
 
 impl Viewer {
     pub(crate) fn capture_p52_ssgi_temporal(&mut self) -> anyhow::Result<()> {
@@ -69,11 +66,7 @@ impl Viewer {
             if frame == 7 || frame == 8 {
                 let (bytes, _) = self.read_ssgi_filtered_bytes()?;
                 let luma = rgba16_to_luma(&bytes);
-                if frame == 7 {
-                    frame8_luma = luma;
-                } else {
-                    frame9_luma = luma;
-                }
+                apply_if!(frame == 7 => frame8_luma = luma; otherwise frame9_luma = luma);
             }
         }
 
@@ -82,42 +75,16 @@ impl Viewer {
         // Combine side-by-side
         let out_w = w * 2;
         let out_h = h;
-        let mut combined = vec![0u8; (out_w * out_h * 4) as usize];
-        for y in 0..h as usize {
-            let dst_off = y * (out_w as usize) * 4;
-            combined[dst_off..dst_off + (w as usize * 4)]
-                .copy_from_slice(&single_bytes[y * (w as usize) * 4..(y + 1) * (w as usize) * 4]);
-            combined[dst_off + (w as usize * 4)..dst_off + (w as usize * 8)]
-                .copy_from_slice(&accum_bytes[y * (w as usize) * 4..(y + 1) * (w as usize) * 4]);
-        }
+        let combined = super::comparison_strip(w, h, [&single_bytes, &accum_bytes]);
 
-        let write_buf: Vec<u8>;
-        let (final_w, final_h, data_ref): (u32, u32, &[u8]) = {
-            let px = (out_w as u64 as f64) * (out_h as u64 as f64);
-            let max_px = (P52_MAX_MEGAPIXELS * 1_000_000.0) as f64;
-            if px > max_px {
-                let scale = (max_px / px).sqrt().clamp(0.0, 1.0);
-                let dw = (out_w as f64 * scale).floor().max(1.0) as u32;
-                let dh = (out_h as f64 * scale).floor().max(1.0) as u32;
-                write_buf = downscale_rgba8_bilinear(&combined, out_w, out_h, dw, dh);
-                (dw, dh, &write_buf)
-            } else {
-                (out_w, out_h, &combined)
-            }
-        };
-        crate::util::image_write::write_png_rgba8_small(
-            &out_dir.join("p5_ssgi_temporal_compare.png"),
-            data_ref,
-            final_w,
-            final_h,
+        super::write_comparison(
+            out_dir,
+            "p5_ssgi_temporal_compare.png",
+            "[P5.2] downscaled SSGI temporal capture",
+            &combined,
+            (out_w, out_h),
+            P52_MAX_MEGAPIXELS,
         )?;
-        if final_w != out_w || final_h != out_h {
-            println!(
-                "[P5.2] downscaled SSGI temporal capture to {}x{} (from {}x{})",
-                final_w, final_h, out_w, out_h
-            );
-        }
-        println!("[P5] Wrote reports/p5/p5_ssgi_temporal_compare.png");
 
         let ssim = if !frame8_luma.is_empty() && frame8_luma.len() == frame9_luma.len() {
             compute_ssim(&frame8_luma, &frame9_luma)
@@ -143,9 +110,7 @@ impl Viewer {
             gi.set_ssgi_composite_intensity(&self.queue, 1.0);
         }
         if !was_enabled {
-            if let Some(ref mut gi) = self.gi {
-                gi.disable_effect(SSE::SSGI);
-            }
+            apply_if!(let Some(ref mut gi) = self.gi => gi.disable_effect(SSE::SSGI))
         }
 
         self.restore_p51_cornell_scene(state);

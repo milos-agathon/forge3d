@@ -27,31 +27,23 @@ pub fn edge_distance(point: Point, edge: Edge) -> EdgeDistance {
     let direction = Point::new(vector.x / length, vector.y / length);
     let projection = relative.x * direction.x + relative.y * direction.y;
     let t = (projection / length).clamp(0.0, 1.0);
-    let nearest = if t == 0.0 {
-        edge.from
-    } else if t == 1.0 {
-        edge.to
-    } else {
-        Point::new(edge.from.x + vector.x * t, edge.from.y + vector.y * t)
+    let nearest = select_value! {
+        t == 0.0 => edge.from,
+        t == 1.0 => edge.to;
+        otherwise Point::new(edge.from.x + vector.x * t, edge.from.y + vector.y * t),
     };
     let true_distance = (point.x - nearest.x).hypot(point.y - nearest.y);
     let perpendicular = cross(direction, relative);
     let directional_sign = (perpendicular * edge.winding).signum();
-    let directional_sign = if directional_sign == 0.0 {
-        1.0
-    } else {
-        directional_sign
-    };
+    let directional_sign = select_value!(directional_sign == 0.0 =>
+        1.0; otherwise directional_sign);
 
     // Chlumsky-style endpoint pseudo-distance: nearest-edge selection still uses
     // the finite-segment Euclidean distance, but reconstruction extends the edge
     // tangent beyond either endpoint. This prevents radial endpoint distance from
     // rounding a corner when adjacent colored edges meet.
-    let pseudo_distance = if projection < 0.0 || projection > length {
-        perpendicular.abs()
-    } else {
-        true_distance
-    };
+    let pseudo_distance = select_value!(projection < 0.0 || projection > length =>
+        perpendicular.abs(); otherwise true_distance);
     EdgeDistance {
         true_distance: true_distance.copysign(directional_sign),
         pseudo_distance: pseudo_distance.copysign(directional_sign),
@@ -72,9 +64,7 @@ pub fn contains(contours: &[Contour], point: Point) -> bool {
                 Point::new(point.x - from.x, point.y - from.y),
             );
             if from.y <= point.y {
-                if to.y > point.y && side > 0.0 {
-                    winding += 1;
-                }
+                apply_if!(to.y > point.y && side > 0.0 => winding += 1)
             } else if to.y <= point.y && side < 0.0 {
                 winding -= 1;
             }
@@ -92,9 +82,8 @@ pub fn median(values: [f32; 3]) -> f32 {
 pub fn correct_collision(mut channels: [f32; 3], truth: f32) -> [f32; 3] {
     let tolerance = 1.0e-4;
     let mut reconstructed = median(channels);
-    if (reconstructed >= 0.0) == (truth >= 0.0) && (reconstructed - truth).abs() <= tolerance {
-        return channels;
-    }
+    return_if!((reconstructed >= 0.0) == (truth >= 0.0) && (reconstructed - truth).abs() <= tolerance =>
+        channels);
 
     // Replace the worst channel first and stop as soon as the median agrees with
     // the independently computed scalar distance. This corrects edge-color
@@ -146,9 +135,7 @@ pub fn collision_mask(
     origin: Point,
 ) -> Vec<bool> {
     let mut mask = vec![false; width.saturating_mul(height)];
-    if width < 2 || height < 2 || fields.len() != mask.len() || edges.is_empty() {
-        return mask;
-    }
+    return_if!(width < 2 || height < 2 || fields.len() != mask.len() || edges.is_empty() => mask);
     const SUBCELL_SAMPLES: [f32; 2] = [0.25, 0.75];
     for y in 0..height - 1 {
         for x in 0..width - 1 {
@@ -158,12 +145,7 @@ pub fn collision_mask(
                 (y + 1) * width + x,
                 (y + 1) * width + x + 1,
             ];
-            let values = [
-                fields[indices[0]],
-                fields[indices[1]],
-                fields[indices[2]],
-                fields[indices[3]],
-            ];
+            let values = [0, 1, 2, 3].map(|i| fields[indices[i]]);
             let mut clash = false;
             for fy in SUBCELL_SAMPLES {
                 for fx in SUBCELL_SAMPLES {
@@ -182,9 +164,7 @@ pub fn collision_mask(
                     // boundary), preserving genuine corner separation.
                     let sign_clash = (reconstructed >= 0.0) != (truth >= 0.0);
                     let distance_clash = reconstructed.abs() + 0.75 < truth.abs();
-                    if sign_clash || distance_clash {
-                        clash = true;
-                    }
+                    apply_if!(sign_clash || distance_clash => clash = true)
                 }
             }
             if clash {
@@ -198,23 +178,17 @@ pub fn collision_mask(
 }
 
 fn roots(quadratic: f64, linear: f64, constant: f64) -> Vec<f64> {
-    if quadratic == 0.0 {
-        return if linear == 0.0 {
+    return_if!(quadratic == 0.0 =>
+        if linear == 0.0 {
             Vec::new()
         } else {
             vec![-constant / linear]
-        };
-    }
+        });
     let discriminant = linear * linear - 4.0 * quadratic * constant;
-    if discriminant < 0.0 {
-        return Vec::new();
-    }
+    return_if!(discriminant < 0.0 => Vec::new());
     let q = -0.5 * (linear + discriminant.sqrt().copysign(linear));
-    if q == 0.0 {
-        vec![-linear / (2.0 * quadratic)]
-    } else {
-        vec![q / quadratic, constant / q]
-    }
+    select_value!(q == 0.0 =>
+        vec![-linear / (2.0 * quadratic)]; otherwise vec![q / quadratic, constant / q])
 }
 
 fn interpolation_artifact(
@@ -227,24 +201,15 @@ fn interpolation_artifact(
 ) -> bool {
     let am = f64::from(median(a));
     let dm = f64::from(median(d));
-    if am.abs() < dm.abs() {
-        return false;
-    }
+    return_if!(am.abs() < dm.abs() => false);
     let a = a.map(f64::from);
     let d = d.map(f64::from);
     let linear: [f64; 3] = std::array::from_fn(|i| {
-        if diagonal {
-            f64::from(b[i]) + f64::from(c[i]) - 2.0 * a[i]
-        } else {
-            d[i] - a[i]
-        }
+        select_value!(diagonal =>
+            f64::from(b[i]) + f64::from(c[i]) - 2.0 * a[i]; otherwise d[i] - a[i])
     });
     let quadratic: [f64; 3] = std::array::from_fn(|i| {
-        if diagonal {
-            a[i] + d[i] - f64::from(b[i]) - f64::from(c[i])
-        } else {
-            0.0
-        }
+        select_value!(diagonal => a[i] + d[i] - f64::from(b[i]) - f64::from(c[i]); otherwise 0.0)
     });
     let value = |t: f64| {
         let p: [f64; 3] = std::array::from_fn(|i| a[i] + t * (linear[i] + t * quadratic[i]));
@@ -268,27 +233,18 @@ fn interpolation_artifact(
             linear[i] - linear[j],
             a[i] - a[j],
         ) {
-            if t <= 0.0 || t >= 1.0 || !t.is_finite() {
-                continue;
-            }
+            continue_if!(t <= 0.0 || t >= 1.0 || !t.is_finite());
             let m = value(t);
-            if invalid_range(0.0, 1.0, t, m) {
-                return true;
-            }
+            return_if!(invalid_range(0.0, 1.0, t, m) => true);
             // A diagonal bilinear restriction is quadratic. Its channel
             // extrema partition the range and can expose a hidden clash.
             for channel in [i, j] {
                 if quadratic[channel] != 0.0 {
                     let extreme = -linear[channel] / (2.0 * quadratic[channel]);
                     if extreme > 0.0 && extreme < 1.0 {
-                        let (low, high) = if extreme < t {
-                            (extreme, 1.0)
-                        } else {
-                            (0.0, extreme)
-                        };
-                        if invalid_range(low, high, t, m) {
-                            return true;
-                        }
+                        let (low, high) = select_value!(extreme < t =>
+                            (extreme, 1.0); otherwise (0.0, extreme));
+                        return_if!(invalid_range(low, high, t, m) => true);
                     }
                 }
             }
@@ -308,9 +264,7 @@ pub fn correct_interpolation_artifacts(
     height: usize,
     origin: Point,
 ) {
-    if width < 2 || height < 2 || fields.len() != width * height {
-        return;
-    }
+    return_if!(width < 2 || height < 2 || fields.len() != width * height);
     let mut protected = vec![false; fields.len()];
     for edge in edges {
         if let Some(previous) = edges.iter().find(|previous| previous.to == edge.from) {
@@ -344,9 +298,7 @@ pub fn correct_interpolation_artifacts(
             for (dx, dy) in directions {
                 let nx = x as isize + dx;
                 let ny = y as isize + dy;
-                if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
-                    continue;
-                }
+                continue_if!(nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height);
                 let nx = nx as usize;
                 let ny = ny as usize;
                 if interpolation_artifact(
@@ -364,9 +316,7 @@ pub fn correct_interpolation_artifacts(
         }
     }
     for (pixel, error) in fields.iter_mut().zip(errors) {
-        if error {
-            *pixel = [median(*pixel); 3];
-        }
+        apply_if!(error => *pixel = [median(*pixel); 3])
     }
 }
 

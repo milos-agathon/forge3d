@@ -21,11 +21,9 @@ fn planetary_tile_builder_uses_full_camera_relative_volume() {
     use glam::DVec3;
 
     let radius = 6_371_000.0;
-    let frame = crate::terrain::clipmap::globe::GlobeFrame::globe(
-        radius,
-        DVec3::X * (radius + 1_000.0),
-    )
-    .unwrap();
+    let frame =
+        crate::terrain::clipmap::globe::GlobeFrame::globe(radius, DVec3::X * (radius + 1_000.0))
+            .unwrap();
     let tile = TileInfo::new(0, 0, 0, Vec2::ZERO, Vec2::ZERO)
         .with_globe_bounds(
             &frame,
@@ -108,31 +106,29 @@ fn planetary_aabb_uses_camera_relative_bounds() {
 }
 
 #[cfg(feature = "enable-globe")]
-#[test]
-fn tracked_planetary_encode_propagates_invalid_frame_error() {
-    use crate::terrain::clipmap::globe::GlobeFrame;
-    use glam::DVec3;
-
-    let context = match crate::core::gpu::try_ctx() {
-        Ok(context) => context,
+fn planetary_test_context(operation: &str) -> Option<crate::core::gpu::GpuContextLease> {
+    match crate::core::gpu::try_ctx() {
+        Ok(context) => Some(context),
         Err(error) if is_adapter_unavailable(&error) => {
-            eprintln!("planetary LOD error propagation skipped: {error}");
-            return;
+            eprintln!("planetary LOD {operation} skipped: {error}");
+            None
         }
         Err(error) => panic!("planetary LOD adapter setup failed: {error}"),
-    };
-    let config = GpuLodConfig {
-        max_lod: 0,
-        ..Default::default()
-    };
-    let selector = GpuLodSelector::new(&context.device, config);
-    let tiles = [TileInfo::new(
-        0,
-        0,
-        0,
-        Vec2::splat(-1.0),
-        Vec2::splat(1.0),
-    )];
+    }
+}
+
+#[cfg(feature = "enable-globe")]
+fn single_tile_draw_fixture(
+    device: &wgpu::Device,
+) -> (GpuLodSelector, [TileInfo; 1], GpuLodDrawResources) {
+    let selector = GpuLodSelector::new(
+        device,
+        GpuLodConfig {
+            max_lod: 0,
+            ..Default::default()
+        },
+    );
+    let tiles = [TileInfo::new(0, 0, 0, Vec2::splat(-1.0), Vec2::splat(1.0))];
     let templates = [IndirectDrawTemplate {
         index_count: 3,
         first_index: 0,
@@ -140,8 +136,21 @@ fn tracked_planetary_encode_propagates_invalid_frame_error() {
         tile_id: tiles[0].tile_id,
     }];
     let resources = selector
-        .create_draw_resources(&context.device, &tiles, &templates)
+        .create_draw_resources(device, &tiles, &templates)
         .unwrap();
+    (selector, tiles, resources)
+}
+
+#[cfg(feature = "enable-globe")]
+#[test]
+fn tracked_planetary_encode_propagates_invalid_frame_error() {
+    use crate::terrain::clipmap::globe::GlobeFrame;
+    use glam::DVec3;
+
+    let Some(context) = planetary_test_context("error propagation") else {
+        return;
+    };
+    let (selector, tiles, resources) = single_tile_draw_fixture(&context.device);
     let mut encoder = context
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -177,42 +186,12 @@ fn tracked_planetary_encode_propagates_invalid_frame_error() {
 fn tracked_planetary_encode_rejects_tile_count_without_consuming_a_ticket() {
     use glam::DVec3;
 
-    let context = match crate::core::gpu::try_ctx() {
-        Ok(context) => context,
-        Err(error) if is_adapter_unavailable(&error) => {
-            eprintln!("planetary LOD mismatch propagation skipped: {error}");
-            return;
-        }
-        Err(error) => panic!("planetary LOD adapter setup failed: {error}"),
+    let Some(context) = planetary_test_context("mismatch propagation") else {
+        return;
     };
-    let selector = GpuLodSelector::new(
-        &context.device,
-        GpuLodConfig {
-            max_lod: 0,
-            ..Default::default()
-        },
-    );
-    let tiles = [TileInfo::new(
-        0,
-        0,
-        0,
-        Vec2::splat(-1.0),
-        Vec2::splat(1.0),
-    )];
-    let templates = [IndirectDrawTemplate {
-        index_count: 3,
-        first_index: 0,
-        base_vertex: 0,
-        tile_id: tiles[0].tile_id,
-    }];
-    let resources = selector
-        .create_draw_resources(&context.device, &tiles, &templates)
-        .unwrap();
-    let frame = crate::terrain::clipmap::globe::GlobeFrame::globe(
-        10_000.0,
-        DVec3::X * 11_000.0,
-    )
-    .unwrap();
+    let (selector, tiles, resources) = single_tile_draw_fixture(&context.device);
+    let frame =
+        crate::terrain::clipmap::globe::GlobeFrame::globe(10_000.0, DVec3::X * 11_000.0).unwrap();
     let mut encoder = context
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -754,7 +733,10 @@ fn gpu_and_cpu_select_identical_planetary_tile_ids_for_adapter_sweep() {
     #[cfg(not(windows))]
     let lanes = [default_lane];
     for (device, queue, adapter) in lanes {
-        let adapter = format!("{} ({:?}, {:?})", adapter.name, adapter.backend, adapter.device_type);
+        let adapter = format!(
+            "{} ({:?}, {:?})",
+            adapter.name, adapter.backend, adapter.device_type
+        );
         let config = GpuLodConfig {
             pixel_error_budget: 128.0,
             terrain_width: 10_000.0,
@@ -838,9 +820,8 @@ fn gpu_and_cpu_select_identical_planetary_tile_ids_for_adapter_sweep() {
             let anchor = seed_frame.lonlat_alt_to_ecef(lon, lat, altitude).unwrap();
             let frame = crate::terrain::clipmap::globe::GlobeFrame::globe(radius, anchor).unwrap();
             let tiles = make_tiles(&frame);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("planetary_lod_parity"),
-                });
+            let mut encoder =
+                crate::core::gpu_types::labeled_encoder(device, "planetary_lod_parity");
             let provenance = LodSelectionProvenance(1_000 + camera_index as u64);
             let ticket = selector
                 .encode_indirect_globe_tracked(
@@ -945,11 +926,9 @@ fn planetary_frustum_visible_count_survives_a_b_a_reanchor() {
     use glam::DVec3;
 
     let radius = 6_371_000.0;
-    let frame = crate::terrain::clipmap::globe::GlobeFrame::globe(
-        radius,
-        DVec3::X * (radius + 1_000.0),
-    )
-    .unwrap();
+    let frame =
+        crate::terrain::clipmap::globe::GlobeFrame::globe(radius, DVec3::X * (radius + 1_000.0))
+            .unwrap();
     // The planar bounds deliberately retain a previous anchor's translation.
     // The current camera-relative center is directly in front of the camera.
     let config = GpuLodConfig::default();
@@ -971,16 +950,10 @@ fn planetary_frustum_visible_count_survives_a_b_a_reanchor() {
         .with_height_bounds(-1_050.0, -950.0);
         tile.camera_relative_center = center;
         tile.angular_radius = 0.01;
-        cpu_lod_select_globe(
-            &[tile],
-            projection * view,
-            &config,
-            (-2_000.0, 0.0),
-            &frame,
-        )
-        .unwrap()
-        .visible_tiles
-        .len()
+        cpu_lod_select_globe(&[tile], projection * view, &config, (-2_000.0, 0.0), &frame)
+            .unwrap()
+            .visible_tiles
+            .len()
     });
 
     assert_eq!(visible_counts, [1, 1, 1]);

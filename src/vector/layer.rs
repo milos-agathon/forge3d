@@ -51,24 +51,16 @@ impl Ord for Layer {
     }
 }
 
-/// Draw command with layer information for sorting
-#[derive(Debug)]
-pub struct LayeredDrawCmd {
-    pub layer: Layer,
-    pub draw_id: u32,
-    pub vertex_count: u32,
-    pub instance_count: u32,
-}
-
-impl LayeredDrawCmd {
-    pub fn new(layer: Layer, draw_id: u32, vertex_count: u32, instance_count: u32) -> Self {
-        Self {
-            layer,
-            draw_id,
-            vertex_count,
-            instance_count,
-        }
+crate::core::record_with_constructor! {
+    /// Draw command with layer information for sorting
+    #[derive(Debug)]
+    pub struct LayeredDrawCmd {
+        pub layer: Layer,
+        pub draw_id: u32,
+        pub vertex_count: u32,
+        pub instance_count: u32,
     }
+    pub fn new(fields);
 }
 
 /// Stable sort for layered draw commands

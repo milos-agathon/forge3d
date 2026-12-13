@@ -72,8 +72,7 @@ impl ScreenSpaceEffectsManager {
         height: u32,
     ) -> RenderResult<PreparedScreenSpaceTargets> {
         let mut config = self.gbuffer.config().clone();
-        config.width = width;
-        config.height = height;
+        assign_fields!(config; locals => width, height);
         Ok(PreparedScreenSpaceTargets {
             gbuffer: GBuffer::new(device, config)?,
             hzb: self
@@ -103,18 +102,14 @@ impl ScreenSpaceEffectsManager {
 
     pub(crate) fn install_resize(&mut self, prepared: PreparedScreenSpaceTargets, queue: &Queue) {
         self.gbuffer = prepared.gbuffer;
-        if let (Some(renderer), Some(targets)) = (self.hzb.as_mut(), prepared.hzb) {
-            renderer.install_resize(targets);
-        }
-        if let (Some(renderer), Some(targets)) = (self.ssao_renderer.as_mut(), prepared.ssao) {
-            renderer.install_resize(targets, queue);
-        }
-        if let (Some(renderer), Some(targets)) = (self.ssgi_renderer.as_mut(), prepared.ssgi) {
-            renderer.install_resize(targets, queue);
-        }
-        if let (Some(renderer), Some(targets)) = (self.ssr_renderer.as_mut(), prepared.ssr) {
-            renderer.install_resize(targets, queue);
-        }
+        apply_if!(let (Some(renderer), Some(targets)) = (self.hzb.as_mut(), prepared.hzb) =>
+            renderer.install_resize(targets));
+        apply_if!(let (Some(renderer), Some(targets)) = (self.ssao_renderer.as_mut(), prepared.ssao) =>
+            renderer.install_resize(targets, queue));
+        apply_if!(let (Some(renderer), Some(targets)) = (self.ssgi_renderer.as_mut(), prepared.ssgi) =>
+            renderer.install_resize(targets, queue));
+        apply_if!(let (Some(renderer), Some(targets)) = (self.ssr_renderer.as_mut(), prepared.ssr) =>
+            renderer.install_resize(targets, queue));
         self.last_hzb_ms = 0.0;
     }
 }

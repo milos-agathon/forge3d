@@ -1,31 +1,26 @@
+use crate::core::error::OrError as _;
 use super::settings::SsaoTemporalParamsUniform;
 use super::*;
 
 impl ScreenSpaceEffectsManager {
     pub fn gi_debug_view(&self) -> Option<&TextureView> {
-        if let Some(ref ssr) = self.ssr_renderer {
-            return Some(ssr.get_output());
-        }
-        if let Some(ref ssgi) = self.ssgi_renderer {
-            return Some(ssgi.get_output_for_display());
+        apply_if! {
+            let Some(ref ssr) = self.ssr_renderer => return Some(ssr.get_output()),
+            let Some(ref ssgi) = self.ssgi_renderer => return Some(ssgi.get_output_for_display()),
         }
         None
     }
 
     pub fn material_with_ao_view(&self) -> Option<&TextureView> {
         if self.enabled_effects.contains(&ScreenSpaceEffect::SSAO) {
-            if let Some(ref ssao) = self.ssao_renderer {
-                return Some(ssao.get_composited());
-            }
+            apply_if!(let Some(ref ssao) = self.ssao_renderer => return Some(ssao.get_composited()))
         }
         None
     }
 
     pub fn material_with_ssr_view(&self) -> Option<&TextureView> {
         if self.enabled_effects.contains(&ScreenSpaceEffect::SSR) {
-            if let Some(ref ssr) = self.ssr_renderer {
-                return Some(ssr.composite_view());
-            }
+            apply_if!(let Some(ref ssr) = self.ssr_renderer => return Some(ssr.composite_view()))
         }
         None
     }
@@ -39,9 +34,7 @@ impl ScreenSpaceEffectsManager {
     }
 
     pub fn set_ssr_scene_color_view(&mut self, view: TextureView) {
-        if let Some(ref mut ssr) = self.ssr_renderer {
-            ssr.set_scene_color_view(view);
-        }
+        apply_if!(let Some(ref mut ssr) = self.ssr_renderer => ssr.set_scene_color_view(view))
     }
 
     pub fn collect_ssr_stats(
@@ -60,17 +53,14 @@ impl ScreenSpaceEffectsManager {
 
     pub fn material_with_ssgi_view(&self) -> Option<&TextureView> {
         if self.enabled_effects.contains(&ScreenSpaceEffect::SSGI) {
-            if let Some(ref ssgi) = self.ssgi_renderer {
-                return Some(ssgi.get_composited());
-            }
+            apply_if!(let Some(ref ssgi) = self.ssgi_renderer => return Some(ssgi.get_composited()))
         }
         None
     }
 
     pub fn set_ssgi_composite_intensity(&mut self, queue: &Queue, intensity: f32) {
-        if let Some(ref mut ssgi) = self.ssgi_renderer {
-            ssgi.set_composite_intensity(queue, intensity);
-        }
+        apply_if!(let Some(ref mut ssgi) = self.ssgi_renderer =>
+            ssgi.set_composite_intensity(queue, intensity));
     }
 
     pub fn ao_raw_view(&self) -> Option<&TextureView> {
@@ -124,9 +114,7 @@ impl ScreenSpaceEffectsManager {
     }
 
     pub fn set_ssao_temporal(&mut self, on: bool) {
-        if let Some(ref mut r) = self.ssao_renderer {
-            r.set_temporal_enabled(on);
-        }
+        apply_if!(let Some(ref mut r) = self.ssao_renderer => r.set_temporal_enabled(on))
     }
 
     pub fn set_ssao_temporal_alpha(&mut self, queue: &Queue, alpha: f32) {
@@ -136,14 +124,13 @@ impl ScreenSpaceEffectsManager {
                 temporal_alpha: r.temporal_alpha,
                 _pad: [0.0; 7],
             };
-            queue.write_buffer(&r.temporal_params_buffer, 0, bytemuck::bytes_of(&params));
+            queue.write_buffer(&r.buffers.temporal_params_buffer, 0, bytemuck::bytes_of(&params));
         }
     }
 
     pub fn set_ssao_composite_multiplier(&mut self, queue: &Queue, mul: f32) {
-        if let Some(ref mut ssao) = self.ssao_renderer {
-            ssao.set_composite_multiplier(queue, mul);
-        }
+        apply_if!(let Some(ref mut ssao) = self.ssao_renderer =>
+            ssao.set_composite_multiplier(queue, mul));
     }
 
     pub fn ssao_timings_ms(&self) -> Option<(f32, f32, f32)> {
@@ -184,9 +171,7 @@ impl ScreenSpaceEffectsManager {
     }
 
     pub fn set_ssao_blur(&mut self, on: bool) {
-        if let Some(ref mut r) = self.ssao_renderer {
-            r.set_blur_enabled(on);
-        }
+        apply_if!(let Some(ref mut r) = self.ssao_renderer => r.set_blur_enabled(on))
     }
 
     pub fn set_ssao_bias(&mut self, queue: &Queue, bias: f32) {
@@ -214,24 +199,17 @@ impl ScreenSpaceEffectsManager {
     }
 
     pub fn set_env_for_all(&mut self, device: &Device, env_texture: &Texture) {
-        if let Some(ref mut ssgi) = self.ssgi_renderer {
-            ssgi.set_environment_texture(device, env_texture);
-        }
-        if let Some(ref mut ssr) = self.ssr_renderer {
-            ssr.set_environment_texture(device, env_texture);
-        }
+        self.set_environment_texture(device, env_texture);
     }
 
     pub fn set_ssgi_env(&mut self, device: &Device, env_texture: &Texture) {
-        if let Some(ref mut r) = self.ssgi_renderer {
-            r.set_environment_texture(device, env_texture);
-        }
+        apply_if!(let Some(ref mut r) = self.ssgi_renderer =>
+            r.set_environment_texture(device, env_texture));
     }
 
     pub fn set_ssr_env(&mut self, device: &Device, env_texture: &Texture) {
-        if let Some(ref mut r) = self.ssr_renderer {
-            r.set_environment_texture(device, env_texture);
-        }
+        apply_if!(let Some(ref mut r) = self.ssr_renderer =>
+            r.set_environment_texture(device, env_texture));
     }
 
     pub fn set_ssgi_half_res(&mut self, device: &Device, on: bool) {
@@ -310,38 +288,29 @@ impl ScreenSpaceEffectsManager {
     /// Invalidate SSGI temporal state. This is deliberately infallible and
     /// allocation-free so rebasing cannot fail after the frame anchor changes.
     pub fn ssgi_reset_history(&mut self) {
-        if let Some(ref mut ssgi) = self.ssgi_renderer {
-            ssgi.reset_history();
-        }
+        apply_if!(let Some(ref mut ssgi) = self.ssgi_renderer => ssgi.reset_history())
     }
 
     /// Invalidate all temporal screen-space histories without allocating.
     pub fn invalidate_temporal_histories(&mut self) {
-        if let Some(ref mut ssao) = self.ssao_renderer {
-            ssao.invalidate_history();
+        apply_if! {
+            let Some(ref mut ssao) = self.ssao_renderer => ssao.invalidate_history(),
+            let Some(ref mut ssgi) = self.ssgi_renderer => ssgi.reset_history(),
         }
-        if let Some(ref mut ssgi) = self.ssgi_renderer {
-            ssgi.reset_history();
-        }
-        if let Some(ref mut ssr) = self.ssr_renderer {
-            ssr.invalidate_history();
-        }
+        apply_if!(let Some(ref mut ssr) = self.ssr_renderer => ssr.invalidate_history())
     }
 }
 
 impl ScreenSpaceEffectsManager {
     pub(crate) fn set_ssgi_scene_color_view(&mut self, view: TextureView) {
-        if let Some(renderer) = self.ssgi_renderer.as_mut() {
-            renderer.set_scene_color_view(view);
-        }
+        apply_if!(let Some(renderer) = self.ssgi_renderer.as_mut() =>
+            renderer.set_scene_color_view(view));
     }
     pub(crate) fn clear_scene_color_overrides(&mut self) {
-        if let Some(renderer) = self.ssgi_renderer.as_mut() {
-            renderer.clear_scene_color_override();
-        }
-        if let Some(renderer) = self.ssr_renderer.as_mut() {
-            renderer.clear_scene_color_override();
-        }
+        apply_if!(let Some(renderer) = self.ssgi_renderer.as_mut() =>
+            renderer.clear_scene_color_override());
+        apply_if!(let Some(renderer) = self.ssr_renderer.as_mut() =>
+            renderer.clear_scene_color_override());
     }
 }
 
@@ -351,27 +320,21 @@ impl ScreenSpaceEffectsManager {
         device: &Device,
         kind: TextureView,
     ) -> RenderResult<()> {
-        self.ssao_renderer
-            .as_mut()
-            .ok_or_else(|| {
-                crate::core::error::RenderError::Render(
-                    "GTAO must be enabled before contact-kind configuration".into(),
-                )
-            })?
+        self.ssao_renderer.as_mut()
+            .or_render_error("GTAO must be enabled before contact-kind configuration")?
             .configure_contact_geometry(device, kind)
     }
 }
 
 impl ScreenSpaceEffectsManager {
     pub(crate) fn configure_concordia_gtao(&mut self, device: &Device) -> RenderResult<()> {
-        if let Some(renderer) = self.ssgi_renderer.as_mut() {
-            renderer.configure_concordia_projection(device)?;
-        }
-        if let Some(renderer) = self.ssr_renderer.as_mut() {
-            renderer.configure_concordia_projection(device)?;
-        }
-        if let Some(renderer) = self.ssao_renderer.as_mut() {
-            renderer.configure_concordia_gtao(device)?;
+        apply_if! {
+            let Some(renderer) = self.ssgi_renderer.as_mut() =>
+                renderer.configure_concordia_projection(device)?,
+            let Some(renderer) = self.ssr_renderer.as_mut() =>
+                renderer.configure_concordia_projection(device)?,
+            let Some(renderer) = self.ssao_renderer.as_mut() =>
+                renderer.configure_concordia_gtao(device)?,
         }
         Ok(())
     }

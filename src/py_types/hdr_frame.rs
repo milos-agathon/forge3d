@@ -1,6 +1,6 @@
+use crate::core::error::{detailed_context, OrError as _};
 use super::super::*;
 
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "HdrFrame")]
 pub struct HdrFrame {
     gpu_generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
@@ -11,7 +11,6 @@ pub struct HdrFrame {
     height: u32,
 }
 
-#[cfg(feature = "extension-module")]
 impl HdrFrame {
     pub(crate) fn new(
         device: Arc<wgpu::Device>,
@@ -30,36 +29,12 @@ impl HdrFrame {
         }
     }
 
-    pub(crate) fn with_gpu_generation(
-        mut self,
-        generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
-    ) -> Self {
-        self.gpu_generation = generation;
-        self
-    }
-
-    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
-        if let Some(generation) = &self.gpu_generation {
-            generation.check_handle()?;
-        }
-        Ok(())
-    }
+    frame_access!();
 
     pub(crate) fn read_rgba_f32(&self) -> anyhow::Result<Vec<f32>> {
         self.check_gpu_generation()?;
-        crate::core::hdr::read_hdr_texture(
-            &self.device,
-            &self.queue,
-            &self.texture,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba16Float,
-        )
+        self.read_hdr(&self.texture, wgpu::TextureFormat::Rgba16Float)
         .map_err(anyhow::Error::msg)
-    }
-
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
     }
 
     pub(crate) fn texture(&self) -> &wgpu::Texture {
@@ -67,7 +42,6 @@ impl HdrFrame {
     }
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl HdrFrame {
     #[new]
@@ -79,19 +53,16 @@ impl HdrFrame {
 
     #[getter]
     fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        self.dimensions()
     }
 
     fn to_numpy_f32<'py>(&self, py: Python<'py>) -> PyResult<&'py PyArray3<f32>> {
         self.check_gpu_generation()?;
         let data = py
-            .allow_threads(|| self.read_rgba_f32())
-            .map_err(|err| PyRuntimeError::new_err(format!("HDR readback failed: {err:#}")))?;
+            .allow_threads(|| self.read_rgba_f32()).map_err(detailed_context("HDR readback failed"))?;
         let arr =
             ndarray::Array3::from_shape_vec((self.height as usize, self.width as usize, 4), data)
-                .map_err(|_| {
-                PyRuntimeError::new_err("failed to reshape HDR buffer into numpy array")
-            })?;
+                .or_runtime_error("failed to reshape HDR buffer into numpy array")?;
         Ok(arr.into_pyarray_bound(py).into_gil_ref())
     }
 
@@ -102,12 +73,8 @@ impl HdrFrame {
             .extension()
             .and_then(|ext| ext.to_str())
             .ok_or_else(|| PyValueError::new_err("expected .exr extension for HDR frame save"))?;
-        if !ext.eq_ignore_ascii_case("exr") {
-            return Err(PyValueError::new_err(format!(
-                "expected .exr extension for HDR frame save, got .{}",
-                ext
-            )));
-        }
+        reject_if!(!ext.eq_ignore_ascii_case("exr") =>
+            PyValueError::new_err(format!("expected .exr extension for HDR frame save, got .{}", ext)));
 
         #[cfg(feature = "images")]
         {
@@ -116,8 +83,7 @@ impl HdrFrame {
                 exr_write::write_exr_rgba_f32(path_obj, self.width, self.height, &data, "beauty")
                     .map_err(anyhow::Error::msg)?;
                 Ok(())
-            })
-            .map_err(|err| PyRuntimeError::new_err(format!("failed to save EXR: {err:#}")))?;
+            }).map_err(detailed_context("failed to save EXR"))?;
             Ok(())
         }
 

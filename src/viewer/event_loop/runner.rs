@@ -2,20 +2,14 @@
 // Event loop runner functions for the interactive viewer
 // Extracted from mod.rs as part of the viewer refactoring
 
-use std::io;
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use crate::core::error::{OrError as _, string_context};
+use std::{io, sync::{mpsc, Arc, Mutex}, time::{Duration, Instant}};
 
-use winit::event::{ElementState, Event, WindowEvent};
+use winit::{event::{ElementState, Event, WindowEvent}, keyboard::{KeyCode, PhysicalKey}};
 use winit::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::WindowBuilder;
+use winit::window::{Window, WindowBuilder};
 
-use super::super::ipc;
-use super::super::viewer_enums::ViewerCmd;
-use super::super::Viewer;
-use super::super::ViewerConfig;
-use super::super::INITIAL_CMDS;
+use super::super::{ipc, viewer_enums::ViewerCmd, Viewer, ViewerConfig, INITIAL_CMDS};
 use super::{
     command_priority, get_ipc_queue, get_ipc_stats, order_command_batch, parse_initial_commands,
     spawn_stdin_reader, update_ipc_stats, QueuedIpcCommand,
@@ -23,9 +17,7 @@ use super::{
 
 fn apply_command_batch(viewer: &mut Viewer, commands: Vec<ViewerCmd>) -> Result<(), String> {
     viewer.preflight_command_batch(&commands)?;
-    for command in order_command_batch(commands) {
-        viewer.handle_cmd(command)?;
-    }
+    try_each!(command in order_command_batch(commands) => viewer.handle_cmd(command));
     Ok(())
 }
 
@@ -52,6 +44,91 @@ fn propagate_event_loop_fatal(fatal: EventLoopFatal) -> Result<(), Box<dyn std::
 #[cfg(feature = "extension-module")]
 use super::super::INITIAL_TERRAIN_CONFIG;
 
+fn create_viewer_window<T: 'static>(
+    event_loop: &EventLoop<T>,
+    config: &ViewerConfig,
+) -> Result<Arc<Window>, winit::error::OsError> {
+    let window = WindowBuilder::new()
+        .with_title(config.title.clone())
+        .with_inner_size(winit::dpi::LogicalSize::new(
+            config.width as f64,
+            config.height as f64,
+        ))
+        .build(event_loop)?;
+    Ok(Arc::new(window))
+}
+
+fn initial_commands() -> Result<Vec<ViewerCmd>, String> {
+    match INITIAL_CMDS.get() {
+        Some(commands) => parse_initial_commands(commands),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn handle_viewer_window_event(
+    viewer: &mut Option<Viewer>,
+    window: &Window,
+    event: &WindowEvent,
+    pending_scale_factor_resize: &mut bool,
+    last_frame: &mut Instant,
+    exit: impl FnOnce(),
+) {
+    apply_if!(matches!(event, WindowEvent::ScaleFactorChanged { .. }) =>
+        *pending_scale_factor_resize = true);
+    let_or!(Some(viewer) = viewer.as_mut() => return);
+    if !matches!(event, WindowEvent::RedrawRequested) {
+        if !viewer.handle_input(event) {
+            match event {
+                WindowEvent::CloseRequested => exit(),
+                WindowEvent::KeyboardInput {
+                    event: key_event, ..
+                } if key_event.state == ElementState::Pressed => {
+                    apply_if!(let PhysicalKey::Code(KeyCode::Escape) = key_event.physical_key =>
+                        exit());
+                }
+                WindowEvent::Resized(physical_size) => viewer.resize(*physical_size),
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    if *pending_scale_factor_resize {
+        let size = viewer.window.inner_size();
+        apply_if!(size.width != viewer.config.width || size.height != viewer.config.height =>
+            viewer.resize(size));
+        *pending_scale_factor_resize = false;
+    }
+    let now = Instant::now();
+    let dt = (now - *last_frame).as_secs_f32();
+    *last_frame = now;
+
+    viewer.update(dt);
+    return_if!(!viewer.window_can_render());
+    match viewer.render() {
+        Ok(_) => {}
+        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            viewer.recover_surface();
+        }
+        Err(wgpu::SurfaceError::OutOfMemory) => {
+            eprintln!("Out of memory!");
+            exit();
+        }
+        Err(wgpu::SurfaceError::Timeout) => {
+            eprintln!("Surface timeout!");
+            std::thread::sleep(Duration::from_millis(4));
+            window.request_redraw();
+        }
+    }
+}
+
+fn render_pending_snapshot(viewer: &mut Viewer) {
+    if viewer.snapshot_request.is_some() {
+        viewer.update(0.0);
+        let _ = viewer.render();
+    }
+}
+
 /// Entry point for the interactive viewer with single-terminal workflow
 pub fn run_viewer(config: ViewerConfig) -> Result<(), Box<dyn std::error::Error>> {
     // Create an event loop that supports user events (ViewerCmd)
@@ -60,172 +137,15 @@ pub fn run_viewer(config: ViewerConfig) -> Result<(), Box<dyn std::error::Error>
     let proxy: EventLoopProxy<ViewerCmd> = event_loop.create_proxy();
 
     // Create window
-    let window = Arc::new(
-        WindowBuilder::new()
-            .with_title(config.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                config.width as f64,
-                config.height as f64,
-            ))
-            .build(&event_loop)?,
-    );
+    let window = create_viewer_window(&event_loop, &config)?;
 
     // Collect initial commands provided by example CLI
-    let mut pending_cmds: Vec<ViewerCmd> = if let Some(cmds) = INITIAL_CMDS.get() {
-        parse_initial_commands(cmds)?
-    } else {
-        Vec::new()
-    };
+    let pending_cmds = initial_commands()?;
 
     // Spawn stdin reader thread
     spawn_stdin_reader(proxy);
 
-    let mut viewer_opt: Option<Viewer> = None;
-    let mut last_frame = Instant::now();
-    let mut pending_scale_factor_resize = false;
-    let fatal_error: EventLoopFatal = Arc::new(Mutex::new(None));
-    let fatal_for_loop = Arc::clone(&fatal_error);
-
-    event_loop.run(move |event, elwt| {
-        match event {
-            Event::Resumed if viewer_opt.is_none() => {
-                // Initialize viewer on resume (required for some platforms)
-                let v = pollster::block_on(Viewer::new(Arc::clone(&window), config.clone()));
-                match v {
-                    Ok(v) => {
-                        viewer_opt = Some(v);
-                        last_frame = Instant::now();
-                        // If an initial terrain config was provided (via open_terrain_viewer),
-                        // attempt to attach a TerrainScene before applying CLI commands.
-                        #[cfg(feature = "extension-module")]
-                        if let Some(cfg) = INITIAL_TERRAIN_CONFIG.get() {
-                            if let Some(viewer) = viewer_opt.as_mut() {
-                                if let Err(e) = viewer.load_terrain_from_config(cfg) {
-                                    eprintln!(
-                                        "[viewer] failed to load terrain scene from config: {}",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        // Apply any pending commands from CLI now that viewer exists
-                        if let Some(viewer) = viewer_opt.as_mut() {
-                            if let Err(error) =
-                                apply_command_batch(viewer, std::mem::take(&mut pending_cmds))
-                            {
-                                eprintln!("[viewer] initial command batch rejected: {error}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let message = format!("Failed to create viewer: {e}");
-                        eprintln!("{message}");
-                        record_event_loop_fatal(&fatal_for_loop, message);
-                        elwt.exit();
-                    }
-                }
-            }
-            Event::WindowEvent {
-                ref event,
-                window_id,
-            } if window_id == window.id() && !matches!(event, WindowEvent::RedrawRequested) => {
-                if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
-                    pending_scale_factor_resize = true;
-                }
-                if let Some(viewer) = viewer_opt.as_mut() {
-                    if !viewer.handle_input(event) {
-                        match event {
-                            WindowEvent::CloseRequested => {
-                                elwt.exit();
-                            }
-                            WindowEvent::KeyboardInput {
-                                event: key_event, ..
-                            } if key_event.state == ElementState::Pressed => {
-                                if let PhysicalKey::Code(KeyCode::Escape) = key_event.physical_key {
-                                    elwt.exit();
-                                }
-                            }
-                            WindowEvent::Resized(physical_size) => {
-                                viewer.resize(*physical_size);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Event::AboutToWait => {
-                if viewer_opt
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.window_can_render())
-                {
-                    window.request_redraw();
-                }
-            }
-            Event::WindowEvent {
-                event: WindowEvent::RedrawRequested,
-                window_id,
-            } if window_id == window.id() => {
-                if let Some(viewer) = viewer_opt.as_mut() {
-                    if pending_scale_factor_resize {
-                        let size = viewer.window.inner_size();
-                        if size.width != viewer.config.width || size.height != viewer.config.height
-                        {
-                            viewer.resize(size);
-                        }
-                        pending_scale_factor_resize = false;
-                    }
-                    let now = Instant::now();
-                    let dt = (now - last_frame).as_secs_f32();
-                    last_frame = now;
-
-                    viewer.update(dt);
-                    if !viewer.window_can_render() {
-                        return;
-                    }
-                    match viewer.render() {
-                        Ok(_) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            viewer.recover_surface();
-                        }
-                        Err(wgpu::SurfaceError::OutOfMemory) => {
-                            eprintln!("Out of memory!");
-                            elwt.exit();
-                        }
-                        Err(wgpu::SurfaceError::Timeout) => {
-                            eprintln!("Surface timeout!");
-                            std::thread::sleep(Duration::from_millis(4));
-                            window.request_redraw();
-                        }
-                    }
-                }
-            }
-            Event::UserEvent(cmd) => match cmd {
-                ViewerCmd::Quit => {
-                    // Process any pending snapshot before exiting
-                    if let Some(viewer) = viewer_opt.as_mut() {
-                        if viewer.snapshot_request.is_some() {
-                            viewer.update(0.0);
-                            let _ = viewer.render();
-                        }
-                    }
-                    elwt.exit();
-                }
-                other => {
-                    if let Some(viewer) = viewer_opt.as_mut() {
-                        eprintln!("[IPC] Processing command: {:?}", other);
-                        if let Err(error) = apply_command_batch(viewer, vec![other]) {
-                            eprintln!("[viewer] command rejected without mutation: {error}");
-                        }
-                    } else {
-                        eprintln!("[IPC] Viewer not ready, dropping command");
-                    }
-                }
-            },
-            _ => {}
-        }
-    })?;
-
-    propagate_event_loop_fatal(fatal_error)
+    run_window(event_loop, window, config, pending_cmds, None, Some)
 }
 
 /// Run the viewer with an IPC server for non-blocking Python control.
@@ -237,9 +157,7 @@ pub fn run_viewer_with_ipc(
     config.vsync = false;
 
     // Clear any stale commands and stats
-    if let Ok(mut q) = get_ipc_queue().lock() {
-        q.clear();
-    }
+    apply_if!(let Ok(mut q) = get_ipc_queue().lock() => q.clear());
     update_ipc_stats(false, 0, 0, false);
 
     // Create simple event loop (no user events needed)
@@ -250,13 +168,10 @@ pub fn run_viewer_with_ipc(
         ipc_config,
         move |cmd| {
             let (completion, result) = mpsc::sync_channel(1);
-            get_ipc_queue()
-                .lock()
-                .map_err(|_| "Queue lock failed".to_string())?
+            get_ipc_queue().lock().or_string_error("Queue lock failed")?
                 .push_back(QueuedIpcCommand { cmd, completion });
-            result
-                .recv_timeout(std::time::Duration::from_secs(300))
-                .map_err(|error| format!("viewer command completion unavailable: {error}"))?
+            result.recv_timeout(std::time::Duration::from_secs(300))
+                .map_err(string_context("viewer command completion unavailable"))?
         },
         || {
             get_ipc_stats()
@@ -274,26 +189,36 @@ pub fn run_viewer_with_ipc(
         "[viewer-ipc] Creating window {}x{}",
         config.width, config.height
     );
-    let window = Arc::new(
-        WindowBuilder::new()
-            .with_title(config.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                config.width as f64,
-                config.height as f64,
-            ))
-            .with_visible(true)
-            .build(&event_loop)?,
-    );
+    let window = create_viewer_window(&event_loop, &config)?;
     eprintln!("[viewer-ipc] Window created, waiting for Resumed event");
 
     // Collect initial commands
-    let mut pending_cmds: Vec<ViewerCmd> = if let Some(cmds) = INITIAL_CMDS.get() {
-        parse_initial_commands(cmds)?
-    } else {
-        Vec::new()
-    };
+    let pending_cmds = initial_commands()?;
 
-    // Viewer state
+    run_window(
+        event_loop,
+        window,
+        config,
+        pending_cmds,
+        Some(ipc_port),
+        |_| None,
+    )
+}
+
+fn apply_initial_commands(viewer: &mut Viewer, pending: &mut Vec<ViewerCmd>) {
+    if let Err(error) = apply_command_batch(viewer, std::mem::take(pending)) {
+        eprintln!("[viewer] initial command batch rejected: {error}");
+    }
+}
+
+fn run_window<T: 'static>(
+    event_loop: EventLoop<T>,
+    window: Arc<Window>,
+    config: ViewerConfig,
+    mut pending_cmds: Vec<ViewerCmd>,
+    ipc_port: Option<u16>,
+    user_command: impl Fn(T) -> Option<ViewerCmd> + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut viewer_opt: Option<Viewer> = None;
     let mut last_frame = Instant::now();
     let mut pending_scale_factor_resize = false;
@@ -301,84 +226,87 @@ pub fn run_viewer_with_ipc(
     let fatal_for_loop = Arc::clone(&fatal_error);
 
     event_loop.run(move |event, elwt| {
-        // IPC needs prompt command handling, but an unthrottled Poll loop can
-        // request redraws faster than the swapchain releases presentable images.
-        elwt.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(8),
-        ));
+        if ipc_port.is_some() {
+            // IPC needs prompt command handling, but an unthrottled Poll loop can
+            // request redraws faster than the swapchain releases presentable images.
+            elwt.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(8),
+            ));
+        }
 
         match event {
             Event::Resumed => {
-                eprintln!("[viewer-ipc] Received Resumed event");
-                if viewer_opt.is_none() {
+                if ipc_port.is_some() {
+                    eprintln!("[viewer-ipc] Received Resumed event");
+                }
+                return_if!(viewer_opt.is_some());
+                if ipc_port.is_some() {
                     eprintln!("[viewer-ipc] Initializing Viewer...");
-                    let v = pollster::block_on(Viewer::new(Arc::clone(&window), config.clone()));
-                    match v {
-                        Ok(mut v) => {
+                }
+                // Initialize viewer on resume (required for some platforms).
+                match pollster::block_on(Viewer::new(Arc::clone(&window), config.clone())) {
+                    Ok(mut viewer) => {
+                        if ipc_port.is_some() {
                             eprintln!("[viewer-ipc] Viewer initialized successfully");
-                            if let Err(error) =
-                                apply_command_batch(&mut v, std::mem::take(&mut pending_cmds))
-                            {
-                                eprintln!("[viewer-ipc] initial command batch rejected: {error}");
-                            }
-                            viewer_opt = Some(v);
-                            last_frame = Instant::now();
-                            // Print READY line AFTER viewer is initialized
+                            apply_initial_commands(&mut viewer, &mut pending_cmds);
+                        }
+                        viewer_opt = Some(viewer);
+                        last_frame = Instant::now();
+                        if let Some(ipc_port) = ipc_port {
+                            // Print READY line AFTER viewer is initialized.
                             println!("FORGE3D_VIEWER_READY port={}", ipc_port);
                             use std::io::Write;
                             let _ = std::io::stdout().flush();
                             eprintln!("[viewer-ipc] READY message sent, port={}", ipc_port);
-                            // Kick off render loop so IPC commands can be processed
+                            // Kick off render loop so IPC commands can be processed.
                             window.request_redraw();
+                        } else if let Some(viewer) = viewer_opt.as_mut() {
+                            // If open_terrain_viewer supplied a terrain config, attach
+                            // the terrain scene before applying CLI commands.
+                            #[cfg(feature = "extension-module")]
+                            if let Some(cfg) = INITIAL_TERRAIN_CONFIG.get() {
+                                if let Err(e) = viewer.load_terrain_from_config(cfg) {
+                                    eprintln!(
+                                        "[viewer] failed to load terrain scene from config: {e}"
+                                    );
+                                }
+                            }
+                            apply_initial_commands(viewer, &mut pending_cmds);
                         }
-                        Err(e) => {
-                            let message = format!("Failed to create viewer: {e}");
+                    }
+                    Err(e) => {
+                        let message = format!("Failed to create viewer: {e}");
+                        if ipc_port.is_some() {
                             eprintln!("[viewer-ipc] FATAL: {message}");
-                            record_event_loop_fatal(&fatal_for_loop, message);
-                            elwt.exit();
+                        } else {
+                            eprintln!("{message}");
                         }
+                        record_event_loop_fatal(&fatal_for_loop, message);
+                        elwt.exit();
                     }
                 }
             }
             Event::WindowEvent {
                 ref event,
                 window_id,
-            } if window_id == window.id() && !matches!(event, WindowEvent::RedrawRequested) => {
-                if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
-                    pending_scale_factor_resize = true;
-                }
-                if let Some(viewer) = viewer_opt.as_mut() {
-                    if !viewer.handle_input(event) {
-                        match event {
-                            WindowEvent::CloseRequested => {
-                                elwt.exit();
-                            }
-                            WindowEvent::KeyboardInput {
-                                event: key_event, ..
-                            } if key_event.state == ElementState::Pressed => {
-                                if let PhysicalKey::Code(KeyCode::Escape) = key_event.physical_key {
-                                    elwt.exit();
-                                }
-                            }
-                            WindowEvent::Resized(physical_size) => {
-                                viewer.resize(*physical_size);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            } if window_id == window.id() => {
+                handle_viewer_window_event(
+                    &mut viewer_opt,
+                    &window,
+                    event,
+                    &mut pending_scale_factor_resize,
+                    &mut last_frame,
+                    || elwt.exit(),
+                );
             }
             Event::AboutToWait => {
                 // Poll global IPC queue for commands
                 let mut has_pending_snapshot = false;
-                if let Some(viewer) = viewer_opt.as_mut() {
+                if let Some(viewer) = viewer_opt.as_mut().filter(|_| ipc_port.is_some()) {
                     if let Ok(mut q) = get_ipc_queue().lock() {
                         let mut queued: Vec<QueuedIpcCommand> = q.drain(..).collect();
                         drop(q);
-                        let commands = queued
-                            .iter()
-                            .map(|item| item.cmd.clone())
-                            .collect::<Vec<_>>();
+                        let commands = crate::util::map_vec(queued.iter(), |item| item.cmd.clone());
                         if let Err(error) = viewer.preflight_command_batch(&commands) {
                             eprintln!("[viewer-ipc] command batch rejected: {error}");
                             for item in queued {
@@ -391,10 +319,7 @@ pub fn run_viewer_with_ipc(
                         for item in queued {
                             match item.cmd {
                                 ViewerCmd::Quit => {
-                                    if viewer.snapshot_request.is_some() {
-                                        viewer.update(0.0);
-                                        let _ = viewer.render();
-                                    }
+                                    render_pending_snapshot(viewer);
                                     let _ = item.completion.send(Ok(()));
                                     elwt.exit();
                                     return;
@@ -411,48 +336,27 @@ pub fn run_viewer_with_ipc(
                 let can_render = viewer_opt
                     .as_ref()
                     .is_some_and(|viewer| viewer.window_can_render());
-                if can_render {
-                    window.request_redraw();
-                }
+                apply_if!(can_render => window.request_redraw());
                 // If snapshot is pending, keep requesting redraws until it's captured
-                if has_pending_snapshot && can_render {
-                    window.request_redraw();
-                }
+                apply_if!(has_pending_snapshot && can_render => window.request_redraw())
             }
-            Event::WindowEvent {
-                event: WindowEvent::RedrawRequested,
-                window_id,
-            } if window_id == window.id() => {
-                if let Some(viewer) = viewer_opt.as_mut() {
-                    if pending_scale_factor_resize {
-                        let size = viewer.window.inner_size();
-                        if size.width != viewer.config.width || size.height != viewer.config.height
-                        {
-                            viewer.resize(size);
-                        }
-                        pending_scale_factor_resize = false;
+            Event::UserEvent(event) => {
+                let_or!(Some(cmd) = user_command(event) => return);
+                match cmd {
+                    ViewerCmd::Quit => {
+                        // Process any pending snapshot before exiting
+                        apply_if!(let Some(viewer) = viewer_opt.as_mut() =>
+                            render_pending_snapshot(viewer));
+                        elwt.exit();
                     }
-                    let now = Instant::now();
-                    let dt = (now - last_frame).as_secs_f32();
-                    last_frame = now;
-
-                    viewer.update(dt);
-                    if !viewer.window_can_render() {
-                        return;
-                    }
-                    match viewer.render() {
-                        Ok(_) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            viewer.recover_surface();
-                        }
-                        Err(wgpu::SurfaceError::OutOfMemory) => {
-                            eprintln!("Out of memory!");
-                            elwt.exit();
-                        }
-                        Err(wgpu::SurfaceError::Timeout) => {
-                            eprintln!("Surface timeout!");
-                            std::thread::sleep(Duration::from_millis(4));
-                            window.request_redraw();
+                    other => {
+                        if let Some(viewer) = viewer_opt.as_mut() {
+                            eprintln!("[IPC] Processing command: {:?}", other);
+                            if let Err(error) = apply_command_batch(viewer, vec![other]) {
+                                eprintln!("[viewer] command rejected without mutation: {error}");
+                            }
+                        } else {
+                            eprintln!("[IPC] Viewer not ready, dropping command");
                         }
                     }
                 }

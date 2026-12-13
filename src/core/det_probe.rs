@@ -9,9 +9,12 @@
 //! in a browser than a full terrain frame, and it localizes which helper
 //! diverged when two backends disagree.
 
-use sha2::{Digest, Sha256};
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, EncoderCopies as _};
+use crate::core::{gpu::read_mapped_vec, gpu_types::{labeled_encoder, dispatch_single_group}};
+use crate::core::provenance::sha256_hex;
 
 use crate::core::error::{RenderError, RenderResult};
+use wgpu::{Device, Queue};
 
 /// Number of f32 lanes the probe writes (`array<vec4<f32>, 16>`).
 pub const DET_PROBE_OUTPUT_BYTES: u64 = 16 * 16;
@@ -58,120 +61,48 @@ pub fn run_det_probe() -> RenderResult<(Vec<u8>, String)> {
 
 /// `run_det_probe` on an explicit device/queue, so the deterministic-mode
 /// context gate can run the canary before `GpuContext` is committed.
-pub(crate) fn run_det_probe_on(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> RenderResult<(Vec<u8>, String)> {
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "det_probe.shader",
-        &det_probe_shader_source(),
-    );
+pub(crate) fn run_det_probe_on(device: &Device, queue: &Queue) -> RenderResult<(Vec<u8>, String)> {
+    use crate::core::gpu_types::{descriptor, layout};
+    let shader = device.registered_shader("det_probe.shader", &det_probe_shader_source());
 
-    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("det_probe.bind_group_layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("det_probe.pipeline_layout"),
-        bind_group_layouts: &[&bind_group_layout],
-        push_constant_ranges: &[],
-    });
+    let bind_group_layout = device.bind_group_layout(
+        "det_probe.bind_group_layout", &[layout::compute::storage(0, false)],
+    );
+    let pipeline_layout = device.pipeline_layout("det_probe.pipeline_layout", &[&bind_group_layout]);
     let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
         device,
-        &wgpu::ComputePipelineDescriptor {
-            label: Some("det_probe.pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: "main",
-        },
+        &descriptor::compute_main("det_probe.pipeline", Some(&pipeline_layout), &shader),
     )
-    .map_err(|error| {
-        RenderError::render(format!(
-            "det_probe compute pipeline creation failed: {error}"
-        ))
-    })?;
+    .map_err(format_error!(block error => RenderError::render;
+        "det_probe compute pipeline creation failed: {error}"
+    ))?;
 
-    let output_buffer = crate::core::resource_tracker::tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("det_probe.output"),
-            size: DET_PROBE_OUTPUT_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
-    )?;
-    let readback_buffer = crate::core::resource_tracker::tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("det_probe.readback"),
-            size: DET_PROBE_OUTPUT_BYTES,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
-    )?;
+    let output_buffer = crate::core::resource_tracker::StorageBufferUsage::COPY_SRC
+        .allocate(device, "det_probe.output", DET_PROBE_OUTPUT_BYTES)?;
+    let readback_buffer = device.tracked_readback("det_probe.readback", DET_PROBE_OUTPUT_BYTES)?;
 
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("det_probe.bind_group"),
-        layout: &bind_group_layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: output_buffer.as_entire_binding(),
-        }],
-    });
+    let bind_group =
+        device.bind_buffers("det_probe.bind_group", &bind_group_layout, [(0, &output_buffer)]);
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("det_probe.encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "det_probe.encoder");
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("det_probe.pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(4, 4, 1);
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("det_probe.pass"));
+        dispatch_single_group(&mut pass, &pipeline, &bind_group, [4, 4, 1]);
     }
-    encoder.copy_buffer_to_buffer(
-        &output_buffer,
-        0,
-        &readback_buffer,
-        0,
-        DET_PROBE_OUTPUT_BYTES,
-    );
+    encoder.copy_buffer_prefix(&output_buffer, &readback_buffer, DET_PROBE_OUTPUT_BYTES);
     queue.submit(std::iter::once(encoder.finish()));
 
     let slice = readback_buffer.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
+    let receiver = crate::core::gpu::map_read_channel(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
     receiver
         .recv()
         .map_err(|e| RenderError::readback(format!("det_probe map channel: {e}")))?
         .map_err(|e| RenderError::readback(format!("det_probe map: {e:?}")))?;
 
-    let bytes = {
-        let data = slice.get_mapped_range();
-        data.to_vec()
-    };
-    readback_buffer.unmap();
+    let bytes = read_mapped_vec(&readback_buffer, &slice);
 
-    let digest = Sha256::digest(&bytes);
-    let hex = digest
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let hex = sha256_hex(&bytes);
     Ok((bytes, hex))
 }
 
@@ -186,143 +117,52 @@ pub fn run_det_raster() -> RenderResult<(Vec<u8>, String)> {
 }
 
 /// `run_det_raster` on an explicit device/queue (see [`run_det_probe_on`]).
-pub(crate) fn run_det_raster_on(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> RenderResult<(Vec<u8>, String)> {
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "det_raster.shader",
-        &det_raster_shader_source(),
-    );
+pub(crate) fn run_det_raster_on(device: &Device, queue: &Queue) -> RenderResult<(Vec<u8>, String)> {
+    use crate::core::gpu_types::{descriptor, color_attachment, extent_2d};
+    let shader = device.registered_shader("det_raster.shader", &det_raster_shader_source());
 
     let size = DET_RASTER_SIZE;
-    let target = crate::core::resource_tracker::tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("det_raster.target"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+    let target = device.tracked_readback_target(
+        "det_raster.target", [size, size], wgpu::TextureFormat::Rgba32Float,
     )?;
-    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let target_view = target.default_view();
 
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("det_raster.pipeline_layout"),
-        bind_group_layouts: &[],
-        push_constant_ranges: &[],
-    });
-    let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some("det_raster.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        },
+    let pipeline_layout = device.pipeline_layout("det_raster.pipeline_layout", &[]);
+    let pipeline = descriptor::fullscreen_main(
+        device, "det_raster.pipeline",
+        &pipeline_layout, &shader,
+        wgpu::TextureFormat::Rgba32Float,
     );
 
-    let readback_buffer = crate::core::resource_tracker::tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("det_raster.readback"),
-            size: DET_RASTER_READBACK_BYTES,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
-    )?;
+    let readback_buffer = device.tracked_readback("det_raster.readback", DET_RASTER_READBACK_BYTES)?;
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("det_raster.encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "det_raster.encoder");
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("det_raster.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = encoder.color_pass("det_raster.pass", &[Some(color_attachment(
+            &target_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ))]);
         pass.set_pipeline(&pipeline);
         pass.draw(0..3, 0..1);
     }
     encoder.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
-            texture: &target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::ImageCopyBuffer {
-            buffer: &readback_buffer,
-            layout: wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(DET_RASTER_ROW_BYTES as u32),
-                rows_per_image: Some(size),
-            },
-        },
-        wgpu::Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
+        target.as_image_copy(),
+        descriptor::image_copy_buffer(&readback_buffer, DET_RASTER_ROW_BYTES as u32, size),
+        extent_2d(size, size),
     );
     queue.submit(std::iter::once(encoder.finish()));
 
     let slice = readback_buffer.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
+    let receiver = crate::core::gpu::map_read_channel(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
     receiver
         .recv()
         .map_err(|e| RenderError::readback(format!("det_raster map channel: {e}")))?
         .map_err(|e| RenderError::readback(format!("det_raster map: {e:?}")))?;
 
-    let bytes = {
-        let data = slice.get_mapped_range();
-        data.to_vec()
-    };
-    readback_buffer.unmap();
+    let bytes = read_mapped_vec(&readback_buffer, &slice);
 
-    let digest = Sha256::digest(&bytes);
-    let hex = digest
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let hex = sha256_hex(&bytes);
     Ok((bytes, hex))
 }
 

@@ -89,15 +89,11 @@ pub struct PrimitiveRecord {
 
 impl PrimitiveRecord {
     pub fn line(p0: [f32; 2], p1: [f32; 2], layer: u32, stable_id: u32) -> Option<Self> {
-        if !p0.into_iter().chain(p1).all(f32::is_finite) || p0 == p1 {
-            return None;
-        }
-        let winding = if p1[1] > p0[1] {
-            1_i32
-        } else if p1[1] < p0[1] {
-            -1_i32
-        } else {
-            0_i32
+        return_if!(!p0.into_iter().chain(p1).all(f32::is_finite) || p0 == p1 => None);
+        let winding = select_value! {
+            p1[1] > p0[1] => 1_i32,
+            p1[1] < p0[1] => -1_i32;
+            otherwise 0_i32,
         };
         let bounds = [
             p0[0].min(p1[0]),
@@ -122,15 +118,14 @@ impl PrimitiveRecord {
         layer: u32,
         stable_id: u32,
     ) -> Option<Self> {
-        if !center
-            .into_iter()
-            .chain([radius, x_branch])
-            .chain(bounds)
-            .all(f32::is_finite)
-            || radius <= 0.0
-            || !matches!(winding, -1 | 1)
-        {
-            return None;
+        return_if! {
+            !center
+                .into_iter()
+                .chain([radius, x_branch])
+                .chain(bounds)
+                .all(f32::is_finite)
+                || radius <= 0.0
+                || !matches!(winding, -1 | 1) => None,
         }
         Some(Self {
             geometry: [center[0], center[1], radius, x_branch.signum()],
@@ -151,11 +146,8 @@ impl PrimitiveRecord {
     }
 
     pub fn kind(self) -> PrimitiveKind {
-        if self.meta[0] == PrimitiveKind::Arc as u32 {
-            PrimitiveKind::Arc
-        } else {
-            PrimitiveKind::Line
-        }
+        select_value!(self.meta[0] == PrimitiveKind::Arc as u32 =>
+            PrimitiveKind::Arc; otherwise PrimitiveKind::Line)
     }
 
     pub fn layer(self) -> u32 {

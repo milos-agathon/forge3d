@@ -1,41 +1,26 @@
 use super::*;
 
 // T2.1 Global state
-#[derive(Debug, Clone)]
-pub struct Globals {
-    pub sun_dir: glam::Vec3,
-    pub exposure: f32,
-    pub spacing: f32,
-    pub h_min: f32,
-    pub h_max: f32,
-    pub exaggeration: f32,
-    pub view_world_position: glam::Vec3,
-    pub palette_index: u32, // L2: Palette selection index
-    // E2: LOD morphing & skirts
-    pub lod_morph: f32,     // [0..1], 1=full detail, 0=coarse
-    pub coarse_factor: f32, // >=1, quantization factor for coarse sampling
-    pub skirt_depth: f32,   // >=0, units to pull skirt vertices down
-    pub skirt_mask: u32,    // bitmask: 1=left,2=right,4=bottom,8=top
-}
-
-impl Default for Globals {
-    fn default() -> Self {
-        Self {
-            sun_dir: glam::Vec3::new(0.5, 0.8, 0.6).normalize(),
-            exposure: 1.0,
-            spacing: 1.0,
-            // choose a sane range matching our analytic spike heights (~±0.5)
-            h_min: -0.5,
-            h_max: 0.5,
-            exaggeration: 1.0,
-            view_world_position: glam::Vec3::new(0.0, 0.0, 5.0), // Default camera position
-            palette_index: 0,                                    // Default to first palette
-            // E2 defaults: no morphing, no skirts
-            lod_morph: 1.0,
-            coarse_factor: 1.0,
-            skirt_depth: 0.0,
-            skirt_mask: 0xF, // default: enable skirts on all edges
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct Globals {
+        pub sun_dir: glam::Vec3 = glam::Vec3::new(0.5, 0.8, 0.6).normalize(),
+        pub exposure: f32 = 1.0,
+        pub spacing: f32 = 1.0,
+        // choose a sane range matching our analytic spike heights (~±0.5)
+        pub h_min: f32 = -0.5,
+        pub h_max: f32 = 0.5,
+        pub exaggeration: f32 = 1.0,
+        pub view_world_position: glam::Vec3 = glam::Vec3::new(0.0, 0.0, 5.0), // Default camera position
+        // L2: Palette selection index
+        pub palette_index: u32 = 0, // Default to first palette
+        // E2: LOD morphing & skirts
+        // E2 defaults: no morphing, no skirts
+        pub lod_morph: f32 = 1.0,     // [0..1], 1=full detail, 0=coarse
+        pub coarse_factor: f32 = 1.0, // >=1, quantization factor for coarse sampling
+        pub skirt_depth: f32 = 0.0,   // >=0, units to pull skirt vertices down
+        // bitmask: 1=left,2=right,4=bottom,8=top
+        pub skirt_mask: u32 = 0xF, // default: enable skirts on all edges
     }
 }
 

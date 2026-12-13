@@ -5,17 +5,14 @@
 use anyhow::Context;
 use half::f16;
 use serde_json::json;
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
 
 use crate::core::screen_space_effects::ScreenSpaceEffect as SSE;
 
-use super::super::image_analysis::compute_max_delta_e;
+use super::super::{image_analysis::compute_max_delta_e, Viewer};
 use super::super::viewer_constants::{
     P52_MAX_MEGAPIXELS, P5_SSGI_CORNELL_WARMUP_FRAMES, P5_SSGI_DIFFUSE_SCALE,
 };
-use super::super::viewer_image_utils::downscale_rgba8_bilinear;
-use super::super::Viewer;
 
 impl Viewer {
     pub(crate) fn capture_p52_ssgi_cornell(&mut self) -> anyhow::Result<()> {
@@ -62,14 +59,19 @@ impl Viewer {
             gi.ssgi_reset_history();
             gi.set_ssgi_composite_intensity(&self.queue, P5_SSGI_DIFFUSE_SCALE);
         }
-        for _ in 0..P5_SSGI_CORNELL_WARMUP_FRAMES {
-            self.reexecute_gi(None)?;
-        }
+        try_each!(_ in 0..P5_SSGI_CORNELL_WARMUP_FRAMES => self.reexecute_gi(None));
         let on_bytes = self.capture_material_rgba8()?;
 
         // Combine split image and write
-        let combined = self.combine_ssgi_split_image(&off_bytes, &on_bytes, capture_w, capture_h);
-        self.write_ssgi_cornell_image(&combined, capture_w * 2, capture_h, out_dir)?;
+        let combined = super::comparison_strip(capture_w, capture_h, [&off_bytes, &on_bytes]);
+        super::write_comparison(
+            out_dir,
+            "p5_ssgi_cornell.png",
+            "[P5.2] downscaled SSGI Cornell capture",
+            &combined,
+            (capture_w * 2, capture_h),
+            P52_MAX_MEGAPIXELS,
+        )?;
 
         // Metrics
         let (miss_ratio, avg_steps) = self.compute_ssgi_miss_metrics(&original_settings)?;
@@ -92,9 +94,7 @@ impl Viewer {
                 *s = original_settings;
             });
             gi.set_ssgi_composite_intensity(&self.queue, 1.0);
-            if !was_enabled {
-                gi.disable_effect(SSE::SSGI);
-            }
+            apply_if!(!was_enabled => gi.disable_effect(SSE::SSGI))
         }
 
         self.write_p5_meta(|meta| {
@@ -124,65 +124,6 @@ impl Viewer {
         })?;
 
         self.restore_p51_cornell_scene(state);
-        Ok(())
-    }
-
-    fn combine_ssgi_split_image(
-        &self,
-        off_bytes: &[u8],
-        on_bytes: &[u8],
-        capture_w: u32,
-        capture_h: u32,
-    ) -> Vec<u8> {
-        let out_w = capture_w * 2;
-        let out_h = capture_h;
-        let mut combined = vec![0u8; (out_w * out_h * 4) as usize];
-        let row_stride = (capture_w as usize) * 4;
-        for y in 0..(capture_h as usize) {
-            let dst_off = y * (out_w as usize) * 4;
-            let src_off = y * row_stride;
-            combined[dst_off..dst_off + row_stride]
-                .copy_from_slice(&off_bytes[src_off..src_off + row_stride]);
-            combined[dst_off + row_stride..dst_off + row_stride * 2]
-                .copy_from_slice(&on_bytes[src_off..src_off + row_stride]);
-        }
-        combined
-    }
-
-    fn write_ssgi_cornell_image(
-        &self,
-        combined: &[u8],
-        out_w: u32,
-        out_h: u32,
-        out_dir: &Path,
-    ) -> anyhow::Result<()> {
-        let write_buf: Vec<u8>;
-        let (final_w, final_h, data_ref): (u32, u32, &[u8]) = {
-            let px = (out_w as u64 as f64) * (out_h as u64 as f64);
-            let max_px = (P52_MAX_MEGAPIXELS * 1_000_000.0) as f64;
-            if px > max_px {
-                let scale = (max_px / px).sqrt().clamp(0.0, 1.0);
-                let dw = (out_w as f64 * scale).floor().max(1.0) as u32;
-                let dh = (out_h as f64 * scale).floor().max(1.0) as u32;
-                write_buf = downscale_rgba8_bilinear(combined, out_w, out_h, dw, dh);
-                (dw, dh, &write_buf)
-            } else {
-                (out_w, out_h, combined)
-            }
-        };
-        crate::util::image_write::write_png_rgba8_small(
-            &out_dir.join("p5_ssgi_cornell.png"),
-            data_ref,
-            final_w,
-            final_h,
-        )?;
-        if final_w != out_w || final_h != out_h {
-            println!(
-                "[P5.2] downscaled SSGI Cornell capture to {}x{} (from {}x{})",
-                final_w, final_h, out_w, out_h
-            );
-        }
-        println!("[P5] Wrote reports/p5/p5_ssgi_cornell.png");
         Ok(())
     }
 
@@ -256,15 +197,8 @@ impl Viewer {
             let mut count = 0u32;
             let to_linear = |c: u8| -> f32 {
                 let v = c as f32 / 255.0;
-                if capture_is_srgb {
-                    if v <= 0.04045 {
-                        v / 12.92
-                    } else {
-                        ((v + 0.055) / 1.055).powf(2.4)
-                    }
-                } else {
-                    v
-                }
+                select_value!(capture_is_srgb =>
+                    crate::core::color_composite::srgb_to_linear(v); otherwise v)
             };
             for y in y0.min(capture_h)..y1.min(capture_h) {
                 for x in x0.min(capture_w)..x1.min(capture_w) {

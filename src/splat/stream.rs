@@ -10,11 +10,9 @@
 // RELEVANT FILES: src/splat/fusion.rs, src/splat/bvh.rs,
 //                 src/shaders/fusion/unified_occlusion.wgsl
 
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use crate::util::{bytes_at, decode_chunks, get_u32, get_u64};
+use std::{fs::File, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}};
+use std::sync::{mpsc::{channel, Receiver, Sender, TryRecvError}, Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
@@ -154,10 +152,7 @@ pub fn paginate(positions: &[[f32; 3]], capacity: usize) -> Vec<Vec<u32>> {
         capacity: usize,
         out: &mut Vec<Vec<u32>>,
     ) {
-        if indices.len() <= capacity {
-            out.push(indices.to_vec());
-            return;
-        }
+        exit_if!(indices.len() <= capacity => out.push(indices.to_vec()); return);
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for &i in indices.iter() {
             let p = positions[i as usize];
@@ -181,9 +176,7 @@ pub fn paginate(positions: &[[f32; 3]], capacity: usize) -> Vec<Vec<u32>> {
     }
     let mut indices: Vec<u32> = (0..positions.len() as u32).collect();
     let mut pages = Vec::new();
-    if !indices.is_empty() {
-        split(&mut indices, positions, capacity.max(1), &mut pages);
-    }
+    apply_if!(!indices.is_empty() => split(&mut indices, positions, capacity.max(1), &mut pages));
     pages
 }
 
@@ -216,20 +209,17 @@ pub struct SplatCloudSource {
 impl SplatCloudSource {
     pub fn new(cloud: Arc<GaussianSplatCloud>, page_capacity: usize) -> Self {
         let pages = paginate(&cloud.positions, page_capacity);
-        let metas = pages
-            .iter()
-            .map(|page| {
-                let aabb = page.iter().fold(Aabb::EMPTY, |acc, &i| {
-                    let (lo, hi) = cloud.splat_aabb(i as usize);
-                    acc.union(Aabb::new(lo, hi))
-                });
-                PageMeta {
-                    kind: PageKind::Splat,
-                    count: page.len() as u32,
-                    aabb,
-                }
-            })
-            .collect();
+        let metas = crate::util::map_collect(pages.iter(), |page| {
+            let aabb = page.iter().fold(Aabb::EMPTY, |acc, &i| {
+                let (lo, hi) = cloud.splat_aabb(i as usize);
+                acc.union(Aabb::new(lo, hi))
+            });
+            PageMeta {
+                kind: PageKind::Splat,
+                count: page.len() as u32,
+                aabb,
+            }
+        });
         Self {
             cloud,
             pages,
@@ -252,24 +242,10 @@ impl PageSource for SplatCloudSource {
     }
 
     fn load(&self, page: u32) -> Result<PagePayload, RenderError> {
-        let indices = &self.pages[page as usize];
-        let cloud = &self.cloud;
-        let per_rest = cloud.sh_rest.as_ref().map_or(0, |rest| rest.per_splat());
-        let mut chunk = SplatChunk::default();
-        for &i in indices {
-            let i = i as usize;
-            chunk.positions.push(cloud.positions[i]);
-            chunk.scales.push(cloud.scales[i]);
-            chunk.rotations.push(cloud.rotations[i]);
-            chunk.opacities.push(cloud.opacities[i]);
-            chunk.sh0.push(cloud.sh0[i]);
-            if let Some(rest) = &cloud.sh_rest {
-                chunk
-                    .sh_rest
-                    .extend_from_slice(&rest.coeffs[i * per_rest..(i + 1) * per_rest]);
-            }
-        }
-        Ok(PagePayload::Splats(chunk))
+        Ok(PagePayload::Splats(cloud_page(
+            &self.cloud,
+            &self.pages[page as usize],
+        )))
     }
 
     fn logical_primitives(&self) -> u64 {
@@ -307,21 +283,18 @@ impl PointArraySource {
             .filter(|c| c.len() == positions.len())
             .unwrap_or_else(|| vec![[1.0; 3]; positions.len()]);
         let pages = paginate(&positions, page_capacity.max(1));
-        let metas = pages
-            .iter()
-            .map(|page| {
-                let mut aabb = Aabb::EMPTY;
-                for &i in page {
-                    let p = positions[i as usize];
-                    aabb = aabb.union(Aabb::new(p, p));
-                }
-                PageMeta {
-                    kind: PageKind::Points,
-                    count: page.len() as u32,
-                    aabb,
-                }
-            })
-            .collect();
+        let metas = crate::util::map_collect(pages.iter(), |page| {
+            let mut aabb = Aabb::EMPTY;
+            for &i in page {
+                let p = positions[i as usize];
+                aabb = aabb.union(Aabb::new(p, p));
+            }
+            PageMeta {
+                kind: PageKind::Points,
+                count: page.len() as u32,
+                aabb,
+            }
+        });
         Self {
             positions,
             colors,
@@ -347,10 +320,7 @@ impl PageSource for PointArraySource {
     fn load(&self, page: u32) -> Result<PagePayload, RenderError> {
         let indices = &self.pages[page as usize];
         Ok(PagePayload::Points {
-            positions: indices
-                .iter()
-                .map(|&i| self.positions[i as usize])
-                .collect(),
+            positions: crate::util::map_collect(indices.iter(), |&i| self.positions[i as usize]),
             colors: indices.iter().map(|&i| self.colors[i as usize]).collect(),
         })
     }
@@ -398,19 +368,55 @@ impl IndexEntry {
     }
 
     fn read(bytes: &[u8]) -> Self {
-        let f = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let xyz =
+            |at| [at, at + 4, at + 8].map(|offset| f32::from_le_bytes(bytes_at(bytes, offset)));
         Self {
-            offset: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            byte_len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            count: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            origin: [f(16), f(20), f(24)],
-            aabb: Aabb::new([f(28), f(32), f(36)], [f(40), f(44), f(48)]),
+            offset: get_u64(bytes, 0),
+            byte_len: get_u32(bytes, 8),
+            count: get_u32(bytes, 12),
+            origin: xyz(16),
+            aabb: Aabb::new(xyz(28), xyz(40)),
         }
     }
 }
 
 fn splat_record_floats(sh_degree: u32) -> usize {
     14 + 3 * sh_rest_count(sh_degree)
+}
+
+// Both the store and the external sort buckets use the same SH record layout.
+// The caller supplies an absolute position for buckets and an offset for stores.
+fn splat_record_values(
+    chunk: &SplatChunk,
+    index: usize,
+    position: [f32; 3],
+    per_rest: usize,
+) -> impl Iterator<Item = f32> + '_ {
+    position
+        .into_iter()
+        .chain(chunk.scales[index])
+        .chain(chunk.rotations[index])
+        .chain([chunk.opacities[index]])
+        .chain(chunk.sh0[index])
+        .chain(
+            chunk.sh_rest[index * per_rest..(index + 1) * per_rest]
+                .iter()
+                .flatten()
+                .copied(),
+        )
+}
+
+fn append_splat_record(chunk: &mut SplatChunk, record: &[f32], position: [f32; 3]) {
+    chunk.positions.push(position);
+    chunk.scales.push([record[3], record[4], record[5]]);
+    chunk
+        .rotations
+        .push([record[6], record[7], record[8], record[9]]);
+    chunk.opacities.push(record[10]);
+    chunk.sh0.push([record[11], record[12], record[13]]);
+    chunk
+        .sh_rest
+        .extend(record[14..].chunks_exact(3).map(|c| [c[0], c[1], c[2]]));
 }
 
 /// Totals reported when a page store is finished.
@@ -442,15 +448,10 @@ impl PageStoreWriter {
         page_capacity: u32,
         sh_degree: u32,
     ) -> Result<Self, RenderError> {
-        if page_capacity == 0 {
-            return Err(RenderError::Upload(
-                "page store capacity must be at least one primitive".into(),
-            ));
-        }
-        if sh_degree > 3 {
-            return Err(RenderError::Upload(format!(
-                "page store SH degree must be 0..=3, got {sh_degree}"
-            )));
+        reject_if! {
+            via RenderError::Upload;
+            page_capacity == 0 => "page store capacity must be at least one primitive".into(),
+            sh_degree > 3 => format!("page store SH degree must be 0..=3, got {sh_degree}"),
         }
         let path = path.as_ref().to_path_buf();
         let mut out = BufWriter::with_capacity(1 << 20, File::create(&path)?);
@@ -476,59 +477,50 @@ impl PageStoreWriter {
     }
 
     fn check_count(&self, count: usize) -> Result<(), RenderError> {
-        if count == 0 || count > self.page_capacity as usize {
-            return Err(RenderError::Upload(format!(
+        reject_if!(count == 0 || count > self.page_capacity as usize =>
+            RenderError::Upload(format!(
                 "page of {count} primitives violates the store capacity 1..={}",
                 self.page_capacity
             )));
-        }
         Ok(())
+    }
+
+    fn push_payload(&mut self, bytes: &[u8], count: usize, aabb: Aabb) -> Result<u32, RenderError> {
+        self.out.write_all(bytes)?;
+        let entry = IndexEntry {
+            offset: self.cursor,
+            byte_len: bytes.len() as u32,
+            count: count as u32,
+            origin: aabb.min,
+            aabb,
+        };
+        self.cursor += bytes.len() as u64;
+        Ok(self.push_entry(entry))
     }
 
     /// Append a page of splats given in world coordinates. `chunk.sh_rest`
     /// must carry `sh_rest_count(sh_degree)` coefficients per splat.
     pub fn push_splat_page(&mut self, chunk: &SplatChunk) -> Result<u32, RenderError> {
-        if self.kind != PageKind::Splat {
-            return Err(RenderError::Upload(
-                "cannot push splats into a point page store".into(),
-            ));
-        }
+        reject_if!(self.kind != PageKind::Splat =>
+            RenderError::upload("cannot push splats into a point page store"));
         self.check_count(chunk.len())?;
         let per_rest = sh_rest_count(self.sh_degree);
-        if chunk.sh_rest.len() != chunk.len() * per_rest {
-            return Err(RenderError::Upload(format!(
+        reject_if!(chunk.sh_rest.len() != chunk.len() * per_rest =>
+            RenderError::Upload(format!(
                 "splat page carries {} SH coefficients, expected {} for degree {}",
                 chunk.sh_rest.len(),
                 chunk.len() * per_rest,
                 self.sh_degree
             )));
-        }
         let aabb = splat_page_aabb(chunk);
         let origin = aabb.min;
         let mut bytes = Vec::with_capacity(chunk.len() * splat_record_floats(self.sh_degree) * 4);
-        let mut put = |value: f32| bytes.extend_from_slice(&value.to_le_bytes());
         for i in 0..chunk.len() {
-            for axis in 0..3 {
-                put(chunk.positions[i][axis] - origin[axis]);
-            }
-            chunk.scales[i].into_iter().for_each(&mut put);
-            chunk.rotations[i].into_iter().for_each(&mut put);
-            put(chunk.opacities[i]);
-            chunk.sh0[i].into_iter().for_each(&mut put);
-            for coeff in &chunk.sh_rest[i * per_rest..(i + 1) * per_rest] {
-                coeff.iter().copied().for_each(&mut put);
-            }
+            let position = std::array::from_fn(|axis| chunk.positions[i][axis] - origin[axis]);
+            extend_slices!(bytes, for value in splat_record_values(chunk, i, position, per_rest) =>
+                &value.to_le_bytes());
         }
-        self.out.write_all(&bytes)?;
-        let entry = IndexEntry {
-            offset: self.cursor,
-            byte_len: bytes.len() as u32,
-            count: chunk.len() as u32,
-            origin,
-            aabb,
-        };
-        self.cursor += bytes.len() as u64;
-        Ok(self.push_entry(entry))
+        self.push_payload(&bytes, chunk.len(), aabb)
     }
 
     /// Append a page of points (world positions, sRGB bytes + classification).
@@ -537,38 +529,21 @@ impl PageStoreWriter {
         positions: &[[f32; 3]],
         rgba: &[[u8; 4]],
     ) -> Result<u32, RenderError> {
-        if self.kind != PageKind::Points {
-            return Err(RenderError::Upload(
-                "cannot push points into a splat page store".into(),
-            ));
-        }
+        reject_if!(self.kind != PageKind::Points =>
+            RenderError::upload("cannot push points into a splat page store"));
         self.check_count(positions.len())?;
-        if rgba.len() != positions.len() {
-            return Err(RenderError::Upload(
-                "point page colour count does not match its positions".into(),
-            ));
-        }
+        reject_if!(rgba.len() != positions.len() =>
+            RenderError::upload("point page colour count does not match its positions"));
         let aabb = positions
             .iter()
             .fold(Aabb::EMPTY, |acc, p| acc.union(Aabb::new(*p, *p)));
         let origin = aabb.min;
         let mut bytes = Vec::with_capacity(positions.len() * POINT_RECORD_BYTES);
         for (p, c) in positions.iter().zip(rgba) {
-            for axis in 0..3 {
-                bytes.extend_from_slice(&(p[axis] - origin[axis]).to_le_bytes());
-            }
+            extend_slices!(bytes, for axis in 0..3 => &(p[axis] - origin[axis]).to_le_bytes());
             bytes.extend_from_slice(c);
         }
-        self.out.write_all(&bytes)?;
-        let entry = IndexEntry {
-            offset: self.cursor,
-            byte_len: bytes.len() as u32,
-            count: positions.len() as u32,
-            origin,
-            aabb,
-        };
-        self.cursor += bytes.len() as u64;
-        Ok(self.push_entry(entry))
+        self.push_payload(&bytes, positions.len(), aabb)
     }
 
     /// Append an index entry that reuses the payload of `source_page` at a
@@ -601,25 +576,19 @@ impl PageStoreWriter {
         }
         self.out.write_all(&index)?;
         self.out.flush()?;
-        let mut file = self.out.into_inner().map_err(|e| {
-            RenderError::Upload(format!(
-                "page store {}: flush failed: {e}",
-                self.path.display()
-            ))
-        })?;
+        let mut file = self.out.into_inner().map_err(format_error!(block e => RenderError::Upload;
+            "page store {}: flush failed: {e}",
+            self.path.display()
+        ))?;
         let mut header = Vec::with_capacity(STORE_HEADER_BYTES as usize);
-        header.extend_from_slice(STORE_MAGIC);
-        header.extend_from_slice(&STORE_VERSION.to_le_bytes());
-        header.extend_from_slice(&(self.kind as u32).to_le_bytes());
-        header.extend_from_slice(&self.page_capacity.to_le_bytes());
-        header.extend_from_slice(&self.sh_degree.to_le_bytes());
-        header.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
-        header.extend_from_slice(&self.logical.to_le_bytes());
-        header.extend_from_slice(&index_offset.to_le_bytes());
-        header.extend_from_slice(&STORE_HEADER_BYTES.to_le_bytes());
-        for value in self.bounds.min.iter().chain(&self.bounds.max) {
-            header.extend_from_slice(&value.to_le_bytes());
-        }
+        extend_slices!(header;
+            STORE_MAGIC, &STORE_VERSION.to_le_bytes(), &(self.kind as u32).to_le_bytes(),
+            &self.page_capacity.to_le_bytes(), &self.sh_degree.to_le_bytes(),
+            &(self.entries.len() as u64).to_le_bytes(), &self.logical.to_le_bytes(),
+            &index_offset.to_le_bytes(), &STORE_HEADER_BYTES.to_le_bytes(),
+        );
+        extend_slices!(header, for value in self.bounds.min.iter().chain(&self.bounds.max) =>
+            &value.to_le_bytes());
         header.resize(STORE_HEADER_BYTES as usize, 0);
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
@@ -659,14 +628,11 @@ impl PageStoreFile {
         let mut header = [0u8; STORE_HEADER_BYTES as usize];
         file.read_exact(&mut header)
             .map_err(|e| describe(format!("truncated header: {e}")))?;
-        if &header[0..8] != STORE_MAGIC {
-            return Err(describe("bad magic (not a forge3d page store)".into()));
-        }
-        let u32_at = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
-        let u64_at = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
-        if u32_at(8) != STORE_VERSION {
-            return Err(describe(format!("unsupported version {}", u32_at(8))));
-        }
+        reject_if!(&header[0..8] != STORE_MAGIC =>
+            describe("bad magic (not a forge3d page store)".into()));
+        let u32_at = |at| get_u32(&header, at);
+        let u64_at = |at| get_u64(&header, at);
+        reject_if!(u32_at(8) != STORE_VERSION => describe(format!("unsupported version {}", u32_at(8))));
         let kind = match u32_at(12) {
             0 => PageKind::Splat,
             1 => PageKind::Points,
@@ -681,9 +647,8 @@ impl PageStoreFile {
             .checked_mul(INDEX_ENTRY_BYTES as u64)
             .filter(|bytes| index_offset.checked_add(*bytes) == Some(file_len))
             .ok_or_else(|| describe("index does not match the file length".into()))?;
-        if page_count > u64::from(u32::MAX) || sh_degree > 3 || page_capacity == 0 {
-            return Err(describe("header fields are out of range".into()));
-        }
+        reject_if!(page_count > u64::from(u32::MAX) || sh_degree > 3 || page_capacity == 0 =>
+            describe("header fields are out of range".into()));
         let tracker = tracked_host_allocation(index_bytes, "fusion-page-store-index")?;
         let mut raw = vec![0u8; index_bytes as usize];
         file.seek(SeekFrom::Start(index_offset))?;
@@ -698,26 +663,22 @@ impl PageStoreFile {
         for chunk in raw.chunks_exact(INDEX_ENTRY_BYTES) {
             let entry = IndexEntry::read(chunk);
             let end = entry.offset.checked_add(u64::from(entry.byte_len));
-            if entry.count == 0
-                || entry.count > page_capacity
-                || entry.byte_len as usize != entry.count as usize * record_bytes
-                || entry.offset < STORE_HEADER_BYTES
-                || end.is_none_or(|end| end > index_offset)
-                || !entry.aabb.is_valid()
-            {
-                return Err(describe(format!(
+            reject_if! {
+                entry.count == 0
+                    || entry.count > page_capacity
+                    || entry.byte_len as usize != entry.count as usize * record_bytes
+                    || entry.offset < STORE_HEADER_BYTES
+                    || end.is_none_or(|end| end > index_offset)
+                    || !entry.aabb.is_valid() => describe(format!(
                     "index entry {} is inconsistent with the store layout",
                     entries.len()
-                )));
+                )),
             }
             total += u64::from(entry.count);
             entries.push(entry);
         }
-        if total != logical {
-            return Err(describe(format!(
-                "index describes {total} primitives but the header claims {logical}"
-            )));
-        }
+        reject_if!(total != logical =>
+            describe(format!("index describes {total} primitives but the header claims {logical}")));
         Ok(Self {
             path,
             kind,
@@ -730,12 +691,10 @@ impl PageStoreFile {
         })
     }
 
-    pub fn page_capacity(&self) -> u32 {
-        self.page_capacity
-    }
+    field_getters! {
+        pub fn page_capacity(&self) -> u32 = page_capacity;
 
-    pub fn sh_degree(&self) -> u32 {
-        self.sh_degree
+        pub fn sh_degree(&self) -> u32 = sh_degree;
     }
 }
 
@@ -766,57 +725,35 @@ impl PageSource for PageStoreFile {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             file.seek(SeekFrom::Start(entry.offset))?;
-            file.read_exact(&mut bytes).map_err(|e| {
-                RenderError::Upload(format!(
-                    "page store {}: page {page} read failed: {e}",
-                    self.path.display()
-                ))
-            })?;
+            file.read_exact(&mut bytes).map_err(format_error!(block e => RenderError::Upload;
+                "page store {}: page {page} read failed: {e}",
+                self.path.display()
+            ))?;
         }
         let n = entry.count as usize;
         let origin = entry.origin;
         match self.kind {
             PageKind::Splat => {
-                let per_rest = sh_rest_count(self.sh_degree);
-                let floats: Vec<f32> = bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect();
+                let floats: Vec<_> = decode_chunks(&bytes, f32::from_le_bytes).collect();
                 let stride = splat_record_floats(self.sh_degree);
                 let mut chunk = SplatChunk::default();
                 for record in floats.chunks_exact(stride) {
-                    chunk.positions.push([
-                        record[0] + origin[0],
-                        record[1] + origin[1],
-                        record[2] + origin[2],
-                    ]);
-                    chunk.scales.push([record[3], record[4], record[5]]);
-                    chunk
-                        .rotations
-                        .push([record[6], record[7], record[8], record[9]]);
-                    chunk.opacities.push(record[10]);
-                    chunk.sh0.push([record[11], record[12], record[13]]);
-                    for k in 0..per_rest {
-                        let at = 14 + 3 * k;
-                        chunk
-                            .sh_rest
-                            .push([record[at], record[at + 1], record[at + 2]]);
-                    }
+                    let position = std::array::from_fn(|axis| record[axis] + origin[axis]);
+                    append_splat_record(&mut chunk, record, position);
                 }
-                if chunk.len() != n {
-                    return Err(RenderError::Upload(format!(
+                reject_if!(chunk.len() != n =>
+                    RenderError::Upload(format!(
                         "page store {}: page {page} decoded {} splats, expected {n}",
                         self.path.display(),
                         chunk.len()
                     )));
-                }
                 Ok(PagePayload::Splats(chunk))
             }
             PageKind::Points => {
                 let mut positions = Vec::with_capacity(n);
                 let mut colors = Vec::with_capacity(n);
                 for record in bytes.chunks_exact(POINT_RECORD_BYTES) {
-                    let f = |at: usize| f32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+                    let f = |at| f32::from_le_bytes(bytes_at(record, at));
                     positions.push([f(0) + origin[0], f(4) + origin[1], f(8) + origin[2]]);
                     colors.push([
                         srgb_byte_to_linear(record[12]),
@@ -846,11 +783,23 @@ impl PageSource for PageStoreFile {
 /// sRGB byte -> linear float.
 pub fn srgb_byte_to_linear(value: u8) -> f32 {
     let c = f32::from(value) / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+    crate::core::color_composite::srgb_to_linear(c)
+}
+
+fn cloud_page(cloud: &GaussianSplatCloud, indices: &[u32]) -> SplatChunk {
+    let per_rest = cloud.sh_rest.as_ref().map_or(0, |rest| rest.per_splat());
+    let mut chunk = SplatChunk::default();
+    for &i in indices {
+        let i = i as usize;
+        chunk.positions.push(cloud.positions[i]);
+        chunk.scales.push(cloud.scales[i]);
+        chunk.rotations.push(cloud.rotations[i]);
+        chunk.opacities.push(cloud.opacities[i]);
+        chunk.sh0.push(cloud.sh0[i]);
+        apply_if!(let Some(rest) = &cloud.sh_rest =>
+            chunk.sh_rest.extend_from_slice(&rest.coeffs[i * per_rest..(i + 1) * per_rest]));
     }
+    chunk
 }
 
 /// Write a resident cloud as a page store (Morton-ordered pages).
@@ -859,26 +808,10 @@ pub fn write_splat_page_store(
     cloud: &GaussianSplatCloud,
     page_capacity: u32,
 ) -> Result<PageStoreSummary, RenderError> {
-    let degree = cloud.sh_degree();
-    let per_rest = sh_rest_count(degree);
-    let mut writer = PageStoreWriter::create(path, PageKind::Splat, page_capacity, degree)?;
-    for page in paginate(&cloud.positions, page_capacity as usize) {
-        let mut chunk = SplatChunk::default();
-        for i in page {
-            let i = i as usize;
-            chunk.positions.push(cloud.positions[i]);
-            chunk.scales.push(cloud.scales[i]);
-            chunk.rotations.push(cloud.rotations[i]);
-            chunk.opacities.push(cloud.opacities[i]);
-            chunk.sh0.push(cloud.sh0[i]);
-            if let Some(rest) = &cloud.sh_rest {
-                chunk
-                    .sh_rest
-                    .extend_from_slice(&rest.coeffs[i * per_rest..(i + 1) * per_rest]);
-            }
-        }
-        writer.push_splat_page(&chunk)?;
-    }
+    let mut writer =
+        PageStoreWriter::create(path, PageKind::Splat, page_capacity, cloud.sh_degree())?;
+    try_each!(page in paginate(&cloud.positions, page_capacity as usize) =>
+        writer.push_splat_page(&cloud_page(cloud, &page)));
     writer.finish()
 }
 
@@ -915,20 +848,15 @@ pub fn build_splat_page_store_from_ply(
     let mut total = 0u64;
     loop {
         let chunk = reader.read_chunk(CHUNK)?;
-        if chunk.is_empty() {
-            break;
-        }
+        break_if!(chunk.is_empty());
         total += chunk.len() as u64;
         for p in &chunk.positions {
             bounds = bounds.union(Aabb::new(*p, *p));
         }
     }
-    if total == 0 {
-        return Err(RenderError::Upload(format!(
-            "splat PLY {} contains no splats",
-            ply.display()
-        )));
-    }
+    reject_if!(
+        total == 0 => RenderError::Upload(format!("splat PLY {} contains no splats", ply.display()))
+    );
     let coarse = |p: [f32; 3]| (morton_code(p, bounds) >> (3 * (21 - COARSE_BITS))) as usize;
 
     // Pass 1b: coarse histogram -> contiguous Morton buckets.
@@ -936,9 +864,7 @@ pub fn build_splat_page_store_from_ply(
     let mut reader = SplatPlyReader::open(ply)?;
     loop {
         let chunk = reader.read_chunk(CHUNK)?;
-        if chunk.is_empty() {
-            break;
-        }
+        break_if!(chunk.is_empty());
         for p in &chunk.positions {
             histogram[coarse(*p)] += 1;
         }
@@ -955,9 +881,8 @@ pub fn build_splat_page_store_from_ply(
             )));
         }
         let last = bucket_sizes.len() - 1;
-        if bucket_sizes[last] + count > bucket_capacity && bucket_sizes[last] > 0 {
-            bucket_sizes.push(0);
-        }
+        apply_if!(bucket_sizes[last] + count > bucket_capacity && bucket_sizes[last] > 0 =>
+            bucket_sizes.push(0));
         let last = bucket_sizes.len() - 1;
         bucket_sizes[last] += count;
         bucket_of[cell] = last as u32;
@@ -983,31 +908,14 @@ pub fn build_splat_page_store_from_ply(
     let mut reader = SplatPlyReader::open(ply)?;
     loop {
         let chunk = reader.read_chunk(CHUNK)?;
-        if chunk.is_empty() {
-            break;
-        }
+        break_if!(chunk.is_empty());
         for i in 0..chunk.len() {
             let file = &mut buckets[bucket_of[coarse(chunk.positions[i])] as usize];
-            let mut put = |value: f32| file.write_all(&value.to_le_bytes());
-            for value in chunk.positions[i]
-                .into_iter()
-                .chain(chunk.scales[i])
-                .chain(chunk.rotations[i])
-                .chain([chunk.opacities[i]])
-                .chain(chunk.sh0[i])
-            {
-                put(value)?;
-            }
-            for coeff in &chunk.sh_rest[i * per_rest..(i + 1) * per_rest] {
-                for value in coeff {
-                    put(*value)?;
-                }
-            }
+            try_each!(value in splat_record_values(&chunk, i, chunk.positions[i], per_rest) =>
+                file.write_all(&value.to_le_bytes()));
         }
     }
-    for bucket in &mut buckets {
-        bucket.flush()?;
-    }
+    try_each!(bucket in &mut buckets => bucket.flush());
     drop(buckets);
 
     // Pass 3: paginate each bucket in memory and emit pages.
@@ -1019,43 +927,28 @@ pub fn build_splat_page_store_from_ply(
         let mut raw = Vec::with_capacity(bytes_on_disk as usize);
         BufReader::new(File::open(&path)?).read_to_end(&mut raw)?;
         std::fs::remove_file(&path)?;
-        let values: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
+        let values: Vec<_> = decode_chunks(&raw, f32::from_le_bytes).collect();
         drop(raw);
         let count = values.len() / floats;
-        let bucket_positions: Vec<[f32; 3]> = (0..count)
-            .map(|i| {
-                let r = &values[i * floats..];
-                [r[0], r[1], r[2]]
-            })
-            .collect();
+        let bucket_positions: Vec<[f32; 3]> = crate::util::map_collect(0..count, |i| {
+            let r = &values[i * floats..];
+            [r[0], r[1], r[2]]
+        });
         for run in paginate(&bucket_positions, page_capacity as usize) {
             let mut chunk = SplatChunk::default();
             for i in &run {
                 let r = &values[*i as usize * floats..(*i as usize + 1) * floats];
-                chunk.positions.push([r[0], r[1], r[2]]);
-                chunk.scales.push([r[3], r[4], r[5]]);
-                chunk.rotations.push([r[6], r[7], r[8], r[9]]);
-                chunk.opacities.push(r[10]);
-                chunk.sh0.push([r[11], r[12], r[13]]);
-                for k in 0..per_rest {
-                    chunk
-                        .sh_rest
-                        .push([r[14 + 3 * k], r[15 + 3 * k], r[16 + 3 * k]]);
-                }
+                append_splat_record(&mut chunk, r, [r[0], r[1], r[2]]);
             }
             writer.push_splat_page(&chunk)?;
         }
     }
     let summary = writer.finish()?;
-    if summary.logical_primitives != total {
-        return Err(RenderError::Upload(format!(
+    reject_if!(summary.logical_primitives != total =>
+        RenderError::Upload(format!(
             "page store build lost primitives: wrote {} of {total}",
             summary.logical_primitives
         )));
-    }
     Ok(summary)
 }
 
@@ -1103,15 +996,12 @@ pub fn write_synthetic_point_field(
     path: impl AsRef<Path>,
     desc: &SyntheticFieldDesc,
 ) -> Result<PageStoreSummary, RenderError> {
-    if desc.template_pages == 0 || desc.grid.0 == 0 || desc.grid.1 == 0 {
-        return Err(RenderError::Upload(
+    reject_if! {
+        via RenderError::Upload;
+        desc.template_pages == 0 || desc.grid.0 == 0 || desc.grid.1 == 0 =>
             "synthetic point field needs at least one template page and a non-empty grid".into(),
-        ));
-    }
-    if !(desc.cell_size.is_finite() && desc.cell_size > 0.0 && desc.thickness >= 0.0) {
-        return Err(RenderError::Upload(
+        !(desc.cell_size.is_finite() && desc.cell_size > 0.0 && desc.thickness >= 0.0) =>
             "synthetic point field cell size must be finite and > 0".into(),
-        ));
     }
     let mut writer = PageStoreWriter::create(path, PageKind::Points, desc.page_capacity, 0)?;
     // The first `template_pages` tiles carry real payloads; every later tile
@@ -1126,9 +1016,7 @@ pub fn write_synthetic_point_field(
                 && x0 + desc.cell_size > desc.hole[0]
                 && z0 < desc.hole[3]
                 && z0 + desc.cell_size > desc.hole[1];
-            if overlaps_hole {
-                continue;
-            }
+            continue_if!(overlaps_hole);
             if (templates.len() as u32) < desc.template_pages {
                 let template = templates.len() as u32;
                 let mut positions = Vec::with_capacity(desc.page_capacity as usize);
@@ -1170,21 +1058,14 @@ pub fn write_synthetic_point_field(
 // COPC octree as a page source
 // ---------------------------------------------------------------------------
 
-/// Maps georeferenced LAS coordinates into the fused scene frame: positions
-/// are measured from `origin` in f64 and, for z-up data, re-axed to the
-/// tracer's y-up frame as `(east, height, -north)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PointCloudFrame {
-    pub origin: [f64; 3],
-    pub z_up: bool,
-}
-
-impl Default for PointCloudFrame {
-    fn default() -> Self {
-        Self {
-            origin: [0.0; 3],
-            z_up: true,
-        }
+settings_with_defaults! {
+    /// Maps georeferenced LAS coordinates into the fused scene frame: positions
+    /// are measured from `origin` in f64 and, for z-up data, re-axed to the
+    /// tracer's y-up frame as `(east, height, -north)`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PointCloudFrame {
+        pub origin: [f64; 3] = [0.0; 3],
+        pub z_up: bool = true,
     }
 }
 
@@ -1200,11 +1081,7 @@ impl PointCloudFrame {
     /// crossing is the typed Anchor exit; this only re-axes its result.
     pub fn to_scene(&self, anchor: &crate::camera::Anchor, p: DVec3) -> [f32; 3] {
         let local = anchor.to_render_f32(crate::geo::units::SceneCoord::scene(p));
-        if self.z_up {
-            [local.x, local.z, -local.y]
-        } else {
-            local.to_array()
-        }
+        select_value!(self.z_up => [local.x, local.z, -local.y]; otherwise local.to_array())
     }
 }
 
@@ -1334,11 +1211,8 @@ impl CopcPageSource {
         page_capacity: u32,
     ) -> Result<Self, RenderError> {
         let path = path.as_ref().to_path_buf();
-        if frame.origin.iter().any(|v| !v.is_finite()) {
-            return Err(RenderError::Upload(
-                "point cloud frame origin must be finite".into(),
-            ));
-        }
+        reject_if!(frame.origin.iter().any(|v| !v.is_finite()) =>
+            RenderError::upload("point cloud frame origin must be finite"));
         let dataset = CopcDataset::open(&path).map_err(|e| {
             RenderError::Upload(format!("COPC {}: {e}", path.display()))
         })?;
@@ -1346,9 +1220,7 @@ impl CopcPageSource {
         let mut nodes = Vec::new();
         let mut total = 0u64;
         for node in dataset.nodes() {
-            if node.point_count == 0 {
-                continue;
-            }
+            continue_if!(node.point_count == 0);
             // Octree cell mapped to the scene frame (the re-axing can swap
             // min/max, so rebuild them). Every point of a node lies inside
             // its cell, so the cell is a conservative page box.
@@ -1366,19 +1238,11 @@ impl CopcPageSource {
             total += u64::from(count);
             nodes.push((node.key.clone(), count, aabb));
         }
-        if page_capacity == 0 {
-            return Err(RenderError::Upload(
-                "COPC page capacity must be > 0".into(),
-            ));
-        }
+        reject_if!(page_capacity == 0 => RenderError::upload("COPC page capacity must be > 0"));
         // Deterministic layout regardless of hash-map iteration.
         let pages = pack_copc_nodes(nodes, page_capacity);
-        if pages.is_empty() {
-            return Err(RenderError::Upload(format!(
-                "COPC {}: the hierarchy contains no points",
-                path.display()
-            )));
-        }
+        reject_if!(pages.is_empty() =>
+            RenderError::Upload(format!("COPC {}: the hierarchy contains no points", path.display())));
         Ok(Self {
             dataset,
             frame,
@@ -1393,18 +1257,14 @@ impl CopcPageSource {
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((cached, payload)) = cache.as_ref() {
-                if cached == key {
-                    return Ok(payload.clone());
-                }
+                return_if!(cached == key => Ok(payload.clone()));
             }
         }
-        let data = self.dataset.read_points(key).map_err(|e| {
-            RenderError::Upload(format!(
-                "COPC {}: node {}: {e}",
-                self.path.display(),
-                key.to_string()
-            ))
-        })?;
+        let data = self.dataset.read_points(key).map_err(format_error!(block e => RenderError::Upload;
+            "COPC {}: node {}: {e}",
+            self.path.display(),
+            key.to_string()
+        ))?;
         let anchor = self.frame.anchor();
         let n = data.positions.len() / 3;
         let mut positions = Vec::with_capacity(n);
@@ -1466,14 +1326,13 @@ impl PageSource for CopcPageSource {
                 unreachable!("COPC nodes decode to point payloads");
             };
             let (first, end) = (part.first as usize, (part.first + part.count) as usize);
-            if end > positions.len() {
-                return Err(RenderError::Upload(format!(
+            reject_if!(end > positions.len() =>
+                RenderError::Upload(format!(
                     "COPC {}: node {} decoded {} points but the hierarchy promised {end}",
                     self.path.display(),
                     part.key.to_string(),
                     positions.len()
                 )));
-            }
             out_positions.extend_from_slice(&positions[first..end]);
             out_colors.extend_from_slice(&colors[first..end]);
         }
@@ -1538,35 +1397,27 @@ impl DecodedPage {
         surfels: bool,
     ) -> Result<Self, RenderError> {
         let count = payload.len();
-        if count == 0 {
-            return Err(RenderError::Upload(format!("page {page} decoded to zero primitives")));
-        }
+        reject_if!(count == 0 => RenderError::Upload(format!("page {page} decoded to zero primitives")));
         match payload {
             PagePayload::Splats(chunk) => {
-                let per_rest = if chunk.is_empty() {
-                    0
-                } else {
-                    chunk.sh_rest.len() / chunk.len()
-                };
-                let boxes: Vec<Aabb> = (0..count)
-                    .map(|i| {
-                        let half = sigma_extent(
-                            chunk.scales[i],
-                            chunk.rotations[i],
-                            super::kernel::SIGMA_CUTOFF,
-                        );
-                        let p = chunk.positions[i];
-                        Aabb::new(
-                            [p[0] - half[0], p[1] - half[1], p[2] - half[2]],
-                            [p[0] + half[0], p[1] + half[1], p[2] + half[2]],
-                        )
-                    })
-                    .collect();
-                if boxes.iter().any(|b| !b.is_valid()) {
-                    return Err(RenderError::Upload(format!(
+                let per_rest = select_value!(chunk.is_empty() =>
+                    0; otherwise chunk.sh_rest.len() / chunk.len());
+                let boxes: Vec<Aabb> = crate::util::map_collect(0..count, |i| {
+                    let half = sigma_extent(
+                        chunk.scales[i],
+                        chunk.rotations[i],
+                        super::kernel::SIGMA_CUTOFF,
+                    );
+                    let p = chunk.positions[i];
+                    Aabb::new(
+                        [p[0] - half[0], p[1] - half[1], p[2] - half[2]],
+                        [p[0] + half[0], p[1] + half[1], p[2] + half[2]],
+                    )
+                });
+                reject_if!(boxes.iter().any(|b| !b.is_valid()) =>
+                    RenderError::Upload(format!(
                         "page {page} contains a splat with a non-finite bounding proxy"
                     )));
-                }
                 let bvh = build_bvh(&boxes, BLAS_LEAF_SIZE);
                 let degree = if per_rest >= 3 { GPU_SH_DEGREE } else { 0 };
                 let mut splats = Vec::with_capacity(count);
@@ -1606,44 +1457,34 @@ impl DecodedPage {
                 })
             }
             PagePayload::Points { positions, colors } => {
-                if !(lidar_radius.is_finite() && lidar_radius > 0.0) {
-                    return Err(RenderError::Upload(format!(
+                reject_if!(!(lidar_radius.is_finite() && lidar_radius > 0.0) =>
+                    RenderError::Upload(format!(
                         "LiDAR sphelet radius must be finite and > 0, got {lidar_radius}"
                     )));
-                }
-                let boxes: Vec<Aabb> = positions
-                    .iter()
-                    .map(|p| {
-                        Aabb::new(
-                            [p[0] - lidar_radius, p[1] - lidar_radius, p[2] - lidar_radius],
-                            [p[0] + lidar_radius, p[1] + lidar_radius, p[2] + lidar_radius],
-                        )
-                    })
-                    .collect();
-                if boxes.iter().any(|b| !b.is_valid()) {
-                    return Err(RenderError::Upload(format!(
+                let boxes: Vec<Aabb> = crate::util::map_collect(positions.iter(), |p| {
+                    Aabb::new(
+                        [p[0] - lidar_radius, p[1] - lidar_radius, p[2] - lidar_radius],
+                        [p[0] + lidar_radius, p[1] + lidar_radius, p[2] + lidar_radius],
+                    )
+                });
+                reject_if!(boxes.iter().any(|b| !b.is_valid()) =>
+                    RenderError::Upload(format!(
                         "page {page} contains a point with a non-finite position"
                     )));
-                }
                 let bvh = build_bvh(&boxes, BLAS_LEAF_SIZE);
-                let normals = if surfels {
-                    super::surfel::estimate_point_surfels(positions, lidar_radius)
-                } else {
-                    vec![super::surfel::SURFEL_SPHERE; positions.len()]
+                let normals = select_value! {
+                    surfels => super::surfel::estimate_point_surfels(positions, lidar_radius);
+                    otherwise vec![super::surfel::SURFEL_SPHERE; positions.len()],
                 };
-                let points = bvh
-                    .order
-                    .iter()
-                    .map(|&i| {
-                        let p = positions[i as usize];
-                        let c = colors[i as usize];
-                        PointGpu {
-                            pos_radius: [p[0], p[1], p[2], lidar_radius],
-                            color: c,
-                            normal_oct: normals[i as usize],
-                        }
-                    })
-                    .collect();
+                let points = crate::util::map_collect(bvh.order.iter(), |&i| {
+                    let p = positions[i as usize];
+                    let c = colors[i as usize];
+                    PointGpu {
+                        pos_radius: [p[0], p[1], p[2], lidar_radius],
+                        color: c,
+                        normal_oct: normals[i as usize],
+                    }
+                });
                 let bytes = bvh.nodes.len() * 32 + count * 32;
                 Ok(Self {
                     page,
@@ -1767,15 +1608,10 @@ impl Residency {
         let pool = &mut self.pools[self.kind_of[page as usize] as usize];
         let mut victim: Option<usize> = None;
         for slot in 0..pool.page_in_slot.len() {
-            if pool.page_in_slot[slot] == NOT_RESIDENT {
-                victim = Some(slot);
-                break;
-            }
-            if pool.last_used[slot] < frame
-                && victim.is_none_or(|v| pool.last_used[slot] < pool.last_used[v])
-            {
-                victim = Some(slot);
-            }
+            exit_if!(pool.page_in_slot[slot] == NOT_RESIDENT => victim = Some(slot); break);
+            apply_if!(pool.last_used[slot] < frame
+                && victim.is_none_or(|v| pool.last_used[slot] < pool.last_used[v]) =>
+                victim = Some(slot));
         }
         let slot = victim?;
         let previous = pool.page_in_slot[slot];
@@ -1833,39 +1669,37 @@ impl PageLoader {
         let (job_tx, job_rx) = channel::<LoadJob>();
         let (done_tx, done_rx) = channel();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        let workers = (0..workers.max(1))
-            .map(|index| {
-                let job_rx = job_rx.clone();
-                let done_tx = done_tx.clone();
-                let sources = sources.clone();
-                let owner = owner.clone();
-                std::thread::Builder::new()
-                    .name(format!("fusion-page-loader-{index}"))
-                    .spawn(move || loop {
-                        let _owner_guard = owner.as_ref().map(AllocationOwner::activate);
-                        let job = {
-                            let guard = job_rx.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.recv()
-                        };
-                        let Ok(job) = job else { break };
-                        let (source, local) = job.address;
-                        let result = sources[source as usize]
-                            .load(local)
-                            .and_then(|payload| {
-                                DecodedPage::from_payload(
-                                    job.page,
-                                    &payload,
-                                    lidar_radius,
-                                    lidar_surfels,
-                                )
-                            });
-                        if done_tx.send((job.page, result)).is_err() {
-                            break;
-                        }
-                    })
-                    .expect("spawn fusion page loader")
-            })
-            .collect();
+        let workers = crate::util::map_collect(0..workers.max(1), |index| {
+            let job_rx = job_rx.clone();
+            let done_tx = done_tx.clone();
+            let sources = sources.clone();
+            let owner = owner.clone();
+            std::thread::Builder::new()
+                .name(format!("fusion-page-loader-{index}"))
+                .spawn(move || loop {
+                    let _owner_guard = owner.as_ref().map(AllocationOwner::activate);
+                    let job = {
+                        let guard = job_rx.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else { break };
+                    let (source, local) = job.address;
+                    let result = sources[source as usize]
+                        .load(local)
+                        .and_then(|payload| {
+                            DecodedPage::from_payload(
+                                job.page,
+                                &payload,
+                                lidar_radius,
+                                lidar_surfels,
+                            )
+                        });
+                    if done_tx.send((job.page, result)).is_err() {
+                        break;
+                    }
+                })
+                .expect("spawn fusion page loader")
+        });
         Self {
             jobs: Some(job_tx),
             done: done_rx,
@@ -1877,9 +1711,7 @@ impl PageLoader {
     /// Queue an asynchronous page request.
     pub fn request(&mut self, page: u32, address: PageAddress) {
         if let Some(jobs) = &self.jobs {
-            if jobs.send(LoadJob { page, address }).is_ok() {
-                self.in_flight += 1;
-            }
+            apply_if!(jobs.send(LoadJob { page, address }).is_ok() => self.in_flight += 1)
         }
     }
 
@@ -1901,9 +1733,7 @@ impl PageLoader {
 
     /// Wait for one finished page; `None` when nothing is in flight.
     pub fn recv(&mut self) -> Option<(u32, Result<DecodedPage, RenderError>)> {
-        if self.in_flight == 0 {
-            return None;
-        }
+        return_if!(self.in_flight == 0 => None);
         let done = self.done.recv().ok()?;
         self.in_flight -= 1;
         Some(done)

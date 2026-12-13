@@ -9,6 +9,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from ._checks import reject_if as _reject_if
+
 
 def area_majority_layer(recipe):
     from .map_scene import RasterOverlay
@@ -128,8 +130,7 @@ def _read_categorical_geotiff(path, *, alignment, unsupported_dtype=None):
     with _require_rasterio().open(path) as dataset:
         if unsupported_dtype is not None and dataset.dtypes not in {("int64",), ("uint64",)}:
             raise unsupported_dtype
-        if dataset.count != 1:
-            raise ValueError("shape_mismatch: thematic sources must be single-band")
+        _reject_if(dataset.count != 1, "shape_mismatch: thematic sources must be single-band")
         if alignment and dataset.crs is None:
             raise ValueError("source raster is missing CRS metadata")
         registration = geotiff_registration(dataset)
@@ -360,8 +361,7 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
     grid = _terrain_alignment_grid(recipe.terrain, target_crs=recipe.target_crs or recipe.terrain.crs,
                                    fallback_shape=shape)
     if path.suffix.lower() in {'.tif', '.tiff'}:
-        if grid is None:
-            raise ValueError('GeoTIFF draping requires a georeferenced terrain grid')
+        _reject_if(grid is None, 'GeoTIFF draping requires a georeferenced terrain grid')
         from .alignment import _require_rasterio, _affine_from_metadata, _resampling_method
         rasterio = _require_rasterio()
         from rasterio.warp import reproject
@@ -377,8 +377,7 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
                     raise ValueError("compiled observation raster snapshot was modified")
                 memory = stack.enter_context(rasterio.MemoryFile(payload))
                 source = stack.enter_context(memory.open())
-            if source.crs is None:
-                raise ValueError('GeoTIFF draping requires source CRS metadata')
+            _reject_if(source.crs is None, 'GeoTIFF draping requires source CRS metadata')
             source_registration = geotiff_registration(source)
             if "registration" in metadata and pixel_registration(metadata["registration"]) != source_registration:
                 raise ValueError("GeoTIFF drape registration differs from its declaration")
@@ -425,8 +424,7 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
             grid["registration"], metadata.get("registration_conversion"),
         )
     rgba = _load_native_raster_overlay(layer)
-    if rgba is None:
-        raise ValueError('raster source is missing, unreadable, or unsupported')
+    _reject_if(rgba is None, 'raster source is missing, unreadable, or unsupported')
     working = to_linear_premultiplied(RgbaLayer(rgba, "srgb", "straight")) if linear_light else None
     bounds = metadata.get('bounds')
     if bounds is None:
@@ -530,8 +528,7 @@ def terrain_raster_drape(recipe, heightmap):
                 finally:
                     source_reservation.close()
                 opacity = float(layer.opacity)
-                if not np.isfinite(opacity):
-                    raise ValueError('raster opacity must be finite')
+                _reject_if(not np.isfinite(opacity), 'raster opacity must be finite')
                 opacity = np.clip(opacity, 0.0, 1.0)
                 if working is not None:
                     working = over(to_linear_premultiplied(source, coverage=opacity), working)

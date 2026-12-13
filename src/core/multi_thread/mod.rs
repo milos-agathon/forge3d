@@ -3,10 +3,9 @@
 //! Provides utilities for recording GPU commands across multiple threads,
 //! improving parallelization and GPU utilization.
 
+use crate::core::gpu_types::labeled_encoder;
 use super::error::RenderResult;
-use std::sync::{mpsc, Arc};
-use std::thread;
-use std::time::Instant;
+use std::{sync::{mpsc, Arc}, thread, time::Instant};
 use wgpu::*;
 
 mod pool;
@@ -28,27 +27,18 @@ pub struct ThreadCommandBuffer {
     pub command_count: usize,
 }
 
-/// Configuration for multi-threaded recording
-#[derive(Debug, Clone)]
-pub struct MultiThreadConfig {
-    /// Number of worker threads to use (0 = auto-detect)
-    pub thread_count: usize,
-    /// Maximum time to wait for thread completion (milliseconds)
-    pub timeout_ms: u64,
-    /// Whether to enable timing/profiling
-    pub enable_profiling: bool,
-    /// Label prefix for command buffers
-    pub label_prefix: String,
-}
-
-impl Default for MultiThreadConfig {
-    fn default() -> Self {
-        Self {
-            thread_count: 0,  // Auto-detect
-            timeout_ms: 5000, // 5 second timeout
-            enable_profiling: false,
-            label_prefix: "mt_cmd".to_string(),
-        }
+settings_with_defaults! {
+    /// Configuration for multi-threaded recording
+    #[derive(Debug, Clone)]
+    pub struct MultiThreadConfig {
+        /// Number of worker threads to use (0 = auto-detect)
+        pub thread_count: usize = 0, // Auto-detect
+        /// Maximum time to wait for thread completion (milliseconds)
+        pub timeout_ms: u64 = 5000, // 5 second timeout
+        /// Whether to enable timing/profiling
+        pub enable_profiling: bool = false,
+        /// Label prefix for command buffers
+        pub label_prefix: String = "mt_cmd".to_string(),
     }
 }
 
@@ -88,9 +78,8 @@ impl MultiThreadRecorder {
 
     /// Initialize the thread pool (optional - will be created on first use)
     pub fn initialize_pool(&mut self) -> RenderResult<()> {
-        if self.thread_pool.is_none() {
-            self.thread_pool = Some(ThreadPool::new(self.config.thread_count));
-        }
+        apply_if!(self.thread_pool.is_none() =>
+            self.thread_pool = Some(ThreadPool::new(self.config.thread_count)));
         Ok(())
     }
 
@@ -99,19 +88,13 @@ impl MultiThreadRecorder {
         &mut self,
         tasks: Vec<Arc<T>>,
     ) -> Result<Vec<ThreadCommandBuffer>, Box<dyn std::error::Error + Send>> {
-        if tasks.is_empty() {
-            return Ok(Vec::new());
-        }
+        return_if!(tasks.is_empty() => Ok(Vec::new()));
 
         // Ensure thread pool is initialized
         self.initialize_pool()
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
 
-        let start_time = if self.config.enable_profiling {
-            Some(Instant::now())
-        } else {
-            None
-        };
+        let start_time = option_if!(self.config.enable_profiling => Instant::now());
 
         // Channel for collecting results
         let (result_sender, result_receiver) =
@@ -160,12 +143,11 @@ impl MultiThreadRecorder {
                     active_tasks -= 1;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if start_wait.elapsed() > timeout {
-                        return Err(Box::new(std::io::Error::new(
+                    reject_if!(start_wait.elapsed() > timeout =>
+                        Box::new(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "Timeout waiting for multi-threaded command recording",
                         )));
-                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -185,9 +167,7 @@ impl MultiThreadRecorder {
 
     /// Submit recorded command buffers to the GPU queue
     pub fn submit_buffers(&self, buffers: Vec<ThreadCommandBuffer>) -> RenderResult<()> {
-        if buffers.is_empty() {
-            return Ok(());
-        }
+        return_if!(buffers.is_empty() => Ok(()));
 
         let command_buffers: Vec<_> = buffers.into_iter().map(|tcb| tcb.buffer).collect();
         self.queue.submit(command_buffers);
@@ -214,19 +194,16 @@ impl MultiThreadRecorder {
         task_index: usize,
     ) -> Result<ThreadCommandBuffer, Box<dyn std::error::Error + Send>> {
         let thread_id = thread::current().id();
-        let start_time = if config.enable_profiling {
-            Some(Instant::now())
-        } else {
-            None
-        };
+        let start_time = option_if!(config.enable_profiling => Instant::now());
 
         // Create command encoder
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some(&format!(
+        let mut encoder = labeled_encoder(
+            &device,
+            &format!(
                 "{}_{}_thread_{:?}",
                 config.label_prefix, task_index, thread_id
-            )),
-        });
+            ),
+        );
 
         // Execute the task
         let command_count = task
@@ -250,14 +227,12 @@ impl MultiThreadRecorder {
         })
     }
 
-    /// Get configuration
-    pub fn config(&self) -> &MultiThreadConfig {
-        &self.config
-    }
+    field_getters! {
+        /// Get configuration
+        pub fn config(&self) -> &MultiThreadConfig = &config;
 
-    /// Get thread count
-    pub fn thread_count(&self) -> usize {
-        self.config.thread_count
+        /// Get thread count
+        pub fn thread_count(&self) -> usize = config.thread_count;
     }
 }
 

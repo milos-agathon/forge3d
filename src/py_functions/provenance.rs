@@ -8,10 +8,8 @@
 
 use super::super::*;
 
-#[cfg(feature = "extension-module")]
 use numpy::PyUntypedArrayMethods;
 
-#[cfg(feature = "extension-module")]
 use crate::core::provenance::{
     encode_image_leaf, encode_source_map_leaf, encode_tile_leaf, from_hex, merkle_root, sha256,
     sign_root, to_hex, verify_root, ContributingTile, FAMILY_NAMES, LEGACY_SIGN_CONTEXT,
@@ -20,22 +18,18 @@ use crate::core::provenance::{
 
 /// Manifest schema version emitted by `seal_provenance` and accepted by
 /// `verify_provenance` / the offline verifier.
-#[cfg(feature = "extension-module")]
 pub(crate) const PROVENANCE_SCHEMA_VERSION: u64 = 2;
 
 /// Deprecated 1.38.0 schema: no image leaf, `forge3d.provenance.v1` context.
 /// Emitted and accepted only when a caller omits `image_bytes`.
-#[cfg(feature = "extension-module")]
 const LEGACY_PROVENANCE_SCHEMA_VERSION: u64 = 1;
 
-#[cfg(feature = "extension-module")]
 fn warn_deprecated(py: Python<'_>, message: &str) -> PyResult<()> {
     let category = py.get_type_bound::<pyo3::exceptions::PyDeprecationWarning>();
     PyErr::warn_bound(py, category.as_any(), message, 1)
 }
 
 /// SHA256 over the row-major little-endian u32 raster of the source map.
-#[cfg(feature = "extension-module")]
 fn source_map_digest(source_map: &numpy::PyReadonlyArray2<'_, u32>) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let array = source_map.as_array();
@@ -46,7 +40,6 @@ fn source_map_digest(source_map: &numpy::PyReadonlyArray2<'_, u32>) -> [u8; 32] 
     hasher.finalize().into()
 }
 
-#[cfg(feature = "extension-module")]
 fn parse_tile_dict(index: usize, tile: &Bound<'_, PyAny>) -> PyResult<ContributingTile> {
     let get_u32 = |key: &str| -> PyResult<u32> {
         tile.get_item(key)
@@ -108,7 +101,6 @@ fn parse_tile_dict(index: usize, tile: &Bound<'_, PyAny>) -> PyResult<Contributi
 ///     Exact bytes of the published image the manifest seals. Omitting it is
 ///     deprecated: a `DeprecationWarning` is raised and the 1.38.0 schema v1
 ///     manifest (no image binding) is returned unchanged.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (source_map, contributing_tiles, private_key, image_bytes=None))]
 pub(crate) fn seal_provenance(
@@ -135,9 +127,7 @@ pub(crate) fn seal_provenance(
 
     let shape = source_map.shape();
     let (height, width) = (shape[0] as u32, shape[1] as u32);
-    if width == 0 || height == 0 {
-        return Err(PyValueError::new_err("source_map must be non-empty"));
-    }
+    reject_if!(width == 0 || height == 0 => PyValueError::new_err("source_map must be non-empty"));
 
     let mut tiles = Vec::new();
     for (index, tile) in contributing_tiles.iter()?.enumerate() {
@@ -249,7 +239,6 @@ pub(crate) fn seal_provenance(
 /// it verifies only legacy schema v1 (1.38.0) manifests, which carry no
 /// image leaf. A schema v2 manifest without `image_bytes` raises
 /// `ValueError`.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (source_map, manifest, image_bytes=None))]
 pub(crate) fn verify_provenance(
@@ -304,29 +293,23 @@ pub(crate) fn verify_provenance(
     let signed_root: [u8; 32] = hex_field("merkle_root", 32)?.try_into().unwrap();
     let signature: [u8; 64] = hex_field("signature", 64)?.try_into().unwrap();
     let public_key: [u8; 32] = hex_field("public_key", 32)?.try_into().unwrap();
-    let manifest_image: Option<[u8; 32]> = if binds_image {
-        Some(hex_field("image_sha256", 32)?.try_into().map_err(|_| {
+    let manifest_image: Option<[u8; 32]> = option_if!(
+        binds_image => hex_field("image_sha256", 32)?.try_into().map_err(|_| {
             PyValueError::new_err("image_sha256 must be 32 bytes")
-        })?)
-    } else {
-        None
-    };
+        })?,
+    );
 
     let dims = manifest
         .get("image_dims")
         .and_then(|v| v.as_array())
         .ok_or_else(|| PyValueError::new_err("manifest missing image_dims"))?;
-    if dims.len() != 2 {
-        return Err(PyValueError::new_err("image_dims must be [width, height]"));
-    }
+    reject_if!(dims.len() != 2 => PyValueError::new_err("image_dims must be [width, height]"));
     let manifest_width = dims[0].as_u64().unwrap_or(0) as u32;
     let manifest_height = dims[1].as_u64().unwrap_or(0) as u32;
 
     let shape = source_map.shape();
     let (height, width) = (shape[0] as u32, shape[1] as u32);
-    if (manifest_width, manifest_height) != (width, height) {
-        return Ok(false);
-    }
+    return_if!((manifest_width, manifest_height) != (width, height) => Ok(false));
 
     let leaves_json = manifest
         .get("leaves")
@@ -373,9 +356,7 @@ pub(crate) fn verify_provenance(
     }
 
     let computed_root = merkle_root(&leaves);
-    if computed_root != signed_root {
-        return Ok(false);
-    }
+    return_if!(computed_root != signed_root => Ok(false));
     // Belt-and-braces: the manifest's own source_map_sha256 must also match.
     if let Some(recorded) = manifest.get("source_map_sha256").and_then(|v| v.as_str()) {
         if !recorded.eq_ignore_ascii_case(&to_hex(&map_digest)) {

@@ -2,77 +2,71 @@ use anyhow::{ensure, Result};
 
 use super::params::{normalize_light_dir, BrdfTileOverrides, DEFAULT_LIGHT_DIR};
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct BrdfTileRenderRequest {
-    pub(super) model_u32: u32,
-    pub(super) roughness: f32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) ndf_only: bool,
-    pub(super) g_only: bool,
-    pub(super) dfg_only: bool,
-    pub(super) spec_only: bool,
-    pub(super) roughness_visualize: bool,
-    pub(super) exposure: f32,
-    pub(super) light_intensity: f32,
-    pub(super) base_color: [f32; 3],
-    pub(super) clearcoat: f32,
-    pub(super) clearcoat_roughness: f32,
-    pub(super) sheen: f32,
-    pub(super) sheen_tint: f32,
-    pub(super) specular_tint: f32,
-    pub(super) debug_dot_products: bool,
-    pub(super) debug_lambert_only: bool,
-    pub(super) debug_diffuse_only: bool,
-    pub(super) debug_d: bool,
-    pub(super) debug_spec_no_nl: bool,
-    pub(super) debug_energy: bool,
-    pub(super) debug_angle_sweep: bool,
-    pub(super) debug_angle_component: u32,
-    pub(super) debug_no_srgb: bool,
-    pub(super) output_mode: u32,
-    pub(super) metallic_override: f32,
-    pub(super) wi3_debug_mode: u32,
-    pub(super) wi3_debug_roughness: f32,
-    pub(super) sphere_sectors: u32,
-    pub(super) sphere_stacks: u32,
-    pub(super) overrides: BrdfTileOverrides,
+macro_rules! brdf_tile_parameters {
+    ($consumer:ident) => {
+        $consumer! {
+            model_u32: u32,
+            roughness: f32,
+            width: u32,
+            height: u32,
+            ndf_only: bool,
+            g_only: bool,
+            dfg_only: bool,
+            spec_only: bool,
+            roughness_visualize: bool,
+            exposure: f32,
+            light_intensity: f32,
+            base_color: [f32; 3],
+            clearcoat: f32,
+            clearcoat_roughness: f32,
+            sheen: f32,
+            sheen_tint: f32,
+            specular_tint: f32,
+            debug_dot_products: bool,
+            debug_lambert_only: bool,
+            debug_diffuse_only: bool,
+            debug_d: bool,
+            debug_spec_no_nl: bool,
+            debug_energy: bool,
+            debug_angle_sweep: bool,
+            debug_angle_component: u32,
+            debug_no_srgb: bool,
+            output_mode: u32,
+            metallic_override: f32,
+            wi3_debug_mode: u32,
+            wi3_debug_roughness: f32,
+            sphere_sectors: u32,
+            sphere_stacks: u32,
+        }
+    };
 }
+pub(super) use brdf_tile_parameters;
+
+macro_rules! tile_request {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) struct BrdfTileRequest<O> {
+            $(pub(crate) $field: $ty,)+
+            pub(crate) overrides: O,
+        }
+
+        impl BrdfTileRenderRequest {
+            fn with_prepared_overrides(self, light_dir: [f32; 3], debug_kind: u32) -> PreparedBrdfTileRequest {
+                PreparedBrdfTileRequest {
+                    $($field: self.$field,)+
+                    overrides: PreparedOverrides { light_dir, debug_kind },
+                }
+            }
+        }
+    };
+}
+brdf_tile_parameters!(tile_request);
+
+pub(crate) type BrdfTileRenderRequest = BrdfTileRequest<BrdfTileOverrides>;
+pub(super) type PreparedBrdfTileRequest = BrdfTileRequest<PreparedOverrides>;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PreparedBrdfTileRequest {
-    pub(super) model_u32: u32,
-    pub(super) roughness: f32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) ndf_only: bool,
-    pub(super) g_only: bool,
-    pub(super) dfg_only: bool,
-    pub(super) spec_only: bool,
-    pub(super) roughness_visualize: bool,
-    pub(super) exposure: f32,
-    pub(super) light_intensity: f32,
-    pub(super) base_color: [f32; 3],
-    pub(super) clearcoat: f32,
-    pub(super) clearcoat_roughness: f32,
-    pub(super) sheen: f32,
-    pub(super) sheen_tint: f32,
-    pub(super) specular_tint: f32,
-    pub(super) debug_dot_products: bool,
-    pub(super) debug_lambert_only: bool,
-    pub(super) debug_diffuse_only: bool,
-    pub(super) debug_d: bool,
-    pub(super) debug_spec_no_nl: bool,
-    pub(super) debug_energy: bool,
-    pub(super) debug_angle_sweep: bool,
-    pub(super) debug_angle_component: u32,
-    pub(super) debug_no_srgb: bool,
-    pub(super) output_mode: u32,
-    pub(super) metallic: f32,
-    pub(super) wi3_mode: u32,
-    pub(super) wi3_roughness: f32,
-    pub(super) sphere_sectors: u32,
-    pub(super) sphere_stacks: u32,
+pub(super) struct PreparedOverrides {
     pub(super) light_dir: [f32; 3],
     pub(super) debug_kind: u32,
 }
@@ -106,11 +100,8 @@ impl BrdfTileRenderRequest {
         let light_intensity = self.light_intensity.max(1e-6);
         let metallic = self.metallic_override.clamp(0.0, 1.0);
         let wi3_mode = self.wi3_debug_mode;
-        let wi3_roughness = if wi3_mode != 0 {
-            self.wi3_debug_roughness.clamp(0.0, 1.0)
-        } else {
-            roughness
-        };
+        let wi3_roughness = select_value!(wi3_mode != 0 =>
+            self.wi3_debug_roughness.clamp(0.0, 1.0); otherwise roughness);
         let light_dir = self
             .overrides
             .light_dir
@@ -122,40 +113,12 @@ impl BrdfTileRenderRequest {
         };
 
         Ok(PreparedBrdfTileRequest {
-            model_u32: self.model_u32,
             roughness,
-            width: self.width,
-            height: self.height,
-            ndf_only: self.ndf_only,
-            g_only: self.g_only,
-            dfg_only: self.dfg_only,
-            spec_only: self.spec_only,
-            roughness_visualize: self.roughness_visualize,
             exposure,
             light_intensity,
-            base_color: self.base_color,
-            clearcoat: self.clearcoat,
-            clearcoat_roughness: self.clearcoat_roughness,
-            sheen: self.sheen,
-            sheen_tint: self.sheen_tint,
-            specular_tint: self.specular_tint,
-            debug_dot_products: self.debug_dot_products,
-            debug_lambert_only: self.debug_lambert_only,
-            debug_diffuse_only: self.debug_diffuse_only,
-            debug_d: self.debug_d,
-            debug_spec_no_nl: self.debug_spec_no_nl,
-            debug_energy: self.debug_energy,
-            debug_angle_sweep: self.debug_angle_sweep,
-            debug_angle_component: self.debug_angle_component,
-            debug_no_srgb: self.debug_no_srgb,
-            output_mode: self.output_mode,
-            metallic,
-            wi3_mode,
-            wi3_roughness,
-            sphere_sectors: self.sphere_sectors,
-            sphere_stacks: self.sphere_stacks,
-            light_dir,
-            debug_kind,
+            metallic_override: metallic,
+            wi3_debug_roughness: wi3_roughness,
+            ..self.with_prepared_overrides(light_dir, debug_kind)
         })
     }
 }

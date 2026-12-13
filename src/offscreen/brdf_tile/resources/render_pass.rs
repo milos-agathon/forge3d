@@ -8,24 +8,17 @@ pub(crate) fn encode_render_pass(
     mesh: &MeshBuffers,
     timestamps: &TimestampResources,
 ) {
+    use crate::core::gpu_types::{color_attachment, depth_attachment};
     let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("offscreen.brdf_tile.render"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &targets.render_view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: &targets.depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(1.0),
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
+        color_attachments: &[Some(color_attachment(
+            &targets.render_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ))],
+        depth_stencil_attachment: Some(depth_attachment(
+            &targets.depth_view,
+            wgpu::LoadOp::Clear(1.0),
+        )),
         timestamp_writes: timestamps.timestamp_writes(),
         occlusion_query_set: None,
     });

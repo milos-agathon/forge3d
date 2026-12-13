@@ -15,8 +15,9 @@ import math
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
+from ._checks import reject_if as _reject_if
 from ._canonical_json import canonical_json_bytes
 from .map_scene import (
     MapScene,
@@ -65,8 +66,7 @@ def _prepare_frame_scene(
 ) -> MapScene:
     recipe = source.recipe
     output = recipe.output
-    if output is None:
-        raise ValueError("CHRONOS flythrough requires each MapScene recipe to carry an OutputSpec")
+    _reject_if(output is None, "CHRONOS flythrough requires each MapScene recipe to carry an OutputSpec")
     if str(output.format).lower() != "png":
         raise ValueError(
             f"CHRONOS flythrough requires PNG output (raw uint8 RGBA hashing); "
@@ -77,8 +77,7 @@ def _prepare_frame_scene(
             f"CHRONOS flythrough requires 8-bit output (raw uint8 RGBA hashing); "
             f"got bit_depth={output.bit_depth}"
         )
-    if bool(output.hdr):
-        raise ValueError("CHRONOS flythrough requires hdr=False (raw uint8 RGBA hashing)")
+    _reject_if(bool(output.hdr), "CHRONOS flythrough requires hdr=False (raw uint8 RGBA hashing)")
     if tuple(output.aovs or ()):
         raise ValueError(
             f"CHRONOS flythrough requires an empty AOV list (raw uint8 RGBA hashing); "
@@ -409,6 +408,16 @@ def _decode_png_rgba(path: Path):
     return np.ascontiguousarray(rgba)
 
 
+_FRAME_PAYLOAD_FIELDS = (
+    "residency_hash",
+    "label_set_hash",
+    "lod_hash",
+    "engine_revision",
+    "camera_hash",
+    "scene_hash",
+)
+_FRAME_PROVENANCE_FIELDS = ("base_seed", "frame_seed", "samples", *_FRAME_PAYLOAD_FIELDS)
+
 _FRAME_RECORD_FIELDS = (
     "frame_index",
     "image",
@@ -417,15 +426,7 @@ _FRAME_RECORD_FIELDS = (
     "width",
     "height",
     "compiled_frame",
-    "base_seed",
-    "frame_seed",
-    "samples",
-    "residency_hash",
-    "label_set_hash",
-    "lod_hash",
-    "engine_revision",
-    "camera_hash",
-    "scene_hash",
+    *_FRAME_PROVENANCE_FIELDS,
 )
 
 
@@ -439,13 +440,21 @@ class FlythroughManifest:
     schema: str = _CHRONOS_MANIFEST_SCHEMA
     _compiled_frames: tuple[Any, ...] = field(default=(), repr=False, compare=False)
 
+    if TYPE_CHECKING:
+        def __init__(
+            self,
+            base_seed: int,
+            samples: int,
+            frames: Sequence[Mapping[str, Any]] = ...,
+            schema: str = ...,
+        ) -> None: ...
+
     def __post_init__(self) -> None:
         if self.schema != _CHRONOS_MANIFEST_SCHEMA:
             raise ValueError(
                 f"unsupported flythrough manifest schema {self.schema!r}"
             )
-        if int(self.samples) <= 0:
-            raise ValueError("flythrough manifest samples must be positive")
+        _reject_if(int(self.samples) <= 0, "flythrough manifest samples must be positive")
         frames = tuple(dict(record) for record in self.frames)
         indices = []
         for record in frames:
@@ -467,8 +476,7 @@ class FlythroughManifest:
                 )
         if indices != sorted(indices) or len(set(indices)) != len(indices):
             raise ValueError("flythrough frame indices must be sorted and unique")
-        if any(index < 0 for index in indices):
-            raise ValueError("flythrough frame indices must be non-negative")
+        _reject_if(any(index < 0 for index in indices), "flythrough frame indices must be non-negative")
         object.__setattr__(self, "frames", frames)
         if self._compiled_frames:
             compiled_frames = tuple(self._compiled_frames)
@@ -493,34 +501,17 @@ class FlythroughManifest:
                 raise ValueError(
                     f"flythrough frame {index}: compiled frame_index mismatch"
                 )
-            if int(compiled.base_seed) != int(self.base_seed):
-                raise ValueError(
-                    f"flythrough frame {index}: compiled base_seed disagrees with manifest"
-                )
-            if int(compiled.samples) != int(self.samples):
-                raise ValueError(
-                    f"flythrough frame {index}: compiled samples disagrees with manifest"
-                )
-            if int(record["base_seed"]) != int(self.base_seed):
-                raise ValueError(
-                    f"flythrough frame {index}: record base_seed disagrees with manifest"
-                )
-            if int(record["samples"]) != int(self.samples):
-                raise ValueError(
-                    f"flythrough frame {index}: record samples disagrees with manifest"
-                )
+            for name in ("base_seed", "samples"):
+                if int(getattr(compiled, name)) != int(getattr(self, name)):
+                    raise ValueError(f"flythrough frame {index}: compiled {name} disagrees with manifest")
+            for name in ("base_seed", "samples"):
+                if int(record[name]) != int(getattr(self, name)):
+                    raise ValueError(f"flythrough frame {index}: record {name} disagrees with manifest")
             if int(record["frame_seed"]) != int(compiled.frame_seed):
                 raise ValueError(
                     f"flythrough frame {index}: record frame_seed disagrees with payload"
                 )
-            for name in (
-                "residency_hash",
-                "label_set_hash",
-                "lod_hash",
-                "engine_revision",
-                "camera_hash",
-                "scene_hash",
-            ):
+            for name in _FRAME_PAYLOAD_FIELDS:
                 if record[name] != payload[name]:
                     raise ValueError(
                         f"flythrough frame {index}: record {name} disagrees with payload"
@@ -536,7 +527,7 @@ class FlythroughManifest:
         }
 
     @staticmethod
-    def from_dict(data: Mapping[str, Any]) -> "FlythroughManifest":
+    def from_dict(data: Mapping[str, Any]) -> FlythroughManifest:
         schema = data.get("schema")
         if schema != _CHRONOS_MANIFEST_SCHEMA:
             raise ValueError(f"unsupported flythrough manifest schema {schema!r}")
@@ -551,7 +542,7 @@ class FlythroughManifest:
         )
 
     @staticmethod
-    def load(path: str | Path) -> "FlythroughManifest":
+    def load(path: str | Path) -> FlythroughManifest:
         return FlythroughManifest.from_dict(json.loads(Path(path).read_text("utf-8")))
 
     def save(self, path: str | Path) -> None:
@@ -626,7 +617,7 @@ def render_flythrough(
     samples: int,
     out_dir: str | Path,
     certificate: bool = False,
-    cache: "str | os.PathLike[str] | None" = None,
+    cache: str | os.PathLike[str] | None = None,
     label_fade_frames: int = _DEFAULT_LABEL_FADE_FRAMES,
 ) -> FlythroughManifest:
     """Render a deterministic CHRONOS flythrough to ``out_dir``.
@@ -667,8 +658,7 @@ def render_flythrough(
         items = sorted((int(index), scene) for index, scene in camera_path.items())
     else:
         items = list(enumerate(camera_path))
-    if not items:
-        raise ValueError("CHRONOS flythrough requires at least one camera frame")
+    _reject_if(not items, "CHRONOS flythrough requires at least one camera frame")
     for index, scene in items:
         if not isinstance(scene, MapScene):
             raise TypeError(
@@ -740,17 +730,7 @@ def render_flythrough(
             "height": int(rgba.shape[0]),
             "compiled_frame": compiled.to_json(),
         }
-        for field_name in (
-            "base_seed",
-            "frame_seed",
-            "samples",
-            "residency_hash",
-            "label_set_hash",
-            "lod_hash",
-            "engine_revision",
-            "camera_hash",
-            "scene_hash",
-        ):
+        for field_name in _FRAME_PROVENANCE_FIELDS:
             record[field_name] = provenance[field_name]
         records.append(record)
         compiled_frames.append(compiled)

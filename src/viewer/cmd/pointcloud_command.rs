@@ -1,5 +1,4 @@
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
@@ -52,14 +51,10 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             candidate.set_point_size(*point_size);
             eprintln!("[pointcloud] Loaded {} points", candidate.point_count);
             viewer.point_cloud = Some(candidate);
-            true
         }
         ViewerCmd::ClearPointCloud => {
-            if let Some(ref mut point_cloud) = viewer.point_cloud {
-                point_cloud.clear();
-            }
+            apply_if!(let Some(ref mut point_cloud) = viewer.point_cloud => point_cloud.clear());
             println!("[pointcloud] Cleared");
-            true
         }
         ViewerCmd::SetPointCloudParams {
             point_size,
@@ -102,9 +97,9 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 );
             } else {
                 viewer.reject_command("point-cloud parameters require a loaded point cloud");
-            }
-            true
+            };
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }

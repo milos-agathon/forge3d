@@ -1,24 +1,14 @@
 use crate::viewer::viewer_enums::ViewerCmd;
 
 pub(super) fn parse_misc_command(line: &str) -> Option<Vec<ViewerCmd>> {
-    if line.starts_with(":hud") || line.starts_with("hud ") {
-        return Some(
-            line.split_whitespace()
-                .nth(1)
-                .map(|tok| ViewerCmd::HudToggle(matches!(tok, "on" | "1" | "true")))
-                .into_iter()
-                .collect(),
-        );
-    }
+    argument_commands!(line, arg;
+        "hud" => Some(ViewerCmd::HudToggle(super::is_enabled(arg)));
+    );
 
-    if !(line.starts_with(":oit") || line.starts_with("oit ")) {
-        return None;
-    }
+    return_if!(!(line.starts_with(":oit") || line.starts_with("oit ")) => None);
 
     let toks: Vec<&str> = line.trim_start_matches(':').split_whitespace().collect();
-    if toks.len() < 2 {
-        return Some(vec![ViewerCmd::GetOitMode]);
-    }
+    return_if!(toks.len() < 2 => Some(vec![ViewerCmd::GetOitMode]));
 
     let mode = toks[1].to_lowercase();
     let enabled = !matches!(

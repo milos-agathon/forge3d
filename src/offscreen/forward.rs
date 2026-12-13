@@ -7,11 +7,10 @@
 // routed through core::hdr_readback + the global memory tracker.
 // RELEVANT FILES: src/offscreen/adjudication_raster.rs, src/core/hdr_readback.rs
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use std::collections::BTreeMap;
-use std::ops::Range;
-use std::path::PathBuf;
+use crate::core::{error::{OrError as _, RenderError}, gpu_types::RenderPassExt as _};
+use crate::core::gpu_types::{labeled_encoder, QueueUpload as _, DeviceSetup as _};
+use crate::core::resource_tracker::{tracked_single_level_texture, TrackedTexture};
+use std::{collections::BTreeMap, ops::Range, path::PathBuf};
 use wgpu::{BindGroup, Buffer, CommandEncoder, Device, Queue, RenderPipeline, TextureView};
 
 /// HDR color + depth attachment pair for one offscreen forward pass.
@@ -33,46 +32,26 @@ impl ForwardTargets {
         height: u32,
         color_format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::Render(
-                "offscreen forward pass requires non-zero width/height".into(),
-            ));
-        }
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let color = tracked_create_texture(
+        use crate::core::gpu_types::extent_2d;
+        reject_if!(width == 0 || height == 0 =>
+            RenderError::render("offscreen forward pass requires non-zero width/height"));
+        let extent = extent_2d(width, height);
+        let color = tracked_single_level_texture(
             device,
-            &wgpu::TextureDescriptor {
-                label: Some("offscreen-forward-color"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            "offscreen-forward-color",
+            extent,
+            wgpu::TextureDimension::D2,
+            color_format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
         )?;
-        let depth = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("offscreen-forward-depth"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+        let depth = device.tracked_attachment(
+            "offscreen-forward-depth",
+            (extent, wgpu::TextureDimension::D2), wgpu::TextureFormat::Depth32Float,
         )?;
-        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_view = color.default_view();
+        let depth_view = depth.default_view();
         Ok(Self {
             width,
             height,
@@ -94,31 +73,15 @@ impl ForwardTargets {
             }
         };
         let expected = self.width as usize * self.height as usize * bytes_per_pixel;
-        if bytes.len() != expected {
-            return Err(RenderError::Render(format!(
+        reject_if!(bytes.len() != expected =>
+            RenderError::Render(format!(
                 "offscreen forward cached byte length mismatch: got {}, expected {}",
                 bytes.len(),
                 expected
             )));
-        }
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.color,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(self.width * bytes_per_pixel as u32),
-                rows_per_image: Some(self.height),
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
+        queue.write_image_2d(
+            &self.color, bytes,
+            self.width * bytes_per_pixel as u32, self.width, self.height,
         );
         Ok(())
     }
@@ -153,9 +116,8 @@ impl ForwardRecorder for [ForwardDraw<'_>] {
     fn record<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         for draw in self {
             pass.set_pipeline(draw.pipeline);
-            if let Some(bind_group) = draw.bind_group {
-                pass.set_bind_group(0, bind_group, &[]);
-            }
+            apply_if!(let Some(bind_group) = draw.bind_group =>
+                pass.set_bind_group(0, bind_group, &[]));
             match (draw.vertex_buffer, draw.index_buffer) {
                 (Some(vb), Some(ib)) => {
                     pass.set_vertex_buffer(0, vb.slice(..));
@@ -207,27 +169,18 @@ fn encode_forward_recorded<R: ForwardRecorder + ?Sized>(
     clear: wgpu::Color,
     draws: &R,
 ) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("offscreen-forward-pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &targets.color_view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(clear),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: &targets.depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(1.0),
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
+    use crate::core::gpu_types::{color_attachment, depth_attachment};
+    let mut pass = encoder.render_pass(
+        "offscreen-forward-pass",
+        &[Some(color_attachment(
+            &targets.color_view,
+            wgpu::LoadOp::Clear(clear),
+        ))],
+        Some(depth_attachment(
+            &targets.depth_view,
+            wgpu::LoadOp::Clear(1.0),
+        )),
+    );
     draws.record(&mut pass);
 }
 
@@ -284,11 +237,8 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
     use crate::core::framegraph_impl::{
         PassType, RendererGraphBuilder, ResourceDesc, ResourceType,
     };
-    let extent = wgpu::Extent3d {
-        width: targets.width,
-        height: targets.height,
-        depth_or_array_layers: 1,
-    };
+    use crate::core::gpu_types::extent_2d;
+    let extent = extent_2d(targets.width, targets.height);
     let mut builder = RendererGraphBuilder::new();
     let external_input_resource = builder.add_resource(ResourceDesc {
         name: "offscreen.forward.external_inputs".into(),
@@ -352,9 +302,8 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
         .map(|declaration| declaration.uniform_bytes.clone())
         .unwrap_or_else(|| {
             let mut uniforms = Vec::with_capacity(40);
-            for value in [clear.r, clear.g, clear.b, clear.a, 1.0] {
-                uniforms.extend_from_slice(&value.to_bits().to_le_bytes());
-            }
+            extend_slices!(uniforms, for value in [clear.r, clear.g, clear.b, clear.a, 1.0] =>
+                &value.to_bits().to_le_bytes());
             uniforms
         });
     builder.add_pass("offscreen.forward", PassType::Graphics, |pass| {
@@ -363,19 +312,17 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
             .write(depth_resource)
             .pipeline_descriptor(forward_descriptor)
             .uniform_bytes(forward_uniforms);
-        if cache.is_none() {
+        apply_if!(cache.is_none() =>
             pass.disable_cache(
                 "wgpu render-pipeline descriptors are borrowed without reconstructible state",
-            );
-        }
+            ));
         Ok(())
     })?;
     let mut readback_descriptor = Vec::new();
     readback_descriptor.extend_from_slice(b"forge3d.offscreen.readback/v1\0");
     readback_descriptor.extend_from_slice(format!("{:?}", targets.color_format).as_bytes());
     let mut readback_uniforms = Vec::new();
-    readback_uniforms.extend_from_slice(&targets.width.to_le_bytes());
-    readback_uniforms.extend_from_slice(&targets.height.to_le_bytes());
+    extend_slices!(readback_uniforms; &targets.width.to_le_bytes(), &targets.height.to_le_bytes());
     builder.add_pass("offscreen.readback", PassType::Transfer, |pass| {
         pass.read(color_resource)
             .write(readback_resource)
@@ -418,10 +365,7 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
                 &leaf_keys,
                 |pass, barriers| match pass.name.as_str() {
                     "offscreen.forward" => {
-                        let mut encoder =
-                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("offscreen-forward-encoder"),
-                            });
+                        let mut encoder = labeled_encoder(device, "offscreen-forward-encoder");
                         let timing_scope = timing
                             .as_mut()
                             .and_then(|(t, label)| t.begin(&mut encoder, label));
@@ -444,11 +388,9 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
                         Ok(bytemuck::cast_slice(&pixels).to_vec())
                     }
                     "offscreen.readback" => {
-                        if barriers.is_empty() {
-                            return Err(std::io::Error::other(
-                                "offscreen readback lost its compiled color transition",
-                            ));
-                        }
+                        reject_if!(barriers.is_empty() => std::io::Error::other(
+                            "offscreen readback lost its compiled color transition",
+                        ));
                         result = Some(
                             crate::core::hdr::read_hdr_texture(
                                 device,
@@ -477,15 +419,11 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
             )
             .map_err(|error| RenderError::Render(error.to_string()))?;
         let report = scheduler.into_report();
-        let pixels = result.ok_or_else(|| {
-            RenderError::Render("offscreen readback pass did not produce pixels".into())
-        })?;
+        let pixels = result.or_render_error("offscreen readback pass did not produce pixels")?;
         return Ok((pixels, report));
     }
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("offscreen-forward-encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "offscreen-forward-encoder");
     let timing_scope = timing
         .as_mut()
         .and_then(|(t, label)| t.begin(&mut encoder, label));
@@ -500,11 +438,8 @@ pub fn render_forward_hdr_recorded<R: ForwardRecorder + ?Sized>(
         queue.submit(std::iter::once(encoder.finish()));
     }
     let result = graph.execute_with_barriers("offscreen.readback", |barriers| {
-        if barriers.is_empty() {
-            return Err(RenderError::Render(
-                "offscreen readback lost its compiled color transition".into(),
-            ));
-        }
+        reject_if!(barriers.is_empty() =>
+            RenderError::render("offscreen readback lost its compiled color transition"));
         crate::core::hdr::read_hdr_texture(
             device,
             queue,
@@ -539,34 +474,26 @@ fn fs() -> @location(0) vec4<f32> {
 }
 "#;
 
-    #[test]
-    fn forward_harness_renders_and_reads_back_independently() {
-        let instance = wgpu::Instance::default();
-        let Some(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        else {
-            return; // no GPU: silent-skip convention shared with queues/types.rs
-        };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-        else {
-            return;
-        };
-
+    fn flat_triangle_pipeline(
+        device: &wgpu::Device,
+        shader_label: &str,
+        layout_label: &str,
+        pipeline_label: &str,
+    ) -> wgpu::RenderPipeline {
         let shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "forward-harness-test-shader",
+            device,
+            shader_label,
             FLAT_TRIANGLE_WGSL,
         );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("forward-harness-test-layout"),
+            label: Some(layout_label),
             bind_group_layouts: &[],
             push_constant_ranges: &[],
         });
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            &device,
+        crate::core::shader_registry::create_render_pipeline_scoped(
+            device,
             &wgpu::RenderPipelineDescriptor {
-                label: Some("forward-harness-test-pipeline"),
+                label: Some(pipeline_label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -593,6 +520,23 @@ fn fs() -> @location(0) vec4<f32> {
                 }),
                 multiview: None,
             },
+        )
+    }
+
+    #[test]
+    fn forward_harness_renders_and_reads_back_independently() {
+        let instance = wgpu::Instance::default();
+        let Some((_adapter, device, queue)) =
+            crate::core::gpu::default_test_device(&instance, None, None)
+        else {
+            return; // no GPU: silent-skip convention shared with queues/types.rs
+        };
+
+        let pipeline = flat_triangle_pipeline(
+            &device,
+            "forward-harness-test-shader",
+            "forward-harness-test-layout",
+            "forward-harness-test-pipeline",
         );
 
         let targets = ForwardTargets::new(&device, 8, 4, wgpu::TextureFormat::Rgba32Float)
@@ -622,56 +566,16 @@ fn fs() -> @location(0) vec4<f32> {
     #[test]
     fn forward_graph_restores_a_real_cached_texture_before_readback() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        let Some((_adapter, device, queue)) =
+            crate::core::gpu::default_test_device(&instance, None, None)
         else {
             return;
         };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-        else {
-            return;
-        };
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
+        let pipeline = flat_triangle_pipeline(
             &device,
             "forward-cache-test-shader",
-            FLAT_TRIANGLE_WGSL,
-        );
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("forward-cache-test-layout"),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            &device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("forward-cache-test-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs",
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-            },
+            "forward-cache-test-layout",
+            "forward-cache-test-pipeline",
         );
         let draws = [ForwardDraw {
             pipeline: &pipeline,

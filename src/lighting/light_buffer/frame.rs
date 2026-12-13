@@ -1,5 +1,5 @@
-use super::r2::r2_sample;
-use super::types::{LightBuffer, MAX_LIGHTS};
+use crate::core::gpu_types::DeviceSetup as _;
+use super::{r2::r2_sample, types::{LightBuffer, MAX_LIGHTS}};
 use crate::lighting::types::Light;
 use wgpu::Buffer;
 
@@ -64,6 +64,20 @@ impl LightBuffer {
         &self.bind_group_layout
     }
 
+    pub(crate) fn current_bindings(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
+        use crate::core::gpu_types::binding;
+        [
+            binding::resource(3, self.current_light_buffer().as_entire_binding()),
+            binding::resource(4, self.current_count_buffer().as_entire_binding()),
+            binding::resource(5, self.environment_buffer().as_entire_binding()),
+        ]
+    }
+
+    pub(super) fn bind_current_frame(&mut self, device: &wgpu::Device, label: &str) {
+        self.bind_group =
+            Some(device.bind_group(label, &self.bind_group_layout, &self.current_bindings()));
+    }
+
     /// Get current light count
     pub fn light_count(&self) -> u32 {
         self.light_count
@@ -83,14 +97,12 @@ impl LightBuffer {
         self.memory_bytes() as f64 / (1024.0 * 1024.0)
     }
 
-    /// Return the current frame's R2 sequence seed for TAA-friendly light sampling
-    pub fn sequence_seed(&self) -> [f32; 2] {
-        self.sequence_seed
-    }
+    field_getters! {
+        /// Return the current frame's R2 sequence seed for TAA-friendly light sampling
+        pub fn sequence_seed(&self) -> [f32; 2] = sequence_seed;
 
-    /// Expose the monotonic frame counter (useful for debugging)
-    pub fn frame_counter(&self) -> u64 {
-        self.frame_counter
+        /// Expose the monotonic frame counter (useful for debugging)
+        pub fn frame_counter(&self) -> u64 = frame_counter;
     }
 
     /// Get the current frame's light buffer for bind group creation

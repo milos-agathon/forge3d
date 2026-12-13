@@ -2,10 +2,11 @@
 
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple as _NamedTuple, Optional
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from .helpers.offscreen import rgba_to_png_bytes
 
 __all__ = ["ViewerWidget", "widgets_available"]
@@ -48,10 +49,8 @@ def _load_height_array(src: Any) -> np.ndarray:
             if data.ndim == 3:
                 data = data[..., 0]
 
-    if data.ndim != 2:
-        raise ValueError("Inline preview source must resolve to a 2D height array")
-    if data.size == 0:
-        raise ValueError("Inline preview source must not be empty")
+    _reject_if(data.ndim != 2, "Inline preview source must resolve to a 2D height array")
+    _reject_if(data.size == 0, "Inline preview source must not be empty")
 
     return np.where(np.isfinite(data), data, np.nan)
 
@@ -266,6 +265,24 @@ if _widgets is None:  # pragma: no cover - only executed without ipywidgets
             raise ImportError(_missing_ipywidgets_message()) from _WIDGETS_IMPORT_ERROR
 
 else:
+    class _PreviewFloatControl(_NamedTuple):
+        name: str
+        default: float
+        minimum: float
+        maximum: float
+        step: float
+        description: str
+
+
+    _PREVIEW_FLOAT_CONTROLS = (
+        _PreviewFloatControl("camera_phi", 35.0, 0.0, 360.0, 1.0, "Camera φ"),
+        _PreviewFloatControl("camera_theta", 55.0, 10.0, 85.0, 1.0, "Camera θ"),
+        _PreviewFloatControl("camera_distance", 1.2, 0.2, 3.0, 0.05, "Distance"),
+        _PreviewFloatControl("lighting_azimuth", 315.0, 0.0, 360.0, 1.0, "Sun Az"),
+        _PreviewFloatControl("lighting_elevation", 35.0, 5.0, 85.0, 1.0, "Sun El"),
+    )
+
+
     class _InlinePreview(_widgets.VBox):  # type: ignore[misc]
         """Internal inline fallback preview used when the live viewer is unavailable."""
 
@@ -289,46 +306,16 @@ else:
             self._render_inflight = False
             self._suspend_observers = False
 
-            self.camera_phi = _widgets.FloatSlider(
-                value=float(self._render_kwargs.pop("camera_phi", 35.0)),
-                min=0.0,
-                max=360.0,
-                step=1.0,
-                description="Camera φ",
-                continuous_update=False,
-            )
-            self.camera_theta = _widgets.FloatSlider(
-                value=float(self._render_kwargs.pop("camera_theta", 55.0)),
-                min=10.0,
-                max=85.0,
-                step=1.0,
-                description="Camera θ",
-                continuous_update=False,
-            )
-            self.camera_distance = _widgets.FloatSlider(
-                value=float(self._render_kwargs.pop("camera_distance", 1.2)),
-                min=0.2,
-                max=3.0,
-                step=0.05,
-                description="Distance",
-                continuous_update=False,
-            )
-            self.lighting_azimuth = _widgets.FloatSlider(
-                value=float(self._render_kwargs.pop("lighting_azimuth", 315.0)),
-                min=0.0,
-                max=360.0,
-                step=1.0,
-                description="Sun Az",
-                continuous_update=False,
-            )
-            self.lighting_elevation = _widgets.FloatSlider(
-                value=float(self._render_kwargs.pop("lighting_elevation", 35.0)),
-                min=5.0,
-                max=85.0,
-                step=1.0,
-                description="Sun El",
-                continuous_update=False,
-            )
+            for spec in _PREVIEW_FLOAT_CONTROLS:
+                slider = _widgets.FloatSlider(
+                    value=float(self._render_kwargs.pop(spec.name, spec.default)),
+                    min=spec.minimum,
+                    max=spec.maximum,
+                    step=spec.step,
+                    description=spec.description,
+                    continuous_update=False,
+                )
+                setattr(self, spec.name, slider)
             self.palette = _widgets.Text(
                 value=str(self._render_kwargs.pop("palette", "terrain")),
                 description="Palette",
@@ -338,14 +325,8 @@ else:
             self._image.layout.width = f"{self._width}px"
             self._image.layout.height = f"{self._height}px"
 
-            for control in (
-                self.camera_phi,
-                self.camera_theta,
-                self.camera_distance,
-                self.lighting_azimuth,
-                self.lighting_elevation,
-                self.palette,
-            ):
+            sliders = tuple(getattr(self, spec.name) for spec in _PREVIEW_FLOAT_CONTROLS)
+            for control in (*sliders, self.palette):
                 control.observe(self._on_control_change, names="value")
 
             controls = _widgets.Tab(
@@ -367,13 +348,10 @@ else:
             params = {
                 "width": self._width,
                 "height": self._height,
-                "camera_phi": float(self.camera_phi.value),
-                "camera_theta": float(self.camera_theta.value),
-                "camera_distance": float(self.camera_distance.value),
-                "lighting_azimuth": float(self.lighting_azimuth.value),
-                "lighting_elevation": float(self.lighting_elevation.value),
-                "palette": self.palette.value or "terrain",
             }
+            for spec in _PREVIEW_FLOAT_CONTROLS:
+                params[spec.name] = float(getattr(self, spec.name).value)
+            params["palette"] = self.palette.value or "terrain"
             params.update(self._render_kwargs)
             return params
 
@@ -381,16 +359,9 @@ else:
             """Update persistent render parameters and re-render."""
             self._suspend_observers = True
             try:
-                if "camera_phi" in kwargs:
-                    self.camera_phi.value = float(kwargs.pop("camera_phi"))
-                if "camera_theta" in kwargs:
-                    self.camera_theta.value = float(kwargs.pop("camera_theta"))
-                if "camera_distance" in kwargs:
-                    self.camera_distance.value = float(kwargs.pop("camera_distance"))
-                if "lighting_azimuth" in kwargs:
-                    self.lighting_azimuth.value = float(kwargs.pop("lighting_azimuth"))
-                if "lighting_elevation" in kwargs:
-                    self.lighting_elevation.value = float(kwargs.pop("lighting_elevation"))
+                for spec in _PREVIEW_FLOAT_CONTROLS:
+                    if spec.name in kwargs:
+                        getattr(self, spec.name).value = float(kwargs.pop(spec.name))
                 if "palette" in kwargs:
                     self.palette.value = str(kwargs.pop("palette"))
                 self._render_kwargs.update(kwargs)
@@ -424,8 +395,7 @@ else:
             """Render now and return PNG bytes for the latest preview."""
             if self._last_image is None:
                 self.request_render()
-            if self._last_image is None:
-                raise RuntimeError("No rendered image is available")
+            _reject_if(self._last_image is None, "No rendered image is available", RuntimeError)
             return rgba_to_png_bytes(self._last_image)
 
         def _on_control_change(self, change: Any) -> None:
@@ -496,14 +466,12 @@ else:
 
         def send_ipc(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
             """Send a raw IPC command to the running viewer."""
-            if self._handle is None:
-                raise RuntimeError("Viewer process is not running")
+            _reject_if(self._handle is None, "Viewer process is not running", RuntimeError)
             return self._handle.send_ipc(cmd)
 
         def set_camera(self, phi_deg: float, theta_deg: float, radius: float, fov_deg: Optional[float] = None) -> None:
             """Set the orbit camera on the running viewer."""
-            if self._handle is None:
-                raise RuntimeError("Viewer process is not running")
+            _reject_if(self._handle is None, "Viewer process is not running", RuntimeError)
             self._handle.set_orbit_camera(phi_deg=phi_deg, theta_deg=theta_deg, radius=radius, fov_deg=fov_deg)
 
         def set_sun(
@@ -513,8 +481,7 @@ else:
             intensity: Optional[float] = None,
         ) -> None:
             """Set the sun direction on the running viewer."""
-            if self._handle is None:
-                raise RuntimeError("Viewer process is not running")
+            _reject_if(self._handle is None, "Viewer process is not running", RuntimeError)
             self._handle.set_sun(
                 azimuth_deg=azimuth_deg,
                 elevation_deg=elevation_deg,
@@ -523,8 +490,7 @@ else:
 
         def set_z_scale(self, value: float) -> None:
             """Set terrain height exaggeration on the running viewer."""
-            if self._handle is None:
-                raise RuntimeError("Viewer process is not running")
+            _reject_if(self._handle is None, "Viewer process is not running", RuntimeError)
             self._handle.set_z_scale(value)
 
         def snapshot(

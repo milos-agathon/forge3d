@@ -5,11 +5,12 @@
 use bytemuck::{Pod, Zeroable};
 
 /// Highlight effect type
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HighlightEffect {
     /// No effect
     None,
     /// Solid color tint
+    #[default]
     ColorTint,
     /// Outline around feature
     Outline,
@@ -19,45 +20,26 @@ pub enum HighlightEffect {
     OutlineGlow,
 }
 
-impl Default for HighlightEffect {
-    fn default() -> Self {
-        Self::ColorTint
-    }
-}
-
-/// Configuration for a highlight style
-#[derive(Debug, Clone)]
-pub struct HighlightStyle {
-    /// Primary highlight color (RGBA)
-    pub color: [f32; 4],
-    /// Secondary color for gradients/glow (RGBA)
-    pub secondary_color: [f32; 4],
-    /// Effect type
-    pub effect: HighlightEffect,
-    /// Outline width in pixels
-    pub outline_width: f32,
-    /// Glow intensity (0.0 - 1.0)
-    pub glow_intensity: f32,
-    /// Glow radius in pixels
-    pub glow_radius: f32,
-    /// Animation speed (0 = no animation)
-    pub pulse_speed: f32,
-    /// Z-bias for depth fighting prevention
-    pub depth_bias: f32,
-}
-
-impl Default for HighlightStyle {
-    fn default() -> Self {
-        Self {
-            color: [1.0, 0.8, 0.0, 0.5],           // Yellow semi-transparent
-            secondary_color: [1.0, 1.0, 1.0, 0.3], // White glow
-            effect: HighlightEffect::ColorTint,
-            outline_width: 2.0,
-            glow_intensity: 0.5,
-            glow_radius: 8.0,
-            pulse_speed: 0.0,
-            depth_bias: 0.001,
-        }
+settings_with_defaults! {
+    /// Configuration for a highlight style
+    #[derive(Debug, Clone)]
+    pub struct HighlightStyle {
+        /// Primary highlight color (RGBA)
+        pub color: [f32; 4] = [1.0, 0.8, 0.0, 0.5], // Yellow semi-transparent
+        /// Secondary color for gradients/glow (RGBA)
+        pub secondary_color: [f32; 4] = [1.0, 1.0, 1.0, 0.3], // White glow
+        /// Effect type
+        pub effect: HighlightEffect = HighlightEffect::ColorTint,
+        /// Outline width in pixels
+        pub outline_width: f32 = 2.0,
+        /// Glow intensity (0.0 - 1.0)
+        pub glow_intensity: f32 = 0.5,
+        /// Glow radius in pixels
+        pub glow_radius: f32 = 8.0,
+        /// Animation speed (0 = no animation)
+        pub pulse_speed: f32 = 0.0,
+        /// Z-bias for depth fighting prevention
+        pub depth_bias: f32 = 0.001,
     }
 }
 
@@ -139,11 +121,8 @@ pub struct HighlightUniforms {
 impl HighlightUniforms {
     /// Create from highlight style
     pub fn from_style(style: &HighlightStyle, selected_id: u32, hover_id: u32, time: f32) -> Self {
-        let pulse_phase = if style.pulse_speed > 0.0 {
-            (time * style.pulse_speed).sin() * 0.5 + 0.5
-        } else {
-            1.0
-        };
+        let pulse_phase = select_value!(style.pulse_speed > 0.0 =>
+            (time * style.pulse_speed).sin() * 0.5 + 0.5; otherwise 1.0);
 
         let effect_flags = match style.effect {
             HighlightEffect::None => 0,
@@ -259,11 +238,7 @@ pub struct HighlightManager {
     pub time: f32,
 }
 
-impl Default for HighlightManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(HighlightManager => new());
 
 impl HighlightManager {
     /// Create new highlight manager
@@ -286,24 +261,18 @@ impl HighlightManager {
         self.time += delta_time;
     }
 
-    /// Set selection style
-    pub fn set_selection_style(&mut self, style: HighlightStyle) {
-        self.selection_style = style;
-    }
+    field_setters! {
+        /// Set selection style
+        pub fn set_selection_style(&mut self, style: HighlightStyle) => selection_style;
 
-    /// Set hover style
-    pub fn set_hover_style(&mut self, style: HighlightStyle) {
-        self.hover_style = style;
-    }
+        /// Set hover style
+        pub fn set_hover_style(&mut self, style: HighlightStyle) => hover_style;
 
-    /// Set selected feature
-    pub fn set_selected(&mut self, feature_id: Option<u32>) {
-        self.selected_id = feature_id;
-    }
+        /// Set selected feature
+        pub fn set_selected(&mut self, feature_id: Option<u32>) => selected_id;
 
-    /// Set hovered feature
-    pub fn set_hovered(&mut self, feature_id: Option<u32>) {
-        self.hover_id = feature_id;
+        /// Set hovered feature
+        pub fn set_hovered(&mut self, feature_id: Option<u32>) => hover_id;
     }
 
     /// Get selection uniforms

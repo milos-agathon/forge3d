@@ -5,22 +5,17 @@
 
 use pyo3::prelude::*;
 
-#[cfg(feature = "extension-module")]
 use pyo3::types::PyDict;
 
-#[cfg(feature = "extension-module")]
-use super::optimal::RationaleRecord;
-use super::types::{LabelFlags, LabelStyle};
+use super::{optimal::RationaleRecord, types::{LabelFlags, LabelStyle}};
 
 /// Internal scoped reservation used by `_DepthOcclusionSampler`. It is not
 /// re-exported from the public `forge3d` package.
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "_LabelDepthHostAllocation")]
 pub struct PyLabelDepthHostAllocation {
     pub(crate) reservation: super::optimal::DepthHostAllocationReservation,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyLabelDepthHostAllocation {
     #[getter]
@@ -48,19 +43,14 @@ impl PyLabelDepthHostAllocation {
 }
 
 /// Python wrapper for LabelFlags.
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "LabelFlags")]
+#[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "LabelFlags")]
 #[derive(Clone)]
 pub struct PyLabelFlags {
-    #[pyo3(get, set)]
     pub underline: bool,
-    #[pyo3(get, set)]
     pub small_caps: bool,
-    #[pyo3(get, set)]
     pub leader: bool,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyLabelFlags {
     #[new]
@@ -81,64 +71,38 @@ impl PyLabelFlags {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<LabelFlags> for PyLabelFlags {
     fn from(f: LabelFlags) -> Self {
-        Self {
-            underline: f.underline,
-            small_caps: f.small_caps,
-            leader: f.leader,
-        }
+        record_fields!(Self; (from f; underline, small_caps, leader))
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<&PyLabelFlags> for LabelFlags {
     fn from(f: &PyLabelFlags) -> Self {
-        Self {
-            underline: f.underline,
-            small_caps: f.small_caps,
-            leader: f.leader,
-        }
+        record_fields!(Self; (from f; underline, small_caps, leader))
     }
 }
 
 /// Python wrapper for LabelStyle.
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "LabelStyle")]
+#[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "LabelStyle")]
 #[derive(Clone)]
 pub struct PyLabelStyle {
-    #[pyo3(get, set)]
     pub size: f32,
-    #[pyo3(get, set)]
     pub color: (f32, f32, f32, f32),
-    #[pyo3(get, set)]
     pub halo_color: (f32, f32, f32, f32),
-    #[pyo3(get, set)]
     pub halo_width: f32,
-    #[pyo3(get, set)]
     pub priority: i32,
-    #[pyo3(get, set)]
     pub min_depth: f32,
-    #[pyo3(get, set)]
     pub max_depth: f32,
-    #[pyo3(get, set)]
     pub depth_fade: f32,
-    #[pyo3(get, set)]
     pub min_zoom: f32,
-    #[pyo3(get, set)]
     pub max_zoom: f32,
-    #[pyo3(get, set)]
     pub rotation: f32,
-    #[pyo3(get, set)]
     pub offset: (f32, f32),
-    #[pyo3(get, set)]
     pub flags: PyLabelFlags,
-    #[pyo3(get, set)]
     pub horizon_fade_angle: f32,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyLabelStyle {
     #[new]
@@ -201,65 +165,55 @@ impl PyLabelStyle {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<LabelStyle> for PyLabelStyle {
     fn from(s: LabelStyle) -> Self {
-        Self {
-            size: s.size,
-            color: (s.color[0], s.color[1], s.color[2], s.color[3]),
-            halo_color: (
-                s.halo_color[0],
-                s.halo_color[1],
-                s.halo_color[2],
-                s.halo_color[3],
-            ),
-            halo_width: s.halo_width,
-            priority: s.priority,
-            min_depth: s.min_depth,
-            max_depth: s.max_depth,
-            depth_fade: s.depth_fade,
-            min_zoom: s.min_zoom,
-            max_zoom: s.max_zoom,
-            rotation: s.rotation,
-            offset: (s.offset[0], s.offset[1]),
-            flags: PyLabelFlags::from(s.flags),
-            horizon_fade_angle: s.horizon_fade_angle,
+        record_fields! { Self;
+            (fields
+                size: s.size,
+                color: (s.color[0], s.color[1], s.color[2], s.color[3]),
+                halo_color: (
+                    s.halo_color[0],
+                    s.halo_color[1],
+                    s.halo_color[2],
+                    s.halo_color[3],
+                ),
+            )
+            (from s; halo_width, priority, min_depth, max_depth, depth_fade, min_zoom, max_zoom, rotation)
+            (fields
+                offset: (s.offset[0], s.offset[1]),
+                flags: PyLabelFlags::from(s.flags),
+                horizon_fade_angle: s.horizon_fade_angle,
+            )
         }
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<&PyLabelStyle> for LabelStyle {
     fn from(s: &PyLabelStyle) -> Self {
-        Self {
-            size: s.size,
-            color: [s.color.0, s.color.1, s.color.2, s.color.3],
-            halo_color: [
-                s.halo_color.0,
-                s.halo_color.1,
-                s.halo_color.2,
-                s.halo_color.3,
-            ],
-            halo_width: s.halo_width,
-            priority: s.priority,
-            min_depth: s.min_depth,
-            max_depth: s.max_depth,
-            depth_fade: s.depth_fade,
-            min_zoom: s.min_zoom,
-            max_zoom: s.max_zoom,
-            rotation: s.rotation,
-            offset: [s.offset.0, s.offset.1],
-            flags: LabelFlags::from(&s.flags),
-            horizon_fade_angle: s.horizon_fade_angle,
+        record_fields! { Self;
+            (fields
+                size: s.size,
+                color: [s.color.0, s.color.1, s.color.2, s.color.3],
+                halo_color: [
+                    s.halo_color.0,
+                    s.halo_color.1,
+                    s.halo_color.2,
+                    s.halo_color.3,
+                ],
+            )
+            (from s; halo_width, priority, min_depth, max_depth, depth_fade, min_zoom, max_zoom, rotation)
+            (fields
+                offset: [s.offset.0, s.offset.1],
+                flags: LabelFlags::from(&s.flags),
+                horizon_fade_angle: s.horizon_fade_angle,
+            )
         }
     }
 }
 
 /// Overlap resolution for quantized areas: quantized-square units -> px^2.
-#[cfg(feature = "extension-module")]
 const AREA_SCALE: f64 = super::optimal::COORD_SCALE * super::optimal::COORD_SCALE;
 
-#[cfg(feature = "extension-module")]
 fn conflict_to_dict(py: Python<'_>, entry: &(u64, u32, i128)) -> PyResult<Py<PyDict>> {
     let d = PyDict::new_bound(py);
     d.set_item("label_id", entry.0)?;
@@ -268,19 +222,15 @@ fn conflict_to_dict(py: Python<'_>, entry: &(u64, u32, i128)) -> PyResult<Py<PyD
     Ok(d.unbind())
 }
 
-#[cfg(feature = "extension-module")]
 fn conflicts_to_text(entries: &[(u64, u32, i128)]) -> String {
-    entries
-        .iter()
-        .map(|(label_id, candidate_index, area_q)| {
-            format!(
-                "label {} candidate {} (overlap {:.2} px^2)",
-                label_id,
-                candidate_index,
-                *area_q as f64 / AREA_SCALE
-            )
-        })
-        .collect::<Vec<_>>()
+    crate::util::map_vec(entries.iter(), |(label_id, candidate_index, area_q)| {
+        format!(
+            "label {} candidate {} (overlap {:.2} px^2)",
+            label_id,
+            candidate_index,
+            *area_q as f64 / AREA_SCALE
+        )
+    })
         .join(", ")
 }
 
@@ -288,92 +238,79 @@ fn conflicts_to_text(entries: &[(u64, u32, i128)]) -> String {
 ///
 /// Holds the typed decision records emitted by the solver; every rendered
 /// line derives solely from these records (never a post-hoc narrative).
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "LabelRationale")]
 #[derive(Clone)]
 pub struct PyLabelRationale {
     pub(crate) records: Vec<RationaleRecord>,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyLabelRationale {
     /// Typed decision records as a list of dicts (each with a "kind" key).
     fn records(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
         let weight_scale = super::optimal::WEIGHT_SCALE;
-        self.records
-            .iter()
-            .map(|record| {
-                let d = PyDict::new_bound(py);
-                match record {
-                    RationaleRecord::Placed {
-                        label_id,
-                        candidate_index,
-                        weight_q,
-                        displaced,
-                    } => {
-                        d.set_item("kind", "placed")?;
-                        d.set_item("label_id", label_id)?;
-                        d.set_item("candidate_index", candidate_index)?;
-                        d.set_item("weight", *weight_q as f64 / weight_scale)?;
-                        d.set_item(
-                            "displaced",
-                            displaced
-                                .iter()
-                                .map(|entry| conflict_to_dict(py, entry))
-                                .collect::<PyResult<Vec<_>>>()?,
-                        )?;
-                    }
-                    RationaleRecord::Dropped {
-                        label_id,
-                        candidate_index,
-                        weight_q,
-                        priority_lost,
-                        blocking,
-                    } => {
-                        d.set_item("kind", "dropped")?;
-                        d.set_item("label_id", label_id)?;
-                        d.set_item("candidate_index", candidate_index)?;
-                        d.set_item("weight", *weight_q as f64 / weight_scale)?;
-                        d.set_item("priority_lost", priority_lost)?;
-                        d.set_item(
-                            "blocking",
-                            blocking
-                                .iter()
-                                .map(|entry| conflict_to_dict(py, entry))
-                                .collect::<PyResult<Vec<_>>>()?,
-                        )?;
-                    }
-                    RationaleRecord::VisibilityFilteredCandidate {
-                        label_id,
-                        candidate_index,
-                    } => {
-                        d.set_item("kind", "visibility_filtered_candidate")?;
-                        d.set_item("label_id", label_id)?;
-                        d.set_item("candidate_index", candidate_index)?;
-                    }
-                    RationaleRecord::Solver {
-                        nodes_explored,
-                        certified,
-                        budget_exhausted,
-                        objective_q,
-                        upper_bound_q,
-                        gap,
-                        gap_tolerance,
-                    } => {
-                        d.set_item("kind", "solver")?;
-                        d.set_item("nodes_explored", nodes_explored)?;
-                        d.set_item("certified", certified)?;
-                        d.set_item("budget_exhausted", budget_exhausted)?;
-                        d.set_item("objective", *objective_q as f64 / weight_scale)?;
-                        d.set_item("upper_bound", *upper_bound_q as f64 / weight_scale)?;
-                        d.set_item("gap", gap)?;
-                        d.set_item("gap_tolerance", gap_tolerance)?;
-                    }
+        crate::util::map_collect(self.records.iter(), |record| {
+            let d = PyDict::new_bound(py);
+            match record {
+                RationaleRecord::Placed {
+                    label_id,
+                    candidate_index,
+                    weight_q,
+                    displaced,
+                } => {
+                    d.set_item("kind", "placed")?;
+                    set_dict_fields!(d; label_id, candidate_index);
+                    set_dict_fields!(d; items
+                        "weight" => *weight_q as f64 / weight_scale,
+                        "displaced" => displaced
+                            .iter()
+                            .map(|entry| conflict_to_dict(py, entry))
+                            .collect::<PyResult<Vec<_>>>()?,
+                    );
                 }
-                Ok(d.unbind())
-            })
-            .collect()
+                RationaleRecord::Dropped {
+                    label_id,
+                    candidate_index,
+                    weight_q,
+                    priority_lost,
+                    blocking,
+                } => {
+                    d.set_item("kind", "dropped")?;
+                    set_dict_fields!(d; label_id, candidate_index);
+                    set_dict_fields!(d; items
+                        "weight" => *weight_q as f64 / weight_scale,
+                        "priority_lost" => priority_lost,
+                        "blocking" => blocking
+                            .iter()
+                            .map(|entry| conflict_to_dict(py, entry))
+                            .collect::<PyResult<Vec<_>>>()?,
+                    );
+                }
+                RationaleRecord::VisibilityFilteredCandidate {
+                    label_id,
+                    candidate_index,
+                } => {
+                    d.set_item("kind", "visibility_filtered_candidate")?;
+                    set_dict_fields!(d; label_id, candidate_index);
+                }
+                RationaleRecord::Solver {
+                    nodes_explored,
+                    certified,
+                    budget_exhausted,
+                    objective_q,
+                    upper_bound_q,
+                    gap,
+                    gap_tolerance,
+                } => {
+                    d.set_item("kind", "solver")?;
+                    set_dict_fields!(d; nodes_explored, certified, budget_exhausted);
+                    d.set_item("objective", *objective_q as f64 / weight_scale)?;
+                    d.set_item("upper_bound", *upper_bound_q as f64 / weight_scale)?;
+                    set_dict_fields!(d; gap, gap_tolerance);
+                }
+            }
+            Ok(d.unbind())
+        })
     }
 
     /// Human-readable lines derived purely from the recorded decisions.

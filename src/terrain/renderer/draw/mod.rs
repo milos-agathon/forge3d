@@ -2,10 +2,10 @@ use super::*;
 use crate::core::anamnesis::{
     leaf_key, EngineFingerprint, GraphPassAction, GraphPassOutcome, GraphScheduler,
 };
-use crate::core::framegraph_impl::{RendererPassContext, ResourceHandle};
-use crate::core::resource_tracker::tracked_create_buffer_init;
-use std::collections::BTreeMap;
-use std::io::Error as IoError;
+use crate::core::error::OrError as _;
+use crate::core::framegraph_impl::{RendererGraphExecution, ResourceHandle};
+use crate::core::resource_tracker::tracked_updatable_uniform_buffer;
+use std::{collections::BTreeMap, io::Error as IoError};
 
 mod execute;
 mod leaf_keys;
@@ -26,9 +26,7 @@ fn observe_shadow_transition(
     observed: &mut bool,
 ) -> Result<()> {
     *observed |= barriers.iter().any(|barrier| barrier.resource == shadow);
-    if !*observed {
-        return Err(anyhow!("{label} lost its compiled shadow transition"));
-    }
+    reject_if!(!*observed => anyhow!("{label} lost its compiled shadow transition"));
     Ok(())
 }
 
@@ -37,52 +35,75 @@ fn validate_resolve_transition(
     handles: &super::render_graph::TerrainGraphHandles,
     barriers: &[&crate::core::framegraph_impl::ResourceBarrier],
 ) -> Result<()> {
-    let source = handles.media.map_or(handles.beauty, |media| media.composite);
-    let resource = graph.resource(source).ok_or_else(|| anyhow!("terrain.resolve has no compiled input"))?;
+    let source = handles
+        .media
+        .map_or(handles.beauty, |media| media.composite);
+    let resource = graph
+        .resource(source)
+        .or_failure("terrain.resolve has no compiled input")?;
     // SampledTexture does not model a storage-write transition. The media
     // composite is already ordered before resolve by its declared read edge.
-    if resource.desc.resource_type != crate::core::framegraph_impl::ResourceType::SampledTexture
-        && !barriers.iter().any(|barrier| barrier.resource == source)
-    {
-        return Err(anyhow!("terrain.resolve lost its compiled beauty transition"));
-    }
+    reject_if!(resource.desc.resource_type != crate::core::framegraph_impl::ResourceType::SampledTexture
+        && !barriers.iter().any(|barrier| barrier.resource == source) =>
+        anyhow!("terrain.resolve lost its compiled beauty transition"));
     Ok(())
 }
 
-fn restore_texture(
-    context: &RendererPassContext<'_>,
+/// One color attachment in the native terrain graph cache.
+struct CachedColorTarget {
     handle: ResourceHandle,
-    payload: &[u8],
     width: u32,
     height: u32,
-    layers: u32,
+    kind: super::anamnesis::BlobKind,
     bytes_per_pixel: u32,
-    aspect: wgpu::TextureAspect,
-) -> Result<()> {
-    context.queue().write_texture(
-        wgpu::ImageCopyTexture {
-            texture: context.texture(handle)?,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect,
-        },
-        payload,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(
-                width
-                    .checked_mul(bytes_per_pixel)
-                    .ok_or_else(|| anyhow!("terrain cache row stride overflow"))?,
-            ),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: layers,
-        },
-    );
-    Ok(())
+}
+
+impl CachedColorTarget {
+    fn capture(
+        &self,
+        execution: &mut RendererGraphExecution,
+        enabled: bool,
+    ) -> Result<GraphPassOutcome> {
+        return_if!(!enabled => Ok(GraphPassOutcome::Executed(Vec::new())));
+        let bytes = execution.read_texture_tight(
+            self.handle,
+            self.width,
+            self.height,
+            1,
+            self.bytes_per_pixel,
+            wgpu::TextureAspect::All,
+        )?;
+        let blob = super::anamnesis::encode_blob(self.kind, self.width, self.height, 1, &bytes);
+        Ok(GraphPassOutcome::Executed(blob))
+    }
+
+    fn restore(
+        &self,
+        execution: &mut RendererGraphExecution,
+        pass: &str,
+        blob: &[u8],
+    ) -> Result<GraphPassOutcome> {
+        use crate::core::gpu_types::descriptor;
+        let payload = super::anamnesis::require_blob(blob, self.kind, self.width, self.height, 1)?;
+        execution.run_pass(pass, |context| {
+            context.queue().write_texture(
+                descriptor::image_copy_aspect(
+                    context.texture(self.handle)?,
+                    wgpu::TextureAspect::All,
+                ),
+                payload,
+                descriptor::image_data_layout(
+                    self.width
+                        .checked_mul(self.bytes_per_pixel)
+                        .or_failure("terrain cache row stride overflow")?,
+                    self.height,
+                ),
+                crate::core::texture_layout::extent_2d(self.width, self.height),
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+        Ok(GraphPassOutcome::Restored)
+    }
 }
 
 impl TerrainScene {
@@ -110,13 +131,7 @@ impl TerrainScene {
         let cache = if media_enabled { None } else { cache };
 
         self.prepare_frame_lighting(decoded)?;
-        let mut height_inputs = self.upload_height_inputs(heightmap, water_mask, params)?;
-        self.prepare_geometry(
-            params,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            height_inputs.terrain_data_hash,
-        )?;
+        let mut height_inputs = self.prepare_height_inputs(heightmap, water_mask, params)?;
         let probe_world_span = if is_mesh_camera_mode(&params.camera_mode)
             || is_clipmap_camera_mode(&params.camera_mode)
         {
@@ -124,43 +139,22 @@ impl TerrainScene {
         } else {
             1.0
         };
-        super::probes::prepare_probes(
-            self,
-            &decoded.probes,
-            probe_world_span,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            params.z_scale,
-            height_inputs.terrain_data_hash,
-        )?;
-        super::probes::prepare_reflection_probes(
-            self,
-            &decoded.reflection_probes,
+        let materials = self.prepare_frame_materials(
             material_set,
             env_maps,
             params,
             decoded,
+            &height_inputs,
             probe_world_span,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            params.z_scale,
-            height_inputs.terrain_data_hash,
-        )?;
-        let materials = self.prepare_material_context_with_mode(
-            material_set,
-            params,
-            decoded,
             media_enabled,
             cache.map(|options| &options.material_maps),
         )?;
         if media_enabled {
             self.prepare_realtime_media_terrain_trace(
-                &params.camera_mode,
+                params,
                 &height_inputs.heightmap_data,
                 (height_inputs.width, height_inputs.height),
                 height_inputs.terrain_data_hash,
-                params.terrain_span,
-                params.z_scale,
                 materials.terrain_trace_albedo,
             )?;
         }
@@ -173,53 +167,24 @@ impl TerrainScene {
         super::runtime_contract::record_observation(
             "terrain.render_internal",
             &uniforms,
-            &materials.shading_uniforms,
-            &materials.overlay_binding.uniform,
-            &height_inputs.heightmap_data,
-            height_inputs.width,
-            height_inputs.height,
-            &super::water_reflection::WaterReflectionUniforms::disabled()
-                .with_optics(&params.water_optics),
-            height_inputs.water_mask_max,
+            &materials,
+            &height_inputs,
+            params,
         )
         .map_err(anyhow::Error::msg)?;
         let prepared_bytes = bytemuck::cast_slice(&uniforms).to_vec();
-        let uniform_buffer = Arc::new(tracked_create_buffer_init(
+        let uniform_buffer = Arc::new(tracked_updatable_uniform_buffer(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.uniform_buffer"),
-                contents: &prepared_bytes,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+            "terrain.uniform_buffer",
+            &prepared_bytes,
         )?);
         let ibl_bind_group = self.prepare_ibl_bind_group(env_maps)?;
-        let lut_texture_uploaded = if params.height_curve_mode.as_str() == "lut" {
-            params
-                .height_curve_lut
-                .as_ref()
-                .map(|lut| self.upload_height_curve_lut(lut.as_ref().as_slice()))
-                .transpose()?
-        } else {
-            None
-        };
-        let height_curve_view = lut_texture_uploaded
-            .as_ref()
-            .map(|(texture, _)| texture.create_view(&wgpu::TextureViewDescriptor::default()))
-            .unwrap_or_else(|| {
-                self._height_curve_identity_texture
-                    .create_view(&wgpu::TextureViewDescriptor::default())
-            });
+        let lut_texture_uploaded = self.prepare_height_curve(params)?;
+        let height_curve_view = self.height_curve_view(lut_texture_uploaded.as_ref());
         let requested_msaa = params.msaa_samples.max(1);
         let render_format = terrain_internal_color_format(media_enabled, self.color_format);
-        let effective_msaa = select_effective_msaa(requested_msaa, render_format, &self.adapter);
-        if effective_msaa != requested_msaa {
-            log::warn!(
-                "MSAA: requested {} not supported for {:?}; using {}",
-                requested_msaa,
-                render_format,
-                effective_msaa
-            );
-        }
+        let effective_msaa =
+            select_effective_msaa(requested_msaa, render_format, &self.adapter, module_path!());
         let shader = self.forward_shader_for_draw(
             params,
             shadow_technique,
@@ -232,10 +197,9 @@ impl TerrainScene {
             render_format,
             shader,
         )?;
-        let render_targets = if media_enabled {
-            self.create_realtime_media_render_targets(params)?
-        } else {
-            self.create_render_targets(params, requested_msaa, effective_msaa)?
+        let render_targets = select_value! {
+            media_enabled => self.create_realtime_media_render_targets(params)?;
+            otherwise self.create_render_targets(params, requested_msaa, effective_msaa)?,
         };
         let (color_blob_kind, color_stride) =
             super::anamnesis::color_blob_format(self.color_format)?;
@@ -298,6 +262,21 @@ impl TerrainScene {
             if media_enabled { 8 } else { 4 }
         );
         let handles = graph_bundle.handles;
+        let color_target = |handle, width, height| CachedColorTarget {
+            handle,
+            width,
+            height,
+            kind: color_blob_kind,
+            bytes_per_pixel: color_stride,
+        };
+        repeat_calls! { bind [function color_target];
+            beauty => (
+                handles.beauty,
+                render_targets.internal_width,
+                render_targets.internal_height,
+            ),
+            resolved => (handles.resolved, render_targets.out_width, render_targets.out_height),
+        };
         let scheduler_plan = graph_bundle.plan.clone();
         let mut execution = graph_bundle
             .plan
@@ -307,13 +286,12 @@ impl TerrainScene {
         execution.bind_texture(handles.shadow, shadow_maps.clone())?;
         execution.bind_texture(handles.beauty, render_targets.internal_texture.clone())?;
         execution.bind_texture(handles.resolved, render_targets.resolved_texture.clone())?;
-        if let Some(media_handles) = handles.media {
+        apply_if!(let Some(media_handles) = handles.media =>
             self.bind_realtime_media_graph_resources(
                 &mut execution,
                 media_handles,
                 render_targets._depth_texture.clone(),
-            )?;
-        }
+            )?);
 
         let mut scheduler = match cache {
             Some(options) => GraphScheduler::new(
@@ -330,7 +308,9 @@ impl TerrainScene {
             .map(|options| leaf_key(&options.height_bytes))
             .unwrap_or_else(|| leaf_key(bytemuck::cast_slice(&height_inputs.heightmap_data)));
         let leaf_keys = leaf_keys::terrain_graph_leaf_keys(
-            &handles, source_key, self.realtime_media_graph_input_keys()?,
+            &handles,
+            source_key,
+            self.realtime_media_graph_input_keys()?,
         )?;
         let mut shadow_setup = None;
         let mut shadow_transition_observed = false;
@@ -409,9 +389,8 @@ impl TerrainScene {
                     ) => {
                         observe_shadow_transition("terrain.forward", barriers, handles.shadow,
                             &mut shadow_transition_observed)?;
-                        let setup = shadow_setup.as_ref().ok_or_else(|| {
-                            anyhow!("terrain.forward has no materialized shadow state")
-                        })?;
+                        let setup = shadow_setup.as_ref()
+                            .or_failure("terrain.forward has no materialized shadow state")?;
                         let forward_submission = execution.run_pass("terrain.forward", |context| {
                             let encoder = context.encoder();
                             let vt_scope = ts_begin(&mut timing, encoder, "terrain.material_vt");
@@ -425,31 +404,9 @@ impl TerrainScene {
                             )?;
                             material_vt_started = true;
                             ts_end(&mut timing, encoder, vt_scope, 0);
-                            let ao_scope = ts_begin(&mut timing, encoder, "terrain.height_ao");
-                            let height_ao = self.compute_height_ao_pass(
-                                encoder,
-                                &height_inputs.heightmap_view,
-                                render_targets.internal_width,
-                                render_targets.internal_height,
-                                height_inputs.width,
-                                height_inputs.height,
-                                params,
-                                decoded,
+                            let (height_ao, sun_vis) = self.encode_heightfield_lighting(
+                                encoder, &mut timing, &height_inputs, &render_targets, params, decoded,
                             )?;
-                            ts_end(&mut timing, encoder, ao_scope, 0);
-                            let sun_scope =
-                                ts_begin(&mut timing, encoder, "terrain.sun_visibility");
-                            let sun_vis = self.compute_sun_visibility_pass(
-                                encoder,
-                                &height_inputs.heightmap_view,
-                                render_targets.internal_width,
-                                render_targets.internal_height,
-                                height_inputs.width,
-                                height_inputs.height,
-                                params,
-                                decoded,
-                            )?;
-                            ts_end(&mut timing, encoder, sun_scope, 0);
                             self.encode_forward_pass(
                                 encoder,
                                 params,
@@ -485,73 +442,28 @@ impl TerrainScene {
                                 if let Some(selection) = staged_lod_selection.take() {
                                     submitted_lod_provenance = Some(selection.provenance);
                                     if let Some(ticket) = selection.ticket {
-                                        if !self
+                                        reject_if!(!self
                                             .geometry_provider()?
-                                            .mark_lod_selection_submitted(ticket)
-                                        {
-                                            return Err(anyhow!(
-                                                "submitted terrain LOD command buffer lost its exact readback ticket"
-                                            ));
-                                        }
+                                            .mark_lod_selection_submitted(ticket) => anyhow!(
+                                            "submitted terrain LOD command buffer lost its exact readback ticket"
+                                        ));
                                     }
                                 }
                             }
                             Err(error) => {
-                                if let Some(ticket) = staged_lod_selection
+                                apply_if!(let Some(ticket) = staged_lod_selection
                                     .take()
-                                    .and_then(|selection| selection.ticket)
-                                {
-                                    self.geometry_provider()?.cancel_lod_selection(ticket);
-                                }
+                                    .and_then(|selection| selection.ticket) =>
+                                    self.geometry_provider()?.cancel_lod_selection(ticket));
                                 return Err(error);
                             }
                         }
-                        Ok(GraphPassOutcome::Executed(if capture_output {
-                            let payload = execution.read_texture_tight(
-                                handles.beauty,
-                                render_targets.internal_width,
-                                render_targets.internal_height,
-                                1,
-                                color_stride,
-                                wgpu::TextureAspect::All,
-                            )?;
-                            super::anamnesis::encode_blob(
-                                color_blob_kind,
-                                render_targets.internal_width,
-                                render_targets.internal_height,
-                                1,
-                                &payload,
-                            )
-                        } else {
-                            Vec::new()
-                        }))
+                        beauty.capture(&mut execution, capture_output)
                     }
                     ("terrain.forward", GraphPassAction::Restore { blob, barriers }) => {
-                        if barriers.is_empty() {
-                            return Err(anyhow!(
-                                "terrain.forward restore lost its compiled shadow transition"
-                            ));
-                        }
-                        let payload = super::anamnesis::require_blob(
-                            blob,
-                            color_blob_kind,
-                            render_targets.internal_width,
-                            render_targets.internal_height,
-                            1,
-                        )?;
-                        execution.run_pass("terrain.forward", |context| {
-                            restore_texture(
-                                context,
-                                handles.beauty,
-                                payload,
-                                render_targets.internal_width,
-                                render_targets.internal_height,
-                                1,
-                                color_stride,
-                                wgpu::TextureAspect::All,
-                            )
-                        })?;
-                        Ok(GraphPassOutcome::Restored)
+                        reject_if!(barriers.is_empty() =>
+                            anyhow!("terrain.forward restore lost its compiled shadow transition"));
+                        beauty.restore(&mut execution, "terrain.forward", blob)
                     }
                     ("nephele.media.cloudlight", GraphPassAction::Execute { .. }) => {
                         execution.run_pass("nephele.media.cloudlight", |context| {
@@ -567,44 +479,18 @@ impl TerrainScene {
                         observe_shadow_transition("nephele.media.inject", barriers, handles.shadow,
                             &mut shadow_transition_observed)?;
                         execution.run_pass("nephele.media.inject", |context| {
-                            self.encode_attached_realtime_media_inject_for_terrain(
-                                context.encoder(),
-                                params,
-                                decoded,
-                            )?
-                            .ok_or_else(|| {
-                                anyhow!("media graph executed without attached resources")
-                            })?;
-                            Ok::<_, anyhow::Error>(())
+                            self.encode_attached_realtime_media_inject_for_terrain(context.encoder(), params, decoded)
                         })?;
                         Ok(GraphPassOutcome::Executed(Vec::new()))
                     }
-                    ("nephele.media.integrate", GraphPassAction::Execute { .. }) => {
-                        execution.run_pass("nephele.media.integrate", |context| {
-                            self.encode_attached_realtime_media_integrate(
-                                context.encoder(),
-                                &render_targets.depth_view,
-                            )?;
-                            Ok::<_, anyhow::Error>(())
-                        })?;
-                        Ok(GraphPassOutcome::Executed(Vec::new()))
-                    }
-                    ("nephele.media.composite", GraphPassAction::Execute { .. }) => {
-                        execution.run_pass("nephele.media.composite", |context| {
-                            self.encode_attached_realtime_media_composite(
-                                context.encoder(),
-                                &render_targets.internal_view,
-                            )
-                        })?;
-                        Ok(GraphPassOutcome::Executed(Vec::new()))
-                    }
-                    ("nephele.media.history.commit", GraphPassAction::Execute { .. }) => {
-                        execution.run_pass("nephele.media.history.commit", |context| {
-                            self.commit_attached_realtime_media_history(
-                                context.encoder(),
-                                &render_targets._depth_texture,
-                            )?;
-                            Ok::<_, anyhow::Error>(())
+                    (
+                        stage @ ("nephele.media.integrate"
+                            | "nephele.media.composite"
+                            | "nephele.media.history.commit"),
+                        GraphPassAction::Execute { .. },
+                    ) => {
+                        execution.run_pass(stage, |context| {
+                            self.encode_terrain_media_post_pass(stage, context.encoder(), &render_targets)
                         })?;
                         Ok(GraphPassOutcome::Executed(Vec::new()))
                     }
@@ -630,58 +516,16 @@ impl TerrainScene {
                                 self.resolve_output(encoder, params, decoded, &render_targets)?;
                             }
                             ts_end(&mut timing, encoder, scope, 1);
-                            if material_vt_started {
-                                self.stage_material_vt_feedback_readback(encoder)?;
-                            }
+                            apply_if!(material_vt_started =>
+                                self.stage_material_vt_feedback_readback(encoder)?);
                             Ok::<_, anyhow::Error>(())
                         })?;
-                        Ok(GraphPassOutcome::Executed(if capture_output {
-                            let payload = execution.read_texture_tight(
-                                handles.resolved,
-                                render_targets.out_width,
-                                render_targets.out_height,
-                                1,
-                                color_stride,
-                                wgpu::TextureAspect::All,
-                            )?;
-                            super::anamnesis::encode_blob(
-                                color_blob_kind,
-                                render_targets.out_width,
-                                render_targets.out_height,
-                                1,
-                                &payload,
-                            )
-                        } else {
-                            Vec::new()
-                        }))
+                        resolved.capture(&mut execution, capture_output)
                     }
                     ("terrain.resolve", GraphPassAction::Restore { blob, barriers }) => {
-                        if barriers.is_empty() {
-                            return Err(anyhow!(
-                                "terrain.resolve restore lost its compiled beauty transition"
-                            ));
-                        }
-                        let payload = super::anamnesis::require_blob(
-                            blob,
-                            color_blob_kind,
-                            render_targets.out_width,
-                            render_targets.out_height,
-                            1,
-                        )?;
-                        execution.run_pass("terrain.resolve", |context| {
-                            restore_texture(
-                                context,
-                                handles.resolved,
-                                payload,
-                                render_targets.out_width,
-                                render_targets.out_height,
-                                1,
-                                color_stride,
-                                wgpu::TextureAspect::All,
-                            )?;
-                            Ok::<_, anyhow::Error>(())
-                        })?;
-                        Ok(GraphPassOutcome::Restored)
+                        reject_if!(barriers.is_empty() =>
+                            anyhow!("terrain.resolve restore lost its compiled beauty transition"));
+                        resolved.restore(&mut execution, "terrain.resolve", blob)
                     }
                     (label, _) => Err(anyhow!("unexpected native terrain graph pass {label:?}")),
                     }
@@ -691,16 +535,13 @@ impl TerrainScene {
             .map_err(io_error)?;
         let submitted = execution.finish()?;
         self.last_anamnesis_pass_keys = if cache.is_some() {
-            scheduler_plan
-                .ordered_passes()
-                .filter_map(|pass| {
-                    pass.writes.first().and_then(|handle| {
-                        resource_keys
-                            .get(handle)
-                            .map(|key| (pass.name.clone(), key.to_hex()))
-                    })
+            crate::util::filter_map_collect(scheduler_plan.ordered_passes(), |pass| {
+                pass.writes.first().and_then(|handle| {
+                    resource_keys
+                        .get(handle)
+                        .map(|key| (pass.name.clone(), key.to_hex()))
                 })
-                .collect()
+            })
         } else {
             std::collections::BTreeMap::new()
         };
@@ -719,9 +560,7 @@ impl TerrainScene {
             (height_inputs.width, height_inputs.height),
             submitted_lod_provenance,
         )?;
-        if material_vt_started {
-            self.finish_material_vt_frame()?;
-        }
+        apply_if!(material_vt_started => self.finish_material_vt_frame()?);
         if hzb_frame_staged {
             let (_, view, proj) = Self::build_camera_matrices(params);
             if let Some(culler) = self.two_phase_culler.as_mut() {
@@ -732,16 +571,12 @@ impl TerrainScene {
             self.culling_stats = crate::terrain::culling::two_phase::CullingStats::default();
             crate::terrain::culling::two_phase::publish_stats(self.culling_stats);
         }
-        if visibility_frame_staged {
+        apply_if!(visibility_frame_staged =>
             self.finish_visibility_frame()?;
-        } else {
-            super::visibility_buffer::publish_stats(Default::default());
-        }
+            otherwise super::visibility_buffer::publish_stats(Default::default()));
         self.record_render_timings(&mut timing);
         self.store_render_timing(timing);
-        if let Some(context) = &self.gpu_generation {
-            context.check_live()?;
-        }
+        apply_if!(let Some(context) = &self.gpu_generation => context.check_live()?);
         scheduler.commit_cache_writes()?;
         self.finish_certificate_capture(certificate_capture)?;
         let report = scheduler.into_report();

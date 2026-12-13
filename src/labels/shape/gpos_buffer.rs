@@ -2,38 +2,27 @@ use super::super::{gsub::Glyph, ShapedGlyph, TextError};
 use crate::labels::font::to_q26_6;
 use ttf_parser::GlyphId;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PositioningGlyph {
-    pub id: GlyphId,
-    pub cluster: u32,
-    pub x_advance: i32,
-    pub y_advance: i32,
-    pub x_offset: i32,
-    pub y_offset: i32,
-    pub attached_to: Option<usize>,
-    pub component_clusters: Vec<u32>,
-    pub ligature_component: Option<u16>,
+crate::core::record_with_constructor! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct PositioningGlyph {
+        pub id: GlyphId,
+        pub cluster: u32,
+    }
+    => defaults {
+        pub x_advance: i32 = 0,
+        pub y_advance: i32 = 0,
+        pub x_offset: i32 = 0,
+        pub y_offset: i32 = 0,
+        pub attached_to: Option<usize> = None,
+        pub component_clusters: Vec<u32> = vec![cluster],
+        pub ligature_component: Option<u16> = None,
+    }
+    pub fn new(fields);
 }
 
 impl PositioningGlyph {
-    pub fn new(id: GlyphId, cluster: u32) -> Self {
-        Self {
-            id,
-            cluster,
-            x_advance: 0,
-            y_advance: 0,
-            x_offset: 0,
-            y_offset: 0,
-            attached_to: None,
-            component_clusters: vec![cluster],
-            ligature_component: None,
-        }
-    }
-
     pub fn normalize(self, font_index: usize, units_per_em: u16) -> Result<ShapedGlyph, TextError> {
-        if units_per_em == 0 {
-            return Err(TextError::MalformedOpenType("head unitsPerEm"));
-        }
+        reject_if!(units_per_em == 0 => TextError::MalformedOpenType("head unitsPerEm"));
         Ok(ShapedGlyph {
             glyph_id: self.id.0,
             font_index,

@@ -47,13 +47,12 @@ fn apply_hebrew_mark_exception(source: &BTreeMap<usize, char>, glyphs: &mut [Gly
         let first = glyph_combining_class(source, &glyphs[index - 2]);
         let second = glyph_combining_class(source, &glyphs[index - 1]);
         let third = glyph_combining_class(source, &glyphs[index]);
-        if matches!(first, Some(20 | 21))
-            && matches!(second, Some(22 | 23))
-            && matches!(third, Some(25 | 220))
-        {
-            glyphs.swap(index - 1, index);
-            break;
-        }
+        exit_if!(
+            matches!(first, Some(20 | 21))
+                && matches!(second, Some(22 | 23))
+                && matches!(third, Some(25 | 220)) => glyphs.swap(index - 1, index);
+            break,
+        )
     }
 }
 

@@ -5,13 +5,15 @@
 
 use glam::{Mat4, Vec2, Vec3};
 
-/// 2D axis-aligned bounding box for coordinate mapping.
-#[derive(Debug, Clone, Copy)]
-pub struct Bounds2D {
-    /// Minimum corner (bottom-left in standard coordinates).
-    pub min: Vec2,
-    /// Maximum corner (top-right in standard coordinates).
-    pub max: Vec2,
+settings_with_defaults! {
+    /// 2D axis-aligned bounding box for coordinate mapping.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Bounds2D {
+        /// Minimum corner (bottom-left in standard coordinates).
+        pub min: Vec2 = Vec2::ZERO,
+        /// Maximum corner (top-right in standard coordinates).
+        pub max: Vec2 = Vec2::ONE,
+    }
 }
 
 impl Bounds2D {
@@ -53,9 +55,7 @@ impl Bounds2D {
 
     /// Create bounds from a set of points.
     pub fn from_points(points: &[Vec2]) -> Option<Self> {
-        if points.is_empty() {
-            return None;
-        }
+        return_if!(points.is_empty() => None);
 
         let mut bounds = Self {
             min: points[0],
@@ -74,15 +74,6 @@ impl Bounds2D {
         Self {
             min: self.min - Vec2::splat(padding),
             max: self.max + Vec2::splat(padding),
-        }
-    }
-}
-
-impl Default for Bounds2D {
-    fn default() -> Self {
-        Self {
-            min: Vec2::ZERO,
-            max: Vec2::ONE,
         }
     }
 }
@@ -112,9 +103,7 @@ pub fn project_3d_to_2d(point: Vec3, view_proj: &Mat4, viewport: (u32, u32)) -> 
     let clip = *view_proj * point.extend(1.0);
 
     // Behind camera check (w <= 0 means point is behind or at the camera plane)
-    if clip.w <= 0.0 {
-        return None;
-    }
+    return_if!(clip.w <= 0.0 => None);
 
     // Perspective division to NDC (Normalized Device Coordinates)
     // NDC range is [-1, 1] for x and y
@@ -186,10 +175,7 @@ pub fn project_2d_points_to_screen(
     bounds: &Bounds2D,
     viewport: (u32, u32),
 ) -> Vec<(f32, f32)> {
-    points
-        .iter()
-        .map(|p| project_2d_to_screen(*p, bounds, viewport))
-        .collect()
+    crate::util::map_collect(points.iter(), |p| project_2d_to_screen(*p, bounds, viewport))
 }
 
 /// Compute bounds from a collection of polygons and polylines.

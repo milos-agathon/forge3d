@@ -6,12 +6,10 @@
 // page-store builder in `stream` can ingest files that never fit in memory.
 // RELEVANT FILES: src/splat/mod.rs, src/splat/stream.rs, src/io/obj_read.rs
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::{fs::File, io::{BufRead, BufReader, BufWriter, Write}, path::Path};
 
 use super::{sh_rest_count, GaussianSplatCloud, ShRest};
-use crate::core::error::RenderError;
+use crate::core::error::{RenderError, OrError as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlyFormat {
@@ -122,12 +120,10 @@ pub struct SplatChunk {
 }
 
 impl SplatChunk {
-    pub fn len(&self) -> usize {
-        self.positions.len()
-    }
+    delegate_methods! {
+        pub fn len(&self) -> usize => positions.len;
 
-    pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
+        pub fn is_empty(&self) -> bool => positions.is_empty;
     }
 }
 
@@ -149,17 +145,13 @@ fn parse_header<R: BufRead>(reader: &mut R, path: &Path) -> Result<SplatPlyHeade
     let mut next_line = |reader: &mut R| -> Result<String, RenderError> {
         line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
-        if read == 0 {
-            return Err(format_error(path, "header ended before `end_header`"));
-        }
+        reject_if!(read == 0 => format_error(path, "header ended before `end_header`"));
         let text = std::str::from_utf8(&line)
             .map_err(|_| format_error(path, "header is not valid ASCII"))?;
         Ok(text.trim_end_matches(['\n', '\r']).to_string())
     };
 
-    if next_line(reader)?.trim() != "ply" {
-        return Err(format_error(path, "missing `ply` magic"));
-    }
+    reject_if!(next_line(reader)?.trim() != "ply" => format_error(path, "missing `ply` magic"));
     let mut format = None;
     let mut count = None;
     let mut properties: Vec<(String, PlyScalar)> = Vec::new();
@@ -190,9 +182,7 @@ fn parse_header<R: BufRead>(reader: &mut R, path: &Path) -> Result<SplatPlyHeade
                     .and_then(|value| value.parse::<usize>().ok())
                     .ok_or_else(|| format_error(path, "element line has no count"))?;
                 if name == "vertex" {
-                    if seen_vertex {
-                        return Err(format_error(path, "duplicate vertex element"));
-                    }
+                    reject_if!(seen_vertex => format_error(path, "duplicate vertex element"));
                     in_vertex = true;
                     seen_vertex = true;
                     count = Some(n);
@@ -210,16 +200,10 @@ fn parse_header<R: BufRead>(reader: &mut R, path: &Path) -> Result<SplatPlyHeade
                 }
             }
             Some("property") => {
-                if !in_vertex {
-                    continue;
-                }
+                continue_if!(!in_vertex);
                 let ty = tokens.next().unwrap_or("");
-                if ty == "list" {
-                    return Err(format_error(
-                        path,
-                        "list properties are not valid on a splat vertex element",
-                    ));
-                }
+                reject_if!(ty == "list" =>
+                    format_error(path, "list properties are not valid on a splat vertex element"));
                 let scalar = PlyScalar::parse(ty).ok_or_else(|| {
                     format_error(path, format!("unknown property type `{ty}`"))
                 })?;
@@ -251,22 +235,15 @@ fn parse_header<R: BufRead>(reader: &mut R, path: &Path) -> Result<SplatPlyHeade
                 )
             })
     };
-    let mut rest: Vec<(usize, usize)> = properties
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (name, _))| {
+    let mut rest: Vec<(usize, usize)> =
+        crate::util::filter_map_collect(properties.iter().enumerate(), |(index, (name, _))| {
             name.strip_prefix("f_rest_")
                 .and_then(|suffix| suffix.parse::<usize>().ok())
                 .map(|k| (k, index))
-        })
-        .collect();
+        });
     rest.sort_unstable();
-    if rest.iter().enumerate().any(|(i, (k, _))| *k != i) {
-        return Err(format_error(
-            path,
-            "f_rest_* properties are not a contiguous 0-based sequence",
-        ));
-    }
+    reject_if!(rest.iter().enumerate().any(|(i, (k, _))| *k != i) =>
+        format_error(path, "f_rest_* properties are not a contiguous 0-based sequence"));
     let sh_degree = match rest.len() {
         0 => 0,
         9 => 1,
@@ -328,13 +305,11 @@ impl SplatPlyReader<BufReader<File>> {
 }
 
 impl<R: BufRead> SplatPlyReader<R> {
-    pub fn header(&self) -> &SplatPlyHeader {
-        &self.header
-    }
+    field_getters! {
+        pub fn header(&self) -> &SplatPlyHeader = &header;
 
-    /// Splats not yet returned by `read_chunk`.
-    pub fn remaining(&self) -> usize {
-        self.remaining
+        /// Splats not yet returned by `read_chunk`.
+        pub fn remaining(&self) -> usize = remaining;
     }
 
     fn read_record(&mut self, values: &mut [f64]) -> Result<(), RenderError> {
@@ -342,34 +317,25 @@ impl<R: BufRead> SplatPlyReader<R> {
             PlyFormat::Ascii => {
                 self.line.clear();
                 loop {
-                    if self.reader.read_line(&mut self.line)? == 0 {
-                        return Err(RenderError::Upload(
-                            "splat PLY ended before every vertex record was read".into(),
-                        ));
-                    }
-                    if !self.line.trim().is_empty() {
-                        break;
-                    }
+                    reject_if!(self.reader.read_line(&mut self.line)? == 0 =>
+                        RenderError::upload("splat PLY ended before every vertex record was read"));
+                    break_if!(!self.line.trim().is_empty());
                     self.line.clear();
                 }
                 let mut tokens = self.line.split_whitespace();
                 for value in values.iter_mut() {
                     *value = tokens
                         .next()
-                        .and_then(|token| token.parse::<f64>().ok())
-                        .ok_or_else(|| {
-                            RenderError::Upload(
-                                "splat PLY ASCII record has a missing or non-numeric field".into(),
-                            )
-                        })?;
+                        .and_then(|token| token.parse::<f64>().ok()).or_message(
+                        RenderError::Upload,
+                        "splat PLY ASCII record has a missing or non-numeric field",
+                    )?;
                 }
             }
             PlyFormat::BinaryLittleEndian | PlyFormat::BinaryBigEndian => {
-                self.reader.read_exact(&mut self.record).map_err(|e| {
-                    RenderError::Upload(format!(
-                        "splat PLY ended before every vertex record was read: {e}"
-                    ))
-                })?;
+                self.reader.read_exact(&mut self.record).map_err(format_error!(block e => RenderError::Upload;
+                    "splat PLY ended before every vertex record was read: {e}"
+                ))?;
                 let big = self.header.format == PlyFormat::BinaryBigEndian;
                 for (index, value) in values.iter_mut().enumerate() {
                     let (_, scalar) = self.header.properties[index];
@@ -412,24 +378,21 @@ impl<R: BufRead> SplatPlyReader<R> {
                 .push(columns.scale.map(|c| narrow(values[c].exp())));
             let q = columns.rotation.map(|c| values[c]);
             let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if !(norm.is_finite() && norm > 1e-12) {
-                return Err(RenderError::Upload(format!(
+            reject_if!(!(norm.is_finite() && norm > 1e-12) =>
+                RenderError::Upload(format!(
                     "splat PLY record {} has a degenerate rotation quaternion",
                     self.header.count - self.remaining
                 )));
-            }
             chunk.rotations.push(q.map(|v| narrow(v / norm)));
             chunk
                 .opacities
                 .push(narrow(1.0 / (1.0 + (-values[columns.opacity]).exp())));
             chunk.sh0.push(columns.dc.map(|c| narrow(values[c])));
-            for k in 0..per_rest {
-                chunk.sh_rest.push([
-                    narrow(values[columns.rest[k]]),
-                    narrow(values[columns.rest[per_rest + k]]),
-                    narrow(values[columns.rest[2 * per_rest + k]]),
-                ]);
-            }
+            push_each!(chunk.sh_rest, for k in 0..per_rest => [
+                narrow(values[columns.rest[k]]),
+                narrow(values[columns.rest[per_rest + k]]),
+                narrow(values[columns.rest[2 * per_rest + k]]),
+            ]);
             self.remaining -= 1;
         }
         Ok(chunk)
@@ -496,28 +459,18 @@ pub fn save_gaussian_splats(
     out.write_all(header.as_bytes())?;
     let mut put = |value: f32| out.write_all(&value.to_le_bytes());
     for i in 0..cloud.len() {
-        for value in cloud.positions[i] {
-            put(value)?;
-        }
-        for value in cloud.sh0[i] {
-            put(value)?;
-        }
+        try_each!(value in cloud.positions[i] => put(value));
+        try_each!(value in cloud.sh0[i] => put(value));
         if let Some(rest) = &cloud.sh_rest {
             let coeffs = &rest.coeffs[i * per_rest..(i + 1) * per_rest];
             for channel in 0..3 {
-                for coeff in coeffs {
-                    put(coeff[channel])?;
-                }
+                try_each!(coeff in coeffs => put(coeff[channel]));
             }
         }
         let opacity = cloud.opacities[i].clamp(1e-6, 1.0 - 1e-6);
         put((opacity / (1.0 - opacity)).ln())?;
-        for value in cloud.scales[i] {
-            put(value.ln())?;
-        }
-        for value in cloud.rotations[i] {
-            put(value)?;
-        }
+        try_each!(value in cloud.scales[i] => put(value.ln()));
+        try_each!(value in cloud.rotations[i] => put(value));
     }
     out.flush()?;
     Ok(())

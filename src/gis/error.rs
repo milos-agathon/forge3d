@@ -1,6 +1,4 @@
-use std::fmt;
-use std::io;
-use std::path::PathBuf;
+use std::{fmt, io, path::PathBuf};
 
 #[derive(Debug)]
 pub enum GisError {
@@ -42,6 +40,48 @@ pub enum GisError {
 }
 
 impl GisError {
+    message_constructors! {
+        argument_message => InvalidArgument,
+        raster_message => InvalidRaster,
+        crs_message => InvalidCrs,
+        transform_message => InvalidTransform,
+    }
+}
+
+// Use one spelling for the string prefix carried alongside these public error variants.
+macro_rules! classified_errors {
+    ($($method:ident => $variant:ident),+ $(,)?) => {
+        $(
+            pub(super) fn $method(detail: impl fmt::Display) -> Self {
+                Self::$variant(format!(concat!(stringify!($method), ": {}"), detail))
+            }
+        )+
+    };
+}
+
+impl GisError {
+    classified_errors! {
+        backend_unavailable => BackendUnavailable,
+        crs_mismatch => CrsMismatch,
+        invalid_argument => InvalidArgument,
+        invalid_bounds => InvalidBounds,
+        invalid_crs => InvalidCrs,
+        invalid_geometry => InvalidGeometry,
+        missing_crs => MissingCrs,
+        missing_transform => MissingTransform,
+        resampling_required => ResamplingRequired,
+        shape_mismatch => ShapeMismatch,
+        unsupported_dtype => UnsupportedDType,
+        unsupported_driver => UnsupportedDriver,
+        unsupported_resampling_method => UnsupportedResamplingMethod,
+    }
+
+    #[cfg(feature = "extension-module")]
+    classified_errors! {
+        invalid_nodata => InvalidNodata,
+        io => Io,
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             GisError::NotFound(_) => "NotFound",

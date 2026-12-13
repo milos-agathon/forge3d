@@ -1,6 +1,7 @@
+#[cfg(feature = "enable-gpu-instancing")]
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _};
 use super::*;
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     // -----------------------------
@@ -22,23 +23,14 @@ impl Scene {
     ) -> PyResult<usize> {
         let _allocation_scope = self.allocation_owner.activate();
         let pos = positions.as_array();
-        if pos.ndim() != 2 || pos.shape()[1] != 3 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "positions must have shape (N,3)",
-            ));
-        }
+        reject_if!(pos.ndim() != 2 || pos.shape()[1] != 3 =>
+            pyo3::exceptions::PyValueError::new_err("positions must have shape (N,3)"));
         let idx = indices.as_array();
-        if idx.ndim() != 2 || idx.shape()[1] != 3 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "indices must have shape (M,3)",
-            ));
-        }
+        reject_if!(idx.ndim() != 2 || idx.shape()[1] != 3 =>
+            pyo3::exceptions::PyValueError::new_err("indices must have shape (M,3)"));
         let trs = transforms.as_array();
-        if trs.ndim() != 2 || trs.shape()[1] != 16 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "transforms must have shape (K,16) row-major 4x4",
-            ));
-        }
+        reject_if!(trs.ndim() != 2 || trs.shape()[1] != 16 =>
+            pyo3::exceptions::PyValueError::new_err("transforms must have shape (K,16) row-major 4x4"));
 
         let g = self.gpu_generation.checked_lease()?;
 
@@ -51,11 +43,8 @@ impl Scene {
         for i in 0..nv {
             let p = [pos[[i, 0]], pos[[i, 1]], pos[[i, 2]]];
             let n = if let Some(nrm) = n_opt.as_ref() {
-                if nrm.ndim() == 2 && nrm.shape()[1] == 3 {
-                    [nrm[[i, 0]], nrm[[i, 1]], nrm[[i, 2]]]
-                } else {
-                    [0.0, 0.0, 1.0]
-                }
+                select_value!(nrm.ndim() == 2 && nrm.shape()[1] == 3 =>
+                    [nrm[[i, 0]], nrm[[i, 1]], nrm[[i, 2]]]; otherwise [0.0, 0.0, 1.0])
             } else {
                 [0.0, 0.0, 1.0]
             };
@@ -68,24 +57,8 @@ impl Scene {
         // Upload vertex/index buffers
         let vsize = (verts.len() * std::mem::size_of::<Vpn>()) as u64;
         let isize = (idx.len() * std::mem::size_of::<u32>()) as u64;
-        let vbuf = crate::core::resource_tracker::tracked_create_buffer(
-            &g.device,
-            &wgpu::BufferDescriptor {
-                label: Some("scene-instanced-vbuf"),
-                size: vsize,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let ibuf = crate::core::resource_tracker::tracked_create_buffer(
-            &g.device,
-            &wgpu::BufferDescriptor {
-                label: Some("scene-instanced-ibuf"),
-                size: isize,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let vbuf = g.device.tracked_vertex_upload("scene-instanced-vbuf", vsize)?;
+        let ibuf = g.device.tracked_index_upload("scene-instanced-ibuf", isize)?;
         g.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&verts));
         // Flatten indices to u32
         let mut inds: Vec<u32> = Vec::with_capacity(idx.len());
@@ -107,25 +80,16 @@ impl Scene {
             ];
             packed.extend_from_slice(&cm);
         }
-        let instbuf = crate::core::resource_tracker::tracked_create_buffer(
-            &g.device,
-            &wgpu::BufferDescriptor {
-                label: Some("scene-instanced-instbuf"),
-                size: (packed.len() * std::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        let instbuf = g.device.tracked_vertex_upload(
+            "scene-instanced-instbuf", (packed.len() * std::mem::size_of::<f32>()) as u64,
         )?;
-        g.queue
-            .write_buffer(&instbuf, 0, bytemuck::cast_slice(&packed));
+        g.queue.write_slice(&instbuf, &packed);
 
         // Ensure renderer exists (defensive)
         if self.mesh_instanced_renderer.is_none() {
-            let depth_format = if self.sample_count > 1 {
-                Some(wgpu::TextureFormat::Depth32Float)
-            } else {
-                None
-            };
+            let depth_format = option_if!(
+                self.sample_count > 1 => wgpu::TextureFormat::Depth32Float,
+            );
             self.mesh_instanced_renderer = Some(
                 crate::render::mesh_instanced::MeshInstancedRenderer::new(
                     &g.device,
@@ -169,17 +133,11 @@ impl Scene {
         transforms: PyReadonlyArray2<'_, f32>,
     ) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        if batch_index >= self.instanced_batches.len() {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "instanced batch index out of range",
-            ));
-        }
+        reject_if!(batch_index >= self.instanced_batches.len() =>
+            pyo3::exceptions::PyIndexError::new_err("instanced batch index out of range"));
         let trs = transforms.as_array();
-        if trs.ndim() != 2 || trs.shape()[1] != 16 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "transforms must have shape (K,16) row-major 4x4",
-            ));
-        }
+        reject_if!(trs.ndim() != 2 || trs.shape()[1] != 16 =>
+            pyo3::exceptions::PyValueError::new_err("transforms must have shape (K,16) row-major 4x4"));
         let g = self.gpu_generation.checked_lease()?;
         let ni = trs.shape()[0];
         let mut packed: Vec<f32> = Vec::with_capacity(ni * 16);
@@ -192,17 +150,10 @@ impl Scene {
         }
         let b = &mut self.instanced_batches[batch_index];
         // Recreate buffer if needed (simplified: recreate always to match size)
-        b.instbuf = crate::core::resource_tracker::tracked_create_buffer(
-            &g.device,
-            &wgpu::BufferDescriptor {
-                label: Some("scene-instanced-instbuf"),
-                size: (packed.len() * std::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        b.instbuf = g.device.tracked_vertex_upload(
+            "scene-instanced-instbuf", (packed.len() * std::mem::size_of::<f32>()) as u64,
         )?;
-        g.queue
-            .write_buffer(&b.instbuf, 0, bytemuck::cast_slice(&packed));
+        g.queue.write_slice(&b.instbuf, &packed);
         b.instance_count = ni as u32;
         Ok(())
     }

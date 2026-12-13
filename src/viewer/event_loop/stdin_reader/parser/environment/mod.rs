@@ -2,9 +2,12 @@ mod atmosphere;
 mod ibl;
 mod lighting;
 mod misc;
-mod parse;
 
 use crate::viewer::viewer_enums::ViewerCmd;
+
+fn is_enabled(arg: &str) -> bool {
+    matches!(arg, "on" | "1" | "true")
+}
 
 pub(super) fn parse_environment_command(line: &str) -> Option<Vec<ViewerCmd>> {
     lighting::parse_brdf_and_lighting(line)

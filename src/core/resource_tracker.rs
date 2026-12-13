@@ -1,7 +1,9 @@
 use crate::core::error::RenderError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::gpu::{GpuGeneration, GpuHandleGeneration};
-use crate::core::memory_tracker::{calculate_texture_size, global_tracker, is_host_visible_usage};
+use crate::core::memory_tracker::{
+    calculate_texture_size, global_tracker, is_host_visible_usage, release_bytes,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -260,123 +262,109 @@ impl OwnerGroupReport {
         self.current_host_visible_bytes
             .saturating_add(self.current_device_local_bytes)
     }
+
+    fn current_bytes_mut(&mut self, host_visible: bool) -> &mut u64 {
+        if host_visible {
+            &mut self.current_host_visible_bytes
+        } else {
+            &mut self.current_device_local_bytes
+        }
+    }
+
+    fn add_bytes(&mut self, entry: &LedgerEntry) -> u64 {
+        let bytes = self.current_bytes_mut(entry.host_visible);
+        *bytes += entry.bytes;
+        *bytes
+    }
+
+    fn release_bytes(&mut self, entry: &LedgerEntry) {
+        let bytes = self.current_bytes_mut(entry.host_visible);
+        *bytes = bytes.saturating_sub(entry.bytes);
+    }
+
+    fn add_label_bytes(&mut self, entry: &LedgerEntry) -> u64 {
+        let bytes = self.by_label.entry(entry.label.clone()).or_insert(0);
+        *bytes += entry.bytes;
+        *bytes
+    }
+
+    fn release_label_bytes(&mut self, entry: &LedgerEntry) {
+        if let Some(bytes) = self.by_label.get_mut(&entry.label) {
+            *bytes = bytes.saturating_sub(entry.bytes);
+            if *bytes == 0 {
+                self.by_label.remove(&entry.label);
+            }
+        }
+    }
+
+    fn record_peak(&mut self) {
+        self.peak_total_bytes = self.peak_total_bytes.max(self.current_total_bytes());
+    }
 }
 
-#[derive(Default)]
-struct OwnerGroupState {
-    current_host_visible: u64,
-    current_device_local: u64,
-    peak_total: u64,
-    by_label: BTreeMap<String, u64>,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct LedgerCapture {
     ids: HashSet<u64>,
-    current_host_visible: u64,
-    current_device_local: u64,
+    live: OwnerGroupReport,
     peak_host_visible: u64,
     peak_device_local: u64,
-    peak_total: u64,
-    current_by_label: BTreeMap<String, u64>,
     peak_by_label: BTreeMap<String, u64>,
 }
 
 impl LedgerCapture {
     fn new(entries: &HashMap<u64, LedgerEntry>, owner_ids: &[u64]) -> Self {
-        let owners: HashSet<u64> = owner_ids.iter().copied().collect();
-        let mut capture = Self {
-            ids: HashSet::new(),
-            current_host_visible: 0,
-            current_device_local: 0,
-            peak_host_visible: 0,
-            peak_device_local: 0,
-            peak_total: 0,
-            current_by_label: BTreeMap::new(),
-            peak_by_label: BTreeMap::new(),
-        };
+        let owners = owner_ids.iter().copied().collect();
+        let mut capture = Self::default();
+        capture.include_owners(entries, &owners);
+        capture
+    }
+
+    fn include_owners(&mut self, entries: &HashMap<u64, LedgerEntry>, owners: &HashSet<u64>) {
         for (&id, entry) in entries {
             if entry.owner_id.is_some_and(|owner| owners.contains(&owner)) {
-                capture.add(id, entry);
+                self.add(id, entry);
             }
         }
-        capture
     }
 
     fn add(&mut self, id: u64, entry: &LedgerEntry) {
         if !self.ids.insert(id) {
             return;
         }
-        let current = self
-            .current_by_label
-            .entry(entry.label.clone())
-            .or_insert(0);
-        *current += entry.bytes;
+        let current = self.live.add_label_bytes(entry);
         let peak = self.peak_by_label.entry(entry.label.clone()).or_insert(0);
-        *peak = (*peak).max(*current);
-        if entry.host_visible {
-            self.current_host_visible += entry.bytes;
-            self.peak_host_visible = self.peak_host_visible.max(self.current_host_visible);
+        *peak = (*peak).max(current);
+        let current = self.live.add_bytes(entry);
+        let peak = if entry.host_visible {
+            &mut self.peak_host_visible
         } else {
-            self.current_device_local += entry.bytes;
-            self.peak_device_local = self.peak_device_local.max(self.current_device_local);
-        }
-        self.peak_total = self.peak_total.max(
-            self.current_host_visible
-                .saturating_add(self.current_device_local),
-        );
+            &mut self.peak_device_local
+        };
+        *peak = (*peak).max(current);
+        self.live.record_peak();
     }
 
     fn remove(&mut self, id: u64, entry: &LedgerEntry) {
         if !self.ids.remove(&id) {
             return;
         }
-        if let Some(bytes) = self.current_by_label.get_mut(&entry.label) {
-            *bytes = bytes.saturating_sub(entry.bytes);
-            if *bytes == 0 {
-                self.current_by_label.remove(&entry.label);
-            }
-        }
-        if entry.host_visible {
-            self.current_host_visible = self.current_host_visible.saturating_sub(entry.bytes);
-        } else {
-            self.current_device_local = self.current_device_local.saturating_sub(entry.bytes);
-        }
+        self.live.release_label_bytes(entry);
+        self.live.release_bytes(entry);
     }
 
     fn report(self) -> LedgerReport {
         LedgerReport {
             peak_host_visible_bytes: self.peak_host_visible,
             peak_device_local_bytes: self.peak_device_local,
-            peak_total_bytes: self.peak_total,
-            current_host_visible_bytes: self.current_host_visible,
-            current_device_local_bytes: self.current_device_local,
+            peak_total_bytes: self.live.peak_total_bytes,
+            current_host_visible_bytes: self.live.current_host_visible_bytes,
+            current_device_local_bytes: self.live.current_device_local_bytes,
             by_label: self.peak_by_label,
         }
     }
-}
 
-struct OwnerCapture {
-    capture: LedgerCapture,
-}
-
-impl OwnerCapture {
-    fn new(entries: &HashMap<u64, LedgerEntry>, owner_id: u64) -> Self {
-        Self {
-            capture: LedgerCapture::new(entries, &[owner_id]),
-        }
-    }
-
-    fn add(&mut self, id: u64, entry: &LedgerEntry) {
-        self.capture.add(id, entry);
-    }
-
-    fn remove(&mut self, id: u64, entry: &LedgerEntry) {
-        self.capture.remove(id, entry);
-    }
-
-    fn report(self) -> OwnerLedgerReport {
-        let report = self.capture.report();
+    fn owner_report(self) -> OwnerLedgerReport {
+        let report = self.report();
         OwnerLedgerReport {
             peak_host_visible_bytes: report.peak_host_visible_bytes,
             peak_device_local_bytes: report.peak_device_local_bytes,
@@ -402,8 +390,8 @@ pub struct AllocationLedger {
     peak_device_local: AtomicU64,
     peak_total: AtomicU64,
     captures: Mutex<HashMap<ThreadId, LedgerCapture>>,
-    owner_captures: Mutex<BTreeMap<u64, OwnerCapture>>,
-    owner_groups: Mutex<HashMap<(u64, String), OwnerGroupState>>,
+    owner_captures: Mutex<BTreeMap<u64, LedgerCapture>>,
+    owner_groups: Mutex<HashMap<(u64, String), OwnerGroupReport>>,
 }
 
 impl AllocationLedger {
@@ -445,31 +433,17 @@ impl AllocationLedger {
         if let (Some(owner), Some(group)) = (entry.owner_id, entry.owner_group.as_ref()) {
             let mut groups = self.owner_groups.lock().unwrap_or_else(|p| p.into_inner());
             let state = groups.entry((owner, group.clone())).or_default();
-            if host_visible {
-                state.current_host_visible += bytes;
-            } else {
-                state.current_device_local += bytes;
-            }
-            *state.by_label.entry(entry.label.clone()).or_insert(0) += bytes;
-            state.peak_total = state.peak_total.max(
-                state
-                    .current_host_visible
-                    .saturating_add(state.current_device_local),
-            );
+            state.add_bytes(&entry);
+            state.add_label_bytes(&entry);
+            state.record_peak();
         }
-        if host_visible {
-            let cur = self
-                .current_host_visible
-                .fetch_add(bytes, Ordering::Relaxed)
-                + bytes;
-            self.peak_host_visible.fetch_max(cur, Ordering::Relaxed);
+        let (current, peak) = if host_visible {
+            (&self.current_host_visible, &self.peak_host_visible)
         } else {
-            let cur = self
-                .current_device_local
-                .fetch_add(bytes, Ordering::Relaxed)
-                + bytes;
-            self.peak_device_local.fetch_max(cur, Ordering::Relaxed);
-        }
+            (&self.current_device_local, &self.peak_device_local)
+        };
+        let current = current.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        peak.fetch_max(current, Ordering::Relaxed);
         self.peak_total.fetch_max(
             self.current_host_visible
                 .load(Ordering::Relaxed)
@@ -502,7 +476,7 @@ impl AllocationLedger {
         self.owner_captures
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(owner_id, OwnerCapture::new(&entries, owner_id));
+            .insert(owner_id, LedgerCapture::new(&entries, &[owner_id]));
         OwnerCaptureGuard {
             ledger: self,
             owner_id,
@@ -515,7 +489,7 @@ impl AllocationLedger {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&owner_id)
-            .map(OwnerCapture::report)
+            .map(LedgerCapture::owner_report)
             .unwrap_or_default()
     }
 
@@ -547,11 +521,7 @@ impl AllocationLedger {
         let Some(capture) = captures.get_mut(&thread::current().id()) else {
             return;
         };
-        for (&id, entry) in entries.iter() {
-            if entry.owner_id.is_some_and(|owner| owners.contains(&owner)) {
-                capture.add(id, entry);
-            }
-        }
+        capture.include_owners(&entries, &owners);
     }
 
     fn finish_capture(&self) -> LedgerReport {
@@ -576,34 +546,16 @@ impl AllocationLedger {
             if let (Some(owner), Some(group)) = (entry.owner_id, entry.owner_group.as_ref()) {
                 let mut groups = self.owner_groups.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(state) = groups.get_mut(&(owner, group.clone())) {
-                    if entry.host_visible {
-                        state.current_host_visible =
-                            state.current_host_visible.saturating_sub(entry.bytes);
-                    } else {
-                        state.current_device_local =
-                            state.current_device_local.saturating_sub(entry.bytes);
-                    }
-                    if let Some(label_bytes) = state.by_label.get_mut(&entry.label) {
-                        *label_bytes = label_bytes.saturating_sub(entry.bytes);
-                        if *label_bytes == 0 {
-                            state.by_label.remove(&entry.label);
-                        }
-                    }
+                    state.release_bytes(&entry);
+                    state.release_label_bytes(&entry);
                 }
             }
-            if entry.host_visible {
-                let _ = self.current_host_visible.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |current| Some(current.saturating_sub(entry.bytes)),
-                );
+            let current = if entry.host_visible {
+                &self.current_host_visible
             } else {
-                let _ = self.current_device_local.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |current| Some(current.saturating_sub(entry.bytes)),
-                );
-            }
+                &self.current_device_local
+            };
+            release_bytes(current, entry.bytes);
             for capture in self
                 .captures
                 .lock()
@@ -627,38 +579,31 @@ impl AllocationLedger {
 
     fn snapshot(&self) -> LedgerReport {
         let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let mut by_label: BTreeMap<String, u64> = BTreeMap::new();
-        let mut sum_host_visible = 0u64;
-        let mut sum_device_local = 0u64;
+        let mut current = OwnerGroupReport::default();
         for entry in map.values() {
-            *by_label.entry(entry.label.clone()).or_insert(0) += entry.bytes;
-            if entry.host_visible {
-                sum_host_visible += entry.bytes;
-            } else {
-                sum_device_local += entry.bytes;
-            }
+            current.add_label_bytes(entry);
+            current.add_bytes(entry);
         }
         let current_host_visible_bytes = self.current_host_visible.load(Ordering::Relaxed);
         let current_device_local_bytes = self.current_device_local.load(Ordering::Relaxed);
         #[cfg(debug_assertions)]
         {
             debug_assert_eq!(
-                sum_host_visible, current_host_visible_bytes,
+                current.current_host_visible_bytes, current_host_visible_bytes,
                 "ledger host-visible sum-of-entries must equal the running counter"
             );
             debug_assert_eq!(
-                sum_device_local, current_device_local_bytes,
+                current.current_device_local_bytes, current_device_local_bytes,
                 "ledger device-local sum-of-entries must equal the running counter"
             );
         }
-        let _ = (sum_host_visible, sum_device_local);
         LedgerReport {
             peak_host_visible_bytes: self.peak_host_visible.load(Ordering::Relaxed),
             peak_device_local_bytes: self.peak_device_local.load(Ordering::Relaxed),
             peak_total_bytes: self.peak_total.load(Ordering::Relaxed),
             current_host_visible_bytes,
             current_device_local_bytes,
-            by_label,
+            by_label: current.by_label,
         }
     }
 
@@ -667,12 +612,7 @@ impl AllocationLedger {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(owner, group.to_string()))
-            .map(|state| OwnerGroupReport {
-                current_host_visible_bytes: state.current_host_visible,
-                current_device_local_bytes: state.current_device_local,
-                peak_total_bytes: state.peak_total,
-                by_label: state.by_label.clone(),
-            })
+            .cloned()
             .unwrap_or_default()
     }
 }
@@ -1003,6 +943,11 @@ impl TrackedTexture {
         &self.inner
     }
 
+    pub(crate) fn default_view(&self) -> wgpu::TextureView {
+        self.inner
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
     /// Stable ledger handle for this exact tracked allocation.
     pub fn ledger_id(&self) -> u64 {
         self._registry.ledger_id()
@@ -1077,6 +1022,127 @@ pub fn tracked_create_buffer_init(
     })
 }
 
+/// Allocate a labeled buffer with no initial CPU mapping.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_create_unmapped_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: BufferUsages,
+) -> Result<TrackedBuffer, RenderError> {
+    tracked_create_buffer(
+        device,
+        &super::gpu_types::unmapped_buffer_descriptor(label, size, usage),
+    )
+}
+
+/// Allocate an unmapped staging buffer that receives GPU copies for CPU readback.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_readback_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+) -> Result<TrackedBuffer, RenderError> {
+    tracked_create_unmapped_buffer(
+        device,
+        label,
+        size,
+        BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+    )
+}
+
+/// Allocate an unmapped, writable uniform buffer sized for a single Rust value.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_empty_uniform_buffer<T>(
+    device: &wgpu::Device,
+    label: &str,
+) -> Result<TrackedBuffer, RenderError> {
+    tracked_create_unmapped_buffer(
+        device,
+        label,
+        std::mem::size_of::<T>() as u64,
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    )
+}
+
+/// Create a labeled buffer from bytes using the regular tracked allocator.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_create_buffer_from_bytes(
+    device: &wgpu::Device,
+    label: &str,
+    contents: &[u8],
+    usage: BufferUsages,
+) -> Result<TrackedBuffer, RenderError> {
+    tracked_create_buffer_init(
+        device,
+        &super::gpu_types::descriptor::buffer_init(label, contents, usage),
+    )
+}
+
+/// A GPU storage buffer together with its permitted copy operations.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct StorageBufferUsage(BufferUsages);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StorageBufferUsage {
+    pub(crate) const NO_COPY: Self = Self(BufferUsages::STORAGE);
+    pub(crate) const COPY_SRC: Self = Self(BufferUsages::STORAGE.union(BufferUsages::COPY_SRC));
+    pub(crate) const COPY_DST: Self = Self(BufferUsages::STORAGE.union(BufferUsages::COPY_DST));
+    pub(crate) const COPY_SRC_DST: Self = Self(Self::COPY_SRC.0.union(BufferUsages::COPY_DST));
+
+    #[track_caller]
+    pub(crate) fn allocate(
+        self,
+        device: &wgpu::Device,
+        label: &str,
+        size: u64,
+    ) -> Result<TrackedBuffer, RenderError> {
+        tracked_create_unmapped_buffer(device, label, size, self.0)
+    }
+
+    #[track_caller]
+    pub(crate) fn initialize(
+        self,
+        device: &wgpu::Device,
+        label: &str,
+        contents: &[u8],
+    ) -> Result<TrackedBuffer, RenderError> {
+        tracked_create_buffer_from_bytes(device, label, contents, self.0)
+    }
+}
+
+/// Initialize a uniform buffer whose contents stay fixed.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_uniform_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    contents: &[u8],
+) -> Result<TrackedBuffer, RenderError> {
+    tracked_create_buffer_from_bytes(device, label, contents, BufferUsages::UNIFORM)
+}
+
+/// Initialize a uniform buffer that supports subsequent queue writes.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_updatable_uniform_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    contents: &[u8],
+) -> Result<TrackedBuffer, RenderError> {
+    tracked_create_buffer_from_bytes(
+        device,
+        label,
+        contents,
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    )
+}
+
 #[cfg(all(test, windows))]
 thread_local! {
     static TEXTURE_FAILURE: std::cell::RefCell<(Option<&'static str>, usize)> = const { std::cell::RefCell::new((None, 0)) };
@@ -1102,6 +1168,65 @@ impl Drop for TextureAllocationFailure {
     fn drop(&mut self) {
         TEXTURE_FAILURE.with(|state| state.replace(self.0));
     }
+}
+
+/// Allocate and initialize a single-texel 2D sampled texture.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_sampled_texel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: TextureFormat,
+    texel: &[u8],
+) -> Result<TrackedTexture, RenderError> {
+    use super::gpu_types::texture_2d_descriptor;
+    let desc = texture_2d_descriptor(
+        label,
+        1,
+        1,
+        format,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    let texture = tracked_create_texture(device, &desc)?;
+    let layout = wgpu::ImageDataLayout {
+        offset: 0,
+        bytes_per_row: format.block_copy_size(None),
+        rows_per_image: Some(1),
+    };
+    queue.write_texture(texture.as_image_copy(), texel, layout, desc.size);
+    Ok(texture)
+}
+
+/// Allocate a tracked single-sample, single-layer 2D texture with one mip level.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_texture_2d(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> Result<TrackedTexture, RenderError> {
+    let descriptor = super::gpu_types::texture_2d_descriptor(label, width, height, format, usage);
+    tracked_create_texture(device, &descriptor)
+}
+
+/// Allocate a tracked texture with one sample and one mip level.
+#[cfg(not(target_arch = "wasm32"))]
+#[track_caller]
+pub(crate) fn tracked_single_level_texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: wgpu::Extent3d,
+    dimension: wgpu::TextureDimension,
+    format: TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> Result<TrackedTexture, RenderError> {
+    let descriptor =
+        super::gpu_types::single_level_texture_descriptor(label, size, dimension, format, usage);
+    tracked_create_texture(device, &descriptor)
 }
 
 /// Create a texture and record it in the registry + allocation ledger.
@@ -1148,6 +1273,21 @@ pub fn calculate_texture_descriptor_size(desc: &TextureDescriptor<'_>) -> u64 {
 mod tests {
     use super::*;
     use crate::core::memory_tracker::ResourceRegistry;
+
+    fn test_host_buffer(
+        ledger: &AllocationLedger,
+        label: &str,
+        bytes: u64,
+        call_site: &str,
+    ) -> u64 {
+        ledger.insert(
+            label.to_string(),
+            bytes,
+            true,
+            LedgerCategory::Buffer,
+            call_site.to_string(),
+        )
+    }
 
     #[test]
     fn owner_group_reports_simultaneous_peak_and_release_to_zero() {
@@ -1492,13 +1632,7 @@ mod tests {
         let ledger = AllocationLedger::new();
         let owner = AllocationOwner::new();
         let _scope = owner.activate();
-        let persistent = ledger.insert(
-            "persistent".to_string(),
-            1024,
-            true,
-            LedgerCategory::Buffer,
-            "test:1".to_string(),
-        );
+        let persistent = test_host_buffer(&ledger, "persistent", 1024, "test:1");
 
         ledger.begin_capture(&[owner.id()]);
         let lazy = ledger.insert(
@@ -1586,23 +1720,11 @@ mod tests {
 
         let allocation_a = {
             let _scope = owner_a.activate();
-            ledger.insert(
-                "owner-a".to_string(),
-                1024,
-                true,
-                LedgerCategory::Buffer,
-                "test:a".to_string(),
-            )
+            test_host_buffer(&ledger, "owner-a", 1024, "test:a")
         };
         let allocation_b = {
             let _scope = owner_b.activate();
-            ledger.insert(
-                "owner-b".to_string(),
-                2048,
-                true,
-                LedgerCategory::Buffer,
-                "test:b".to_string(),
-            )
+            test_host_buffer(&ledger, "owner-b", 2048, "test:b")
         };
 
         ledger.begin_capture(&[owner_a.id()]);
@@ -1623,13 +1745,7 @@ mod tests {
 
         let outer_allocation = {
             let _scope = outer_owner.activate();
-            ledger.insert(
-                "outer-owner".to_string(),
-                1024,
-                true,
-                LedgerCategory::Buffer,
-                "test:outer".to_string(),
-            )
+            test_host_buffer(&ledger, "outer-owner", 1024, "test:outer")
         };
         let nested_allocation = {
             let _scope = nested_owner.activate();
@@ -1659,13 +1775,7 @@ mod tests {
     fn capture_retains_peak_by_label_after_temporary_allocation_drops() {
         let ledger = AllocationLedger::new();
         ledger.begin_capture(&[]);
-        let allocation = ledger.insert(
-            "temporary-readback".to_string(),
-            8192,
-            true,
-            LedgerCategory::Buffer,
-            "test:temporary".to_string(),
-        );
+        let allocation = test_host_buffer(&ledger, "temporary-readback", 8192, "test:temporary");
         ledger.remove(allocation);
 
         let report = ledger.finish_capture();
@@ -1682,21 +1792,9 @@ mod tests {
         // silently under-counting (CENSOR audit F-07). Only PRE-EXISTING
         // ownerless entries (ambient process state) stay excluded.
         let ledger = AllocationLedger::new();
-        let ambient = ledger.insert(
-            "ambient-ownerless".to_string(),
-            1024,
-            true,
-            LedgerCategory::Buffer,
-            "test:ambient".to_string(),
-        );
+        let ambient = test_host_buffer(&ledger, "ambient-ownerless", 1024, "test:ambient");
         ledger.begin_capture(&[]);
-        let mid_render = ledger.insert(
-            "mid-render-ownerless".to_string(),
-            4096,
-            true,
-            LedgerCategory::Buffer,
-            "test:mid".to_string(),
-        );
+        let mid_render = test_host_buffer(&ledger, "mid-render-ownerless", 4096, "test:mid");
         let report = ledger.finish_capture();
 
         assert_eq!(report.peak_host_visible_bytes, 4096);
@@ -1711,24 +1809,12 @@ mod tests {
     fn capture_peak_changes_with_larger_transient_host_allocation() {
         let ledger = AllocationLedger::new();
         ledger.begin_capture(&[]);
-        let small = ledger.insert(
-            "acceptance-readback-small".to_string(),
-            1024,
-            true,
-            LedgerCategory::Buffer,
-            "test:small".to_string(),
-        );
+        let small = test_host_buffer(&ledger, "acceptance-readback-small", 1024, "test:small");
         ledger.remove(small);
         let small_report = ledger.finish_capture();
 
         ledger.begin_capture(&[]);
-        let large = ledger.insert(
-            "acceptance-readback-large".to_string(),
-            4096,
-            true,
-            LedgerCategory::Buffer,
-            "test:large".to_string(),
-        );
+        let large = test_host_buffer(&ledger, "acceptance-readback-large", 4096, "test:large");
         ledger.remove(large);
         let large_report = ledger.finish_capture();
 
@@ -1749,13 +1835,7 @@ mod tests {
 
         let allocation_a = {
             let _scope = owner_a.activate();
-            ledger.insert(
-                "owner-a-temporary".to_string(),
-                1024,
-                true,
-                LedgerCategory::Buffer,
-                "test:owner-a".to_string(),
-            )
+            test_host_buffer(&ledger, "owner-a-temporary", 1024, "test:owner-a")
         };
         let allocation_b = {
             let _scope = owner_b.activate();
@@ -1798,12 +1878,11 @@ mod tests {
         ) -> Result<(), ()> {
             let _capture = ledger.begin_owner_capture(owner.id());
             let _scope = owner.activate();
-            *allocation = Some(ledger.insert(
-                "early-error".to_string(),
+            *allocation = Some(test_host_buffer(
+                ledger,
+                "early-error",
                 2048,
-                true,
-                LedgerCategory::Buffer,
-                "test:early-error".to_string(),
+                "test:early-error",
             ));
             Err(())
         }

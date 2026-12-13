@@ -1,83 +1,63 @@
+use crate::core::gpu_types::{DeviceSetup as _, texture_usage};
 use super::types::*;
 use crate::core::cascade_split::{generate_cascades, CascadeSplitConfig, ShadowCascade};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_empty_uniform_buffer, tracked_single_level_texture, TrackedBuffer, TrackedTexture,
 };
 use glam::{Mat4, Vec3, Vec4};
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindingResource, BufferDescriptor,
-    BufferUsages, CompareFunction, Device, Extent3d, FilterMode, Queue, Sampler, SamplerDescriptor,
-    Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    BindGroup, Device, Extent3d, Queue, Sampler, Texture, TextureDimension, TextureFormat,
+    TextureView, TextureViewDescriptor,
 };
 
-/// Main shadow mapping system
-pub struct ShadowMapping {
-    /// Configuration
-    config: ShadowMappingConfig,
+crate::core::record_with_constructor! {
+    /// Main shadow mapping system
+    pub struct ShadowMapping {
+        /// Configuration
+        config: ShadowMappingConfig,
 
-    /// Cascade configuration
-    cascade_config: CascadeSplitConfig,
+        /// Cascade configuration
+        cascade_config: CascadeSplitConfig,
+    }
+    => defaults {
+        /// Shadow map texture array
+        shadow_maps: Option<TrackedTexture> = None,
 
-    /// Shadow map texture array
-    shadow_maps: Option<TrackedTexture>,
+        /// Shadow map views for each cascade
+        cascade_views: Vec<TextureView> = Vec::new(),
 
-    /// Shadow map views for each cascade
-    cascade_views: Vec<TextureView>,
+        /// Shadow sampler
+        shadow_sampler: Option<Sampler> = None,
 
-    /// Shadow sampler
-    shadow_sampler: Option<Sampler>,
+        /// Uniform buffer
+        uniform_buffer: Option<TrackedBuffer> = None,
 
-    /// Uniform buffer
-    uniform_buffer: Option<TrackedBuffer>,
+        /// Bind group for shadow resources
+        bind_group: Option<BindGroup> = None,
 
-    /// Bind group for shadow resources
-    bind_group: Option<BindGroup>,
+        /// Current cascade data
+        cascades: Vec<ShadowCascade> = Vec::new(),
 
-    /// Current cascade data
-    cascades: Vec<ShadowCascade>,
-
-    /// Light parameters
-    light_direction: Vec3,
-    light_view_matrix: Mat4,
+        /// Light parameters
+        light_direction: Vec3 = Vec3::new(0.0, -1.0, 0.3).normalize(),
+        light_view_matrix: Mat4 = Mat4::IDENTITY,
+    }
+    /// Create new shadow mapping system
+    pub fn new(fields);
 }
 
 impl ShadowMapping {
-    /// Create new shadow mapping system
-    pub fn new(config: ShadowMappingConfig, cascade_config: CascadeSplitConfig) -> Self {
-        Self {
-            config,
-            cascade_config,
-            shadow_maps: None,
-            cascade_views: Vec::new(),
-            shadow_sampler: None,
-            uniform_buffer: None,
-            bind_group: None,
-            cascades: Vec::new(),
-            light_direction: Vec3::new(0.0, -1.0, 0.3).normalize(),
-            light_view_matrix: Mat4::IDENTITY,
-        }
-    }
-
     /// Initialize GPU resources
     pub fn initialize(&mut self, device: &Device) -> Result<(), String> {
         // Create shadow map texture array
-        let shadow_maps = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("shadow_maps"),
-                size: Extent3d {
-                    width: self.config.shadow_map_size,
-                    height: self.config.shadow_map_size,
-                    depth_or_array_layers: self.cascade_config.cascade_count,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: self.config.depth_format,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+        let shadow_maps = tracked_single_level_texture(
+            device, "shadow_maps",
+            Extent3d {
+                width: self.config.shadow_map_size,
+                height: self.config.shadow_map_size,
+                depth_or_array_layers: self.cascade_config.cascade_count,
             },
+            TextureDimension::D2, self.config.depth_format, texture_usage::SAMPLED_TARGET,
         )
         .map_err(|e| e.to_string())?;
 
@@ -86,43 +66,24 @@ impl ShadowMapping {
         for i in 0..self.cascade_config.cascade_count {
             let view = shadow_maps.create_view(&TextureViewDescriptor {
                 label: Some(&format!("shadow_cascade_{}", i)),
-                format: None,
                 dimension: Some(wgpu::TextureViewDimension::D2),
                 aspect: wgpu::TextureAspect::DepthOnly,
-                base_mip_level: 0,
                 mip_level_count: Some(1),
                 base_array_layer: i,
                 array_layer_count: Some(1),
+                ..Default::default()
             });
             cascade_views.push(view);
         }
 
         // Create shadow sampler
-        let shadow_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("shadow_sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            compare: Some(CompareFunction::LessEqual),
-            lod_min_clamp: 0.0,
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             lod_max_clamp: 0.0,
-            border_color: None,
-            anisotropy_clamp: 1,
+            ..crate::core::gpu_types::descriptor::comparison_sampler("shadow_sampler")
         });
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("csm_uniforms"),
-                size: std::mem::size_of::<CsmUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
+        let uniform_buffer = tracked_empty_uniform_buffer::<CsmUniforms>(device, "csm_uniforms")
         .map_err(|e| e.to_string())?;
 
         self.shadow_maps = Some(shadow_maps);
@@ -152,11 +113,8 @@ impl ShadowMapping {
         );
 
         // Create light view matrix
-        let light_up = if self.light_direction.dot(Vec3::Y).abs() > 0.99 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
+        let light_up = select_value!(self.light_direction.dot(Vec3::Y).abs() > 0.99 =>
+            Vec3::X; otherwise Vec3::Y);
 
         self.light_view_matrix = Mat4::look_at_rh(Vec3::ZERO, self.light_direction, light_up);
     }
@@ -165,13 +123,12 @@ impl ShadowMapping {
     pub fn update_uniforms(&self, queue: &Queue) {
         if let Some(uniform_buffer) = &self.uniform_buffer {
             // Convert cascades to GPU format
-            let mut cascade_data = [CsmCascadeData {
-                light_projection: [0.0; 16],
-                light_view_proj: [[0.0; 4]; 4],
-                near_distance: 0.0,
-                far_distance: 0.0,
-                texel_size: 0.0,
-                _padding: 0.0,
+            let mut cascade_data = [record_fields! { CsmCascadeData;
+                (fields
+                    light_projection: [0.0; 16],
+                    light_view_proj: [[0.0; 4]; 4],
+                )
+                (value 0.0; near_distance, far_distance, texel_size, _padding)
             }; 4];
 
             for (i, cascade) in self.cascades.iter().enumerate() {
@@ -232,33 +189,17 @@ impl ShadowMapping {
         ) {
             let shadow_maps_view = shadow_maps.create_view(&TextureViewDescriptor {
                 label: Some("shadow_maps_array"),
-                format: None,
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 aspect: wgpu::TextureAspect::DepthOnly,
-                base_mip_level: 0,
                 mip_level_count: Some(1),
-                base_array_layer: 0,
                 array_layer_count: Some(self.cascade_config.cascade_count),
+                ..Default::default()
             });
 
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("shadow_bind_group"),
-                layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(&shadow_maps_view),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(shadow_sampler),
-                    },
-                ],
-            });
+            let bind_group = device.bind_buffer_texture(
+                "shadow_bind_group", layout,
+                &uniform_buffer, &shadow_maps_view, shadow_sampler,
+            );
 
             self.bind_group = Some(bind_group);
         }
@@ -266,11 +207,8 @@ impl ShadowMapping {
 
     /// Generate shadow atlas info for debugging
     pub fn build_shadow_atlas(&self) -> ShadowAtlasInfo {
-        let cascade_resolutions: Vec<u32> = self
-            .cascades
-            .iter()
-            .map(|_| self.config.shadow_map_size)
-            .collect();
+        let cascade_resolutions: Vec<u32> =
+            crate::util::map_collect(self.cascades.iter(), |_| self.config.shadow_map_size);
 
         let memory_usage = self.calculate_memory_usage();
 
@@ -326,14 +264,12 @@ impl ShadowMapping {
         self.shadow_maps.as_ref().map(|t| t.inner())
     }
 
-    /// Update configuration
-    pub fn update_config(&mut self, config: ShadowMappingConfig) {
-        self.config = config;
-    }
+    field_setters! {
+        /// Update configuration
+        pub fn update_config(&mut self, config: ShadowMappingConfig) => config;
 
-    /// Update cascade configuration  
-    pub fn update_cascade_config(&mut self, config: CascadeSplitConfig) {
-        self.cascade_config = config;
+        /// Update cascade configuration
+        pub fn update_cascade_config(&mut self, config: CascadeSplitConfig) => cascade_config;
     }
 
     /// Check if shadow mapping is properly initialized

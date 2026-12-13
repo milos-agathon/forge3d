@@ -4,25 +4,20 @@ use glam::{Mat4, Quat, Vec3};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub(super) usize);
 
-/// Local transformation data for a scene node
-#[derive(Debug, Clone, PartialEq)]
-pub struct Transform {
-    pub translation: Vec3,
-    pub rotation: Quat,
-    pub scale: Vec3,
-    pub dirty: bool,
+crate::core::record_with_constructor! {
+    /// Local transformation data for a scene node
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Transform {
+        pub translation: Vec3 = Vec3::ZERO,
+        pub rotation: Quat = Quat::IDENTITY,
+        pub scale: Vec3 = Vec3::ONE,
+        pub dirty: bool = true,
+    }
+
+    pub fn new();
 }
 
 impl Transform {
-    pub fn new() -> Self {
-        Self {
-            translation: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            scale: Vec3::ONE,
-            dirty: true,
-        }
-    }
-
     pub fn new_with(translation: Vec3, rotation: Quat, scale: Vec3) -> Self {
         Self {
             translation,
@@ -71,11 +66,7 @@ impl Transform {
     }
 }
 
-impl Default for Transform {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(Transform => new());
 
 /// Scene node with transform and hierarchy information
 #[derive(Debug)]

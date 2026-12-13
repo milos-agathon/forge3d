@@ -1,7 +1,7 @@
+use crate::core::error::OrError as _;
 use std::path::Path;
 
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::raster_write::{RasterArray, RasterData};
+use crate::gis::{error::{GisError, GisResult}, raster_write::{RasterArray, RasterData}};
 
 /// Height-system tag carried by every Terrarium DEM ingestion result
 /// (MENSURA): Terrarium tiles encode orthometric-style heights (AWS/Mapzen
@@ -13,14 +13,10 @@ pub fn decode_terrarium_rgb(data: &[u8], height: usize, width: usize) -> GisResu
     let expected = height
         .checked_mul(width)
         .and_then(|value| value.checked_mul(3))
-        .ok_or_else(|| {
-            GisError::InvalidShape("shape_mismatch: Terrarium tile is too large".to_string())
-        })?;
-    if data.len() != expected {
-        return Err(GisError::InvalidShape(
-            "shape_mismatch: Terrarium input must be shaped (height, width, 3)".to_string(),
-        ));
-    }
+        .or_message(GisError::InvalidShape, "shape_mismatch: Terrarium tile is too large")?;
+    reject_if!(data.len() != expected => GisError::InvalidShape(
+        "shape_mismatch: Terrarium input must be shaped (height, width, 3)".to_string(),
+    ));
     let mut out = Vec::with_capacity(height * width);
     for pixel in data.chunks_exact(3) {
         let height_m =
@@ -52,16 +48,11 @@ mod py {
 
     use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
     use pyo3::prelude::*;
-    use pyo3::types::{PyAny, PyDict, PyDictMethods, PyList};
-    use pyo3::IntoPy;
+    use pyo3::{types::{PyAny, PyDict, PyDictMethods, PyList}, IntoPy};
 
-    use crate::gis::affine::validate_bounds_tuple;
-    use crate::gis::error::GisError;
-    use crate::gis::py_json::warnings_to_py;
-    use crate::gis::raster_info::raster_to_f64;
-    use crate::gis::raster_write::CrsSpec;
-    use crate::gis::terrarium::{decode_terrarium_png, decode_terrarium_rgb};
-    use crate::gis::tiles::slippy_tiles;
+    use crate::gis::{affine::validate_bounds_tuple, error::GisError, raster_info::raster_to_f64};
+    use crate::gis::{py_json::{supplied_field, warnings_to_py}, raster_write::CrsSpec};
+    use crate::gis::{terrarium::{decode_terrarium_png, decode_terrarium_rgb}, tiles::slippy_tiles};
     use crate::gis::types::{RasterBounds, RasterInfo, RasterWarning};
 
     #[pyfunction(name = "decode_terrarium_dem")]
@@ -73,18 +64,14 @@ mod py {
             decode_terrarium_png(PathBuf::from(path).as_path())?
         } else {
             let array: PyReadonlyArrayDyn<'_, u8> = rgb_array_or_path.extract().map_err(|_| {
-                GisError::UnsupportedDType(
-                    "unsupported_dtype: Terrarium input must be uint8 ndarray or PNG path"
-                        .to_string(),
-                )
+                GisError::unsupported_dtype("Terrarium input must be uint8 ndarray or PNG path")
             })?;
             let shape = array.shape();
-            if shape.len() != 3 || shape[2] != 3 {
-                return Err(GisError::InvalidShape(
+            reject_if!(shape.len() != 3 || shape[2] != 3 =>
+                GisError::InvalidShape(
                     "shape_mismatch: Terrarium input must be shaped (height, width, 3)".to_string(),
                 )
                 .into());
-            }
             let data = array.as_array().iter().copied().collect::<Vec<_>>();
             decode_terrarium_rgb(&data, shape[0], shape[1])?
         };
@@ -102,20 +89,17 @@ mod py {
     ) -> PyResult<PyObject> {
         let (cache_dir, cached_template) = cache_policy(cache)?;
         let url_template = url_template.or(cached_template);
-        if cache_dir.is_none() && url_template.is_none() {
-            return Err(GisError::InvalidRaster(
-                "cache_miss: build_terrarium_dem requires cache_dir with explicit cached tiles or url_template".to_string(),
-            )
-            .into());
-        }
+        reject_if!(cache_dir.is_none() && url_template.is_none() => GisError::InvalidRaster(
+            "cache_miss: build_terrarium_dem requires cache_dir with explicit cached tiles or url_template".to_string(),
+        )
+        .into());
         if let Some(template) = url_template.as_deref() {
             for placeholder in ["{z}", "{x}", "{y}"] {
-                if !template.contains(placeholder) {
-                    return Err(GisError::InvalidArgument(format!(
-                        "invalid_argument: Terrarium url_template is missing {placeholder}"
+                reject_if!(!template.contains(placeholder) =>
+                    GisError::invalid_argument(format_args!(
+                        "Terrarium url_template is missing {placeholder}"
                     ))
                     .into());
-                }
             }
         }
         let bounds = validate_bounds_tuple(bounds, true)?;
@@ -148,9 +132,8 @@ mod py {
                     Ok((bytes, _remote)) => {
                         let array = super::decode_terrarium_png_bytes(&bytes)?;
                         if let Some(path) = path.as_ref() {
-                            if let Some(parent) = path.parent() {
-                                std::fs::create_dir_all(parent)?;
-                            }
+                            apply_if!(let Some(parent) = path.parent() =>
+                                std::fs::create_dir_all(parent)?);
                             let temp = path.with_extension("png.tmp");
                             std::fs::write(&temp, &bytes)?;
                             std::fs::rename(&temp, path)?;
@@ -189,30 +172,22 @@ mod py {
                 ));
             }
         }
-        if decoded.is_empty() {
-            return Err(GisError::InvalidRaster(
-                "missing_tile: no cached Terrarium tiles were available".to_string(),
-            )
+        reject_if!(decoded.is_empty() =>
+            GisError::raster_message("missing_tile: no cached Terrarium tiles were available")
             .into());
-        }
-        if decoded.len() < index.tiles.len() {
+        apply_if!(decoded.len() < index.tiles.len() =>
             warnings.push(RasterWarning::new(
                 "partial_mosaic",
                 "partial_mosaic: at least one Terrarium tile was missing",
                 Some("tiles"),
-            ));
-        }
+            )));
         let array = mosaic(decoded)?;
         let dict = PyDict::new_bound(py);
-        dict.set_item("array", super::super::raster_array_to_py(py, &array)?)?;
-        dict.set_item(
-            "info",
-            super::super::raster_info_to_py_dict(py, &terrarium_info(&array, bounds))?,
-        )?;
-        dict.set_item(
-            "height_system",
-            crate::gis::terrarium::TERRARIUM_HEIGHT_SYSTEM,
-        )?;
+        set_dict_fields!(dict; items
+            "array" => super::super::raster_array_to_py(py, &array)?,
+            "info" => super::super::raster_info_to_py_dict(py, &terrarium_info(&array, bounds))?,
+            "height_system" => crate::gis::terrarium::TERRARIUM_HEIGHT_SYSTEM,
+        );
         dict.set_item("tile_count", index.tiles.len())?;
         dict.set_item("manifest", manifest_to_py(py, manifest)?)?;
         dict.set_item("warnings", warnings_to_py(py, &warnings)?)?;
@@ -222,28 +197,14 @@ mod py {
     fn cache_policy(
         cache: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Option<PathBuf>, Option<String>)> {
-        let Some(cache) = cache else {
-            return Ok((None, None));
-        };
-        if cache.is_none() {
-            return Ok((None, None));
-        }
-        if let Ok(path) = cache.extract::<String>() {
-            return Ok((Some(PathBuf::from(path)), None));
-        }
+        let_or!(Some(cache) = cache.filter(|v| !v.is_none()) => return Ok((None, None)));
+        apply_if!(let Ok(path) = cache.extract::<String>() =>
+            return Ok((Some(PathBuf::from(path)), None)));
         let dict = cache.downcast::<PyDict>().map_err(|_| {
-            GisError::InvalidArgument(
-                "invalid_argument: cache must be None, path, or dict with cache_dir".to_string(),
-            )
+            GisError::invalid_argument("cache must be None, path, or dict with cache_dir")
         })?;
-        let cache_dir = dict
-            .get_item("cache_dir")?
-            .map(|value| value.extract::<String>().map(PathBuf::from))
-            .transpose()?;
-        let url_template = dict
-            .get_item("url_template")?
-            .map(|value| value.extract::<String>())
-            .transpose()?;
+        let cache_dir = supplied_field::<String>(dict, "cache_dir")?.map(PathBuf::from);
+        let url_template = supplied_field(dict, "url_template")?;
         Ok((cache_dir, url_template))
     }
 
@@ -264,10 +225,8 @@ mod py {
             let values = raster_to_f64(&array);
             let x0 = (x - min_x) as usize * tile_width;
             let y0 = (y - min_y) as usize * tile_height;
-            for row in 0..tile_height {
-                for col in 0..tile_width {
-                    out[(y0 + row) * width + x0 + col] = values[row * tile_width + col] as f32;
-                }
+            for (row, col) in crate::util::grid_indices(0..tile_height, 0..tile_width) {
+                out[(y0 + row) * width + x0 + col] = values[row * tile_width + col] as f32;
             }
         }
         crate::gis::raster_write::RasterArray::new(
@@ -286,31 +245,26 @@ mod py {
         let min = values.iter().copied().fold(f64::INFINITY, f64::min);
         let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let dict = PyDict::new_bound(py);
-        dict.set_item("array", super::super::raster_array_to_py(py, array)?)?;
-        dict.set_item(
-            "info",
-            super::super::raster_info_to_py_dict(
-                py,
-                &terrarium_info(
-                    array,
-                    RasterBounds {
-                        left: 0.0,
-                        bottom: 0.0,
-                        right: array.width as f64,
-                        top: array.height as f64,
-                    },
-                ),
-            )?,
-        )?;
-        dict.set_item("encoding", "terrarium")?;
-        dict.set_item(
-            "height_system",
-            crate::gis::terrarium::TERRARIUM_HEIGHT_SYSTEM,
-        )?;
+        set_dict_fields!(dict; items
+            "array" => super::super::raster_array_to_py(py, array)?,
+            "info" => super::super::raster_info_to_py_dict(
+                    py,
+                    &terrarium_info(
+                        array,
+                        RasterBounds {
+                            left: 0.0,
+                            bottom: 0.0,
+                            right: array.width as f64,
+                            top: array.height as f64,
+                        },
+                    ),
+                )?,
+            "encoding" => "terrarium",
+            "height_system" => crate::gis::terrarium::TERRARIUM_HEIGHT_SYSTEM,
+        );
         dict.set_item("nodata", py.None())?;
         dict.set_item("valid_count", array.width * array.height)?;
-        dict.set_item("min", min)?;
-        dict.set_item("max", max)?;
+        set_dict_fields!(dict; min, max);
         dict.set_item("warnings", warnings_to_py(py, &warnings)?)?;
         Ok(dict.into_py(py))
     }
@@ -359,9 +313,7 @@ mod py {
             .into_iter()
             .map(|(z, x, y, path, status)| {
                 let dict = PyDict::new_bound(py);
-                dict.set_item("z", z)?;
-                dict.set_item("x", x)?;
-                dict.set_item("y", y)?;
+                set_dict_fields!(dict; z, x, y);
                 dict.set_item("path", path.to_string_lossy().to_string())?;
                 dict.set_item("status", status)?;
                 Ok(dict.into_py(py))

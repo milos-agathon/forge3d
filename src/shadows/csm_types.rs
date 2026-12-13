@@ -139,63 +139,42 @@ impl Default for CsmUniforms {
     }
 }
 
-/// CSM configuration parameters
-#[derive(Debug, Clone)]
-pub struct CsmConfig {
-    /// Number of cascades (3 or 4)
-    pub cascade_count: u32,
-    /// Shadow map resolution per cascade
-    pub shadow_map_size: u32,
-    /// Maximum shadow distance
-    pub max_shadow_distance: f32,
-    /// Cascade split distances (if empty, calculated automatically)
-    pub cascade_splits: Vec<f32>,
-    /// PCF kernel size
-    pub pcf_kernel_size: u32,
-    /// Base depth bias
-    pub depth_bias: f32,
-    /// Slope-scaled bias
-    pub slope_bias: f32,
-    /// Peter-panning prevention offset
-    pub peter_panning_offset: f32,
-    /// Enable EVSM filtering
-    pub enable_evsm: bool,
-    /// EVSM positive exponent
-    pub evsm_positive_exp: f32,
-    /// EVSM negative exponent
-    pub evsm_negative_exp: f32,
-    /// Debug visualization mode
-    pub debug_mode: u32,
-    /// Enable unclipped depth (B17)
-    pub enable_unclipped_depth: bool,
-    /// Depth clipping distance factor
-    pub depth_clip_factor: f32,
-    /// Enable cascade stabilization (texel snapping)
-    pub stabilize_cascades: bool,
-    /// Cascade blend range (0.0 = no blend, 0.1 = 10% blend at boundaries)
-    pub cascade_blend_range: f32,
-}
-
-impl Default for CsmConfig {
-    fn default() -> Self {
-        Self {
-            cascade_count: 3,
-            shadow_map_size: 2048,
-            max_shadow_distance: 200.0,
-            cascade_splits: vec![],
-            pcf_kernel_size: 3,
-            depth_bias: 0.005,
-            slope_bias: 0.01,
-            peter_panning_offset: 0.001,
-            enable_evsm: false,
-            evsm_positive_exp: crate::shadows::EVSM_MAX_EXPONENT_RGBA16F,
-            evsm_negative_exp: crate::shadows::EVSM_MAX_EXPONENT_RGBA16F,
-            debug_mode: 0,
-            enable_unclipped_depth: false,
-            depth_clip_factor: 1.0,
-            stabilize_cascades: true,
-            cascade_blend_range: 0.0,
-        }
+settings_with_defaults! {
+    /// CSM configuration parameters
+    #[derive(Debug, Clone)]
+    pub struct CsmConfig {
+        /// Number of cascades (3 or 4)
+        pub cascade_count: u32 = 3,
+        /// Shadow map resolution per cascade
+        pub shadow_map_size: u32 = 2048,
+        /// Maximum shadow distance
+        pub max_shadow_distance: f32 = 200.0,
+        /// Cascade split distances (if empty, calculated automatically)
+        pub cascade_splits: Vec<f32> = vec![],
+        /// PCF kernel size
+        pub pcf_kernel_size: u32 = 3,
+        /// Base depth bias
+        pub depth_bias: f32 = 0.005,
+        /// Slope-scaled bias
+        pub slope_bias: f32 = 0.01,
+        /// Peter-panning prevention offset
+        pub peter_panning_offset: f32 = 0.001,
+        /// Enable EVSM filtering
+        pub enable_evsm: bool = false,
+        /// EVSM positive exponent
+        pub evsm_positive_exp: f32 = crate::shadows::EVSM_MAX_EXPONENT_RGBA16F,
+        /// EVSM negative exponent
+        pub evsm_negative_exp: f32 = crate::shadows::EVSM_MAX_EXPONENT_RGBA16F,
+        /// Debug visualization mode
+        pub debug_mode: u32 = 0,
+        /// Enable unclipped depth (B17)
+        pub enable_unclipped_depth: bool = false,
+        /// Depth clipping distance factor
+        pub depth_clip_factor: f32 = 1.0,
+        /// Enable cascade stabilization (texel snapping)
+        pub stabilize_cascades: bool = true,
+        /// Cascade blend range (0.0 = no blend, 0.1 = 10% blend at boundaries)
+        pub cascade_blend_range: f32 = 0.0,
     }
 }
 

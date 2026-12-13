@@ -9,34 +9,21 @@ pub const DEFAULT_PCSS_LIGHT_SIZE: f32 = 1.0;
 pub const MAX_PCSS_BLOCKER_RADIUS_TEXELS: f32 = 50.0;
 pub const MAX_PCSS_FILTER_RADIUS_TEXELS: f32 = 100.0;
 
-/// High-level configuration used to instantiate the shadow manager.
-#[derive(Debug, Clone)]
-pub struct ShadowManagerConfig {
-    pub csm: CsmConfig,
-    pub technique: ShadowTechnique,
-    /// Blocker-search radius in shadow-map texels.
-    pub pcss_blocker_radius: f32,
-    /// Maximum adaptive PCSS filter radius in shadow-map texels.
-    pub pcss_filter_radius: f32,
-    /// Area-light radius in shadow-map texels used by the PCSS penumbra estimate.
-    pub light_size: f32,
-    pub moment_bias: f32,
-    /// P0.2/M3: Blur kernel radius for VSM/EVSM/MSM moment maps (2-4 typical)
-    pub blur_kernel_radius: u32,
-    pub max_memory_bytes: u64,
-}
-
-impl Default for ShadowManagerConfig {
-    fn default() -> Self {
-        Self {
-            csm: CsmConfig::default(),
-            technique: ShadowTechnique::PCF,
-            pcss_blocker_radius: DEFAULT_PCSS_BLOCKER_RADIUS_TEXELS,
-            pcss_filter_radius: DEFAULT_PCSS_FILTER_RADIUS_TEXELS,
-            light_size: DEFAULT_PCSS_LIGHT_SIZE,
-            moment_bias: 0.0005,
-            blur_kernel_radius: super::super::DEFAULT_MOMENT_BLUR_RADIUS,
-            max_memory_bytes: DEFAULT_MEMORY_BUDGET_BYTES,
-        }
+settings_with_defaults! {
+    /// High-level configuration used to instantiate the shadow manager.
+    #[derive(Debug, Clone)]
+    pub struct ShadowManagerConfig {
+        pub csm: CsmConfig = CsmConfig::default(),
+        pub technique: ShadowTechnique = ShadowTechnique::PCF,
+        /// Blocker-search radius in shadow-map texels.
+        pub pcss_blocker_radius: f32 = DEFAULT_PCSS_BLOCKER_RADIUS_TEXELS,
+        /// Maximum adaptive PCSS filter radius in shadow-map texels.
+        pub pcss_filter_radius: f32 = DEFAULT_PCSS_FILTER_RADIUS_TEXELS,
+        /// Area-light radius in shadow-map texels used by the PCSS penumbra estimate.
+        pub light_size: f32 = DEFAULT_PCSS_LIGHT_SIZE,
+        pub moment_bias: f32 = 0.0005,
+        /// P0.2/M3: Blur kernel radius for VSM/EVSM/MSM moment maps (2-4 typical)
+        pub blur_kernel_radius: u32 = super::super::DEFAULT_MOMENT_BLUR_RADIUS,
+        pub max_memory_bytes: u64 = DEFAULT_MEMORY_BUDGET_BYTES,
     }
 }

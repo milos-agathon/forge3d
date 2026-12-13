@@ -10,56 +10,37 @@ pub mod rans;
 pub use decode::{decode_dem, DecodedDem};
 pub use encode::{base_only_stream, encode_dem, EncodeOptions};
 
-use std::fmt;
-
 /// Structured F3DZ failures. Decode paths fail closed: corrupt or
 /// contract-incompatible data never produces a stale or interpolated height.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum F3dzError {
+    #[error("invalid_argument: {0}")]
     InvalidArgument(String),
+    #[error("invalid_header: {0}")]
     InvalidHeader(String),
-    CorruptPage {
-        page: usize,
-        reason: String,
-    },
+    #[error("corrupt_page: page={page} reason={reason}")]
+    CorruptPage { page: usize, reason: String },
+    #[error(
+        "epsilon_mismatch: requested_bits=0x{requested_bits:08x} stream_bits=0x{stream_bits:08x}"
+    )]
     EpsilonMismatch {
         requested_bits: u32,
         stream_bits: u32,
     },
+    #[error("unsupported_version: f3dz/{0}")]
     UnsupportedVersion(u16),
-    Truncated {
-        needed: usize,
-        available: usize,
-    },
+    #[error("truncated_stream: needed={needed} available={available}")]
+    Truncated { needed: usize, available: usize },
+    #[error("gpu_unavailable: {0}")]
     GpuUnavailable(String),
 }
 
-impl fmt::Display for F3dzError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidArgument(message) => write!(f, "invalid_argument: {message}"),
-            Self::InvalidHeader(message) => write!(f, "invalid_header: {message}"),
-            Self::CorruptPage { page, reason } => {
-                write!(f, "corrupt_page: page={page} reason={reason}")
-            }
-            Self::EpsilonMismatch {
-                requested_bits,
-                stream_bits,
-            } => write!(
-                f,
-                "epsilon_mismatch: requested_bits=0x{requested_bits:08x} stream_bits=0x{stream_bits:08x}"
-            ),
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported_version: f3dz/{version}")
-            }
-            Self::Truncated { needed, available } => {
-                write!(f, "truncated_stream: needed={needed} available={available}")
-            }
-            Self::GpuUnavailable(message) => write!(f, "gpu_unavailable: {message}"),
-        }
+impl F3dzError {
+    message_constructors! {
+        argument => InvalidArgument,
+        header => InvalidHeader,
+        gpu => GpuUnavailable,
     }
 }
-
-impl std::error::Error for F3dzError {}
 
 pub type F3dzResult<T> = Result<T, F3dzError>;

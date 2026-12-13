@@ -11,7 +11,7 @@ Example:
 from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Iterator, List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from ._license import _check_pro_access
@@ -185,6 +185,12 @@ class Bounds:
         return bounds
 
 
+def _polygon_rings(polygon: Polygon) -> Iterator[List[Tuple[float, float]]]:
+    yield polygon.exterior
+    for ring in polygon.holes:
+        yield ring
+
+
 class VectorScene:
     """Container for vector geometry to be exported.
 
@@ -296,9 +302,8 @@ class VectorScene:
         all_points: List[Tuple[float, float]] = []
 
         for polygon in self.polygons:
-            all_points.extend(polygon.exterior)
-            for hole in polygon.holes:
-                all_points.extend(hole)
+            for ring in _polygon_rings(polygon):
+                all_points.extend(ring)
 
         for polyline in self.polylines:
             all_points.extend(polyline.path)
@@ -315,9 +320,7 @@ class VectorScene:
 
         self._bounds = bounds
 
-        if padding > 0:
-            return bounds.with_padding(padding)
-        return bounds
+        return bounds.with_padding(padding) if padding > 0 else bounds
 
     def clear(self) -> None:
         """Remove all geometry from the scene."""
@@ -427,6 +430,13 @@ def generate_svg(
         bg_color = _color_to_css(background)
         lines.append(f'  <rect x="0" y="0" width="{width}" height="{height}" fill="{bg_color}"/>')
 
+    def point_list(path: List[Tuple[float, float]]) -> str:
+        return " ".join(
+            f"{_project_to_screen(x, y, bounds, width, height)[0]:.{precision}f},"
+            f"{_project_to_screen(x, y, bounds, width, height)[1]:.{precision}f}"
+            for x, y in path
+        )
+
     # Polygons
     for polygon in scene.polygons:
         style = polygon.style
@@ -436,11 +446,7 @@ def generate_svg(
 
         if not polygon.holes:
             # Simple polygon
-            points = " ".join(
-                f"{_project_to_screen(x, y, bounds, width, height)[0]:.{precision}f},"
-                f"{_project_to_screen(x, y, bounds, width, height)[1]:.{precision}f}"
-                for x, y in polygon.exterior
-            )
+            points = point_list(polygon.exterior)
             lines.append(
                 f'  <polygon points="{points}" fill="{fill}" stroke="{stroke}" '
                 f'stroke-width="{stroke_w}" stroke-linejoin="round"/>'
@@ -449,23 +455,11 @@ def generate_svg(
             # Polygon with holes - use path
             d_parts = []
 
-            # Exterior
-            for i, (x, y) in enumerate(polygon.exterior):
-                sx, sy = _project_to_screen(x, y, bounds, width, height)
-                if i == 0:
-                    d_parts.append(f"M{sx:.{precision}f},{sy:.{precision}f}")
-                else:
-                    d_parts.append(f"L{sx:.{precision}f},{sy:.{precision}f}")
-            d_parts.append("Z")
-
-            # Holes
-            for hole in polygon.holes:
-                for i, (x, y) in enumerate(hole):
+            for ring in _polygon_rings(polygon):
+                for i, (x, y) in enumerate(ring):
                     sx, sy = _project_to_screen(x, y, bounds, width, height)
-                    if i == 0:
-                        d_parts.append(f"M{sx:.{precision}f},{sy:.{precision}f}")
-                    else:
-                        d_parts.append(f"L{sx:.{precision}f},{sy:.{precision}f}")
+                    command = "M" if i == 0 else "L"
+                    d_parts.append(f"{command}{sx:.{precision}f},{sy:.{precision}f}")
                 d_parts.append("Z")
 
             d = " ".join(d_parts)
@@ -480,11 +474,7 @@ def generate_svg(
         stroke = _color_to_css(style.stroke_color) if style.stroke_color[3] > 0.001 else "#000000"
         stroke_w = f"{style.stroke_width:.{precision}f}"
 
-        points = " ".join(
-            f"{_project_to_screen(x, y, bounds, width, height)[0]:.{precision}f},"
-            f"{_project_to_screen(x, y, bounds, width, height)[1]:.{precision}f}"
-            for x, y in polyline.path
-        )
+        points = point_list(polyline.path)
         lines.append(
             f'  <polyline points="{points}" fill="none" stroke="{stroke}" '
             f'stroke-width="{stroke_w}" stroke-linecap="round" stroke-linejoin="round"/>'

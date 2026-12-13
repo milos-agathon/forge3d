@@ -14,13 +14,11 @@ mod types;
 pub use layout::{FeatureSetting, LayoutTable};
 pub use types::{Direction, ShapedGlyph, ShapedRun, ShapedText, TextError};
 
-use crate::labels::font::{to_q26_6, FontCollection};
-use crate::labels::unicode::{script as unicode_script, Script};
+use crate::labels::{font::{to_q26_6, FontCollection}, unicode::{script as unicode_script, Script}};
 use gpos::PositioningGlyph;
 use gsub::{Glyph, GsubLookup};
 use ot::Reader;
-use std::ops::Range;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 use ttf_parser::Tag;
 
 #[derive(Clone, Copy)]
@@ -81,9 +79,7 @@ fn parse_tag(value: &str, kind: &'static str) -> Result<Tag, TextError> {
 }
 
 fn resolved_scripts(text: &str, override_tag: Option<Tag>) -> Result<Vec<Tag>, TextError> {
-    if let Some(tag) = override_tag {
-        return Ok(vec![tag; text.chars().count()]);
-    }
+    apply_if!(let Some(tag) = override_tag => return Ok(vec![tag; text.chars().count()]));
     let raw: Vec<_> = text.chars().map(unicode_script).collect();
     let mut output = Vec::with_capacity(raw.len());
     for index in 0..raw.len() {
@@ -113,10 +109,8 @@ fn characters(
     levels: &[u8],
     scripts: &[Tag],
 ) -> Result<Vec<Character>, TextError> {
-    let mut output = text
-        .char_indices()
-        .enumerate()
-        .map(|(index, (byte, ch))| {
+    let mut output =
+        crate::util::try_map_vec(text.char_indices().enumerate(), |(index, (byte, ch))| {
             let mandatory_break = is_mandatory_break(ch);
             let render = !mandatory_break && !is_default_ignorable(ch);
             let font_index = render
@@ -132,12 +126,9 @@ fn characters(
                 render,
                 mandatory_break,
             })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
     for index in 0..output.len() {
-        if output[index].font_index.is_some() || output[index].mandatory_break {
-            continue;
-        }
+        continue_if!(output[index].font_index.is_some() || output[index].mandatory_break);
         output[index].font_index = output[..index]
             .iter()
             .rev()
@@ -162,9 +153,7 @@ fn spans(characters: &[Character]) -> Vec<Range<usize>> {
         {
             start += 1;
         }
-        if start == characters.len() {
-            break;
-        }
+        break_if!(start == characters.len());
         let first = characters[start];
         let mut end = start + 1;
         while end < characters.len()
@@ -175,9 +164,7 @@ fn spans(characters: &[Character]) -> Vec<Range<usize>> {
         {
             end += 1;
         }
-        if characters[start..end].iter().any(|item| item.render) {
-            output.push(start..end);
-        }
+        apply_if!(characters[start..end].iter().any(|item| item.render) => output.push(start..end));
         start = end;
     }
     output
@@ -189,11 +176,8 @@ fn selected_lookups(
     language: Option<Tag>,
     features: &[FeatureSetting],
 ) -> Result<Vec<(u16, Vec<Tag>)>, TextError> {
-    let layout_script = if script == Tag::from_bytes(b"deva") {
-        Tag::from_bytes(b"dev2")
-    } else {
-        script
-    };
+    let layout_script = select_value!(script == Tag::from_bytes(b"deva") =>
+        Tag::from_bytes(b"dev2"); otherwise script);
     LayoutTable::parse(table)?.selected_feature_lookups(layout_script, language, features)
 }
 
@@ -235,30 +219,25 @@ fn effective_features(
     let reader = Reader::new(table);
     let feature_list = usize::from(reader.u16(6)?);
     let feature_count = usize::from(reader.u16(feature_list)?);
-    let tags = (0..feature_count)
-        .map(|index| {
-            let offset = feature_list + 2 + index * 6;
-            let bytes: [u8; 4] = reader
-                .slice_at(offset, 4)?
-                .try_into()
-                .map_err(|_| TextError::MalformedOpenType("feature tag"))?;
-            Ok(Tag::from_bytes(&bytes))
-        })
-        .collect::<Result<Vec<_>, TextError>>()?;
-    Ok(tags
-        .into_iter()
-        .filter_map(|tag| {
-            let setting = requested
-                .iter()
-                .copied()
-                .find(|setting| setting.tag == tag)
-                .unwrap_or_else(|| {
-                    FeatureSetting::new(tag, default_feature(tag, script, language))
-                });
-            (!(language.is_some() && tag == Tag::from_bytes(b"locl") && setting.enabled))
-                .then_some(setting)
-        })
-        .collect())
+    let tags = crate::util::map_collect::<_, _, Result<Vec<_>, TextError>>(0..feature_count, |index| {
+        let offset = feature_list + 2 + index * 6;
+        let bytes: [u8; 4] = reader
+            .slice_at(offset, 4)?
+            .try_into()
+            .map_err(|_| TextError::MalformedOpenType("feature tag"))?;
+        Ok(Tag::from_bytes(&bytes))
+    })?;
+    Ok(crate::util::filter_map_collect(tags.into_iter(), |tag| {
+        let setting = requested
+            .iter()
+            .copied()
+            .find(|setting| setting.tag == tag)
+            .unwrap_or_else(|| {
+                FeatureSetting::new(tag, default_feature(tag, script, language))
+            });
+        (!(language.is_some() && tag == Tag::from_bytes(b"locl") && setting.enabled))
+            .then_some(setting)
+    }))
 }
 
 fn shape_span(
@@ -299,9 +278,7 @@ fn shape_span(
             .collect::<Result<_, _>>()?
     };
 
-    if first.script == Tag::from_bytes(b"hebr") {
-        hebrew::reorder_marks(run_text, &mut glyphs);
-    }
+    apply_if!(first.script == Tag::from_bytes(b"hebr") => hebrew::reorder_marks(run_text, &mut glyphs));
 
     if first.script == Tag::from_bytes(b"arab") {
         arabic::apply_feature_masks(run_text, &mut glyphs);
@@ -323,9 +300,7 @@ fn shape_span(
     normalize_zwnj_clusters(run_text, &mut glyphs);
 
     let units_per_em = face.units_per_em();
-    if units_per_em == 0 {
-        return Err(TextError::MalformedOpenType("head unitsPerEm"));
-    }
+    reject_if!(units_per_em == 0 => TextError::MalformedOpenType("head unitsPerEm"));
     let has_gpos = face.raw_face().table(Tag::from_bytes(b"GPOS")).is_some();
     let mut positioned: Vec<PositioningGlyph> = glyphs.iter().map(PositioningGlyph::from).collect();
     for glyph in &mut positioned {
@@ -333,19 +308,13 @@ fn shape_span(
             face.glyph_hor_advance(glyph.id)
                 .ok_or(TextError::MalformedOpenType("hmtx advance"))?,
         );
-        glyph.x_advance = if has_gpos {
-            to_q26_6(advance, units_per_em)
-        } else {
-            advance
-        };
+        glyph.x_advance = select_value!(has_gpos =>
+            to_q26_6(advance, units_per_em); otherwise advance);
     }
     if let Some(table) = face.raw_face().table(Tag::from_bytes(b"GPOS")) {
         let settings = effective_features(table, first.script, language, features)?;
-        let layout_script = if first.script == Tag::from_bytes(b"deva") {
-            Tag::from_bytes(b"dev2")
-        } else {
-            first.script
-        };
+        let layout_script = select_value!(first.script == Tag::from_bytes(b"deva") =>
+            Tag::from_bytes(b"dev2"); otherwise first.script);
         let selection = LayoutTable::parse(table)?.selected_lookup_indices(
             layout_script,
             language,
@@ -363,18 +332,12 @@ fn shape_span(
         gpos::apply_legacy_kern(&face, &mut positioned)?;
     }
     let normalization_units = if has_gpos { 64 } else { units_per_em };
-    let shaped = positioned
-        .into_iter()
-        .map(|mut glyph| {
-            glyph.cluster += byte_start as u32;
-            glyph.normalize(font_index, normalization_units)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let direction = if first.level & 1 == 1 {
-        Direction::RightToLeft
-    } else {
-        Direction::LeftToRight
-    };
+    let shaped = crate::util::try_map_vec(positioned.into_iter(), |mut glyph| {
+        glyph.cluster += byte_start as u32;
+        glyph.normalize(font_index, normalization_units)
+    })?;
+    let direction = select_value!(first.level & 1 == 1 =>
+        Direction::RightToLeft; otherwise Direction::LeftToRight);
     Ok(ShapedRun {
         text_range: byte_start..byte_end,
         glyphs: shaped,
@@ -387,14 +350,11 @@ fn shape_span(
 
 fn normalize_zwnj_clusters(text: &str, glyphs: &mut [Glyph]) {
     for (cluster, ch) in text.char_indices() {
-        if ch != '\u{200C}' {
-            continue;
-        }
-        if let Some(glyph) = glyphs
-            .iter_mut()
-            .find(|glyph| glyph.cluster > cluster as u32)
-        {
-            glyph.cluster = cluster as u32;
+        continue_if!(ch != '\u{200C}');
+        apply_if! {
+            let Some(glyph) = glyphs
+                .iter_mut()
+                .find(|glyph| glyph.cluster > cluster as u32) => glyph.cluster = cluster as u32,
         }
     }
 }
@@ -410,12 +370,11 @@ fn normalize_devanagari_mark_clusters(text: &str, glyphs: &mut [Glyph]) {
             .iter()
             .filter_map(|&cluster| source_char(cluster))
             .collect::<Vec<_>>();
-        if source_chars.is_empty()
-            || !source_chars
-                .iter()
-                .all(|ch| matches!(ch, '\u{093A}'..='\u{094D}' | '\u{0951}'..='\u{0957}'))
-        {
-            continue;
+        continue_if! {
+            source_chars.is_empty()
+                || !source_chars
+                    .iter()
+                    .all(|ch| matches!(ch, '\u{093A}'..='\u{094D}' | '\u{0951}'..='\u{0957}')),
         }
         let prebase = source_chars.contains(&'\u{093F}');
         let base = if prebase {
@@ -425,9 +384,7 @@ fn normalize_devanagari_mark_clusters(text: &str, glyphs: &mut [Glyph]) {
                 .checked_sub(1)
                 .and_then(|previous| glyphs.get(previous))
         };
-        if let Some(base) = base {
-            glyphs[index].cluster = base.cluster;
-        }
+        apply_if!(let Some(base) = base => glyphs[index].cluster = base.cluster)
     }
 }
 
@@ -439,22 +396,18 @@ pub fn shape(
     language: Option<&str>,
     features: &[FeatureSetting],
 ) -> Result<ShapedText, TextError> {
-    if !size.is_finite() || size <= 0.0 {
-        return Err(TextError::InvalidSize);
-    }
+    reject_if!(!size.is_finite() || size <= 0.0 => TextError::InvalidSize);
     let bidi =
         bidi::resolve_bidi(text, None).map_err(|error| TextError::Bidi(error.to_string()))?;
     let script = script
         .map(|value| {
             let tag = parse_tag(value, "script tag")?;
-            if [b"latn", b"arab", b"hebr", b"deva", b"hani"]
-                .iter()
-                .any(|supported| tag == Tag::from_bytes(supported))
-            {
-                Ok(tag)
-            } else {
-                Err(TextError::UnsupportedScript(value.to_owned()))
-            }
+            result_if!(
+                [b"latn", b"arab", b"hebr", b"deva", b"hani"]
+                    .iter()
+                    .any(|supported| tag == Tag::from_bytes(supported)) => tag,
+                TextError::UnsupportedScript(value.to_owned()),
+            )
         })
         .transpose()?;
     let language = language
@@ -463,16 +416,14 @@ pub fn shape(
     let scripts = resolved_scripts(text, script)?;
     let characters = characters(text, &fonts, &bidi.levels, &scripts)?;
     let mut runs = Vec::new();
-    for span in spans(&characters) {
-        runs.push(shape_span(
-            text,
-            span,
-            &characters,
-            &fonts,
-            language,
-            features,
-        )?);
-    }
+    push_each!(runs, for span in spans(&characters) => shape_span(
+        text,
+        span,
+        &characters,
+        &fonts,
+        language,
+        features,
+    )?);
     Ok(ShapedText {
         text: text.to_owned(),
         runs,

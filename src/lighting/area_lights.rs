@@ -3,9 +3,7 @@
 //! Implements A20 requirements for area lights with radius-controlled
 //! penumbra softness and multi-light support with energy conservation.
 
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use glam::{Mat4, Vec3, Vec4};
-use wgpu::*;
+use glam::Vec3;
 
 /// Area light types supported by the system
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,53 +18,37 @@ pub enum AreaLightType {
     Cylinder,
 }
 
-/// Area light configuration
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct AreaLight {
-    /// Light position in world space
-    pub position: [f32; 3],
-    /// Light type (0=Rectangle, 1=Disc, 2=Sphere, 3=Cylinder)
-    pub light_type: u32,
+settings_with_defaults! {
+    /// Area light configuration
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct AreaLight {
+        /// Light position in world space
+        pub position: [f32; 3] = [0.0, 5.0, 0.0],
+        /// Light type (0=Rectangle, 1=Disc, 2=Sphere, 3=Cylinder)
+        pub light_type: u32 = AreaLightType::Disc as u32,
 
-    /// Light direction/normal
-    pub direction: [f32; 3],
-    /// Light radius for penumbra control
-    pub radius: f32,
+        /// Light direction/normal
+        pub direction: [f32; 3] = [0.0, -1.0, 0.0],
+        /// Light radius for penumbra control
+        pub radius: f32 = 1.0,
 
-    /// Light color (RGB)
-    pub color: [f32; 3],
-    /// Light intensity
-    pub intensity: f32,
+        /// Light color (RGB)
+        pub color: [f32; 3] = [1.0, 1.0, 1.0],
+        /// Light intensity
+        pub intensity: f32 = 10.0,
 
-    /// Light size parameters (width, height, depth, unused)
-    pub size: [f32; 4],
+        /// Light size parameters (width, height, depth, unused)
+        pub size: [f32; 4] = [2.0, 2.0, 0.0, 0.0],
 
-    /// Penumbra softness factor (0.0 = hard, 1.0 = very soft)
-    pub softness: f32,
-    /// Energy normalization factor
-    pub energy_factor: f32,
-    /// Shadow bias
-    pub shadow_bias: f32,
-    /// Padding for alignment
-    pub _padding: f32,
-}
-
-impl Default for AreaLight {
-    fn default() -> Self {
-        Self {
-            position: [0.0, 5.0, 0.0],
-            light_type: AreaLightType::Disc as u32,
-            direction: [0.0, -1.0, 0.0],
-            radius: 1.0,
-            color: [1.0, 1.0, 1.0],
-            intensity: 10.0,
-            size: [2.0, 2.0, 0.0, 0.0],
-            softness: 0.5,
-            energy_factor: 1.0,
-            shadow_bias: 0.001,
-            _padding: 0.0,
-        }
+        /// Penumbra softness factor (0.0 = hard, 1.0 = very soft)
+        pub softness: f32 = 0.5,
+        /// Energy normalization factor
+        pub energy_factor: f32 = 1.0,
+        /// Shadow bias
+        pub shadow_bias: f32 = 0.001,
+        /// Padding for alignment
+        pub _padding: f32 = 0.0,
     }
 }
 
@@ -158,17 +140,13 @@ impl AreaLight {
 
     /// Validate light parameters
     pub fn validate(&self) -> Result<(), String> {
-        if self.radius <= 0.0 {
-            return Err("Light radius must be positive".to_string());
-        }
-        if self.intensity <= 0.0 {
-            return Err("Light intensity must be positive".to_string());
-        }
-        if self.size[0] <= 0.0 || self.size[1] <= 0.0 {
-            return Err("Light size dimensions must be positive".to_string());
-        }
-        if self.softness < 0.0 || self.softness > 1.0 {
-            return Err("Softness must be in range [0.0, 1.0]".to_string());
+        reject_if! {
+            self.radius <= 0.0 => "Light radius must be positive".to_string(),
+            self.intensity <= 0.0 => "Light intensity must be positive".to_string(),
+            self.size[0] <= 0.0 || self.size[1] <= 0.0 =>
+                "Light size dimensions must be positive".to_string(),
+            self.softness < 0.0 || self.softness > 1.0 =>
+                "Softness must be in range [0.0, 1.0]".to_string(),
         }
 
         Ok(())
@@ -185,150 +163,6 @@ impl TryFrom<u32> for AreaLightType {
             2 => Ok(AreaLightType::Sphere),
             3 => Ok(AreaLightType::Cylinder),
             _ => Err(()),
-        }
-    }
-}
-
-/// Area light manager for multi-light scenes
-pub struct AreaLightManager {
-    /// Array of area lights
-    pub lights: Vec<AreaLight>,
-    /// GPU buffer for light data
-    light_buffer: Option<TrackedBuffer>,
-    /// Maximum supported lights
-    max_lights: usize,
-    /// Device reference
-    device: std::sync::Arc<Device>,
-}
-
-impl AreaLightManager {
-    /// Create new area light manager
-    pub fn new(device: std::sync::Arc<Device>, max_lights: usize) -> Self {
-        Self {
-            lights: Vec::new(),
-            light_buffer: None,
-            max_lights,
-            device,
-        }
-    }
-
-    /// Add area light to the scene
-    pub fn add_light(&mut self, mut light: AreaLight) -> Result<usize, String> {
-        if self.lights.len() >= self.max_lights {
-            return Err(format!("Maximum number of lights ({}) exceeded", self.max_lights));
-        }
-
-        light.validate()?;
-        light.update_energy_factor();
-
-        self.lights.push(light);
-        Ok(self.lights.len() - 1)
-    }
-
-    /// Remove light by index
-    pub fn remove_light(&mut self, index: usize) -> Result<(), String> {
-        if index >= self.lights.len() {
-            return Err("Light index out of bounds".to_string());
-        }
-
-        self.lights.remove(index);
-        Ok(())
-    }
-
-    /// Update light parameters
-    pub fn update_light(&mut self, index: usize, light: AreaLight) -> Result<(), String> {
-        if index >= self.lights.len() {
-            return Err("Light index out of bounds".to_string());
-        }
-
-        light.validate()?;
-        self.lights[index] = light;
-        self.lights[index].update_energy_factor();
-        Ok(())
-    }
-
-    /// Get light count
-    pub fn light_count(&self) -> usize {
-        self.lights.len()
-    }
-
-    /// Update GPU buffer with current light data
-    pub fn update_gpu_buffer(&mut self, queue: &Queue) -> Result<&Buffer, String> {
-        let buffer_size = (self.max_lights * std::mem::size_of::<AreaLight>()) as u64;
-
-        // Create buffer if needed
-        if self.light_buffer.is_none() {
-            self.light_buffer = Some(
-                tracked_create_buffer(
-                    &self.device,
-                    &BufferDescriptor {
-                        label: Some("Area Lights Buffer"),
-                        size: buffer_size,
-                        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    },
-                )
-                .map_err(|e| e.to_string())?,
-            );
-        }
-
-        // Prepare data for upload
-        let mut buffer_data = vec![AreaLight::default(); self.max_lights];
-        for (i, light) in self.lights.iter().enumerate() {
-            buffer_data[i] = *light;
-        }
-
-        // Upload to GPU
-        let data_bytes = bytemuck::cast_slice(&buffer_data);
-        queue.write_buffer(self.light_buffer.as_ref().unwrap(), 0, data_bytes);
-
-        Ok(self.light_buffer.as_ref().unwrap().inner())
-    }
-
-    /// Get bind group layout for area lights
-    pub fn get_bind_group_layout(&self) -> BindGroupLayoutDescriptor {
-        BindGroupLayoutDescriptor {
-            label: Some("Area Lights Bind Group Layout"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE | ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE | ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        }
-    }
-
-    /// Calculate total scene energy from all lights
-    pub fn calculate_total_energy(&self) -> f32 {
-        self.lights.iter()
-            .map(|light| light.intensity * light.energy_factor)
-            .sum()
-    }
-
-    /// Normalize all light intensities to maintain total energy
-    pub fn normalize_energy(&mut self, target_total: f32) {
-        let current_total = self.calculate_total_energy();
-        if current_total > 0.0 {
-            let scale_factor = target_total / current_total;
-            for light in &mut self.lights {
-                light.intensity *= scale_factor;
-            }
         }
     }
 }

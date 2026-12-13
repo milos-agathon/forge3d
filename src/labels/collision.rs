@@ -67,33 +67,11 @@ impl CollisionGrid {
         let row0 = (y0 / self.cell_size as f32).floor() as u32;
         let row1 = (y1 / self.cell_size as f32).ceil() as u32;
 
-        let col0 = col0.min(self.cols - 1);
-        let col1 = col1.min(self.cols);
-        let row0 = row0.min(self.rows - 1);
-        let row1 = row1.min(self.rows);
-
-        // Check for collisions
-        for row in row0..row1 {
-            for col in col0..col1 {
-                let idx = (row * self.cols + col) as usize;
-                if idx < self.cells.len() {
-                    for existing in &self.cells[idx] {
-                        if rects_overlap([x0, y0, x1, y1], *existing) {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-
-        // No collision, insert into all overlapping cells
-        for row in row0..row1 {
-            for col in col0..col1 {
-                let idx = (row * self.cols + col) as usize;
-                if idx < self.cells.len() {
-                    self.cells[idx].push([x0, y0, x1, y1]);
-                }
-            }
+        let indices = self.cell_indices((col0, col1), (row0, row1));
+        let bounds = [x0, y0, x1, y1];
+        return_if!(self.overlaps(bounds, indices.clone()) => false);
+        for index in indices {
+            self.cells[index].push(bounds);
         }
 
         true
@@ -117,25 +95,29 @@ impl CollisionGrid {
         let row0 = (y0 / self.cell_size as f32).floor() as u32;
         let row1 = (y1 / self.cell_size as f32).ceil() as u32;
 
-        let col0 = col0.min(self.cols - 1);
-        let col1 = col1.min(self.cols);
-        let row0 = row0.min(self.rows - 1);
-        let row1 = row1.min(self.rows);
+        let bounds = [x0, y0, x1, y1];
+        self.overlaps(bounds, self.cell_indices((col0, col1), (row0, row1)))
+    }
 
-        for row in row0..row1 {
-            for col in col0..col1 {
-                let idx = (row * self.cols + col) as usize;
-                if idx < self.cells.len() {
-                    for existing in &self.cells[idx] {
-                        if rects_overlap([x0, y0, x1, y1], *existing) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
+    fn cell_indices(
+        &self,
+        (col0, col1): (u32, u32),
+        (row0, row1): (u32, u32),
+    ) -> impl Iterator<Item = usize> + Clone {
+        let cols = self.cols;
+        let size = self.cells.len();
+        let columns = col0.min(cols - 1)..col1.min(cols);
+        let rows = row0.min(self.rows - 1)..row1.min(self.rows);
+        rows.flat_map(move |row| columns.clone().map(move |col| (row * cols + col) as usize))
+            .filter(move |&index| index < size)
+    }
 
-        false
+    fn overlaps(&self, bounds: [f32; 4], mut indices: impl Iterator<Item = usize>) -> bool {
+        indices.any(|index| {
+            self.cells[index]
+                .iter()
+                .any(|&item| rects_overlap(bounds, item))
+        })
     }
 }
 

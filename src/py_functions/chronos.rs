@@ -1,20 +1,15 @@
 use super::super::*;
 
-#[cfg(feature = "extension-module")]
+use crate::core::provenance::sha256_hex;
 use serde_json::{Map, Value};
-#[cfg(feature = "extension-module")]
-use sha2::{Digest, Sha256};
 
-#[cfg(feature = "extension-module")]
 use crate::terrain::frame_compiler::{CompiledFrame as NativeCompiledFrame, FrameCompiler};
 
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "CompiledFrame")]
 pub(crate) struct CompiledFrame {
     pub(crate) inner: NativeCompiledFrame,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl CompiledFrame {
     #[getter]
@@ -78,7 +73,6 @@ impl CompiledFrame {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl CompiledFrame {
     fn payload_string(&self, field: &str) -> PyResult<String> {
         self.inner
@@ -90,13 +84,11 @@ impl CompiledFrame {
     }
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn frame_seed(base_seed: u64, frame_index: u64) -> u64 {
     crate::terrain::accumulation::frame_seed(base_seed, frame_index)
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (frame_index, base_seed, samples, camera_json, scene_json))]
 pub(crate) fn compile_frame(
@@ -116,7 +108,6 @@ pub(crate) fn compile_frame(
 /// Outside CENSOR's render-certificate scope: this executes no rendering; it
 /// binds pixels produced by a certified render (`MapScene.render`) to the
 /// compiled frame that drove them.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn render_compiled_frame(
     compiled_frame: PyRef<'_, CompiledFrame>,
@@ -124,21 +115,14 @@ pub(crate) fn render_compiled_frame(
 ) -> PyResult<String> {
     let array = rgba.as_array();
     let shape = array.shape();
-    if shape.len() != 3 || shape[2] != 4 {
-        return Err(PyValueError::new_err(format!(
+    reject_if!(shape.len() != 3 || shape[2] != 4 =>
+        PyValueError::new_err(format!(
             "render_compiled_frame expects a (H, W, 4) uint8 array, got shape {shape:?}"
         )));
-    }
     let bytes = array.as_slice().ok_or_else(|| {
         PyValueError::new_err("render_compiled_frame requires a C-contiguous (H, W, 4) uint8 array")
     })?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let pixel_hash = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let pixel_hash = sha256_hex(bytes);
 
     let payload = compiled_frame.inner.payload();
     let mut out = Map::new();

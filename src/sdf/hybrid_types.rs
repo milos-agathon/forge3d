@@ -31,61 +31,40 @@ pub struct MeshBuffers {
     pub bvh_node_count: u32,
 }
 
-/// Hybrid intersection result containing both SDF and mesh data
-#[derive(Clone, Copy, Debug)]
-pub struct HybridHitResult {
-    /// Distance from ray origin
-    pub t: f32,
-    /// Hit point in world space
-    pub point: glam::Vec3,
-    /// Surface normal at hit point
-    pub normal: glam::Vec3,
-    /// Material ID
-    pub material_id: u32,
-    /// Intersection type (0 = mesh, 1 = SDF)
-    pub hit_type: u32,
-    /// Whether any intersection occurred
-    pub hit: bool,
-    /// For mesh hits: triangle index and barycentric coordinates
-    pub triangle_info: Option<(u32, glam::Vec2)>,
-    /// For SDF hits: signed distance at surface
-    pub sdf_distance: Option<f32>,
-}
-
-impl Default for HybridHitResult {
-    fn default() -> Self {
-        Self {
-            t: f32::MAX,
-            point: glam::Vec3::ZERO,
-            normal: glam::Vec3::Z,
-            material_id: 0,
-            hit_type: 0,
-            hit: false,
-            triangle_info: None,
-            sdf_distance: None,
-        }
+settings_with_defaults! {
+    /// Hybrid intersection result containing both SDF and mesh data
+    #[derive(Clone, Copy, Debug)]
+    pub struct HybridHitResult {
+        /// Distance from ray origin
+        pub t: f32 = f32::MAX,
+        /// Hit point in world space
+        pub point: glam::Vec3 = glam::Vec3::ZERO,
+        /// Surface normal at hit point
+        pub normal: glam::Vec3 = glam::Vec3::Z,
+        /// Material ID
+        pub material_id: u32 = 0,
+        /// Intersection type (0 = mesh, 1 = SDF)
+        pub hit_type: u32 = 0,
+        /// Whether any intersection occurred
+        pub hit: bool = false,
+        /// For mesh hits: triangle index and barycentric coordinates
+        pub triangle_info: Option<(u32, glam::Vec2)> = None,
+        /// For SDF hits: signed distance at surface
+        pub sdf_distance: Option<f32> = None,
     }
 }
 
-/// Ray representation for hybrid traversal
-#[derive(Clone, Copy, Debug)]
-pub struct Ray {
-    pub origin: glam::Vec3,
-    pub direction: glam::Vec3,
-    pub tmin: f32,
-    pub tmax: f32,
-}
-
-impl Ray {
+crate::core::record_with_constructor! {
+    /// Ray representation for hybrid traversal
+    #[derive(Clone, Copy, Debug)]
+    pub struct Ray {
+        pub origin: glam::Vec3,
+        pub direction: glam::Vec3,
+        pub tmin: f32,
+        pub tmax: f32,
+    }
     /// Create a new ray with the given parameters
-    pub fn new(origin: glam::Vec3, direction: glam::Vec3, tmin: f32, tmax: f32) -> Self {
-        Self {
-            origin,
-            direction,
-            tmin,
-            tmax,
-        }
-    }
+    pub fn new(fields);
 }
 
 /// Performance metrics for hybrid traversal
@@ -120,9 +99,7 @@ impl HybridMetrics {
         let total_cost = sdf_cost + bvh_cost + triangle_cost;
         let mesh_only_cost = self.bvh_nodes_visited as f32 + self.triangle_tests as f32 * 3.0;
 
-        if mesh_only_cost == 0.0 {
-            return if total_cost > 0.0 { f32::INFINITY } else { 0.0 };
-        }
+        return_if!(mesh_only_cost == 0.0 => if total_cost > 0.0 { f32::INFINITY } else { 0.0 });
 
         (total_cost - mesh_only_cost) / mesh_only_cost
     }

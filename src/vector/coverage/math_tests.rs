@@ -122,17 +122,13 @@ fn pinned_circle_pixel_area(center: [f32; 2], radius: f32) -> f32 {
     for slab in breaks.windows(2) {
         let a = slab[0].max(center[1] - radius);
         let b = slab[1].min(center[1] + radius);
-        if b <= a {
-            continue;
-        }
+        continue_if!(b <= a);
         let mid = 0.5 * (a + b);
         let distance = mid - center[1];
         let half_width = det_sqrt(det_fma(-distance, distance, radius * radius).max(0.0));
         let raw_left = center[0] - half_width;
         let raw_right = center[0] + half_width;
-        if raw_right <= 0.0 || raw_left >= 1.0 {
-            continue;
-        }
+        continue_if!(raw_right <= 0.0 || raw_left >= 1.0);
         let left_integral = if raw_left <= 0.0 {
             0.0
         } else {
@@ -149,9 +145,7 @@ fn pinned_circle_pixel_area(center: [f32; 2], radius: f32) -> f32 {
 }
 
 fn pinned_add_break(values: &mut Vec<f32>, value: f32) {
-    if value.is_finite() && value > 1.0e-5 && value < 1.0 - 1.0e-5 {
-        values.push(value);
-    }
+    apply_if!(value.is_finite() && value > 1.0e-5 && value < 1.0 - 1.0e-5 => values.push(value))
 }
 
 fn pinned_circle_branch_integral(
@@ -186,15 +180,11 @@ fn pinned_atan2(y: f32, x: f32) -> f32 {
     let ax = x.abs();
     let ay = y.abs();
     let high = ax.max(ay);
-    if high == 0.0 {
-        return 0.0;
-    }
+    return_if!(high == 0.0 => 0.0);
     let mut angle = pinned_atan01(det_div(ax.min(ay), high));
-    if ay > ax {
-        angle = std::f32::consts::FRAC_PI_2 - angle;
-    }
-    if x < 0.0 {
-        angle = std::f32::consts::PI - angle;
+    apply_if! {
+        ay > ax => angle = std::f32::consts::FRAC_PI_2 - angle,
+        x < 0.0 => angle = std::f32::consts::PI - angle,
     }
     if y < 0.0 {
         -angle
@@ -282,17 +272,13 @@ fn adaptive_circle_quadrature(
 ) -> f64 {
     let f = |y: f64| {
         let dy = y - center[1];
-        if dy.abs() >= radius {
-            return 0.0;
-        }
+        return_if!(dy.abs() >= radius => 0.0);
         let half = (radius * radius - dy * dy).sqrt();
         (center[0] + half).min(1.0) - (center[0] - half).max(0.0)
     };
     let support_a = a.max(center[1] - radius);
     let support_b = b.min(center[1] + radius);
-    if support_b <= support_a {
-        return 0.0;
-    }
+    return_if!(support_b <= support_a => 0.0);
     let panel_count = 32_u32;
     let mut total = 0.0;
     for panel in 0..panel_count {
@@ -328,9 +314,7 @@ fn adaptive_simpson(
     let left = (mid - a) * (fa + 4.0 * flm + fm) / 6.0;
     let right = (b - mid) * (fm + 4.0 * frm + fb) / 6.0;
     let delta = left + right - whole;
-    if depth == 0 || delta.abs() <= 15.0 * tolerance {
-        return left + right + delta / 15.0;
-    }
+    return_if!(depth == 0 || delta.abs() <= 15.0 * tolerance => left + right + delta / 15.0);
     adaptive_simpson(f, [a, mid, fa, flm, fm, left], 0.5 * tolerance, depth - 1)
         + adaptive_simpson(f, [mid, b, fm, frm, fb, right], 0.5 * tolerance, depth - 1)
 }

@@ -4,9 +4,8 @@ const WGS84_A_M: f64 = 6_378_137.0;
 const WGS84_E2: f64 = 6.694_379_990_141_316_5e-3;
 
 pub fn principal_radii_m(latitude_deg: f64) -> Result<(f64, f64), String> {
-    if !latitude_deg.is_finite() || !(-90.0..=90.0).contains(&latitude_deg) {
-        return Err("latitude must be finite and in [-90, 90]".into());
-    }
+    reject_if!(!latitude_deg.is_finite() || !(-90.0..=90.0).contains(&latitude_deg) =>
+        "latitude must be finite and in [-90, 90]".into());
     let phi = latitude_deg.to_radians();
     let w = (1.0 - WGS84_E2 * phi.sin().powi(2)).sqrt();
     Ok((WGS84_A_M * (1.0 - WGS84_E2) / w.powi(3), WGS84_A_M / w))
@@ -55,9 +54,7 @@ impl EarthModel {
     }
 
     pub fn directional_radius_m(self, azimuth_deg: f64) -> Result<f64, String> {
-        if !azimuth_deg.is_finite() {
-            return Err("azimuth must be finite".into());
-        }
+        reject_if!(!azimuth_deg.is_finite() => "azimuth must be finite".into());
         match self {
             Self::Flat => Ok(f64::INFINITY),
             Self::Sphere { radius_m } if radius_m.is_finite() && radius_m > 0.0 => Ok(radius_m),
@@ -110,11 +107,10 @@ impl RefractionModel {
                 temperature_c,
             } => standard_k(pressure_mbar, temperature_c, 1.0 / 7.0)?,
         };
-        if value.is_finite() && value < 1.0 {
-            Ok(value)
-        } else {
-            Err("refraction k must be finite and less than 1".into())
-        }
+        result_if!(
+            value.is_finite() && value < 1.0 => value,
+            "refraction k must be finite and less than 1".into(),
+        )
     }
 }
 
@@ -123,23 +119,20 @@ pub fn effective_radius_m(
     refraction: RefractionModel,
     azimuth_deg: f64,
 ) -> Result<f64, String> {
-    if matches!(earth, EarthModel::Flat) && !matches!(refraction, RefractionModel::None) {
-        return Err("flat earth only supports refraction_model='none'".into());
-    }
+    reject_if!(matches!(earth, EarthModel::Flat) && !matches!(refraction, RefractionModel::None) =>
+        "flat earth only supports refraction_model='none'".into());
     Ok(earth.directional_radius_m(azimuth_deg)? / (1.0 - refraction.k()?))
 }
 
 pub fn curvature_drop_m(distance_m: f64, effective_radius_m: f64) -> Result<f64, String> {
-    if !distance_m.is_finite() || distance_m < 0.0 || effective_radius_m <= 0.0 {
-        return Err("distance must be finite/non-negative and radius positive".into());
-    }
+    reject_if!(!distance_m.is_finite() || distance_m < 0.0 || effective_radius_m <= 0.0 =>
+        "distance must be finite/non-negative and radius positive".into());
     Ok(distance_m * distance_m / (2.0 * effective_radius_m))
 }
 
 fn standard_k(pressure_mbar: f64, temperature_c: f64, base: f64) -> Result<f64, String> {
-    if !pressure_mbar.is_finite() || pressure_mbar <= 0.0 || temperature_c <= -273.15 {
-        return Err("pressure must be positive and temperature above absolute zero".into());
-    }
+    reject_if!(!pressure_mbar.is_finite() || pressure_mbar <= 0.0 || temperature_c <= -273.15 =>
+        "pressure must be positive and temperature above absolute zero".into());
     Ok(base * (pressure_mbar / 1013.25) * (288.15 / (273.15 + temperature_c)))
 }
 

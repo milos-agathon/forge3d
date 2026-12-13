@@ -13,42 +13,31 @@ pub enum PcfQuality {
     High = 7,
 }
 
-/// Shadow mapping configuration
-#[derive(Debug, Clone)]
-pub struct ShadowMappingConfig {
-    /// Resolution of each shadow map
-    pub shadow_map_size: u32,
+settings_with_defaults! {
+    /// Shadow mapping configuration
+    #[derive(Debug, Clone)]
+    pub struct ShadowMappingConfig {
+        /// Resolution of each shadow map
+        pub shadow_map_size: u32 = 1024,
 
-    /// PCF quality setting
-    pub pcf_quality: PcfQuality,
+        /// PCF quality setting
+        pub pcf_quality: PcfQuality = PcfQuality::Medium,
 
-    /// Depth bias to prevent shadow acne
-    pub depth_bias: f32,
+        /// Depth bias to prevent shadow acne
+        pub depth_bias: f32 = 0.005,
 
-    /// Slope-scaled bias factor
-    pub slope_bias: f32,
+        /// Slope-scaled bias factor
+        pub slope_bias: f32 = 1.0,
 
-    /// Shadow debug visualization mode:
-    ///   0 = disabled
-    ///   1 = cascade boundary overlay (color-coded by cascade)
-    ///   2 = raw shadow visibility (grayscale)
-    /// Set via FORGE3D_TERRAIN_SHADOW_DEBUG env var: "cascades" or "raw"
-    pub debug_mode: u32,
+        /// Shadow debug visualization mode:
+        ///   0 = disabled
+        ///   1 = cascade boundary overlay (color-coded by cascade)
+        ///   2 = raw shadow visibility (grayscale)
+        /// Set via FORGE3D_TERRAIN_SHADOW_DEBUG env var: "cascades" or "raw"
+        pub debug_mode: u32 = 0,
 
-    /// Shadow map format (D24Plus or D32Float)
-    pub depth_format: TextureFormat,
-}
-
-impl Default for ShadowMappingConfig {
-    fn default() -> Self {
-        Self {
-            shadow_map_size: 1024,
-            pcf_quality: PcfQuality::Medium,
-            depth_bias: 0.005,
-            slope_bias: 1.0,
-            debug_mode: 0,
-            depth_format: TextureFormat::Depth24Plus,
-        }
+        /// Shadow map format (D24Plus or D32Float)
+        pub depth_format: TextureFormat = TextureFormat::Depth24Plus,
     }
 }
 

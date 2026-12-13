@@ -63,10 +63,9 @@ pub fn clip_frustum_to_plane(
 ) -> Vec<Vec3> {
     let mut clipped_corners = Vec::new();
 
-    for &corner in frustum_corners {
-        if is_above_plane(corner, plane_normal, plane_distance) {
-            clipped_corners.push(corner);
-        }
+    push_each! {
+        clipped_corners, for &corner in frustum_corners, if is_above_plane(corner, plane_normal, plane_distance) =>
+            corner,
     }
 
     // Add intersection points where frustum edges cross the plane

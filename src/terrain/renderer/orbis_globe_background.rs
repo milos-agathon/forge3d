@@ -1,5 +1,8 @@
+use crate::core::error::OrError as _;
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, RenderPassExt as _, texture_usage};
 use super::*;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedBuffer, TrackedTexture};
+use crate::core::gpu_types::draw_fullscreen;
+use crate::core::resource_tracker::{tracked_single_level_texture, TrackedBuffer, TrackedTexture};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -32,46 +35,20 @@ pub(in crate::terrain::renderer) fn create_orbis_earth_texture(
     height: u32,
     rgba: &[u8],
 ) -> anyhow::Result<(TrackedTexture, wgpu::TextureView)> {
+    use crate::core::gpu_types::extent_2d;
     let expected = (width as usize) * (height as usize) * 4;
     anyhow::ensure!(
         width > 0 && height > 0 && rgba.len() == expected,
         "ORBIS Earth texture must be {width}x{height} RGBA8 ({expected} bytes), got {}",
         rgba.len()
     );
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("orbis.globe.earth-texture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+    let size = extent_2d(width, height);
+    let texture = tracked_single_level_texture(
+        device, "orbis.globe.earth-texture", size, wgpu::TextureDimension::D2,
+        wgpu::TextureFormat::Rgba8Unorm, texture_usage::SAMPLED_UPLOAD,
     )?;
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: texture.inner(),
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        rgba,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        size,
-    );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    queue.write_image(texture.inner(), rgba, width * 4, size);
+    let view = texture.default_view();
     Ok((texture, view))
 }
 
@@ -82,24 +59,10 @@ pub(in crate::terrain::renderer) fn create_orbis_globe_background_bind_group(
     earth_view: &wgpu::TextureView,
     earth_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("orbis.globe.background.bind_group"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(earth_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(earth_sampler),
-            },
-        ],
-    })
+    device.bind_buffer_texture(
+        "orbis.globe.background.bind_group", layout,
+        &uniform, earth_view, earth_sampler,
+    )
 }
 
 fn enu_basis(anchor: glam::DVec3) -> [[f32; 4]; 3] {
@@ -123,11 +86,9 @@ impl TerrainScene {
         render_targets: &crate::terrain::renderer::draw::RenderTargets,
         sky_present: bool,
     ) -> anyhow::Result<bool> {
-        if !params.camera_mode.starts_with("clipmap:") {
-            return Ok(false);
-        }
-        if std::env::var_os("ORBIS_DISABLE_GLOBE_BG").is_some() {
-            return Ok(false);
+        return_if! {
+            !params.camera_mode.starts_with("clipmap:") => Ok(false),
+            std::env::var_os("ORBIS_DISABLE_GLOBE_BG").is_some() => Ok(false),
         }
         let Some((_center, anchor)) = self.height_streaming_globe_identity() else {
             return Ok(false);
@@ -164,12 +125,7 @@ impl TerrainScene {
                 sun[2],
                 if sky_present { 1.0 } else { 0.0 },
             ],
-            space_color: [
-                ORBIS_SPACE_COLOR[0],
-                ORBIS_SPACE_COLOR[1],
-                ORBIS_SPACE_COLOR[2],
-                1.0,
-            ],
+            space_color: crate::util::with_w(ORBIS_SPACE_COLOR, 1.0),
             earth_east: basis[0],
             earth_north: basis[1],
             earth_up: basis[2],
@@ -180,13 +136,10 @@ impl TerrainScene {
                 0.0,
             ],
         };
-        self.queue
-            .write_buffer(&self.orbis_globe_background_uniform, 0, bytemuck::bytes_of(&uniforms));
-        let mut cache = self
-            .orbis_globe_background_pipeline
-            .lock()
-            .map_err(|_| anyhow::anyhow!("ORBIS globe background pipeline cache poisoned"))?;
-        if cache.as_ref().map(|(samples, _)| *samples) != Some(render_targets.sample_count) {
+        self.queue.write_value(&self.orbis_globe_background_uniform, &uniforms);
+        let mut cache = self.orbis_globe_background_pipeline.lock()
+            .or_failure("ORBIS globe background pipeline cache poisoned")?;
+        apply_if!(cache.as_ref().map(|(samples, _)| *samples) != Some(render_targets.sample_count) =>
             *cache = Some((
                 render_targets.sample_count,
                 Self::create_orbis_globe_background_pipeline(
@@ -195,47 +148,22 @@ impl TerrainScene {
                     self.color_format,
                     render_targets.sample_count,
                 ),
-            ));
-        }
-        let pipeline = &cache
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("ORBIS globe background pipeline is unavailable"))?
+            )));
+        let pipeline = &cache.as_ref().or_failure("ORBIS globe background pipeline is unavailable")?
             .1;
         let load = if sky_present {
             wgpu::LoadOp::Load
         } else {
-            wgpu::LoadOp::Clear(wgpu::Color {
-                r: f64::from(ORBIS_SPACE_COLOR[0]),
-                g: f64::from(ORBIS_SPACE_COLOR[1]),
-                b: f64::from(ORBIS_SPACE_COLOR[2]),
-                a: 1.0,
-            })
+            wgpu::LoadOp::Clear(crate::core::gpu_types::descriptor::rgb(
+                f64::from(ORBIS_SPACE_COLOR[0]),
+                f64::from(ORBIS_SPACE_COLOR[1]),
+                f64::from(ORBIS_SPACE_COLOR[2]),
+            ))
         };
-        let color_view = render_targets
-            .msaa_view
-            .as_ref()
-            .unwrap_or(&render_targets.internal_view);
-        let resolve_target = render_targets
-            .msaa_view
-            .as_ref()
-            .map(|_| &render_targets.internal_view);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("orbis.globe.background"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.orbis_globe_background_bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        let mut pass = encoder.color_pass(
+            "orbis.globe.background", &[Some(render_targets.color_attachment(load))],
+        );
+        draw_fullscreen(&mut pass, pipeline, &self.orbis_globe_background_bind_group);
         Ok(true)
     }
 }

@@ -1,10 +1,10 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture, TrackedBuffer,
-    TrackedTexture,
+    tracked_updatable_uniform_buffer, TrackedBuffer,
 };
 
-pub(super) struct SsaoSharedBuffers {
+pub(in crate::core::screen_space_effects) struct SsaoSharedBuffers {
     pub settings_buffer: TrackedBuffer,
     pub camera_buffer: TrackedBuffer,
     pub blur_settings: TrackedBuffer,
@@ -13,24 +13,17 @@ pub(super) struct SsaoSharedBuffers {
 }
 
 pub(crate) struct SsaoViewportTextures {
-    pub ssao_texture: TrackedTexture,
-    pub ssao_view: TextureView,
-    pub ssao_blurred: TrackedTexture,
-    pub ssao_blurred_view: TextureView,
-    pub ssao_history: TrackedTexture,
-    pub ssao_history_view: TextureView,
-    pub ssao_resolved: TrackedTexture,
-    pub ssao_resolved_view: TextureView,
-    pub ssao_tmp: TrackedTexture,
-    pub ssao_tmp_view: TextureView,
-    pub ssao_composited: TrackedTexture,
-    pub ssao_composited_view: TextureView,
+    pub raw: EffectTexture,
+    pub blurred: EffectTexture,
+    pub history: EffectTexture,
+    pub resolved: EffectTexture,
+    pub temporary: EffectTexture,
+    pub composited: EffectTexture,
 }
 
 pub(super) struct SsaoTextures {
     pub viewport: SsaoViewportTextures,
-    pub noise_texture: TrackedTexture,
-    pub noise_view: TextureView,
+    pub noise: EffectTexture,
     pub noise_sampler: Sampler,
 }
 
@@ -38,24 +31,8 @@ pub(super) fn create_shared_buffers(
     device: &Device,
     settings: &SsaoSettings,
 ) -> RenderResult<SsaoSharedBuffers> {
-    let settings_buffer = tracked_create_buffer(
-        device,
-        &BufferDescriptor {
-            label: Some("ssao_settings"),
-            size: std::mem::size_of::<SsaoSettings>() as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
-    let camera_buffer = tracked_create_buffer(
-        device,
-        &BufferDescriptor {
-            label: Some("ssao_camera"),
-            size: std::mem::size_of::<CameraParams>() as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
+    let settings_buffer = uniform_buffer::<SsaoSettings>(device, "ssao_settings")?;
+    let camera_buffer = uniform_buffer::<CameraParams>(device, "ssao_camera")?;
 
     let blur_params = BlurSettingsStd140 {
         blur_radius: 6,
@@ -63,54 +40,26 @@ pub(super) fn create_shared_buffers(
         normal_sigma: 0.6,
         _pad: 0,
     };
-    let blur_settings = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("ssao.blur.settings"),
-            contents: bytemuck::bytes_of(&blur_params),
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        },
-    )?;
+    let blur_settings = device.tracked_updatable_uniform("ssao.blur.settings", &blur_params)?;
 
     let temporal_params = SsaoTemporalParamsUniform {
         temporal_alpha: 0.2,
         _pad: [0.0; 7],
     };
-    let temporal_params_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("ssao.temporal.params"),
-            contents: bytemuck::bytes_of(&temporal_params),
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        },
-    )?;
-
-    let _ssr_composite_params = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("p5.ssr.composite.params"),
-            contents: bytemuck::cast_slice(&[1.0, 0.0, 0.0, 0.0]),
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        },
-    )?;
-    let _ssao_composite_params = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("ssao.comp.uniform"),
-            contents: bytemuck::cast_slice(&[1.0, 0.0, 0.0, 0.0]),
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        },
-    )?;
+    repeat_calls! { bind [function tracked_updatable_uniform_buffer; before (device) then (?)];
+        temporal_params_buffer => ("ssao.temporal.params", bytemuck::bytes_of(&temporal_params)),
+        _ssr_composite_params => (
+            "p5.ssr.composite.params",
+            bytemuck::cast_slice(&[1.0, 0.0, 0.0, 0.0]),
+        ),
+        _ssao_composite_params => (
+            "ssao.comp.uniform",
+            bytemuck::cast_slice(&[1.0, 0.0, 0.0, 0.0]),
+        ),
+    };
 
     let comp_params: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
-    let comp_uniform = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("ssao.comp.uniform"),
-            contents: bytemuck::cast_slice(&comp_params),
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        },
-    )?;
+    let comp_uniform = device.tracked_updatable_uniform("ssao.comp.uniform", &comp_params)?;
 
     let _ = settings;
 
@@ -128,11 +77,10 @@ pub(super) fn create_textures(
     width: u32,
     height: u32,
 ) -> RenderResult<SsaoTextures> {
-    let (noise_texture, noise_view, noise_sampler) = create_noise_resources(device)?;
+    let (noise, noise_sampler) = create_noise_resources(device)?;
     Ok(SsaoTextures {
         viewport: create_viewport_textures(device, width, height)?,
-        noise_texture,
-        noise_view,
+        noise,
         noise_sampler,
     })
 }
@@ -142,50 +90,32 @@ pub(super) fn create_viewport_textures(
     width: u32,
     height: u32,
 ) -> RenderResult<SsaoViewportTextures> {
-    let (ssao_texture, ssao_view) = create_viewed_texture(
-        device,
+    let occlusion_texture =
+        |label, usage| effect_texture(device, label, width, height, TextureFormat::R32Float, usage);
+    let raw = occlusion_texture(
         "ssao_texture",
-        width,
-        height,
-        TextureFormat::R32Float,
         TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
     )?;
-    let (ssao_blurred, ssao_blurred_view) = create_viewed_texture(
-        device,
+    let blurred = occlusion_texture(
         "ssao_blurred",
-        width,
-        height,
-        TextureFormat::R32Float,
         TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
     )?;
-    let (ssao_tmp, ssao_tmp_view) = create_viewed_texture(
-        device,
+    let temporary = occlusion_texture(
         "ssao_tmp",
-        width,
-        height,
-        TextureFormat::R32Float,
         TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
     )?;
-    let (ssao_history, ssao_history_view) = create_viewed_texture(
-        device,
+    let history = occlusion_texture(
         "ssao_history",
-        width,
-        height,
-        TextureFormat::R32Float,
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
     )?;
-    let (ssao_resolved, ssao_resolved_view) = create_viewed_texture(
-        device,
+    let resolved = occlusion_texture(
         "ssao_resolved",
-        width,
-        height,
-        TextureFormat::R32Float,
         TextureUsages::STORAGE_BINDING
             | TextureUsages::TEXTURE_BINDING
             | TextureUsages::COPY_SRC
             | TextureUsages::COPY_DST,
     )?;
-    let (ssao_composited, ssao_composited_view) = create_viewed_texture(
+    let composited = effect_texture(
         device,
         "ssao_composited",
         width,
@@ -195,18 +125,12 @@ pub(super) fn create_viewport_textures(
     )?;
 
     Ok(SsaoViewportTextures {
-        ssao_texture,
-        ssao_view,
-        ssao_blurred,
-        ssao_blurred_view,
-        ssao_history,
-        ssao_history_view,
-        ssao_resolved,
-        ssao_resolved_view,
-        ssao_tmp,
-        ssao_tmp_view,
-        ssao_composited,
-        ssao_composited_view,
+        raw,
+        blurred,
+        history,
+        resolved,
+        temporary,
+        composited,
     })
 }
 
@@ -219,7 +143,7 @@ struct BlurSettingsStd140 {
     _pad: u32,
 }
 
-fn create_noise_resources(device: &Device) -> RenderResult<(TrackedTexture, TextureView, Sampler)> {
+fn create_noise_resources(device: &Device) -> RenderResult<(EffectTexture, Sampler)> {
     let noise_size = 4u32;
     let mut noise_data: Vec<f32> = vec![0.0; (noise_size * noise_size) as usize];
     for (i, sample) in noise_data.iter_mut().enumerate() {
@@ -227,63 +151,21 @@ fn create_noise_resources(device: &Device) -> RenderResult<(TrackedTexture, Text
     }
     let _ = noise_data;
 
-    let noise_texture = tracked_create_texture(
+    let noise = effect_texture(
         device,
-        &TextureDescriptor {
-            label: Some("ssao_noise"),
-            size: Extent3d {
-                width: noise_size,
-                height: noise_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::R32Float,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+        "ssao_noise",
+        noise_size,
+        noise_size,
+        TextureFormat::R32Float,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
     )?;
-    let noise_view = noise_texture.create_view(&TextureViewDescriptor::default());
     let noise_sampler = device.create_sampler(&SamplerDescriptor {
         label: Some("ssao_noise_sampler"),
         address_mode_u: AddressMode::Repeat,
         address_mode_v: AddressMode::Repeat,
         address_mode_w: AddressMode::Repeat,
-        mag_filter: FilterMode::Nearest,
-        min_filter: FilterMode::Nearest,
-        mipmap_filter: FilterMode::Nearest,
         ..Default::default()
     });
 
-    Ok((noise_texture, noise_view, noise_sampler))
-}
-
-fn create_viewed_texture(
-    device: &Device,
-    label: &str,
-    width: u32,
-    height: u32,
-    format: TextureFormat,
-    usage: TextureUsages,
-) -> RenderResult<(TrackedTexture, TextureView)> {
-    let texture = tracked_create_texture(
-        device,
-        &TextureDescriptor {
-            label: Some(label),
-            size: Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        },
-    )?;
-    let view = texture.create_view(&TextureViewDescriptor::default());
-    Ok((texture, view))
+    Ok((noise, noise_sampler))
 }

@@ -1,8 +1,9 @@
+use crate::core::error::{OrError as _, error_string, string_context};
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
+use crate::core::provenance::sha256_hex;
 use crate::core::resource_tracker::{register_buffer_explicit, ResourceHandle};
 use crate::terrain::accumulation::frame_seed;
 
@@ -19,43 +20,24 @@ fn engine_revision() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("FORGE3D_GIT_SHA"))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 fn tracked_payload_handle(bytes: u64) -> Result<ResourceHandle, String> {
     crate::core::memory_tracker::global_tracker().check_budget(bytes)?;
-    register_buffer_explicit(bytes, true).map_err(|error| error.to_string())
+    register_buffer_explicit(bytes, true).map_err(error_string)
 }
 
 pub(crate) fn normalize_value(value: &Value) -> Result<Value, String> {
     match value {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(value.clone()),
         Value::Number(number) => {
-            if number.is_i64() || number.is_u64() {
-                return Ok(value.clone());
-            }
+            return_if!(number.is_i64() || number.is_u64() => Ok(value.clone()));
             let Some(raw) = number.as_f64() else {
                 return Err("unrepresentable JSON number".to_string());
             };
-            if !raw.is_finite() {
-                return Err("non-finite number in canonical JSON".to_string());
-            }
+            reject_if!(!raw.is_finite() => "non-finite number in canonical JSON".to_string());
             let fixed = if raw == 0.0 { 0.0 } else { raw };
-            Number::from_f64(fixed)
-                .map(Value::Number)
-                .ok_or_else(|| "unrepresentable JSON number".to_string())
+            Number::from_f64(fixed).map(Value::Number).or_string_error("unrepresentable JSON number")
         }
-        Value::Array(items) => items
-            .iter()
-            .map(normalize_value)
-            .collect::<Result<Vec<_>, _>>()
+        Value::Array(items) => crate::util::try_map_vec(items.iter(), normalize_value)
             .map(Value::Array),
         Value::Object(map) => {
             let mut out = Map::new();
@@ -69,12 +51,12 @@ pub(crate) fn normalize_value(value: &Value) -> Result<Value, String> {
 
 pub(crate) fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
     let normalized = normalize_value(value)?;
-    serde_json::to_vec(&normalized).map_err(|e| format!("canonical JSON serialization failed: {e}"))
+    serde_json::to_vec(&normalized).map_err(string_context("canonical JSON serialization failed"))
 }
 
 fn canonical_json_string(value: &Value) -> Result<String, String> {
     let bytes = canonical_json_bytes(value)?;
-    String::from_utf8(bytes).map_err(|e| format!("canonical JSON is not UTF-8: {e}"))
+    String::from_utf8(bytes).map_err(string_context("canonical JSON is not UTF-8"))
 }
 
 fn as_u64(value: &Value, field: &str) -> Result<u64, String> {
@@ -169,20 +151,17 @@ fn label_alpha(
     disappearance_frame: Option<u64>,
     fade_frames: u64,
 ) -> f64 {
-    if !visible
-        || appearance_frame.is_some_and(|appearance| frame_index < appearance)
-        || disappearance_frame.is_some_and(|disappearance| frame_index >= disappearance)
-    {
-        return 0.0;
+    return_if! {
+        !visible
+            || appearance_frame.is_some_and(|appearance| frame_index < appearance)
+            || disappearance_frame.is_some_and(|disappearance| frame_index >= disappearance) => 0.0,
     }
     let fade = fade_frames as f64;
     let mut alpha = 1.0f64;
-    if let Some(appearance) = appearance_frame {
-        alpha = alpha.min((frame_index as f64 - appearance as f64 + 1.0) / fade);
-    }
-    if let Some(disappearance) = disappearance_frame {
-        alpha = alpha.min((disappearance - frame_index) as f64 / fade);
-    }
+    apply_if!(let Some(appearance) = appearance_frame =>
+        alpha = alpha.min((frame_index as f64 - appearance as f64 + 1.0) / fade));
+    apply_if!(let Some(disappearance) = disappearance_frame =>
+        alpha = alpha.min((disappearance - frame_index) as f64 / fade));
     alpha.clamp(0.0, 1.0)
 }
 
@@ -199,9 +178,7 @@ fn parse_labels(
     };
     let mut labels = Vec::new();
     if let Some(list) = scene.get("labels") {
-        let items = list
-            .as_array()
-            .ok_or_else(|| "scene.labels must be an array".to_string())?;
+        let items = list.as_array().or_string_error("scene.labels must be an array")?;
         for (index, item) in items.iter().enumerate() {
             let obj = item
                 .as_object()
@@ -231,11 +208,9 @@ fn parse_labels(
             };
             if let (Some(appearance), Some(disappearance)) = (appearance_frame, disappearance_frame)
             {
-                if appearance >= disappearance {
-                    return Err(format!(
-                        "scene.labels[{index}] appearance_frame {appearance} >= disappearance_frame {disappearance}"
-                    ));
-                }
+                reject_if!(appearance >= disappearance => format!(
+                    "scene.labels[{index}] appearance_frame {appearance} >= disappearance_frame {disappearance}"
+                ));
             }
             let payload = normalize_value(obj.get("payload").unwrap_or(&Value::Null))?;
             let alpha = label_alpha(
@@ -257,12 +232,10 @@ fn parse_labels(
         }
     }
     labels.sort_by(|a, b| (&a.layer_id, &a.label_id).cmp(&(&b.layer_id, &b.label_id)));
-    if labels
+    reject_if!(labels
         .windows(2)
-        .any(|pair| pair[0].layer_id == pair[1].layer_id && pair[0].label_id == pair[1].label_id)
-    {
-        return Err("scene.labels contains duplicate (layer_id, label_id) entries".to_string());
-    }
+        .any(|pair| pair[0].layer_id == pair[1].layer_id && pair[0].label_id == pair[1].label_id) =>
+        "scene.labels contains duplicate (layer_id, label_id) entries".to_string());
     let value = Value::Array(labels.iter().map(FrozenLabel::to_value).collect());
     Ok((labels, normalize_value(&value)?))
 }
@@ -270,42 +243,26 @@ fn parse_labels(
 fn parse_clipmap(scene: &Map<String, Value>) -> Result<(Vec<ChronosRingMorph>, Value), String> {
     let mut morphs = Vec::new();
     let mut records = Vec::new();
-    let Some(descriptor) = scene.get("clipmap") else {
-        return Ok((morphs, Value::Array(records)));
-    };
-    if descriptor.is_null() {
-        return Ok((morphs, Value::Array(records)));
-    }
-    let obj = descriptor
-        .as_object()
-        .ok_or_else(|| "scene.clipmap must be an object or null".to_string())?;
+    let_or!(Some(descriptor) = scene.get("clipmap") => return Ok((morphs, Value::Array(records))));
+    return_if!(descriptor.is_null() => Ok((morphs, Value::Array(records))));
+    let obj = descriptor.as_object().or_string_error("scene.clipmap must be an object or null")?;
     // Out-of-contract values are rejected, never clamped: the compiled morphs
     // must describe exactly the rings the renderer draws, and the clipmap
     // rejects more than 31 rings (its checked LOD shift range).
     let ring_count = as_u64(get_field(obj, "ring_count")?, "clipmap.ring_count")?;
-    if !(1..=31).contains(&ring_count) {
-        return Err(format!(
-            "clipmap.ring_count must be in [1, 31], got {ring_count}"
-        ));
-    }
+    reject_if!(!(1..=31).contains(&ring_count) =>
+        format!("clipmap.ring_count must be in [1, 31], got {ring_count}"));
     let ring_count = ring_count as u32;
     let morph_range = as_f64(get_field(obj, "morph_range")?, "clipmap.morph_range")?;
-    if !(0.0..=1.0).contains(&morph_range) {
-        return Err(format!(
-            "clipmap.morph_range must be in [0, 1], got {morph_range}"
-        ));
-    }
+    reject_if!(!(0.0..=1.0).contains(&morph_range) =>
+        format!("clipmap.morph_range must be in [0, 1], got {morph_range}"));
     let terrain_span = as_f64(get_field(obj, "terrain_span")?, "clipmap.terrain_span")?;
-    if terrain_span <= 0.0 {
-        return Err("clipmap.terrain_span must be positive".to_string());
-    }
+    reject_if!(terrain_span <= 0.0 => "clipmap.terrain_span must be positive".to_string());
     let camera_distance = as_f64(
         get_field(obj, "camera_distance")?,
         "clipmap.camera_distance",
     )?;
-    if camera_distance < 0.0 {
-        return Err("clipmap.camera_distance must be non-negative".to_string());
-    }
+    reject_if!(camera_distance < 0.0 => "clipmap.camera_distance must be non-negative".to_string());
     for ring in 0..ring_count {
         let outer = terrain_span / 2f64.powi(ring as i32);
         let morph = if morph_range == 0.0 {
@@ -320,12 +277,11 @@ fn parse_clipmap(scene: &Map<String, Value>) -> Result<(Vec<ChronosRingMorph>, V
             morph: morph as f32,
         });
         let mut record = Map::new();
-        record.insert("lod".to_string(), Value::from(ring));
-        record.insert("morph".to_string(), Value::from(morph));
-        record.insert(
-            "tile_id".to_string(),
-            Value::from(format!("clipmap:ring:{ring}")),
-        );
+        repeat_calls! { run [method record => insert];
+            ("lod".to_string(), Value::from(ring)),
+            ("morph".to_string(), Value::from(morph)),
+            ("tile_id".to_string(), Value::from(format!("clipmap:ring:{ring}"))),
+        };
         records.push(Value::Object(record));
     }
     Ok((morphs, normalize_value(&Value::Array(records))?))
@@ -338,18 +294,13 @@ fn parse_virtual_texture(
     let Some(descriptor) = scene.get("virtual_texture") else {
         return Ok((Vec::new(), Value::Array(Vec::new())));
     };
-    if descriptor.is_null() {
-        return Ok((Vec::new(), Value::Array(Vec::new())));
-    }
-    let obj = descriptor
-        .as_object()
-        .ok_or_else(|| "scene.virtual_texture must be an object or null".to_string())?;
+    return_if!(descriptor.is_null() => Ok((Vec::new(), Value::Array(Vec::new()))));
+    let obj = descriptor.as_object()
+        .or_string_error("scene.virtual_texture must be an object or null")?;
     let virtual_size = get_field(obj, "virtual_size_px")?
-        .as_array()
-        .ok_or_else(|| "virtual_texture.virtual_size_px must be an array".to_string())?;
-    if virtual_size.len() != 2 {
-        return Err("virtual_texture.virtual_size_px must have 2 elements".to_string());
-    }
+        .as_array().or_string_error("virtual_texture.virtual_size_px must be an array")?;
+    reject_if!(virtual_size.len() != 2 =>
+        "virtual_texture.virtual_size_px must have 2 elements".to_string());
     let virtual_width = as_u64(&virtual_size[0], "virtual_texture.virtual_size_px[0]")? as u32;
     let tile_size = as_u64(get_field(obj, "tile_size")?, "virtual_texture.tile_size")? as u32;
     let requested_max_mip_levels = as_u64(
@@ -357,11 +308,8 @@ fn parse_virtual_texture(
         "virtual_texture.max_mip_levels",
     )? as u32;
     let render_size = get_field(obj, "render_size")?
-        .as_array()
-        .ok_or_else(|| "virtual_texture.render_size must be an array".to_string())?;
-    if render_size.len() != 2 {
-        return Err("virtual_texture.render_size must have 2 elements".to_string());
-    }
+        .as_array().or_string_error("virtual_texture.render_size must be an array")?;
+    reject_if!(render_size.len() != 2 => "virtual_texture.render_size must have 2 elements".to_string());
     let render_w = as_u64(&render_size[0], "virtual_texture.render_size[0]")? as u32;
     let render_h = as_u64(&render_size[1], "virtual_texture.render_size[1]")? as u32;
     let terrain_span = as_f64(
@@ -369,14 +317,11 @@ fn parse_virtual_texture(
         "virtual_texture.terrain_span",
     )? as f32;
     let camera_mode = get_field(obj, "camera_mode")?
-        .as_str()
-        .ok_or_else(|| "virtual_texture.camera_mode must be a string".to_string())?;
+        .as_str().or_string_error("virtual_texture.camera_mode must be a string")?;
     let camera_target = get_field(obj, "camera_target")?
-        .as_array()
-        .ok_or_else(|| "virtual_texture.camera_target must be an array".to_string())?;
-    if camera_target.len() != 3 {
-        return Err("virtual_texture.camera_target must have 3 elements".to_string());
-    }
+        .as_array().or_string_error("virtual_texture.camera_target must be an array")?;
+    reject_if!(camera_target.len() != 3 =>
+        "virtual_texture.camera_target must have 3 elements".to_string());
     // The camera target is a scene-world position: it stays f64 until the
     // single audited Anchor crossing narrows it to render space.
     let target = crate::camera::Anchor::new()
@@ -393,14 +338,12 @@ fn parse_virtual_texture(
     let fov_deg = as_f64(get_field(obj, "fov_deg")?, "virtual_texture.fov_deg")? as f32;
     let virtual_height = as_u64(&virtual_size[1], "virtual_texture.virtual_size_px[1]")? as u32;
     let sources = get_field(obj, "sources")?
-        .as_array()
-        .ok_or_else(|| "virtual_texture.sources must be an array".to_string())?;
+        .as_array().or_string_error("virtual_texture.sources must be an array")?;
 
-    if tile_size == 0 || virtual_width == 0 || virtual_height == 0 {
-        return Err("virtual_texture tile_size and virtual_size_px must be non-zero".to_string());
-    }
-    if requested_max_mip_levels == 0 {
-        return Err("virtual_texture.max_mip_levels must be non-zero".to_string());
+    reject_if! {
+        tile_size == 0 || virtual_width == 0 || virtual_height == 0 =>
+            "virtual_texture tile_size and virtual_size_px must be non-zero".to_string(),
+        requested_max_mip_levels == 0 => "virtual_texture.max_mip_levels must be non-zero".to_string(),
     }
     let pages_x0 = ((virtual_width as u64 + tile_size as u64 - 1) / tile_size as u64)
         .min(u32::MAX as u64) as u32;
@@ -417,17 +360,11 @@ fn parse_virtual_texture(
         .eq_ignore_ascii_case("mesh");
     // Same frame rule as the renderer visible_uv_rect: a `north` camera
     // target is geographic (+Y north) and mesh UV v runs south.
-    let target = if crate::terrain::camera_mode::is_north_up_camera_mode(camera_mode) {
-        crate::terrain::camera_mode::north_up_to_world(target)
-    } else {
-        target
-    };
+    let target = select_value!(crate::terrain::camera_mode::is_north_up_camera_mode(camera_mode) =>
+        crate::terrain::camera_mode::north_up_to_world(target); otherwise target);
     let (uv_min, uv_max) = if is_mesh {
         let aspect = render_w as f32 / render_h.max(1) as f32;
-        let center = [
-            (target[0] / terrain_span.max(1e-3)) + 0.5,
-            (target[1] / terrain_span.max(1e-3)) + 0.5,
-        ];
+        let center = [0, 1].map(|i| (target[i] / terrain_span.max(1e-3)) + 0.5);
         let half_height = camera_distance.max(1.0) * (fov_deg.to_radians() * 0.5).tan();
         let half_width = half_height * aspect;
         let span_u = ((half_width * 2.5) / terrain_span.max(1e-3)).clamp(0.05, 1.0);
@@ -484,9 +421,7 @@ fn parse_virtual_texture(
                 };
                 loop {
                     residency.insert(key);
-                    if key.mip_level + 1 >= max_mip_levels {
-                        break;
-                    }
+                    break_if!(key.mip_level + 1 >= max_mip_levels);
                     key = ChronosResidencyRecord {
                         x: key.x / 2,
                         y: key.y / 2,
@@ -500,11 +435,10 @@ fn parse_virtual_texture(
     let mut records = Vec::with_capacity(residency.len());
     for key in &residency {
         let mut record = Map::new();
-        record.insert("family_slot".to_string(), Value::from(key.family_slot));
-        record.insert(
-            "material_index".to_string(),
-            Value::from(key.material_index),
-        );
+        repeat_calls! { run [method record => insert];
+            ("family_slot".to_string(), Value::from(key.family_slot)),
+            ("material_index".to_string(), Value::from(key.material_index)),
+        };
         record.insert("mip_level".to_string(), Value::from(key.mip_level));
         record.insert("x".to_string(), Value::from(key.x));
         record.insert("y".to_string(), Value::from(key.y));
@@ -518,9 +452,7 @@ fn parse_virtual_texture(
 
 fn parse_frozen_label_set(payload: &Map<String, Value>) -> Result<FrozenLabelSet, String> {
     let labels_value = get_field(payload, "labels")?;
-    let items = labels_value
-        .as_array()
-        .ok_or_else(|| "labels must be an array".to_string())?;
+    let items = labels_value.as_array().or_string_error("labels must be an array")?;
     let mut labels = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let obj = item
@@ -559,11 +491,9 @@ fn parse_frozen_label_set(payload: &Map<String, Value>) -> Result<FrozenLabelSet
     let labels_bytes = canonical_json_bytes(labels_value)?;
     let hash_hex = sha256_hex(&labels_bytes);
     let declared = get_field(payload, "label_set_hash")?
-        .as_str()
-        .ok_or_else(|| "label_set_hash must be a string".to_string())?;
-    if declared != hash_hex {
-        return Err("label_set_hash does not match the canonical label set".to_string());
-    }
+        .as_str().or_string_error("label_set_hash must be a string")?;
+    reject_if!(declared != hash_hex =>
+        "label_set_hash does not match the canonical label set".to_string());
     Ok(FrozenLabelSet { labels, hash_hex })
 }
 
@@ -571,15 +501,12 @@ fn parse_state(payload: &Map<String, Value>) -> Result<ChronosFrameState, String
     let frame_index = as_u64(get_field(payload, "frame_index")?, "frame_index")?;
     let base_seed = as_u64(get_field(payload, "base_seed")?, "base_seed")?;
     let derived = as_u64(get_field(payload, "frame_seed")?, "frame_seed")?;
-    if derived != frame_seed(base_seed, frame_index) {
-        return Err("compiled frame_seed does not match base_seed/frame_index".to_string());
-    }
+    reject_if!(derived != frame_seed(base_seed, frame_index) =>
+        "compiled frame_seed does not match base_seed/frame_index".to_string());
     let samples = as_u64(get_field(payload, "samples")?, "samples")? as u32;
     let mut required_residency = Vec::new();
     if let Some(list) = payload.get("residency") {
-        let items = list
-            .as_array()
-            .ok_or_else(|| "residency must be an array".to_string())?;
+        let items = list.as_array().or_string_error("residency must be an array")?;
         for (index, item) in items.iter().enumerate() {
             let obj = item
                 .as_object()
@@ -595,9 +522,7 @@ fn parse_state(payload: &Map<String, Value>) -> Result<ChronosFrameState, String
     }
     let mut ring_morphs = Vec::new();
     if let Some(list) = payload.get("lod") {
-        let items = list
-            .as_array()
-            .ok_or_else(|| "lod must be an array".to_string())?;
+        let items = list.as_array().or_string_error("lod must be an array")?;
         for (index, item) in items.iter().enumerate() {
             let obj = item
                 .as_object()
@@ -627,51 +552,35 @@ pub struct CompiledFrame {
 }
 
 impl CompiledFrame {
-    pub fn canonical_json(&self) -> &str {
-        &self.canonical
+    field_getters! {
+        pub fn canonical_json(&self) -> &str = &canonical;
+
+        pub fn payload(&self) -> &Value = &payload;
+
+        pub(crate) fn state(&self) -> &ChronosFrameState = &state;
+
+        pub fn frozen_labels(&self) -> &FrozenLabelSet = &frozen_labels;
     }
 
-    pub fn payload(&self) -> &Value {
-        &self.payload
-    }
+    field_getters! {
+        pub fn frame_index(&self) -> u64 = state.frame_index;
 
-    pub(crate) fn state(&self) -> &ChronosFrameState {
-        &self.state
-    }
+        pub fn base_seed(&self) -> u64 = state.base_seed;
 
-    pub fn frozen_labels(&self) -> &FrozenLabelSet {
-        &self.frozen_labels
-    }
+        pub fn frame_seed(&self) -> u64 = state.frame_seed;
 
-    pub fn frame_index(&self) -> u64 {
-        self.state.frame_index
-    }
-
-    pub fn base_seed(&self) -> u64 {
-        self.state.base_seed
-    }
-
-    pub fn frame_seed(&self) -> u64 {
-        self.state.frame_seed
-    }
-
-    pub fn samples(&self) -> u32 {
-        self.state.samples
+        pub fn samples(&self) -> u32 = state.samples;
     }
 
     pub fn from_canonical(json: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(json)
-            .map_err(|e| format!("compiled frame JSON parse failed: {e}"))?;
+            .map_err(string_context("compiled frame JSON parse failed"))?;
         let payload = normalize_value(&value)?;
-        let obj = payload
-            .as_object()
-            .ok_or_else(|| "compiled frame payload must be an object".to_string())?;
+        let obj = payload.as_object().or_string_error("compiled frame payload must be an object")?;
         let schema = get_field(obj, "schema")?
-            .as_str()
-            .ok_or_else(|| "compiled frame schema must be a string".to_string())?;
-        if schema != COMPILED_FRAME_SCHEMA {
-            return Err(format!("unsupported compiled frame schema '{schema}'"));
-        }
+            .as_str().or_string_error("compiled frame schema must be a string")?;
+        reject_if!(schema != COMPILED_FRAME_SCHEMA =>
+            format!("unsupported compiled frame schema '{schema}'"));
         let state = parse_state(obj)?;
         let expected = Self::build_payload(
             state.frame_index,
@@ -681,9 +590,8 @@ impl CompiledFrame {
             get_field(obj, "scene")?,
         )?;
         let expected_canonical = canonical_json_string(&expected)?;
-        if expected_canonical != json {
-            return Err("compiled frame payload failed canonical/hash revalidation".to_string());
-        }
+        reject_if!(expected_canonical != json =>
+            "compiled frame payload failed canonical/hash revalidation".to_string());
         let frozen_labels = parse_frozen_label_set(obj)?;
         let handle = tracked_payload_handle(json.len() as u64)?;
         Ok(Self {
@@ -702,17 +610,13 @@ impl CompiledFrame {
         camera: &Value,
         scene_json: &Value,
     ) -> Result<Value, String> {
-        if samples == 0 {
-            return Err("samples must be at least 1".to_string());
-        }
-        if !camera.is_object() {
-            return Err("camera_json must be an object".to_string());
+        reject_if! {
+            samples == 0 => "samples must be at least 1".to_string(),
+            !camera.is_object() => "camera_json must be an object".to_string(),
         }
         let camera = normalize_value(camera)?;
         let scene_value = normalize_value(scene_json)?;
-        let scene_obj = scene_value
-            .as_object()
-            .ok_or_else(|| "scene_json must be an object".to_string())?;
+        let scene_obj = scene_value.as_object().or_string_error("scene_json must be an object")?;
         let (_frozen_labels, labels_value) = parse_labels(scene_obj, frame_index)?;
         let (_ring_morphs, lod_value) = parse_clipmap(scene_obj)?;
         let (_residency, residency_value) = parse_virtual_texture(scene_obj)?;
@@ -725,37 +629,24 @@ impl CompiledFrame {
 
         let derived_seed = frame_seed(base_seed, frame_index);
         let mut payload = Map::new();
-        payload.insert("schema".to_string(), Value::from(COMPILED_FRAME_SCHEMA));
-        payload.insert("frame_index".to_string(), Value::from(frame_index));
-        payload.insert("base_seed".to_string(), Value::from(base_seed));
-        payload.insert("frame_seed".to_string(), Value::from(derived_seed));
-        payload.insert("samples".to_string(), Value::from(samples));
-        payload.insert("camera".to_string(), camera);
-        payload.insert("scene".to_string(), scene_value);
-        payload.insert("labels".to_string(), labels_value);
-        payload.insert("lod".to_string(), lod_value);
-        payload.insert("residency".to_string(), residency_value);
-        payload.insert(
-            "camera_hash".to_string(),
-            Value::from(sha256_hex(&camera_bytes)),
-        );
-        payload.insert(
-            "scene_hash".to_string(),
-            Value::from(sha256_hex(&scene_bytes)),
-        );
-        payload.insert(
-            "label_set_hash".to_string(),
-            Value::from(sha256_hex(&labels_bytes)),
-        );
-        payload.insert(
-            "residency_hash".to_string(),
-            Value::from(sha256_hex(&residency_bytes)),
-        );
-        payload.insert("lod_hash".to_string(), Value::from(sha256_hex(&lod_bytes)));
-        payload.insert(
-            "engine_revision".to_string(),
-            Value::from(engine_revision()),
-        );
+        repeat_calls! { run [method payload => insert];
+            ("schema".to_string(), Value::from(COMPILED_FRAME_SCHEMA)),
+            ("frame_index".to_string(), Value::from(frame_index)),
+            ("base_seed".to_string(), Value::from(base_seed)),
+            ("frame_seed".to_string(), Value::from(derived_seed)),
+            ("samples".to_string(), Value::from(samples)),
+            ("camera".to_string(), camera),
+            ("scene".to_string(), scene_value),
+            ("labels".to_string(), labels_value),
+            ("lod".to_string(), lod_value),
+            ("residency".to_string(), residency_value),
+            ("camera_hash".to_string(), Value::from(sha256_hex(&camera_bytes))),
+            ("scene_hash".to_string(), Value::from(sha256_hex(&scene_bytes))),
+            ("label_set_hash".to_string(), Value::from(sha256_hex(&labels_bytes))),
+            ("residency_hash".to_string(), Value::from(sha256_hex(&residency_bytes))),
+            ("lod_hash".to_string(), Value::from(sha256_hex(&lod_bytes))),
+            ("engine_revision".to_string(), Value::from(engine_revision())),
+        };
 
         Ok(Value::Object(payload))
     }
@@ -772,9 +663,9 @@ impl FrameCompiler {
         scene_json: &str,
     ) -> Result<CompiledFrame, String> {
         let camera: Value = serde_json::from_str(camera_json)
-            .map_err(|e| format!("camera_json parse failed: {e}"))?;
+            .map_err(string_context("camera_json parse failed"))?;
         let scene: Value = serde_json::from_str(scene_json)
-            .map_err(|e| format!("scene_json parse failed: {e}"))?;
+            .map_err(string_context("scene_json parse failed"))?;
         Self::compile_values(frame_index, base_seed, samples, &camera, &scene)
     }
 
@@ -787,9 +678,7 @@ impl FrameCompiler {
     ) -> Result<CompiledFrame, String> {
         let payload = CompiledFrame::build_payload(frame_index, base_seed, samples, camera, scene)?;
         let canonical = canonical_json_string(&payload)?;
-        let obj = payload
-            .as_object()
-            .ok_or_else(|| "compiled payload must be an object".to_string())?;
+        let obj = payload.as_object().or_string_error("compiled payload must be an object")?;
         let state = parse_state(obj)?;
         let frozen_labels = parse_frozen_label_set(obj)?;
         let handle = tracked_payload_handle(canonical.len() as u64)?;
@@ -1032,20 +921,49 @@ mod tests {
         }
     }
 
+    fn compile_fixture(scene: &Value) -> Result<CompiledFrame, String> {
+        FrameCompiler::compile_values(0, 0, 1, &camera(), scene)
+    }
+
+    fn clipmap_scene(rings: u64, morph_range: f64, span: f64, distance: f64) -> Value {
+        json!({
+            "labels": [],
+            "clipmap": {"ring_count": rings, "morph_range": morph_range,
+                        "terrain_span": span, "camera_distance": distance},
+            "virtual_texture": null,
+            "scene": {},
+        })
+    }
+
+    fn vt_scene(
+        virtual_size: [u32; 2],
+        tile_size: u32,
+        max_mip_levels: u32,
+        sources: Value,
+    ) -> Value {
+        json!({
+            "labels": [],
+            "clipmap": null,
+            "virtual_texture": {
+                "virtual_size_px": virtual_size,
+                "tile_size": tile_size,
+                "max_mip_levels": max_mip_levels,
+                "sources": sources,
+                "render_size": [256, 256],
+                "terrain_span": 1000.0,
+                "camera_mode": "map",
+                "camera_target": [0.0, 0.0, 0.0],
+                "camera_distance": 100.0,
+                "fov_deg": 45.0
+            },
+            "scene": {},
+        })
+    }
+
     #[test]
     fn test_ring_morph_c0_threshold() {
-        let descriptor = |distance: f64| {
-            json!({
-                "labels": [],
-                "clipmap": {"ring_count": 2, "morph_range": 0.25,
-                            "terrain_span": 1024.0, "camera_distance": distance},
-                "virtual_texture": null,
-                "scene": {},
-            })
-        };
         let morph_at = |distance: f64, ring: usize| -> f64 {
-            let compiled =
-                FrameCompiler::compile_values(0, 0, 1, &camera(), &descriptor(distance)).unwrap();
+            let compiled = compile_fixture(&clipmap_scene(2, 0.25, 1024.0, distance)).unwrap();
             compiled.payload()["lod"][ring]["morph"].as_f64().unwrap()
         };
         assert_eq!(morph_at(500.0, 0), 0.0);
@@ -1058,63 +976,18 @@ mod tests {
 
     #[test]
     fn test_clipmap_range_contract() {
-        let descriptor = |ring_count: u64, morph_range: f64, span: f64, distance: f64| {
-            json!({
-                "labels": [],
-                "clipmap": {"ring_count": ring_count, "morph_range": morph_range,
-                            "terrain_span": span, "camera_distance": distance},
-                "virtual_texture": null,
-                "scene": {},
-            })
-        };
-        let compiled =
-            FrameCompiler::compile_values(0, 0, 1, &camera(), &descriptor(12, 0.25, 1024.0, 100.0))
-                .unwrap();
+        let compiled = compile_fixture(&clipmap_scene(12, 0.25, 1024.0, 100.0)).unwrap();
         assert_eq!(compiled.payload()["lod"].as_array().unwrap().len(), 12);
-        assert!(FrameCompiler::compile_values(
-            0,
-            0,
-            1,
-            &camera(),
-            &descriptor(0, 0.25, 1024.0, 100.0)
-        )
-        .is_err());
-        assert!(FrameCompiler::compile_values(
-            0,
-            0,
-            1,
-            &camera(),
-            &descriptor(2, 0.25, 0.0, 100.0)
-        )
-        .is_err());
-        assert!(FrameCompiler::compile_values(
-            0,
-            0,
-            1,
-            &camera(),
-            &descriptor(2, 0.25, -5.0, 100.0)
-        )
-        .is_err());
-        assert!(FrameCompiler::compile_values(
-            0,
-            0,
-            1,
-            &camera(),
-            &descriptor(2, 0.25, 1024.0, -1.0)
-        )
-        .is_err());
+        assert!(compile_fixture(&clipmap_scene(0, 0.25, 1024.0, 100.0)).is_err());
+        assert!(compile_fixture(&clipmap_scene(2, 0.25, 0.0, 100.0)).is_err());
+        assert!(compile_fixture(&clipmap_scene(2, 0.25, -5.0, 100.0)).is_err());
+        assert!(compile_fixture(&clipmap_scene(2, 0.25, 1024.0, -1.0)).is_err());
     }
 
     #[test]
     fn test_clipmap_zero_morph_range_hard_snap() {
-        let scene = json!({
-            "labels": [],
-            "clipmap": {"ring_count": 3, "morph_range": 0.0,
-                        "terrain_span": 1024.0, "camera_distance": 5000.0},
-            "virtual_texture": null,
-            "scene": {},
-        });
-        let compiled = FrameCompiler::compile_values(0, 0, 1, &camera(), &scene).unwrap();
+        let scene = clipmap_scene(3, 0.0, 1024.0, 5000.0);
+        let compiled = compile_fixture(&scene).unwrap();
         for record in compiled.payload()["lod"].as_array().unwrap() {
             assert_eq!(record["morph"].as_f64(), Some(0.0));
         }
@@ -1123,26 +996,14 @@ mod tests {
             .ring_morphs
             .iter()
             .all(|morph| morph.morph == 0.0));
-        let over = json!({
-            "labels": [],
-            "clipmap": {"ring_count": 2, "morph_range": 4.0,
-                        "terrain_span": 1024.0, "camera_distance": 512.0},
-            "virtual_texture": null,
-            "scene": {},
-        });
-        let Err(error) = FrameCompiler::compile_values(0, 0, 1, &camera(), &over) else {
+        let over = clipmap_scene(2, 4.0, 1024.0, 512.0);
+        let Err(error) = compile_fixture(&over) else {
             panic!("morph_range 4.0 must be rejected");
         };
         assert!(error.contains("morph_range"), "{error}");
         for ring_count in [0u64, 32] {
-            let rings = json!({
-                "labels": [],
-                "clipmap": {"ring_count": ring_count, "morph_range": 0.5,
-                            "terrain_span": 1024.0, "camera_distance": 512.0},
-                "virtual_texture": null,
-                "scene": {},
-            });
-            let Err(error) = FrameCompiler::compile_values(0, 0, 1, &camera(), &rings) else {
+            let rings = clipmap_scene(ring_count, 0.5, 1024.0, 512.0);
+            let Err(error) = compile_fixture(&rings) else {
                 panic!("ring_count {ring_count} must be rejected");
             };
             assert!(error.contains("ring_count"), "{error}");
@@ -1151,27 +1012,16 @@ mod tests {
 
     #[test]
     fn test_residency_sorted_and_ancestors() {
-        let scene = json!({
-            "labels": [],
-            "clipmap": null,
-            "virtual_texture": {
-                "virtual_size_px": [1024, 1024],
-                "tile_size": 128,
-                "max_mip_levels": 4,
-                "sources": [
-                    {"family_slot": 0, "material_index": 0},
-                    {"family_slot": 1, "material_index": 2}
-                ],
-                "render_size": [256, 256],
-                "terrain_span": 1000.0,
-                "camera_mode": "map",
-                "camera_target": [0.0, 0.0, 0.0],
-                "camera_distance": 100.0,
-                "fov_deg": 45.0
-            },
-            "scene": {},
-        });
-        let compiled = FrameCompiler::compile_values(0, 0, 1, &camera(), &scene).unwrap();
+        let scene = vt_scene(
+            [1024, 1024],
+            128,
+            4,
+            json!([
+                {"family_slot": 0, "material_index": 0},
+                {"family_slot": 1, "material_index": 2}
+            ]),
+        );
+        let compiled = compile_fixture(&scene).unwrap();
         let residency = compiled.payload()["residency"].as_array().unwrap();
         assert!(!residency.is_empty());
         let keys: Vec<(u64, u64, u64, u64, u64)> = residency
@@ -1194,24 +1044,13 @@ mod tests {
 
     #[test]
     fn test_residency_mip_count_matches_page_table() {
-        let scene = json!({
-            "labels": [],
-            "clipmap": null,
-            "virtual_texture": {
-                "virtual_size_px": [512, 512],
-                "tile_size": 248,
-                "max_mip_levels": 8,
-                "sources": [{"family_slot": 0, "material_index": 0}],
-                "render_size": [256, 256],
-                "terrain_span": 1000.0,
-                "camera_mode": "map",
-                "camera_target": [0.0, 0.0, 0.0],
-                "camera_distance": 100.0,
-                "fov_deg": 45.0
-            },
-            "scene": {},
-        });
-        let compiled = FrameCompiler::compile_values(0, 0, 1, &camera(), &scene).unwrap();
+        let scene = vt_scene(
+            [512, 512],
+            248,
+            8,
+            json!([{"family_slot": 0, "material_index": 0}]),
+        );
+        let compiled = compile_fixture(&scene).unwrap();
         let residency = compiled.payload()["residency"].as_array().unwrap();
         assert!(!residency.is_empty());
         let mips: Vec<u64> = residency

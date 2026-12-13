@@ -1,10 +1,9 @@
+use crate::core::{error::{OrError as _, RenderError}, gpu_types::DeviceSetup as _};
 use super::types::{CoverageGeometry, PrimitiveRecord, COVERAGE_TILE_SIZE};
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
-};
+use crate::core::gpu_types::layout::compute::{storage as storage_entry, uniform as uniform_entry};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::BufferInitDescriptor;
+use wgpu::CommandEncoder;
 
 const COVERAGE_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
 
@@ -31,20 +30,14 @@ impl BinLayout {
     pub fn measure(geometry: &CoverageGeometry) -> Result<Self, RenderError> {
         let tile_columns = geometry.width.div_ceil(COVERAGE_TILE_SIZE);
         let tile_rows = geometry.height.div_ceil(COVERAGE_TILE_SIZE);
-        let tile_count = tile_columns.checked_mul(tile_rows).ok_or_else(|| {
-            RenderError::Budget("vector_coverage_bin_budget: tile-count overflow".into())
-        })?;
-        let layer_count = u32::try_from(geometry.layers.len()).map_err(|_| {
-            RenderError::Budget("vector_coverage_bin_budget: layer-count overflow".into())
-        })?;
-        let primitive_count = u32::try_from(geometry.primitives.len()).map_err(|_| {
-            RenderError::Budget("vector_coverage_bin_budget: primitive-count overflow".into())
-        })?;
-        let layer_tiles = u64::from(tile_count)
-            .checked_mul(u64::from(layer_count))
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_bin_budget: layer-tile overflow".into())
-            })?;
+        let tile_count = tile_columns.checked_mul(tile_rows)
+            .or_budget_error("vector_coverage_bin_budget: tile-count overflow")?;
+        let layer_count = u32::try_from(geometry.layers.len())
+            .or_budget_error("vector_coverage_bin_budget: layer-count overflow")?;
+        let primitive_count = u32::try_from(geometry.primitives.len())
+            .or_budget_error("vector_coverage_bin_budget: primitive-count overflow")?;
+        let layer_tiles = u64::from(tile_count).checked_mul(u64::from(layer_count))
+            .or_budget_error("vector_coverage_bin_budget: layer-tile overflow")?;
         let mut counts = vec![
             0_u32;
             usize::try_from(layer_tiles).map_err(|_| {
@@ -59,58 +52,40 @@ impl BinLayout {
 
         for primitive in &geometry.primitives {
             let [min_x, min_y, max_x, max_y] = primitive.bin_bounds;
-            if max_x < 0.0 || max_y < 0.0 || min_x >= extent.x || min_y >= extent.y {
-                continue;
-            }
+            continue_if!(max_x < 0.0 || max_y < 0.0 || min_x >= extent.x || min_y >= extent.y);
             let tx0 = pixel_to_tile(min_x, tile_columns);
             let ty0 = pixel_to_tile(min_y, tile_rows);
             let tx1 = pixel_to_tile(max_x, tile_columns);
             let ty1 = pixel_to_tile(max_y, tile_rows);
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    let index = u64::from(primitive.layer())
-                        .checked_mul(u64::from(tile_count))
-                        .and_then(|base| {
-                            base.checked_add(
-                                u64::from(ty) * u64::from(tile_columns) + u64::from(tx),
-                            )
-                        })
-                        .ok_or_else(|| {
-                            RenderError::Budget(
-                                "vector_coverage_bin_budget: membership index overflow".into(),
-                            )
-                        })?;
-                    let slot = &mut counts[index as usize];
-                    *slot = slot.checked_add(1).ok_or_else(|| {
-                        RenderError::Budget(
-                            "vector_coverage_bin_budget: per-tile count overflow".into(),
+            for (ty, tx) in crate::util::grid_indices(ty0..=ty1, tx0..=tx1) {
+                let index = u64::from(primitive.layer())
+                    .checked_mul(u64::from(tile_count))
+                    .and_then(|base| {
+                        base.checked_add(
+                            u64::from(ty) * u64::from(tile_columns) + u64::from(tx),
                         )
-                    })?;
-                    measured_memberships += 1;
-                }
+                    })
+                    .or_budget_error("vector_coverage_bin_budget: membership index overflow")?;
+                let slot = &mut counts[index as usize];
+                *slot = slot.checked_add(1)
+                    .or_budget_error("vector_coverage_bin_budget: per-tile count overflow")?;
+                measured_memberships += 1;
             }
         }
 
         let tile_capacity = counts.into_iter().max().unwrap_or(0).max(1);
-        let allocated_index_slots = layer_tiles
-            .checked_mul(u64::from(tile_capacity))
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_bin_budget: index-slot overflow".into())
-            })?;
+        let allocated_index_slots = layer_tiles.checked_mul(u64::from(tile_capacity))
+            .or_budget_error("vector_coverage_bin_budget: index-slot overflow")?;
         let primitive_bytes = u64::from(primitive_count)
             .checked_mul(std::mem::size_of::<PrimitiveRecord>() as u64)
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_bin_budget: primitive-byte overflow".into())
-            })?;
+            .or_budget_error("vector_coverage_bin_budget: primitive-byte overflow")?;
         let allocation_bytes = primitive_bytes
             .max(std::mem::size_of::<PrimitiveRecord>() as u64)
             .checked_add((layer_tiles * 4).max(4))
             .and_then(|bytes| bytes.checked_add(allocated_index_slots * 4))
             .and_then(|bytes| bytes.checked_add(16))
             .and_then(|bytes| bytes.checked_add(std::mem::size_of::<BinParams>() as u64))
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_bin_budget: byte-count overflow".into())
-            })?;
+            .or_budget_error("vector_coverage_bin_budget: byte-count overflow")?;
         if allocation_bytes > COVERAGE_MEMORY_BUDGET {
             return Err(RenderError::Budget(format!(
                 "vector_coverage_bin_budget: required={allocation_bytes} budget={COVERAGE_MEMORY_BUDGET} \
@@ -153,34 +128,21 @@ pub struct CoverageBinner {
 impl CoverageBinner {
     pub fn new(device: &wgpu::Device) -> Self {
         let source = crate::shader_sources::vector_coverage_bin();
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "vector_coverage_bin.wgsl",
-            &source,
-        );
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("vf.Vector.Coverage.Bin.BindGroupLayout"),
-            entries: &[
-                storage_entry(0, true),
-                uniform_entry(1),
-                storage_entry(2, false),
-                storage_entry(3, false),
-                storage_entry(4, false),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("vf.Vector.Coverage.Bin.PipelineLayout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("vf.Vector.Coverage.Bin.Pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "main",
-            },
+        let shader = device.registered_shader("vector_coverage_bin.wgsl", &source);
+        let bind_group_layout = device.bind_group_layout("vf.Vector.Coverage.Bin.BindGroupLayout", &[
+            storage_entry(0, true),
+            uniform_entry(1),
+            storage_entry(2, false),
+            storage_entry(3, false),
+            storage_entry(4, false),
+        ]);
+        let pipeline_layout =
+            device.layout_for("vf.Vector.Coverage.Bin.PipelineLayout", &bind_group_layout);
+        let pipeline = device.compute_entry(
+            "vf.Vector.Coverage.Bin.Pipeline",
+            &pipeline_layout,
+            &shader,
+            "main",
         );
         Self {
             pipeline,
@@ -204,53 +166,23 @@ impl CoverageBinner {
         layout: BinLayout,
     ) -> Result<CoverageBins, RenderError> {
         let zero_primitive = PrimitiveRecord::zeroed();
-        let primitive_bytes: &[u8] = if geometry.primitives.is_empty() {
-            bytemuck::bytes_of(&zero_primitive)
-        } else {
-            bytemuck::cast_slice(&geometry.primitives)
+        let primitive_bytes: &[u8] = select_value! {
+            geometry.primitives.is_empty() => bytemuck::bytes_of(&zero_primitive);
+            otherwise bytemuck::cast_slice(&geometry.primitives),
         };
-        let primitive_buffer = tracked_create_buffer_init(
-            device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.Primitives"),
-                contents: primitive_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
+        let primitive_buffer = StorageBufferUsage::NO_COPY
+            .initialize(device, "vf.Vector.Coverage.Primitives", primitive_bytes)?;
         let layer_tiles = u64::from(layout.layer_count) * u64::from(layout.tile_count);
-        let tile_counts = tracked_create_buffer(
+        let tile_counts = StorageBufferUsage::COPY_SRC_DST
+            .allocate(device, "vf.Vector.Coverage.TileCounts", (layer_tiles * 4).max(4))?;
+        let tile_indices = StorageBufferUsage::COPY_DST.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Coverage.TileCounts"),
-                size: (layer_tiles * 4).max(4),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "vf.Vector.Coverage.TileIndices",
+            (layout.allocated_index_slots * 4).max(4),
         )?;
-        let tile_indices = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Coverage.TileIndices"),
-                size: (layout.allocated_index_slots * 4).max(4),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let overflow = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Coverage.BinOverflow"),
-                // [bin overflow, active-list overflow, breakpoint overflow,
-                // dispatch-stage bitset]. Later passes share this block.
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        // [bin overflow, active-list overflow, breakpoint overflow,
+        // dispatch-stage bitset]. Later passes share this block.
+        let overflow = device.tracked_storage_transfer("vf.Vector.Coverage.BinOverflow", 16)?;
         let params_value = BinParams {
             extent_tiles: [
                 geometry.width,
@@ -261,48 +193,22 @@ impl CoverageBinner {
             layers_capacity: [
                 layout.layer_count,
                 layout.tile_capacity,
-                u32::try_from(geometry.primitives.len()).map_err(|_| {
-                    RenderError::Budget(
-                        "vector_coverage_bin_budget: primitive-count overflow".into(),
-                    )
-                })?,
+                u32::try_from(geometry.primitives.len())
+                    .or_budget_error("vector_coverage_bin_budget: primitive-count overflow")?,
                 COVERAGE_TILE_SIZE,
             ],
         };
-        let params = tracked_create_buffer_init(
-            device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.BinParams"),
-                contents: bytemuck::bytes_of(&params_value),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vf.Vector.Coverage.Bin.BindGroup"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: primitive_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: tile_counts.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: tile_indices.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: overflow.as_entire_binding(),
-                },
+        let params = device.tracked_uniform("vf.Vector.Coverage.BinParams", &params_value)?;
+        let bind_group = device.bind_buffers(
+            "vf.Vector.Coverage.Bin.BindGroup", &self.bind_group_layout,
+            [
+                (0, &primitive_buffer),
+                (1, &params),
+                (2, &tile_counts),
+                (3, &tile_indices),
+                (4, &overflow),
             ],
-        });
+        );
         Ok(CoverageBins {
             layout,
             primitive_buffer,
@@ -314,51 +220,17 @@ impl CoverageBinner {
         })
     }
 
-    pub fn encode(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        bins: &CoverageBins,
-        primitive_count: u32,
-    ) {
+    pub fn encode(&self, encoder: &mut CommandEncoder, bins: &CoverageBins, primitive_count: u32) {
+        use crate::core::gpu_types::descriptor;
         encoder.clear_buffer(&bins.tile_counts, 0, None);
         encoder.clear_buffer(&bins.overflow, 0, None);
-        if primitive_count == 0 {
-            return;
-        }
+        return_if!(primitive_count == 0);
         crate::core::shader_registry::record_shader_use("vector_coverage_bin.wgsl");
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("vf.Vector.Coverage.Bin.Pass"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("vf.Vector.Coverage.Bin.Pass"));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bins.bind_group, &[]);
         pass.dispatch_workgroups(primitive_count.div_ceil(64), 1, 1);
-    }
-}
-
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
     }
 }
 

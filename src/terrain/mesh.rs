@@ -172,6 +172,7 @@ mod tests {
 // T11-END:grid-mesh
 
 // T11-BEGIN:pyo3-wrapper
+use crate::geometry::array_convert::write_rows;
 use numpy::{PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::Bound;
@@ -196,56 +197,24 @@ pub fn grid_generate(
     Bound<'_, PyArray1<u32>>,
 )> {
     // Validation
-    if nx < 2 || nz < 2 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "nx and nz must be >= 2",
-        ));
-    }
+    reject_if!(nx < 2 || nz < 2 => pyo3::exceptions::PyValueError::new_err("nx and nz must be >= 2"));
 
     let (dx, dy) = spacing;
-    if !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "spacing components must be finite and > 0",
-        ));
-    }
+    reject_if!(!dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 =>
+        pyo3::exceptions::PyValueError::new_err("spacing components must be finite and > 0"));
 
     let origin_str = origin.unwrap_or_else(|| "center".to_string());
-    if origin_str != "center" {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "origin must be 'center'",
-        ));
-    }
+    reject_if!(
+        origin_str != "center" => pyo3::exceptions::PyValueError::new_err("origin must be 'center'")
+    );
 
     // Generate grid using the existing function but with converted parameters
     let w = nx as usize;
     let h = nz as usize;
     let mesh = make_grid(w, h, dx, dy);
 
-    // Convert vertices to separate XY and UV arrays
-    let n_verts = mesh.vertices.len();
-    let mut xy_flat = Vec::with_capacity(n_verts * 2);
-    let mut uv_flat = Vec::with_capacity(n_verts * 2);
-
-    for vertex in &mesh.vertices {
-        xy_flat.extend_from_slice(&vertex.position); // [x, y]
-        uv_flat.extend_from_slice(&vertex.uv); // [u, v]
-    }
-
-    // Create numpy arrays using zero-copy where possible
-    let xy_array = numpy::PyArray2::from_vec2_bound(
-        py,
-        &xy_flat
-            .chunks_exact(2)
-            .map(|chunk| chunk.to_vec())
-            .collect::<Vec<_>>(),
-    )?;
-    let uv_array = numpy::PyArray2::from_vec2_bound(
-        py,
-        &uv_flat
-            .chunks_exact(2)
-            .map(|chunk| chunk.to_vec())
-            .collect::<Vec<_>>(),
-    )?;
+    let xy_array = write_rows(py, mesh.vertices.iter().map(|vertex| vertex.position))?;
+    let uv_array = write_rows(py, mesh.vertices.iter().map(|vertex| vertex.uv))?;
 
     // Convert indices to u32 if needed
     let indices_u32: Vec<u32> = match mesh.indices {

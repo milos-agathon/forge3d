@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 // ponytail: the follow-on verifier interpreter will consume this module; remove the allowance then.
 
+use crate::util::{outward_down_f32 as next_down, outward_up_f32 as next_up};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Interval {
     pub(crate) lo: f32,
@@ -41,14 +43,10 @@ impl Interval {
     }
 
     pub(crate) fn constant(value: f32) -> Self {
-        if value.is_nan() {
-            return Self::exceptional(true, false, false, false);
-        }
-        if value == f32::INFINITY {
-            return Self::exceptional(false, true, false, false);
-        }
-        if value == f32::NEG_INFINITY {
-            return Self::exceptional(false, false, true, false);
+        return_if! {
+            value.is_nan() => Self::exceptional(true, false, false, false),
+            value == f32::INFINITY => Self::exceptional(false, true, false, false),
+            value == f32::NEG_INFINITY => Self::exceptional(false, false, true, false),
         }
         Self {
             lo: value,
@@ -95,33 +93,25 @@ impl Interval {
     }
 
     pub(crate) fn negate(self) -> Self {
-        if self.has_infinity() || self.may_nan {
-            return Self::top(true);
-        }
+        return_if!(self.has_infinity() || self.may_nan => Self::top(true));
         bounds(-(self.hi as f64), -(self.lo as f64), false)
     }
 
     pub(crate) fn abs(self) -> Self {
-        if self.has_infinity() || self.may_nan {
-            return Self::top(true);
-        }
-        if self.lo >= 0.0 {
-            self
-        } else if self.hi <= 0.0 {
-            self.negate()
-        } else {
-            bounds(
+        return_if!(self.has_infinity() || self.may_nan => Self::top(true));
+        select_value! {
+            self.lo >= 0.0 => self,
+            self.hi <= 0.0 => self.negate();
+            otherwise bounds(
                 0.0,
                 (self.lo as f64).abs().max((self.hi as f64).abs()),
                 false,
-            )
+            ),
         }
     }
 
     pub(crate) fn sign(self) -> Self {
-        if self.has_infinity() || self.may_nan {
-            return Self::top(true);
-        }
+        return_if!(self.has_infinity() || self.may_nan => Self::top(true));
         Self::new(
             if self.lo < 0.0 { -1.0 } else { 0.0 },
             if self.hi > 0.0 { 1.0 } else { 0.0 },
@@ -129,15 +119,10 @@ impl Interval {
     }
 
     pub(crate) fn square(self) -> Self {
-        if self.may_nan || self.has_infinity() {
-            return Self::top(true);
-        }
+        return_if!(self.may_nan || self.has_infinity() => Self::top(true));
         let maximum = (self.lo as f64).abs().max((self.hi as f64).abs());
-        let minimum = if self.lo <= 0.0 && self.hi >= 0.0 {
-            0.0
-        } else {
-            (self.lo as f64).abs().min((self.hi as f64).abs())
-        };
+        let minimum = select_value!(self.lo <= 0.0 && self.hi >= 0.0 =>
+            0.0; otherwise (self.lo as f64).abs().min((self.hi as f64).abs()));
         bounds(minimum * minimum, maximum * maximum, false)
     }
 
@@ -164,30 +149,18 @@ impl Interval {
     }
 
     fn ftz_subnormal_hull(self) -> Option<Self> {
-        if !self.may_subnormal() {
-            return None;
-        }
+        return_if!(!self.may_subnormal() => None);
         let max_subnormal = next_down(f32::MIN_POSITIVE);
         let has_positive = self.hi > 0.0 && self.lo < f32::MIN_POSITIVE;
         let has_negative = self.lo < 0.0 && self.hi > -f32::MIN_POSITIVE;
         Some(Self::new(
-            if has_negative {
-                self.lo.max(-max_subnormal)
-            } else {
-                0.0
-            },
-            if has_positive {
-                self.hi.min(max_subnormal)
-            } else {
-                -0.0
-            },
+            select_value!(has_negative => self.lo.max(-max_subnormal); otherwise 0.0),
+            select_value!(has_positive => self.hi.min(max_subnormal); otherwise -0.0),
         ))
     }
 
     fn with_input_ftz(mut self) -> Self {
-        if !self.has_finite() {
-            return self;
-        }
+        return_if!(!self.has_finite() => self);
         if self.lo > 0.0 && self.lo < f32::MIN_POSITIVE {
             self.lo = 0.0;
             self.may_neg_zero = true;
@@ -205,25 +178,19 @@ impl Interval {
     }
 
     pub(crate) fn contains(self, value: f32) -> bool {
-        if value.is_nan() {
-            self.may_nan
-        } else if value == f32::INFINITY {
-            self.may_pos_inf
-        } else if value == f32::NEG_INFINITY {
-            self.may_neg_inf
-        } else if value == 0.0 && value.is_sign_negative() {
-            self.may_neg_zero
-        } else {
-            self.has_finite() && self.lo <= value && value <= self.hi
+        select_value! {
+            value.is_nan() => self.may_nan,
+            value == f32::INFINITY => self.may_pos_inf,
+            value == f32::NEG_INFINITY => self.may_neg_inf,
+            value == 0.0 && value.is_sign_negative() => self.may_neg_zero;
+            otherwise self.has_finite() && self.lo <= value && value <= self.hi,
         }
     }
 
     pub(crate) fn add(self, rhs: Self) -> Self {
         let self_ = self.with_input_ftz();
         let rhs = rhs.with_input_ftz();
-        if self_.has_infinity() || rhs.has_infinity() {
-            return Self::top(true);
-        }
+        return_if!(self_.has_infinity() || rhs.has_infinity() => Self::top(true));
         bounds(
             self_.lo as f64 + rhs.lo as f64,
             self_.hi as f64 + rhs.hi as f64,
@@ -234,9 +201,7 @@ impl Interval {
     pub(crate) fn sub(self, rhs: Self) -> Self {
         let self_ = self.with_input_ftz();
         let rhs = rhs.with_input_ftz();
-        if self_.has_infinity() || rhs.has_infinity() {
-            return Self::top(true);
-        }
+        return_if!(self_.has_infinity() || rhs.has_infinity() => Self::top(true));
         bounds(
             self_.lo as f64 - rhs.hi as f64,
             self_.hi as f64 - rhs.lo as f64,
@@ -247,46 +212,30 @@ impl Interval {
     pub(crate) fn mul(self, rhs: Self) -> Self {
         let self_ = self.with_input_ftz();
         let rhs = rhs.with_input_ftz();
-        if self_.has_infinity() || rhs.has_infinity() {
-            return Self::top(true);
-        }
-        let products = [
-            self_.lo as f64 * rhs.lo as f64,
-            self_.lo as f64 * rhs.hi as f64,
-            self_.hi as f64 * rhs.lo as f64,
-            self_.hi as f64 * rhs.hi as f64,
-        ];
-        from_candidates(&products, self_.may_nan || rhs.may_nan)
+        return_if!(self_.has_infinity() || rhs.has_infinity() => Self::top(true));
+        self_.binary_endpoint_hull(rhs, self_.may_nan || rhs.may_nan, std::ops::Mul::mul)
     }
 
     pub(crate) fn div(self, rhs: Self) -> Self {
         let self_ = self.with_input_ftz();
         let rhs = rhs.with_input_ftz();
-        if self_.may_nan
-            || rhs.may_nan
-            || self_.has_infinity()
-            || rhs.has_infinity()
-            || rhs.may_zero()
-            || !denominator_has_defined_accuracy(rhs)
-        {
-            return Self::top(true);
+        return_if! {
+            self_.may_nan
+                || rhs.may_nan
+                || self_.has_infinity()
+                || rhs.has_infinity()
+                || rhs.may_zero()
+                || !denominator_has_defined_accuracy(rhs) => Self::top(true),
         }
-        let quotients = [
-            self_.lo as f64 / rhs.lo as f64,
-            self_.lo as f64 / rhs.hi as f64,
-            self_.hi as f64 / rhs.lo as f64,
-            self_.hi as f64 / rhs.hi as f64,
-        ];
         expand_ulps(
-            from_candidates(&quotients, self_.may_nan || rhs.may_nan),
+            self_.binary_endpoint_hull(rhs, self_.may_nan || rhs.may_nan, std::ops::Div::div),
             NATIVE_OP_ULPS,
         )
     }
 
     pub(crate) fn div_with_abs_min(self, rhs: Self, minimum: f32) -> Self {
-        if !minimum.is_finite() || minimum <= 0.0 || rhs.may_nan || rhs.has_infinity() {
-            return self.div(rhs);
-        }
+        return_if!(!minimum.is_finite() || minimum <= 0.0 || rhs.may_nan || rhs.has_infinity() =>
+            self.div(rhs));
         let mut result = None;
         if rhs.has_finite() && rhs.lo <= -minimum {
             let negative = Self::new(rhs.lo, rhs.hi.min(-minimum));
@@ -303,9 +252,8 @@ impl Interval {
     }
 
     pub(crate) fn ratio_with_positive_offset(self, offset: f32) -> Self {
-        if !self.is_finite_only() || self.lo < 0.0 || !offset.is_finite() || offset <= 0.0 {
-            return Self::top(true);
-        }
+        return_if!(!self.is_finite_only() || self.lo < 0.0 || !offset.is_finite() || offset <= 0.0 =>
+            Self::top(true));
         expand_ulps(
             bounds(
                 self.lo as f64 / (self.lo as f64 + offset as f64),
@@ -321,40 +269,33 @@ impl Interval {
         residual: Self,
         denominator: Self,
     ) -> Self {
-        if !self.is_finite_only()
-            || !residual.is_finite_only()
-            || self.lo < 0.0
-            || residual.lo < 0.0
-        {
-            return Self::top(true);
+        return_if! {
+            !self.is_finite_only()
+                || !residual.is_finite_only()
+                || self.lo < 0.0
+                || residual.lo < 0.0 => Self::top(true),
         }
         let denominator = denominator.with_input_ftz();
-        if !denominator.is_finite_only()
-            || denominator.lo < f32::MIN_POSITIVE
-            || denominator.hi > DIV_DENOM_MAX
-        {
-            return Self::top(true);
+        return_if! {
+            !denominator.is_finite_only()
+                || denominator.lo < f32::MIN_POSITIVE
+                || denominator.hi > DIV_DENOM_MAX => Self::top(true),
         }
         expand_ulps(Self::new(0.0, 1.0), NATIVE_OP_ULPS)
     }
 
     pub(crate) fn sqrt(self) -> Self {
         let input = self.with_input_ftz();
-        if input.may_nan || input.has_infinity() || !input.has_finite() || input.lo < 0.0 {
-            return Self::top(true);
-        }
+        return_if!(input.may_nan || input.has_infinity() || !input.has_finite() || input.lo < 0.0 =>
+            Self::top(true));
         let direct = input.nonnegative_sqrt();
-        if input.lo > 0.0 {
-            direct.join(Self::constant(1.0).div(input.inverse_sqrt()))
-        } else {
-            direct
-        }
+        select_value!(input.lo > 0.0 =>
+            direct.join(Self::constant(1.0).div(input.inverse_sqrt())); otherwise direct)
     }
 
     pub(crate) fn nonnegative_sqrt(self) -> Self {
-        if self.may_nan || self.has_infinity() || !self.has_finite() || self.lo < 0.0 {
-            return Self::top(true);
-        }
+        return_if!(self.may_nan || self.has_infinity() || !self.has_finite() || self.lo < 0.0 =>
+            Self::top(true));
         expand_ulps(
             bounds((self.lo as f64).sqrt(), (self.hi as f64).sqrt(), false),
             NATIVE_OP_ULPS,
@@ -363,13 +304,12 @@ impl Interval {
 
     pub(crate) fn inverse_sqrt(self) -> Self {
         let input = self.with_input_ftz();
-        if input.may_nan
-            || input.has_infinity()
-            || !input.has_finite()
-            || input.lo < 0.0
-            || input.may_zero()
-        {
-            return Self::top(true);
+        return_if! {
+            input.may_nan
+                || input.has_infinity()
+                || !input.has_finite()
+                || input.lo < 0.0
+                || input.may_zero() => Self::top(true),
         }
         expand_ulps(
             bounds(
@@ -382,60 +322,38 @@ impl Interval {
     }
 
     pub(crate) fn min(self, rhs: Self) -> Self {
-        let may_choose_either_subnormal = self.may_subnormal() && rhs.may_subnormal();
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
-        if self_.may_nan || rhs.may_nan || self_.has_infinity() || rhs.has_infinity() {
-            return Self::top(true);
-        }
-        if !self_.has_finite() || !rhs.has_finite() {
-            return self_.join(rhs);
-        }
-        let result = bounds(
-            self_.lo.min(rhs.lo) as f64,
-            self_.hi.min(rhs.hi) as f64,
-            self_.may_nan || rhs.may_nan,
-        );
-        if may_choose_either_subnormal {
-            result.join(self_).join(rhs)
-        } else {
-            result
-        }
+        self.select_extrema(rhs, f32::min)
     }
 
     pub(crate) fn max(self, rhs: Self) -> Self {
+        self.select_extrema(rhs, f32::max)
+    }
+
+    fn select_extrema(self, rhs: Self, select: impl Fn(f32, f32) -> f32) -> Self {
         let may_choose_either_subnormal = self.may_subnormal() && rhs.may_subnormal();
         let self_ = self.with_input_ftz();
         let rhs = rhs.with_input_ftz();
-        if self_.may_nan || rhs.may_nan || self_.has_infinity() || rhs.has_infinity() {
-            return Self::top(true);
-        }
-        if !self_.has_finite() || !rhs.has_finite() {
-            return self_.join(rhs);
+        return_if! {
+            self_.may_nan || rhs.may_nan || self_.has_infinity() || rhs.has_infinity() =>
+                Self::top(true),
+            !self_.has_finite() || !rhs.has_finite() => self_.join(rhs),
         }
         let result = bounds(
-            self_.lo.max(rhs.lo) as f64,
-            self_.hi.max(rhs.hi) as f64,
+            select(self_.lo, rhs.lo) as f64,
+            select(self_.hi, rhs.hi) as f64,
             self_.may_nan || rhs.may_nan,
         );
-        if may_choose_either_subnormal {
-            result.join(self_).join(rhs)
-        } else {
-            result
-        }
+        select_value!(may_choose_either_subnormal => result.join(self_).join(rhs); otherwise result)
     }
 
     pub(crate) fn clamp(self, low: Self, high: Self) -> Self {
-        if !low.has_finite() || !high.has_finite() || low.hi > high.lo {
-            return Self::top(true);
-        }
+        return_if!(!low.has_finite() || !high.has_finite() || low.hi > high.lo => Self::top(true));
         self.max(low).min(high)
     }
 
     pub(crate) fn mix(self, rhs: Self, factor: Self) -> Self {
-        if !self.is_finite_only() || !rhs.is_finite_only() || !factor.is_finite_only() {
-            return Self::top(true);
-        }
+        return_if!(!self.is_finite_only() || !rhs.is_finite_only() || !factor.is_finite_only() =>
+            Self::top(true));
         let mut candidates = [0.0; 8];
         let mut index = 0;
         for left in [self.lo, self.hi] {
@@ -462,9 +380,8 @@ impl Interval {
         let self_ = self.with_input_ftz();
         let multiplier = multiplier.with_input_ftz();
         let addend = addend.with_input_ftz();
-        if self_.has_infinity() || multiplier.has_infinity() || addend.has_infinity() {
-            return Self::top(true);
-        }
+        return_if!(self_.has_infinity() || multiplier.has_infinity() || addend.has_infinity() =>
+            Self::top(true));
         let mut candidates = [0.0; 8];
         let mut index = 0;
         for left in [self_.lo, self_.hi] {
@@ -481,6 +398,25 @@ impl Interval {
         );
         let decomposed = self_.mul(multiplier).add(addend);
         fused.join(decomposed)
+    }
+
+    pub(super) fn binary_endpoint_hull(
+        self,
+        rhs: Self,
+        may_nan: bool,
+        evaluate: impl Fn(f64, f64) -> f64,
+    ) -> Self {
+        let (ll, lh) = (self.lo as f64, self.hi as f64);
+        let (rl, rh) = (rhs.lo as f64, rhs.hi as f64);
+        from_candidates(
+            &[
+                evaluate(ll, rl),
+                evaluate(ll, rh),
+                evaluate(lh, rl),
+                evaluate(lh, rh),
+            ],
+            may_nan,
+        )
     }
 
     pub(crate) fn join(self, rhs: Self) -> Self {
@@ -501,21 +437,13 @@ impl Interval {
     }
 
     pub(crate) fn widen(self, next: Self) -> Self {
-        if !self.has_finite() {
-            return self.join(next);
-        }
+        return_if!(!self.has_finite() => self.join(next));
         let joined = self.join(next);
         Self {
-            lo: if next.has_finite() && next.lo < self.lo {
-                -f32::MAX
-            } else {
-                joined.lo
-            },
-            hi: if next.has_finite() && next.hi > self.hi {
-                f32::MAX
-            } else {
-                joined.hi
-            },
+            lo: select_value!(next.has_finite() && next.lo < self.lo =>
+                -f32::MAX; otherwise joined.lo),
+            hi: select_value!(next.has_finite() && next.hi > self.hi =>
+                f32::MAX; otherwise joined.hi),
             ..joined
         }
     }
@@ -570,8 +498,7 @@ impl Interval {
     }
 
     fn with_bounds(mut self, lo: f32, hi: f32) -> Self {
-        self.lo = lo;
-        self.hi = hi;
+        assign_fields!(self; locals => lo, hi);
         self.may_neg_zero &= lo <= 0.0 && hi >= 0.0;
         self
     }
@@ -588,21 +515,17 @@ pub(crate) fn dot(left: &[Interval], right: &[Interval]) -> Interval {
 
 pub(crate) fn normalize(value: &[Interval]) -> Vec<Interval> {
     let length = dot(value, value).sqrt();
-    value
-        .iter()
-        .map(|component| component.div(length))
-        .collect()
+    crate::util::map_collect(value.iter(), |component| component.div(length))
 }
 
 fn bounds(lo: f64, hi: f64, may_nan: bool) -> Interval {
-    if may_nan
-        || lo.is_nan()
-        || hi.is_nan()
-        || lo > hi
-        || lo < -(f32::MAX as f64)
-        || hi > f32::MAX as f64
-    {
-        return Interval::top(true);
+    return_if! {
+        may_nan
+            || lo.is_nan()
+            || hi.is_nan()
+            || lo > hi
+            || lo < -(f32::MAX as f64)
+            || hi > f32::MAX as f64 => Interval::top(true),
     }
     let lo = lower_f32(lo);
     let hi = upper_f32(hi);
@@ -633,17 +556,11 @@ fn lower_f32(value: f64) -> f32 {
 
 fn upper_f32(value: f64) -> f32 {
     let rounded = value as f32;
-    if (rounded as f64) < value {
-        next_up(rounded)
-    } else {
-        rounded
-    }
+    select_value!((rounded as f64) < value => next_up(rounded); otherwise rounded)
 }
 
 fn include_result_ftz(mut interval: Interval) -> Interval {
-    if !interval.has_finite() {
-        return interval;
-    }
+    return_if!(!interval.has_finite() => interval);
     if interval.lo > 0.0 && interval.lo < f32::MIN_POSITIVE {
         interval.lo = 0.0;
         interval.may_neg_zero = true;
@@ -657,9 +574,7 @@ fn include_result_ftz(mut interval: Interval) -> Interval {
 }
 
 fn expand_ulps(mut interval: Interval, count: usize) -> Interval {
-    if !interval.has_finite() {
-        return interval;
-    }
+    return_if!(!interval.has_finite() => interval);
     for _ in 0..count {
         if interval.lo != 0.0 {
             let lo = next_down(interval.lo);
@@ -682,35 +597,9 @@ fn expand_ulps(mut interval: Interval, count: usize) -> Interval {
 }
 
 fn denominator_has_defined_accuracy(denominator: Interval) -> bool {
-    if !denominator.has_finite() {
-        return false;
-    }
+    return_if!(!denominator.has_finite() => false);
     (denominator.lo >= f32::MIN_POSITIVE && denominator.hi <= DIV_DENOM_MAX)
         || (denominator.lo >= -DIV_DENOM_MAX && denominator.hi <= -f32::MIN_POSITIVE)
-}
-
-fn next_down(value: f32) -> f32 {
-    if value == f32::NEG_INFINITY {
-        value
-    } else if value == 0.0 {
-        -f32::from_bits(1)
-    } else if value > 0.0 {
-        f32::from_bits(value.to_bits() - 1)
-    } else {
-        f32::from_bits(value.to_bits() + 1)
-    }
-}
-
-fn next_up(value: f32) -> f32 {
-    if value == f32::INFINITY {
-        value
-    } else if value == 0.0 {
-        f32::from_bits(1)
-    } else if value > 0.0 {
-        f32::from_bits(value.to_bits() + 1)
-    } else {
-        f32::from_bits(value.to_bits() - 1)
-    }
 }
 
 fn refine_ordered(left: Interval, right: Interval, strict: bool) -> Option<(Interval, Interval)> {
@@ -721,16 +610,10 @@ fn refine_ordered(left: Interval, right: Interval, strict: bool) -> Option<(Inte
         right.may_nan = false;
         return viable(left, right);
     }
-    let left_hi = if strict {
-        left.hi.min(next_down(right.hi))
-    } else {
-        left.hi.min(right.hi)
-    };
-    let right_lo = if strict {
-        right.lo.max(next_up(left.lo))
-    } else {
-        right.lo.max(left.lo)
-    };
+    let left_hi = select_value!(strict =>
+        left.hi.min(next_down(right.hi)); otherwise left.hi.min(right.hi));
+    let right_lo = select_value!(strict =>
+        right.lo.max(next_up(left.lo)); otherwise right.lo.max(left.lo));
     let mut left = left.with_bounds(left.lo, left_hi);
     let mut right = right.with_bounds(right_lo, right.hi);
     left.may_nan = false;
@@ -744,27 +627,21 @@ fn comparison_branch_feasible(
     comparison: Comparison,
     truth: bool,
 ) -> bool {
-    if (left.may_nan || right.may_nan)
-        && match comparison {
-            Comparison::Ne => truth,
-            Comparison::Eq => !truth,
-            _ => !truth,
-        }
-    {
-        return true;
-    }
-    if left.has_infinity() || right.has_infinity() {
-        return true;
-    }
-    if !left.has_finite() || !right.has_finite() {
-        return left.may_neg_zero || right.may_neg_zero;
+    return_if! {
+        (left.may_nan || right.may_nan)
+            && match comparison {
+                Comparison::Ne => truth,
+                Comparison::Eq => !truth,
+                _ => !truth,
+            } => true,
+        left.has_infinity() || right.has_infinity() => true,
+        !left.has_finite() || !right.has_finite() => left.may_neg_zero || right.may_neg_zero,
     }
     match (comparison, truth) {
         (Comparison::Lt, true) => left.lo < right.hi,
         (Comparison::Lt, false) => left.hi >= right.lo,
         (Comparison::Le, true) => left.lo <= right.hi,
-        (Comparison::Le, false) => left.hi > right.lo,
-        (Comparison::Gt, true) => left.hi > right.lo,
+        (Comparison::Le, false) | (Comparison::Gt, true) => left.hi > right.lo,
         (Comparison::Gt, false) => left.lo <= right.hi,
         (Comparison::Ge, true) => left.hi >= right.lo,
         (Comparison::Ge, false) => left.lo < right.hi,

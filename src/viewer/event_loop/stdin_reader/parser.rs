@@ -1,3 +1,15 @@
+// A colon allows a prefix match. A bare command requires a following space.
+macro_rules! argument_commands {
+    ($line:ident, $arg:ident; $($name:literal => $make:expr;)+) => {
+        $(
+            if $line.starts_with(concat!(":", $name)) || $line.starts_with(concat!($name, " ")) {
+                let command = $line.split_whitespace().nth(1).and_then(|$arg| $make);
+                return Some(command.into_iter().collect());
+            }
+        )+
+    };
+}
+
 mod environment;
 mod gi;
 mod render;
@@ -37,17 +49,14 @@ pub(crate) fn translate_text_command(
     capabilities: TextCommandCapabilities,
 ) -> Result<Option<Vec<ViewerCmd>>, String> {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
+    return_if!(trimmed.is_empty() => Ok(None));
     let split = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let normalized = format!("{}{}", trimmed[..split].to_lowercase(), &trimmed[split..]);
     let line = normalized.as_str();
 
     if matches!(line.split_whitespace().next(), Some(":terrain" | "terrain")) {
-        if !capabilities.allow_terrain_load {
-            return Err("terrain loading is not enabled for this command ingress".to_string());
-        }
+        reject_if!(!capabilities.allow_terrain_load =>
+            "terrain loading is not enabled for this command ingress".to_string());
         let path = line
             .split_once(char::is_whitespace)
             .map(|(_, path)| path.trim())
@@ -58,14 +67,10 @@ pub(crate) fn translate_text_command(
         return Ok(Some(vec![ViewerCmd::LoadTerrain(path.to_string())]));
     }
 
-    if let Some(cmds) = gi::parse_gi_command(line) {
-        return Ok(Some(cmds));
-    }
-    if let Some(cmds) = render::parse_render_command(line) {
-        return Ok(Some(cmds));
-    }
-    if let Some(cmds) = environment::parse_environment_command(line) {
-        return Ok(Some(cmds));
+    apply_if! {
+        let Some(cmds) = gi::parse_gi_command(line) => return Ok(Some(cmds)),
+        let Some(cmds) = render::parse_render_command(line) => return Ok(Some(cmds)),
+        let Some(cmds) = environment::parse_environment_command(line) => return Ok(Some(cmds)),
     }
     Ok(None)
 }

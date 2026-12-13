@@ -1,6 +1,5 @@
 use crate::terrain::vt_family_residency::{TileKey, VT_FAMILY_COUNT};
-use std::collections::HashSet;
-use std::ops::{Index, IndexMut};
+use std::{collections::HashSet, ops::{Index, IndexMut}};
 
 /// Device-independent feedback retention state. A not-ready map is an
 /// observation, never a request-set transition.
@@ -25,9 +24,7 @@ impl RetainedRequestSet {
     /// resident ancestor; re-inserting that ancestor would prevent the request
     /// set from ever converging to zero.
     pub(crate) fn retain_if_nonresident(&mut self, key: TileKey, is_resident: bool) -> bool {
-        if is_resident {
-            return false;
-        }
+        return_if!(is_resident => false);
         self.buckets[key.family_slot as usize].insert(key)
     }
 }

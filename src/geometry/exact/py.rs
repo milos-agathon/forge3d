@@ -133,12 +133,10 @@ pub fn euclidea_predicate_report_py(
 ) -> PyResult<PyObject> {
     let counts = py.allow_threads(|| run(random_cases, adversarial_cases, seed));
     let report = PyDict::new_bound(py);
-    report.set_item("random_cases", random_cases)?;
-    report.set_item("adversarial_cases", adversarial_cases)?;
+    set_dict_fields!(report; random_cases, adversarial_cases);
     report.set_item("orientation_cases", counts.orientation)?;
     report.set_item("incircle_cases", counts.incircle)?;
-    report.set_item("exact_errors", counts.exact_errors)?;
-    report.set_item("ablation_errors", counts.ablation_errors)?;
+    set_dict_fields!(report, counts; exact_errors, ablation_errors);
     report.set_item("filter_accepts", counts.filter)?;
     report.set_item("filter_rejects", counts.adaptive + counts.full)?;
     report.set_item("adaptive_accepts", counts.adaptive)?;

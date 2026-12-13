@@ -1,5 +1,7 @@
 use super::*;
-use crate::core::resource_tracker::{tracked_create_buffer_init, tracked_create_texture};
+use crate::core::gpu_types::descriptor::single_mip_array_view;
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _, RenderPassExt as _};
+use crate::core::resource_tracker::tracked_create_buffer_init;
 
 impl TerrainScene {
     pub(in crate::terrain::renderer) fn create_noop_shadow(
@@ -7,6 +9,7 @@ impl TerrainScene {
         queue: &wgpu::Queue,
         shadow_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Result<NoopShadow> {
+        use crate::core::gpu_types::{binding, descriptor};
         use crate::core::shadow_mapping::{CsmCascadeData, CsmUniforms};
 
         // `CsmUniforms` stores `light_projection`/`light_view` as flat
@@ -56,150 +59,66 @@ impl TerrainScene {
             },
         )?;
 
-        let shadow_maps_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.noop_shadow.maps"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+        let shadow_maps_texture = device.tracked_sampled_target(
+            "terrain.noop_shadow.maps",
+            [1, 1],
+            wgpu::TextureFormat::Depth32Float,
         )?;
-        let shadow_clear_view = shadow_maps_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.noop_shadow.maps.clear_view"),
-            format: Some(wgpu::TextureFormat::Depth32Float),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            aspect: wgpu::TextureAspect::DepthOnly,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-        });
+        let shadow_clear_view = shadow_maps_texture.create_view(&descriptor::depth_layer(
+            "terrain.noop_shadow.maps.clear_view",
+            0,
+        ));
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("terrain.noop_shadow.clear_encoder"),
-        });
+        let mut encoder = labeled_encoder(device, "terrain.noop_shadow.clear_encoder");
         {
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.noop_shadow.depth_clear"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &shadow_clear_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let _clear_pass = encoder.depth_pass(
+                "terrain.noop_shadow.depth_clear",
+                &shadow_clear_view,
+                wgpu::LoadOp::Clear(1.0),
+            );
         }
         queue.submit(Some(encoder.finish()));
 
-        let shadow_maps_view = shadow_maps_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.noop_shadow.maps.view"),
-            format: Some(wgpu::TextureFormat::Depth32Float),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::DepthOnly,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-        });
+        let shadow_maps_view = shadow_maps_texture
+            .create_view(&descriptor::depth_array("terrain.noop_shadow.maps.view", 1));
 
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain.noop_shadow.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            min_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Nearest),
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
+        let shadow_sampler =
+            device.create_sampler(&descriptor::shadow_sampler("terrain.noop_shadow.sampler"));
 
         let moment_maps_format = wgpu::TextureFormat::Rgba16Float;
-        let moment_maps_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.noop_shadow.moments"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: moment_maps_format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let moment_maps_texture = device.tracked_sampled_texture(
+            "terrain.noop_shadow.moments",
+            [1, 1],
+            moment_maps_format,
         )?;
         debug_assert_eq!(moment_maps_format, wgpu::TextureFormat::Rgba16Float);
-        let moment_maps_view = moment_maps_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.noop_shadow.moments.view"),
-            format: Some(wgpu::TextureFormat::Rgba16Float),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-        });
+        let moment_maps_view = moment_maps_texture.create_view(&single_mip_array_view(
+            "terrain.noop_shadow.moments.view",
+            wgpu::TextureFormat::Rgba16Float,
+            1,
+        ));
 
-        let moment_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain.noop_shadow.moment_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            min_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Nearest),
-            ..Default::default()
-        });
+        let moment_sampler = device.deterministic_sampler(
+            "terrain.noop_shadow.moment_sampler",
+            wgpu::FilterMode::Linear,
+            wgpu::FilterMode::Nearest,
+        );
 
         let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: csm_uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&shadow_maps_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&moment_maps_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::Sampler(&moment_sampler),
-            },
+            binding::resource(0, csm_uniform_buffer.as_entire_binding()),
+            binding::texture(1, &shadow_maps_view),
+            binding::sampler(2, &shadow_sampler),
+            binding::texture(3, &moment_maps_view),
+            binding::sampler(4, &moment_sampler),
         ];
 
         debug_assert_eq!(entries.len(), 5);
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.noop_shadow.bind_group"),
-            layout: shadow_bind_group_layout,
-            entries: &entries,
-        });
+        let bind_group = device.bind_group(
+            "terrain.noop_shadow.bind_group",
+            shadow_bind_group_layout,
+            &entries,
+        );
 
         Ok(NoopShadow {
             uniforms: csm_uniforms,
@@ -218,36 +137,21 @@ impl TerrainScene {
         device: &wgpu::Device,
         bind_group_layout: &wgpu::BindGroupLayout,
     ) -> wgpu::RenderPipeline {
+        use crate::core::gpu_types::descriptor;
         let shader_source = crate::shader_sources::terrain_shadow_depth();
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "terrain.shadow_depth.shader",
-            &shader_source,
-        );
+        let shader = device.registered_shader("terrain.shadow_depth.shader", &shader_source);
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain.shadow_depth.pipeline_layout"),
-            bind_group_layouts: &[bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout =
+            device.layout_for("terrain.shadow_depth.pipeline_layout", bind_group_layout);
 
         crate::core::shader_registry::create_render_pipeline_scoped(
             device,
             &wgpu::RenderPipelineDescriptor {
                 label: Some("terrain.shadow_depth.pipeline"),
                 layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_shadow",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_shadow",
-                    targets: &[],
-                }),
+                vertex: descriptor::vertex_stage(&shader, "vs_shadow", &[]),
+                fragment: Some(descriptor::fragment_stage(&shader, "fs_shadow", &[])),
                 primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_mode: Some(wgpu::Face::Back),
                     ..Default::default()
                 },

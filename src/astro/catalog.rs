@@ -7,8 +7,8 @@
 //! civil-to-astronomical smoothstep** rendering ramp: zero at solar altitude
 //! −4° and full at −18°. It is not a physical sky-luminance claim.
 
-use super::{frames, time, AstroError, Observer};
-use crate::geo::units::{Angle, Degree};
+use super::{assets::cached_asset, frames, time, AstroError, Observer};
+use crate::{core::color_composite::srgb_to_linear, geo::units::{Angle, Degree}};
 use glam::DVec3;
 use std::sync::OnceLock;
 
@@ -74,10 +74,7 @@ pub struct StarInstance {
 
 pub fn bright_star_catalog() -> Result<&'static [CatalogStar], AstroError> {
     static CATALOG: OnceLock<Result<Vec<CatalogStar>, AstroError>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| parse_catalog(DATA))
-        .as_deref()
-        .map_err(Clone::clone)
+    cached_asset(&CATALOG, || parse_catalog(DATA)).map(Vec::as_slice)
 }
 
 pub fn star_instances(
@@ -134,9 +131,8 @@ pub fn precession_ablation_arcminutes(
     let sidereal = frames::gast(time::julian_day_ut1(utc)?, jd_tt);
     let velocity_equatorial = glam::DMat3::from_rotation_x(frames::mean_obliquity(jd_tt))
         * super::vsop::earth_velocity(jd_tt)?;
-    let mut displacements: Vec<f64> = bright_star_catalog()?
-        .iter()
-        .map(|star| {
+    let mut displacements: Vec<f64> =
+        crate::util::map_collect(bright_star_catalog()?.iter(), |star| {
             let ra = star.ra_j2000().radians();
             let dec = star.dec_j2000().radians();
             let j2000 = DVec3::new(dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin());
@@ -148,11 +144,8 @@ pub fn precession_ablation_arcminutes(
             let with = horizontal(frames::precess_j2000_to_date(j2000, jd_tt));
             let without = horizontal(j2000);
             separation_arcminutes(with, without)
-        })
-        .collect();
-    if displacements.is_empty() {
-        return Err(AstroError::InvalidData("bright_stars.bin"));
-    }
+        });
+    reject_if!(displacements.is_empty() => AstroError::InvalidData("bright_stars.bin"));
     displacements.sort_by(f64::total_cmp);
     Ok((
         displacements[0],
@@ -212,55 +205,39 @@ pub fn twilight_visibility(solar_altitude: Angle<Degree>) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn srgb_to_linear(value: f32) -> f32 {
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 fn parse_catalog(data: &[u8]) -> Result<Vec<CatalogStar>, AstroError> {
     let invalid = || AstroError::InvalidData("bright_stars.bin");
-    if data.len() < HEADER_BYTES || &data[..8] != b"F3DBSC01" {
-        return Err(invalid());
-    }
+    reject_if!(data.len() < HEADER_BYTES || &data[..8] != b"F3DBSC01" => invalid());
     let count = u32::from_le_bytes(data[8..12].try_into().map_err(|_| invalid())?) as usize;
     let expected = count
         .checked_mul(RECORD_BYTES)
         .and_then(|bytes| HEADER_BYTES.checked_add(bytes))
         .ok_or_else(invalid)?;
-    if data.len() != expected {
-        return Err(invalid());
-    }
-    data[HEADER_BYTES..]
-        .chunks_exact(RECORD_BYTES)
-        .map(|record| {
-            let value = |start| {
-                f32::from_le_bytes(
-                    record[start..start + 4]
-                        .try_into()
-                        .expect("four-byte catalog field"),
-                )
-            };
-            let star = CatalogStar {
-                ra_j2000_deg: value(0),
-                dec_j2000_deg: value(4),
-                v_magnitude: value(8),
-                b_v: value(12),
-            };
-            if !star.ra_j2000_deg.is_finite()
+    reject_if!(data.len() != expected => invalid());
+    crate::util::map_collect(data[HEADER_BYTES..].chunks_exact(RECORD_BYTES), |record| {
+        let value = |start| {
+            f32::from_le_bytes(
+                record[start..start + 4]
+                    .try_into()
+                    .expect("four-byte catalog field"),
+            )
+        };
+        let star = CatalogStar {
+            ra_j2000_deg: value(0),
+            dec_j2000_deg: value(4),
+            v_magnitude: value(8),
+            b_v: value(12),
+        };
+        reject_if! {
+            !star.ra_j2000_deg.is_finite()
                 || !(0.0..360.0).contains(&star.ra_j2000_deg)
                 || !star.dec_j2000_deg.is_finite()
                 || !(-90.0..=90.0).contains(&star.dec_j2000_deg)
                 || !star.v_magnitude.is_finite()
-                || star.b_v.is_infinite()
-            {
-                return Err(invalid());
-            }
-            Ok(star)
-        })
-        .collect()
+                || star.b_v.is_infinite() => invalid(),
+        }
+        Ok(star)
+    })
 }
 
 #[cfg(test)]

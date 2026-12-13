@@ -1,11 +1,11 @@
 //! EPT (Entwine Point Tile) format support
 
 use super::error::{PointCloudError, PointCloudResult};
-use super::octree::{OctreeBounds, OctreeKey, OctreeNode};
+use super::octree::{child_nodes, OctreeBounds, OctreeKey, OctreeNode};
+use crate::util::{bytes_at, get_u16};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 /// EPT schema dimension
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,8 +75,7 @@ impl EptDataset {
 
     fn load_hierarchy(&mut self) -> PointCloudResult<()> {
         match self.info.hierarchy_type.as_str() {
-            "json" => self.load_json_hierarchy(),
-            "gzip" => self.load_json_hierarchy(), // Same format, just compressed
+            "json" | "gzip" => self.load_hierarchy_node(&OctreeKey::root()),
             _ => Err(PointCloudError::Unsupported(format!(
                 "Hierarchy type: {}",
                 self.info.hierarchy_type
@@ -84,28 +83,19 @@ impl EptDataset {
         }
     }
 
-    fn load_json_hierarchy(&mut self) -> PointCloudResult<()> {
-        self.load_hierarchy_node(&OctreeKey::root())
-    }
-
     fn load_hierarchy_node(&mut self, key: &OctreeKey) -> PointCloudResult<()> {
         let hier_path = self.hierarchy_path(key);
 
-        if !hier_path.exists() {
-            return Ok(());
-        }
+        return_if!(!hier_path.exists() => Ok(()));
 
         let content = std::fs::read_to_string(&hier_path)?;
         let hier: HashMap<String, i64> = serde_json::from_str(&content)?;
 
         for (key_str, point_count) in hier {
-            if point_count > 0 {
-                if let Some(node_key) = OctreeKey::from_str(&key_str) {
+            if let Some(node_key) = OctreeKey::from_str(&key_str) {
+                if point_count > 0 {
                     self.hierarchy.insert(node_key, point_count as u64);
-                }
-            } else if point_count == -1 {
-                // -1 means subtree exists, load it
-                if let Some(node_key) = OctreeKey::from_str(&key_str) {
+                } else if point_count == -1 {
                     self.load_hierarchy_node(&node_key)?;
                 }
             }
@@ -122,7 +112,6 @@ impl EptDataset {
     fn data_path(&self, key: &OctreeKey) -> PathBuf {
         let ext = match self.info.data_type.as_str() {
             "laszip" => "laz",
-            "binary" => "bin",
             "zstandard" => "zst",
             _ => "bin",
         };
@@ -135,59 +124,20 @@ impl EptDataset {
     pub fn root_node(&self) -> OctreeNode {
         let key = OctreeKey::root();
         let point_count = self.hierarchy.get(&key).copied().unwrap_or(0);
-        let mut node = OctreeNode::new(key, self.root_bounds, point_count);
-
-        for octant in 0..8 {
-            let child_key = node.key.child(octant);
-            if self.hierarchy.contains_key(&child_key) {
-                node.children.push(child_key);
-            }
-        }
-        node
+        OctreeNode::new(key, self.root_bounds, point_count).with_children(&self.hierarchy)
     }
 
     /// Get child nodes
     pub fn children(&self, key: &OctreeKey) -> Vec<OctreeNode> {
-        let mut children = Vec::new();
-        for octant in 0..8 {
-            let child_key = key.child(octant);
-            if let Some(&point_count) = self.hierarchy.get(&child_key) {
-                let bounds = self.bounds_for_key(&child_key);
-                let mut node = OctreeNode::new(child_key, bounds, point_count);
-
-                for o in 0..8 {
-                    let grandchild = node.key.child(o);
-                    if self.hierarchy.contains_key(&grandchild) {
-                        node.children.push(grandchild);
-                    }
-                }
-                children.push(node);
-            }
-        }
-        children
-    }
-
-    fn bounds_for_key(&self, key: &OctreeKey) -> OctreeBounds {
-        let mut bounds = self.root_bounds;
-        for d in 0..key.depth {
-            let shift = key.depth - d - 1;
-            let octant = (((key.x >> shift) & 1)
-                | (((key.y >> shift) & 1) << 1)
-                | (((key.z >> shift) & 1) << 2)) as u8;
-            bounds = bounds.child_bounds(octant);
-        }
-        bounds
+        child_nodes(key, self.root_bounds, &self.hierarchy, |count| *count)
     }
 
     /// Read points for a node
     pub fn read_points(&self, key: &OctreeKey) -> PointCloudResult<PointData> {
         let path = self.data_path(key);
-        if !path.exists() {
-            return Err(PointCloudError::InvalidEpt(format!(
-                "Data file not found: {:?}",
-                path
-            )));
-        }
+        reject_if!(
+            !path.exists() => PointCloudError::InvalidEpt(format!("Data file not found: {:?}", path))
+        );
 
         let data = std::fs::read(&path)?;
         self.decode_points(&data)
@@ -199,17 +149,10 @@ impl EptDataset {
         let point_count = data.len() / record_size;
 
         let mut positions = Vec::with_capacity(point_count * 3);
-        let mut colors = None;
-
-        let x_dim = schema.iter().find(|d| d.name == "X");
-        let y_dim = schema.iter().find(|d| d.name == "Y");
-        let z_dim = schema.iter().find(|d| d.name == "Z");
-        let r_dim = schema.iter().find(|d| d.name == "Red");
-
-        let has_color = r_dim.is_some();
-        if has_color {
-            colors = Some(Vec::with_capacity(point_count * 3));
-        }
+        let mut colors = schema
+            .iter()
+            .any(|dim| dim.name == "Red")
+            .then(|| Vec::with_capacity(point_count * 3));
 
         let mut offset_map: HashMap<&str, usize> = HashMap::new();
         let mut off = 0;
@@ -218,31 +161,24 @@ impl EptDataset {
             off += dim.size as usize;
         }
 
+        let axes = ["X", "Y", "Z"].map(|name| {
+            schema
+                .iter()
+                .find(|dim| dim.name == name)
+                .map(|dim| (offset_map[name], dim))
+        });
+        let rgb = ["Red", "Green", "Blue"].map(|name| offset_map.get(name).copied().unwrap_or(0));
         for i in 0..point_count {
             let base = i * record_size;
-
-            if let (Some(x), Some(y), Some(z)) = (x_dim, y_dim, z_dim) {
-                let x_off = base + offset_map["X"];
-                let y_off = base + offset_map["Y"];
-                let z_off = base + offset_map["Z"];
-
-                let xv = read_dim_value(&data[x_off..], x);
-                let yv = read_dim_value(&data[y_off..], y);
-                let zv = read_dim_value(&data[z_off..], z);
-
-                positions.push(xv);
-                positions.push(yv);
-                positions.push(zv);
-            }
-
-            if let Some(ref mut cols) = colors {
-                let r_off = base + offset_map.get("Red").copied().unwrap_or(0);
-                let g_off = base + offset_map.get("Green").copied().unwrap_or(0);
-                let b_off = base + offset_map.get("Blue").copied().unwrap_or(0);
-
-                cols.push((u16::from_le_bytes([data[r_off], data[r_off + 1]]) >> 8) as u8);
-                cols.push((u16::from_le_bytes([data[g_off], data[g_off + 1]]) >> 8) as u8);
-                cols.push((u16::from_le_bytes([data[b_off], data[b_off + 1]]) >> 8) as u8);
+            apply_if!(let [Some(x), Some(y), Some(z)] = axes =>
+                positions.extend(
+                    [x, y, z].map(|(offset, dim)| read_dim_value(&data[base + offset..], dim)),
+                ));
+            if let Some(cols) = &mut colors {
+                for offset in rgb {
+                    let at = base + offset;
+                    cols.push((get_u16(data, at) >> 8) as u8);
+                }
             }
         }
 
@@ -257,11 +193,9 @@ impl EptDataset {
     pub fn node_count(&self) -> usize {
         self.hierarchy.len()
     }
-    pub fn total_points(&self) -> u64 {
-        self.info.points
-    }
-    pub fn bounds(&self) -> OctreeBounds {
-        self.root_bounds
+    field_getters! {
+        pub fn total_points(&self) -> u64 = info.points;
+        pub fn bounds(&self) -> OctreeBounds = root_bounds;
     }
 }
 
@@ -276,12 +210,10 @@ pub struct PointData {
 
 fn read_dim_value(data: &[u8], dim: &EptDimension) -> f64 {
     let raw = match (dim.dtype.as_str(), dim.size) {
-        ("signed", 4) => i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f64,
-        ("unsigned", 4) => u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f64,
-        ("float", 8) => f64::from_le_bytes([
-            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-        ]),
-        ("float", 4) => f32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f64,
+        ("signed", 4) => i32::from_le_bytes(bytes_at(data, 0)) as f64,
+        ("unsigned", 4) => u32::from_le_bytes(bytes_at(data, 0)) as f64,
+        ("float", 8) => f64::from_le_bytes(bytes_at(data, 0)),
+        ("float", 4) => f32::from_le_bytes(bytes_at(data, 0)) as f64,
         _ => 0.0,
     };
 

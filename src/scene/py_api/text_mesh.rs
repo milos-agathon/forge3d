@@ -1,6 +1,6 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     // -----------------------------
@@ -79,35 +79,17 @@ impl Scene {
         // Build mesh on CPU
         let (verts, inds) =
             crate::core::text_mesh::build_text_mesh(&text, &font_bytes, sz, dp, bevel, bev_segs)
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "text mesh build failed: {}",
-                        e
-                    ))
-                })?;
+                .map_err(format_error!(block py e => pyo3::exceptions::PyRuntimeError;
+                    "text mesh build failed: {}",
+                    e
+                ))?;
 
         // Upload to GPU
         let g = self.gpu_generation.checked_lease()?;
         let vsize = (verts.len() * std::mem::size_of::<crate::core::text_mesh::VertexPN>()) as u64;
         let isize = (inds.len() * std::mem::size_of::<u32>()) as u64;
-        let vbuf = crate::core::resource_tracker::tracked_create_buffer(
-            &g.device,
-            &wgpu::BufferDescriptor {
-                label: Some("text3d_vbuf"),
-                size: vsize,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let ibuf = crate::core::resource_tracker::tracked_create_buffer(
-            &g.device,
-            &wgpu::BufferDescriptor {
-                label: Some("text3d_ibuf"),
-                size: isize,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let vbuf = g.device.tracked_vertex_upload("text3d_vbuf", vsize)?;
+        let ibuf = g.device.tracked_index_upload("text3d_ibuf", isize)?;
         g.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&verts));
         g.queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&inds));
 
@@ -162,11 +144,8 @@ impl Scene {
         scale: Option<f32>,
         scale_xyz: Option<(f32, f32, f32)>,
     ) -> PyResult<()> {
-        if index >= self.text3d_instances.len() {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "text mesh index out of range",
-            ));
-        }
+        reject_if!(index >= self.text3d_instances.len() =>
+            pyo3::exceptions::PyIndexError::new_err("text mesh index out of range"));
         let rx = rotation_deg.0.to_radians();
         let ry = rotation_deg.1.to_radians();
         let rz = rotation_deg.2.to_radians();
@@ -181,9 +160,7 @@ impl Scene {
         let local_model = rr * sx;
         let model = crate::scene::types::anchored_model(&self.camera_anchor, origin, local_model);
         if let Some(inst) = self.text3d_instances.get_mut(index) {
-            inst.origin = origin;
-            inst.local_model = local_model;
-            inst.model = model;
+            assign_fields!(inst; locals => origin, local_model, model);
         }
         Ok(())
     }
@@ -197,14 +174,9 @@ impl Scene {
         b: f32,
         a: f32,
     ) -> PyResult<()> {
-        if index >= self.text3d_instances.len() {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "text mesh index out of range",
-            ));
-        }
-        if let Some(inst) = self.text3d_instances.get_mut(index) {
-            inst.color = [r, g, b, a];
-        }
+        reject_if!(index >= self.text3d_instances.len() =>
+            pyo3::exceptions::PyIndexError::new_err("text mesh index out of range"));
+        apply_if!(let Some(inst) = self.text3d_instances.get_mut(index) => inst.color = [r, g, b, a]);
         Ok(())
     }
 
@@ -217,11 +189,8 @@ impl Scene {
         dz: f32,
         intensity: f32,
     ) -> PyResult<()> {
-        if index >= self.text3d_instances.len() {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "text mesh index out of range",
-            ));
-        }
+        reject_if!(index >= self.text3d_instances.len() =>
+            pyo3::exceptions::PyIndexError::new_err("text mesh index out of range"));
         if let Some(inst) = self.text3d_instances.get_mut(index) {
             inst.light_dir = [dx, dy, dz];
             inst.light_intensity = intensity.max(0.0);
@@ -236,11 +205,8 @@ impl Scene {
         metallic: f32,
         roughness: f32,
     ) -> PyResult<()> {
-        if index >= self.text3d_instances.len() {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "text mesh index out of range",
-            ));
-        }
+        reject_if!(index >= self.text3d_instances.len() =>
+            pyo3::exceptions::PyIndexError::new_err("text mesh index out of range"));
         if let Some(inst) = self.text3d_instances.get_mut(index) {
             inst.metallic = metallic.clamp(0.0, 1.0);
             inst.roughness = roughness.clamp(0.04, 1.0);

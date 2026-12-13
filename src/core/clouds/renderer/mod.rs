@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3};
 use wgpu::{
-    vertex_attr_array, BindGroup, BindGroupLayout, BufferAddress, ComputePipeline, Device, Queue,
+    BindGroup, BindGroupLayout, ComputePipeline, Device, Queue,
     RenderPipeline, Sampler, TextureFormat, TextureView,
 };
 

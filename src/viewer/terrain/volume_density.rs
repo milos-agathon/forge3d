@@ -1,7 +1,7 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use crate::core::gpu_types::texture_usage;
+use std::{collections::hash_map::DefaultHasher, hash::{Hash, Hasher}};
 
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::resource_tracker::{tracked_single_level_texture, TrackedTexture};
 use crate::media::{Bounds3, DensityField, DensityMapping, Grid3D, MediaError, SpatialTransform};
 use crate::viewer::ipc::{TerrainVolumetricsReport, TerrainVolumetricsVolumeReport};
 use crate::viewer::terrain::pbr_renderer::DensityVolumeConfig;
@@ -61,6 +61,7 @@ impl DensityVolumeAtlasGpu {
         raymarch_steps: u32,
         half_res: bool,
     ) -> anyhow::Result<Self> {
+        use crate::core::gpu_types::descriptor;
         let dimensions = data.dimensions;
         let expected_texels = dimensions
             .into_iter()
@@ -73,42 +74,20 @@ impl DensityVolumeAtlasGpu {
                 data.voxels.len()
             );
         }
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.density_volume_atlas"),
-                size: wgpu::Extent3d {
-                    width: dimensions[0],
-                    height: dimensions[1],
-                    depth_or_array_layers: dimensions[2],
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::R16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let texture = tracked_single_level_texture(
+            device, "terrain_viewer.density_volume_atlas",
+            crate::core::texture_layout::extent_3d(dimensions[0], dimensions[1], dimensions[2]),
+            wgpu::TextureDimension::D3, wgpu::TextureFormat::R16Float, texture_usage::SAMPLED_UPLOAD,
         )?;
 
         queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+            texture.as_image_copy(),
             bytemuck::cast_slice(&data.r16_voxels),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(dimensions[0] * DENSITY_VOLUME_TEXEL_BYTES as u32),
-                rows_per_image: Some(dimensions[1]),
-            },
-            wgpu::Extent3d {
-                width: dimensions[0],
-                height: dimensions[1],
-                depth_or_array_layers: dimensions[2],
-            },
+            descriptor::image_data_layout(
+                dimensions[0] * DENSITY_VOLUME_TEXEL_BYTES as u32,
+                dimensions[1],
+            ),
+            crate::core::texture_layout::extent_3d(dimensions[0], dimensions[1], dimensions[2]),
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -117,21 +96,14 @@ impl DensityVolumeAtlasGpu {
             ..Default::default()
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain_viewer.density_volume_atlas.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = device.create_sampler(&descriptor::linear_sampler(
+            "terrain_viewer.density_volume_atlas.sampler",
+            wgpu::FilterMode::Nearest,
+        ));
 
         let mut report = data.report;
         report.atlas_allocation_id = texture.ledger_id();
-        report.raymarch_steps = raymarch_steps;
-        report.half_res = half_res;
+        assign_fields!(report; locals => raymarch_steps, half_res);
 
         Ok(Self {
             _texture: texture,
@@ -148,30 +120,18 @@ pub fn build_density_volume_atlas_data_checked(
     context: TerrainVolumeContext<'_>,
     configs: &[DensityVolumeConfig],
 ) -> Result<Option<DensityVolumeAtlasData>, MediaError> {
-    if configs.is_empty() {
-        return Ok(None);
-    }
-    if configs.len() > MAX_DENSITY_VOLUMES {
-        return Err(MediaError::InvalidDensity(format!(
+    return_if!(configs.is_empty() => Ok(None));
+    reject_if!(configs.len() > MAX_DENSITY_VOLUMES =>
+        MediaError::InvalidDensity(format!(
             "density volume count {} exceeds enforced limit {MAX_DENSITY_VOLUMES}",
             configs.len()
         )));
-    }
-    for config in configs {
-        validate_config(config)?;
-    }
+    try_each!(config in configs => validate_config(config));
     let active_configs = configs.to_vec();
 
-    let atlas_width = active_configs
-        .iter()
-        .map(|config| config.resolution[0])
-        .max()
-        .unwrap_or(1);
-    let atlas_height = active_configs
-        .iter()
-        .map(|config| config.resolution[1])
-        .max()
-        .unwrap_or(1);
+    let [atlas_width, atlas_height] = [0, 1].map(|axis| {
+        active_configs.iter().map(|config| config.resolution[axis]).max().unwrap_or(1)
+    });
     let atlas_depth = active_configs
         .iter()
         .map(|config| config.resolution[2])
@@ -180,11 +140,9 @@ pub fn build_density_volume_atlas_data_checked(
 
     let total_voxels = atlas_width as u64 * atlas_height as u64 * atlas_depth as u64;
     let texture_bytes = total_voxels * DENSITY_VOLUME_TEXEL_BYTES;
-    if texture_bytes > DENSITY_VOLUME_MEMORY_BUDGET_BYTES {
-        return Err(MediaError::InvalidDensity(format!(
-            "density atlas requires {texture_bytes} bytes, exceeding enforced budget {DENSITY_VOLUME_MEMORY_BUDGET_BYTES}"
-        )));
-    }
+    reject_if!(texture_bytes > DENSITY_VOLUME_MEMORY_BUDGET_BYTES => MediaError::InvalidDensity(format!(
+        "density atlas requires {texture_bytes} bytes, exceeding enforced budget {DENSITY_VOLUME_MEMORY_BUDGET_BYTES}"
+    )));
 
     let mut atlas = vec![0.0; total_voxels as usize];
     let mut r16_atlas = vec![0u16; total_voxels as usize];
@@ -215,18 +173,10 @@ pub fn build_density_volume_atlas_data_checked(
 
         let render_center = contract_to_render_point(context, config.center);
         let render_size = contract_to_render_size(context, config.size);
-        let min_corner = [
-            render_center[0] - render_size[0] * 0.5,
-            render_center[1] - render_size[1] * 0.5,
-            render_center[2] - render_size[2] * 0.5,
-        ];
+        let min_corner = [0, 1, 2].map(|i| render_center[i] - render_size[i] * 0.5);
         metadata.push(DensityVolumeGpuMetadata {
             min_corner,
-            inv_size: [
-                1.0 / render_size[0].max(1e-3),
-                1.0 / render_size[1].max(1e-3),
-                1.0 / render_size[2].max(1e-3),
-            ],
+            inv_size: [0, 1, 2].map(|i| 1.0 / render_size[i].max(1e-3)),
             // Map local [0,1] to the first/last texel centers. Mapping to
             // region edges lets linear filtering blend the endpoint with
             // padding or the next packed volume.
@@ -273,57 +223,36 @@ pub fn build_density_volume_atlas_data_checked(
 }
 
 fn validate_config(config: &DensityVolumeConfig) -> Result<(), MediaError> {
-    if !matches!(
-        config.preset.as_str(),
-        "valley_fog" | "plume" | "localized_haze"
-    ) {
-        return Err(MediaError::InvalidDensity(format!(
-            "unsupported density preset {:?}",
-            config.preset
-        )));
-    }
-    if config
-        .center
-        .iter()
-        .chain(config.size.iter())
-        .chain(config.wind.iter())
-        .any(|value| !value.is_finite())
-        || config.size.iter().any(|value| *value < 1.0)
-    {
-        return Err(MediaError::InvalidDensity(
+    reject_if! {
+        via MediaError::InvalidDensity;
+        !matches!(config.preset.as_str(), "valley_fog" | "plume" | "localized_haze") =>
+            format!("unsupported density preset {:?}", config.preset),
+        config
+            .center
+            .iter()
+            .chain(config.size.iter())
+            .chain(config.wind.iter())
+            .any(|value| !value.is_finite())
+            || config.size.iter().any(|value| *value < 1.0) =>
             "density volume center/size/wind must be finite and size must be at least 1".into(),
-        ));
+        config.resolution.iter().any(|axis| !(8..=MAX_VOLUME_RESOLUTION_AXIS).contains(axis)) =>
+            format!("density volume resolution axes must lie in [8, {MAX_VOLUME_RESOLUTION_AXIS}]"),
     }
-    if config
-        .resolution
-        .iter()
-        .any(|axis| !(8..=MAX_VOLUME_RESOLUTION_AXIS).contains(axis))
-    {
-        return Err(MediaError::InvalidDensity(format!(
-            "density volume resolution axes must lie in [8, {MAX_VOLUME_RESOLUTION_AXIS}]"
-        )));
-    }
-    let finite = [
-        config.density_scale,
-        config.edge_softness,
-        config.noise_strength,
-        config.floor_offset,
-        config.ceiling,
-        config.plume_spread,
-    ]
+    let finite = field_values!(config;
+        density_scale, edge_softness, noise_strength, floor_offset, ceiling, plume_spread,
+    )
     .into_iter()
     .all(f32::is_finite);
-    if !finite
-        || !(0.0..=4.0).contains(&config.density_scale)
-        || !(0.02..=0.95).contains(&config.edge_softness)
-        || !(0.0..=1.0).contains(&config.noise_strength)
-        || !(-100.0..=100.0).contains(&config.floor_offset)
-        || !(0.0..=1.0).contains(&config.ceiling)
-        || !(0.05..=2.0).contains(&config.plume_spread)
-    {
-        return Err(MediaError::InvalidDensity(
-            "density volume scalar parameters are outside their enforced domains".into(),
-        ));
+    reject_if! {
+        !finite
+            || !(0.0..=4.0).contains(&config.density_scale)
+            || !(0.02..=0.95).contains(&config.edge_softness)
+            || !(0.0..=1.0).contains(&config.noise_strength)
+            || !(-100.0..=100.0).contains(&config.floor_offset)
+            || !(0.0..=1.0).contains(&config.ceiling)
+            || !(0.05..=2.0).contains(&config.plume_spread) => MediaError::density(
+                "density volume scalar parameters are outside their enforced domains",
+            ),
     }
     Ok(())
 }
@@ -370,11 +299,7 @@ fn generate_density_field(
     let resolution = config.resolution;
     let voxel_count = resolution[0] as usize * resolution[1] as usize * resolution[2] as usize;
     let mut voxels = vec![0.0; voxel_count];
-    let min_corner = [
-        config.center[0] - config.size[0] * 0.5,
-        config.center[1] - config.size[1] * 0.5,
-        config.center[2] - config.size[2] * 0.5,
-    ];
+    let min_corner = [0, 1, 2].map(|i| config.center[i] - config.size[i] * 0.5);
 
     for z in 0..resolution[2] {
         for y in 0..resolution[1] {
@@ -384,11 +309,7 @@ fn generate_density_field(
                     y as f32 / (resolution[1] - 1) as f32,
                     z as f32 / (resolution[2] - 1) as f32,
                 ];
-                let world = [
-                    min_corner[0] + config.size[0] * local[0],
-                    min_corner[1] + config.size[1] * local[1],
-                    min_corner[2] + config.size[2] * local[2],
-                ];
+                let world = [0, 1, 2].map(|i| min_corner[i] + config.size[i] * local[i]);
                 let noise = fbm3(local, config.seed, 3);
                 let noise_mix = lerp(1.0, 0.55 + 0.45 * noise, config.noise_strength);
                 let density = match config.preset.as_str() {
@@ -403,11 +324,7 @@ fn generate_density_field(
         }
     }
 
-    let max_corner = [
-        min_corner[0] + config.size[0],
-        min_corner[1] + config.size[1],
-        min_corner[2] + config.size[2],
-    ];
+    let max_corner = [0, 1, 2].map(|i| min_corner[i] + config.size[i]);
     Ok(DensityField::Grid3D(Grid3D::new(
         SpatialTransform {
             bounds: Bounds3 {
@@ -440,9 +357,7 @@ fn valley_fog_density(
 
 fn plume_density(local: [f32; 3], config: &DensityVolumeConfig, noise_mix: f32) -> f32 {
     let mut wind = glam::Vec3::from_array(config.wind);
-    if wind.length_squared() < 1e-6 {
-        wind = glam::Vec3::Y;
-    }
+    apply_if!(wind.length_squared() < 1e-6 => wind = glam::Vec3::Y);
     let wind = wind.normalize();
     let progress = local[1];
     let centerline = glam::Vec2::new(0.5 + wind.x * progress * 0.2, 0.5 + wind.z * progress * 0.2);
@@ -486,9 +401,8 @@ fn sample_terrain_height(
     contract_x: f32,
     contract_z: f32,
 ) -> f32 {
-    if context.height_dims.0 < 2 || context.height_dims.1 < 2 || context.heightmap.is_empty() {
-        return 0.0;
-    }
+    return_if!(context.height_dims.0 < 2 || context.height_dims.1 < 2 || context.heightmap.is_empty() =>
+        0.0);
 
     let u = (contract_x / context.contract_extent[0].max(1.0)).clamp(0.0, 1.0);
     let v = (contract_z / context.contract_extent[1].max(1.0)).clamp(0.0, 1.0);
@@ -528,9 +442,8 @@ fn bilinear_sample(
     let h10 = heightmap.get(idx(x1, y0)).copied().unwrap_or(h00);
     let h01 = heightmap.get(idx(x0, y1)).copied().unwrap_or(h00);
     let h11 = heightmap.get(idx(x1, y1)).copied().unwrap_or(h10);
-    if ![h00, h10, h01, h11].iter().all(|v| v.is_finite()) {
-        return crate::terrain::masked_height::bilinear([h00, h10, h01, h11], fx, fy);
-    }
+    return_if!(![h00, h10, h01, h11].iter().all(|v| v.is_finite()) =>
+        crate::terrain::masked_height::bilinear([h00, h10, h01, h11], fx, fy));
     let h0 = lerp(h00, h10, fx);
     let h1 = lerp(h01, h11, fx);
     lerp(h0, h1, fy)
@@ -577,11 +490,7 @@ fn fbm3(local: [f32; 3], seed: u32, octaves: u32) -> f32 {
         amplitude *= 0.5;
         frequency *= 2.0;
     }
-    if norm > 0.0 {
-        sum / norm
-    } else {
-        0.5
-    }
+    select_value!(norm > 0.0 => sum / norm; otherwise 0.5)
 }
 
 fn value_noise_3d(point: [f32; 3], seed: u32) -> f32 {

@@ -9,8 +9,7 @@
 // RELEVANT FILES: tests/test_splat_fusion_occlusion.rs, tests/test_splat_api.py,
 //                 src/splat/fusion.rs
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::{io::Write, path::{Path, PathBuf}};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,16 +65,11 @@ impl FixtureScene {
         let raw = std::fs::read(dir.join(&manifest.dem_file))
             .map_err(|e| describe(&manifest.dem_file, &e))?;
         let expected = manifest.dem_width as usize * manifest.dem_height as usize * 4;
-        if raw.len() != expected {
-            return Err(describe(
-                &manifest.dem_file,
-                &format!("{} bytes, expected {expected}", raw.len()),
-            ));
-        }
-        let heights = raw
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
+        reject_if!(raw.len() != expected =>
+            describe(&manifest.dem_file, &format!("{} bytes, expected {expected}", raw.len())));
+        let heights = crate::util::map_collect(raw.chunks_exact(4), |b| {
+            f32::from_le_bytes(b.try_into().unwrap())
+        });
         Ok(Self {
             dir,
             manifest,
@@ -118,12 +112,10 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
 fn dem() -> Vec<f32> {
     let half = 0.5 * f32_from_u32(DEM_SIZE - 1) * DEM_SPACING;
     let mut heights = Vec::with_capacity((DEM_SIZE * DEM_SIZE) as usize);
-    for row in 0..DEM_SIZE {
-        for col in 0..DEM_SIZE {
-            let x = f32_from_u32(col) * DEM_SPACING - half;
-            let z = f32_from_u32(row) * DEM_SPACING - half;
-            heights.push(terrain_height(x, z));
-        }
+    for (row, col) in crate::util::grid_indices(0..DEM_SIZE, 0..DEM_SIZE) {
+        let x = f32_from_u32(col) * DEM_SPACING - half;
+        let z = f32_from_u32(row) * DEM_SPACING - half;
+        heights.push(terrain_height(x, z));
     }
     heights
 }
@@ -138,9 +130,7 @@ fn unit_ball(seed: u32) -> [f32; 3] {
             2.0 * hash_unit(seed ^ salt.wrapping_mul(0x85eb_ca6b) ^ 0x1234_5678) - 1.0,
             2.0 * hash_unit(seed ^ salt.wrapping_mul(0xc2b2_ae35) ^ 0x9abc_def0) - 1.0,
         ];
-        if p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= 1.0 {
-            return p;
-        }
+        return_if!(p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= 1.0 => p);
         salt += 1;
     }
 }
@@ -170,10 +160,9 @@ fn push_blob(
         let s = seed.wrapping_add(i.wrapping_mul(0x2545_f491));
         let p = unit_ball(s);
         let (x, z) = (center[0] + p[0] * radii[0], center[2] + p[2] * radii[2]);
-        let y = if carpet {
-            terrain_height(x, z) + center[1] + radii[1] * p[1].abs()
-        } else {
-            center[1] + p[1] * radii[1]
+        let y = select_value! {
+            carpet => terrain_height(x, z) + center[1] + radii[1] * p[1].abs();
+            otherwise center[1] + p[1] * radii[1],
         };
         let position = [x, y, z];
         let sigma = |k: u32| 0.18 + 0.2 * hash_unit(s ^ k);
@@ -206,14 +195,9 @@ fn push_blob(
 /// The fixture's splat cloud: an occluder blob above the open terrain and a
 /// receiver mound inside the ridge's shadow band.
 pub fn demo_splat_cloud() -> Result<GaussianSplatCloud, RenderError> {
-    let mut parts = SplatParts {
-        positions: Vec::new(),
-        scales: Vec::new(),
-        rotations: Vec::new(),
-        opacities: Vec::new(),
-        sh0: Vec::new(),
-        sh1: Vec::new(),
-    };
+    let mut parts = record_fields!(SplatParts; (value Vec::new();
+        positions, scales, rotations, opacities, sh0, sh1,
+    ));
     push_blob(
         &mut parts,
         2600,
@@ -408,9 +392,7 @@ pub fn write_copc(path: &Path, points: &[LasPoint]) -> Result<(), RenderError> {
     out.write_all(&header)?;
     out.write_all(&vlr)?;
     out.write_all(&info)?;
-    for chunk in &chunks {
-        out.write_all(chunk)?;
-    }
+    try_each!(chunk in &chunks => out.write_all(chunk));
     out.write_all(&evlr)?;
     out.write_all(&hierarchy)?;
     out.flush()?;
@@ -450,9 +432,7 @@ pub fn write_demo_fixture(dir: impl AsRef<Path>) -> Result<FixtureManifest, Rend
     let manifest = demo_manifest(cloud.len() as u32, points.len() as u32);
     let heights = dem();
     let mut raw = Vec::with_capacity(heights.len() * 4);
-    for h in &heights {
-        raw.extend_from_slice(&h.to_le_bytes());
-    }
+    extend_slices!(raw, for h in &heights => &h.to_le_bytes());
     std::fs::write(dir.join(&manifest.dem_file), raw)?;
     save_gaussian_splats(dir.join(&manifest.splat_file), &cloud)?;
     write_copc(&dir.join(&manifest.copc_file), &points)?;

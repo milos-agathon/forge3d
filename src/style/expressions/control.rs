@@ -1,9 +1,13 @@
 use super::*;
 
+fn numeric_stops(pairs: &[Value]) -> impl Iterator<Item = (f64, &Value)> {
+    pairs
+        .chunks_exact(2)
+        .filter_map(|pair| Some((pair[0].as_f64()?, &pair[1])))
+}
+
 pub(super) fn eval_interpolate(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    if arr.len() < 5 {
-        return None;
-    }
+    return_if!(arr.len() < 5 => None);
 
     let interp_type = arr.get(1)?;
     let input_expr = arr.get(2)?;
@@ -20,26 +24,12 @@ pub(super) fn eval_interpolate(arr: &[Value], ctx: &EvalContext) -> Option<Value
         (false, 1.0)
     };
 
-    let stops: Vec<(f64, Value)> = arr[3..]
-        .chunks(2)
-        .filter_map(|chunk| {
-            if chunk.len() == 2 {
-                Some((chunk[0].as_f64()?, chunk[1].clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if stops.is_empty() {
-        return None;
-    }
-
-    if input <= stops[0].0 {
-        return Some(stops[0].1.clone());
-    }
-    if input >= stops.last()?.0 {
-        return Some(stops.last()?.1.clone());
+    let stops: Vec<_> = numeric_stops(&arr[3..]).collect();
+    let (first_stop, first_value) = *stops.first()?;
+    let (last_stop, last_value) = *stops.last()?;
+    return_if! {
+        input <= first_stop => Some(first_value.clone()),
+        input >= last_stop => Some(last_value.clone()),
     }
 
     for i in 0..stops.len() - 1 {
@@ -49,11 +39,8 @@ pub(super) fn eval_interpolate(arr: &[Value], ctx: &EvalContext) -> Option<Value
         if input >= *stop_low && input <= *stop_high {
             let t = if is_exponential && base != 1.0 {
                 let range = stop_high - stop_low;
-                if range == 0.0 {
-                    0.0
-                } else {
-                    (base.powf(input - stop_low) - 1.0) / (base.powf(range) - 1.0)
-                }
+                select_value!(range == 0.0 =>
+                    0.0; otherwise (base.powf(input - stop_low) - 1.0) / (base.powf(range) - 1.0))
             } else {
                 (input - stop_low) / (stop_high - stop_low)
             };
@@ -75,11 +62,10 @@ fn interpolate_values(a: &Value, b: &Value, t: f64) -> Option<Value> {
             )?))
         }
         (Value::Array(aa), Value::Array(ab)) if aa.len() == ab.len() => {
-            let result: Option<Vec<Value>> = aa
-                .iter()
-                .zip(ab.iter())
-                .map(|(ea, eb)| interpolate_values(ea, eb, t))
-                .collect();
+            let result: Option<Vec<Value>> = crate::util::map_collect(
+                aa.iter().zip(ab.iter()),
+                |(ea, eb)| interpolate_values(ea, eb, t),
+            );
             result.map(Value::Array)
         }
         (Value::String(sa), Value::String(sb)) => {
@@ -103,37 +89,19 @@ fn interpolate_values(a: &Value, b: &Value, t: f64) -> Option<Value> {
             }
         }
         _ => {
-            if t < 0.5 {
-                Some(a.clone())
-            } else {
-                Some(b.clone())
-            }
+            select_value!(t < 0.5 => Some(a.clone()); otherwise Some(b.clone()))
         }
     }
 }
 
 pub(super) fn eval_step(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    if arr.len() < 4 {
-        return None;
-    }
+    return_if!(arr.len() < 4 => None);
 
     let input = dispatch::evaluate_expression(arr.get(1)?, ctx)?.as_f64()?;
-    let default = arr.get(2)?;
-    let stops: Vec<(f64, &Value)> = arr[3..]
-        .chunks(2)
-        .filter_map(|chunk| {
-            if chunk.len() == 2 {
-                Some((chunk[0].as_f64()?, &chunk[1]))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut result = default;
-    for (stop, val) in &stops {
-        if input >= *stop {
-            result = *val;
+    let mut result = arr.get(2)?;
+    for (stop, value) in numeric_stops(&arr[3..]) {
+        if input >= stop {
+            result = value;
         } else {
             break;
         }
@@ -143,63 +111,45 @@ pub(super) fn eval_step(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
 }
 
 pub(super) fn eval_match(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    if arr.len() < 4 {
-        return None;
-    }
+    return_if!(arr.len() < 4 => None);
 
     let input = dispatch::evaluate_expression(arr.get(1)?, ctx)?;
-    let pairs = &arr[2..arr.len() - 1];
-    let default = arr.last()?;
-
-    for chunk in pairs.chunks(2) {
-        if chunk.len() != 2 {
-            continue;
-        }
-
-        let label = &chunk[0];
-        let output = &chunk[1];
+    select_output(&arr[2..], ctx, |label| {
         let matches = if let Some(labels) = label.as_array() {
-            labels.iter().any(|l| comparison::values_equal(&input, l))
+            labels
+                .iter()
+                .any(|label| comparison::values_equal(&input, label))
         } else {
             comparison::values_equal(&input, label)
         };
-
-        if matches {
-            return dispatch::evaluate_expression(output, ctx);
-        }
-    }
-
-    dispatch::evaluate_expression(default, ctx)
+        Some(matches)
+    })
 }
 
 pub(super) fn eval_case(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    if arr.len() < 3 {
-        return None;
+    return_if!(arr.len() < 3 => None);
+    select_output(&arr[1..], ctx, |condition| {
+        let value = dispatch::evaluate_expression(condition, ctx)?;
+        Some(value.as_bool().unwrap_or(false))
+    })
+}
+
+fn select_output(
+    choices: &[Value],
+    ctx: &EvalContext,
+    matches: impl Fn(&Value) -> Option<bool>,
+) -> Option<Value> {
+    let (fallback, pairs) = choices.split_last()?;
+    for pair in pairs.chunks_exact(2) {
+        return_if!(matches(&pair[0])? => dispatch::evaluate_expression(&pair[1], ctx));
     }
-
-    let pairs = &arr[1..arr.len() - 1];
-    let default = arr.last()?;
-
-    for chunk in pairs.chunks(2) {
-        if chunk.len() != 2 {
-            continue;
-        }
-
-        let condition = dispatch::evaluate_expression(&chunk[0], ctx)?;
-        if condition.as_bool().unwrap_or(false) {
-            return dispatch::evaluate_expression(&chunk[1], ctx);
-        }
-    }
-
-    dispatch::evaluate_expression(default, ctx)
+    dispatch::evaluate_expression(fallback, ctx)
 }
 
 pub(super) fn eval_coalesce(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
     for expr in &arr[1..] {
         if let Some(val) = dispatch::evaluate_expression(expr, ctx) {
-            if !val.is_null() {
-                return Some(val);
-            }
+            return_if!(!val.is_null() => Some(val));
         }
     }
     None

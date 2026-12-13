@@ -1,13 +1,11 @@
 //! H12,H13: Graph rendering with nodes and edges
 //! Separate pipelines for node points and edge lines
 
-use crate::core::error::RenderError;
-use crate::vector::api::GraphDef;
-use crate::vector::data::PointInstance;
-use crate::vector::layer::Layer;
+use crate::core::error::{RenderError, RenderResult};
+use crate::vector::{api::GraphDef, data::PointInstance, layer::Layer, point::PointRenderer};
 use crate::vector::line::{LineCap, LineInstance, LineJoin, LineRenderer};
-use crate::vector::point::PointRenderer;
 use glam::Vec2;
+use wgpu::{Device, TextureFormat};
 
 /// Graph renderer with separate node and edge pipelines
 pub struct GraphRenderer {
@@ -25,10 +23,7 @@ pub struct PackedGraph {
 }
 
 impl GraphRenderer {
-    pub fn new(
-        device: &wgpu::Device,
-        target_format: wgpu::TextureFormat,
-    ) -> Result<Self, RenderError> {
+    pub fn new(device: &Device, target_format: TextureFormat) -> RenderResult<Self> {
         let node_renderer = PointRenderer::new(device, target_format)?;
         let edge_renderer = LineRenderer::new(device, target_format)?;
 
@@ -45,50 +40,40 @@ impl GraphRenderer {
 
         for graph in graphs {
             // Validate graph structure
-            if graph.nodes.is_empty() {
-                return Err(RenderError::Upload(
-                    "Graph must have at least one node".to_string(),
-                ));
-            }
+            reject_if!(graph.nodes.is_empty() =>
+                RenderError::upload("Graph must have at least one node"));
 
             // Pack nodes as point instances
-            for &node_pos in &graph.nodes {
-                node_instances.push(PointInstance {
-                    position: [node_pos.x, node_pos.y],
-                    size: graph.node_style.point_size,
-                    color: graph.node_style.fill_color,
-                    rotation: 0.0,
-                    uv_offset: [0.0, 0.0],
-                    _pad: 0.0,
-                });
-            }
+            push_each!(node_instances, for &node_pos in &graph.nodes => PointInstance {
+                position: [node_pos.x, node_pos.y],
+                size: graph.node_style.point_size,
+                color: graph.node_style.fill_color,
+                rotation: 0.0,
+                uv_offset: [0.0, 0.0],
+                _pad: 0.0,
+            });
 
             // Pack edges as line instances
             let node_count = graph.nodes.len() as u32;
             for &(from_idx, to_idx) in &graph.edges {
                 // Validate edge indices
-                if from_idx >= node_count || to_idx >= node_count {
-                    return Err(RenderError::Upload(format!(
+                reject_if!(from_idx >= node_count || to_idx >= node_count =>
+                    RenderError::Upload(format!(
                         "Edge ({}, {}) references invalid node indices (max: {})",
                         from_idx,
                         to_idx,
                         node_count - 1
                     )));
-                }
 
                 // Skip self-loops (edges to the same node)
-                if from_idx == to_idx {
-                    continue;
-                }
+                continue_if!(from_idx == to_idx);
 
                 let start_pos = graph.nodes[from_idx as usize];
                 let end_pos = graph.nodes[to_idx as usize];
 
                 // Skip degenerate edges (duplicate positions)
                 let edge_length = (end_pos - start_pos).length();
-                if edge_length < 1e-6 {
-                    continue;
-                }
+                continue_if!(edge_length < 1e-6);
 
                 edge_instances.push(LineInstance {
                     start_pos: [start_pos.x, start_pos.y],
@@ -120,16 +105,12 @@ impl GraphRenderer {
         packed_graph: &PackedGraph,
     ) -> Result<(), RenderError> {
         // Upload nodes via point renderer
-        if !packed_graph.node_instances.is_empty() {
-            self.node_renderer
-                .upload_points(device, queue, &packed_graph.node_instances)?;
-        }
+        apply_if!(!packed_graph.node_instances.is_empty() =>
+            self.node_renderer.upload_points(device, queue, &packed_graph.node_instances)?);
 
         // Upload edges via line renderer
-        if !packed_graph.edge_instances.is_empty() {
-            self.edge_renderer
-                .upload_lines(device, queue, &packed_graph.edge_instances)?;
-        }
+        apply_if!(!packed_graph.edge_instances.is_empty() =>
+            self.edge_renderer.upload_lines(device, queue, &packed_graph.edge_instances)?);
 
         Ok(())
     }
@@ -148,7 +129,7 @@ impl GraphRenderer {
         base_pick_id: u32,
     ) -> Result<(), RenderError> {
         // Edges pick IDs start after nodes
-        if packed_graph.node_count > 0 {
+        apply_if!(packed_graph.node_count > 0 =>
             self.node_renderer.render_pick(
                 render_pass,
                 queue,
@@ -157,8 +138,7 @@ impl GraphRenderer {
                 pixel_scale,
                 packed_graph.node_count,
                 base_pick_id,
-            )?;
-        }
+            )?);
 
         if packed_graph.edge_count > 0 {
             let edge_base = base_pick_id + packed_graph.node_count;
@@ -185,7 +165,7 @@ impl GraphRenderer {
         packed_graph: &PackedGraph,
     ) -> Result<(), RenderError> {
         // Render edges first into OIT buffers
-        if packed_graph.edge_count > 0 {
+        apply_if!(packed_graph.edge_count > 0 =>
             self.edge_renderer.render_oit(
                 render_pass,
                 queue,
@@ -195,11 +175,10 @@ impl GraphRenderer {
                 LineCap::Round,
                 LineJoin::Round,
                 2.0,
-            )?;
-        }
+            )?);
 
         // Render nodes into OIT buffers (use pixel_scale=1.0)
-        if packed_graph.node_count > 0 {
+        apply_if!(packed_graph.node_count > 0 =>
             self.node_renderer.render_oit(
                 render_pass,
                 queue,
@@ -207,8 +186,7 @@ impl GraphRenderer {
                 viewport_size,
                 1.0,
                 packed_graph.node_count,
-            )?;
-        }
+            )?);
 
         Ok(())
     }
@@ -265,9 +243,7 @@ pub fn layout_force_directed(
     iterations: u32,
     damping: f32,
 ) -> Result<(), RenderError> {
-    if nodes.is_empty() {
-        return Ok(());
-    }
+    return_if!(nodes.is_empty() => Ok(()));
 
     let node_count = nodes.len();
     let mut forces = vec![Vec2::ZERO; node_count];
@@ -296,9 +272,7 @@ pub fn layout_force_directed(
 
         // Attractive forces along edges
         for &(from_idx, to_idx) in edges {
-            if from_idx as usize >= node_count || to_idx as usize >= node_count {
-                continue;
-            }
+            continue_if!(from_idx as usize >= node_count || to_idx as usize >= node_count);
 
             let from = from_idx as usize;
             let to = to_idx as usize;
@@ -323,9 +297,7 @@ pub fn layout_force_directed(
 
 /// Calculate bounding box for a graph
 pub fn calculate_graph_bounds(graph: &GraphDef) -> Option<(Vec2, Vec2)> {
-    if graph.nodes.is_empty() {
-        return None;
-    }
+    return_if!(graph.nodes.is_empty() => None);
 
     let mut min_pos = graph.nodes[0];
     let mut max_pos = graph.nodes[0];

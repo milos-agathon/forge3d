@@ -1,5 +1,8 @@
+use crate::core::error::OrError as _;
+use crate::core::gpu_types::{texture_usage, DeviceSetup as _, descriptor::labeled_view_descriptor};
+use crate::terrain::renderer::height_ao::{pass_label, HeightfieldOutput, HeightfieldPass};
 use super::*;
-use crate::core::resource_tracker::tracked_create_texture;
+use crate::core::resource_tracker::tracked_texture_2d;
 
 impl TerrainScene {
     pub(in crate::terrain::renderer) fn ensure_reflection_texture_size(
@@ -10,14 +13,10 @@ impl TerrainScene {
         let target_width = (width / 2).max(1);
         let target_height = (height / 2).max(1);
 
-        let mut size = self
-            .water_reflection_size
-            .lock()
-            .map_err(|_| anyhow!("water_reflection_size mutex poisoned"))?;
+        let mut size = self.water_reflection_size.lock()
+            .or_failure("water_reflection_size mutex poisoned")?;
 
-        if size.0 == target_width && size.1 == target_height {
-            return Ok(false);
-        }
+        return_if!(size.0 == target_width && size.1 == target_height => Ok(false));
 
         log::info!(
             target: "terrain.water_reflection",
@@ -25,61 +24,23 @@ impl TerrainScene {
             size.0, size.1, target_width, target_height, width, height
         );
 
-        let new_texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.water_reflection.texture"),
-                size: wgpu::Extent3d {
-                    width: target_width,
-                    height: target_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let new_texture = self.device.tracked_sampled_target(
+            "terrain.water_reflection.texture", [target_width, target_height], self.color_format,
         )?;
-        let new_view = new_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let new_view = new_texture.default_view();
 
-        let new_depth_texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.water_reflection.depth"),
-                size: wgpu::Extent3d {
-                    width: target_width,
-                    height: target_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+        let new_depth_texture = self.device.tracked_attachment(
+            "terrain.water_reflection.depth",
+            [target_width, target_height], wgpu::TextureFormat::Depth32Float,
         )?;
-        let new_depth_view = new_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let new_depth_view = new_depth_texture.default_view();
 
-        let mut tex = self
-            .water_reflection_texture
-            .lock()
-            .map_err(|_| anyhow!("water_reflection_texture mutex poisoned"))?;
-        let mut view = self
-            .water_reflection_view
-            .lock()
-            .map_err(|_| anyhow!("water_reflection_view mutex poisoned"))?;
-        let mut depth_tex = self
-            .water_reflection_depth_texture
-            .lock()
-            .map_err(|_| anyhow!("water_reflection_depth_texture mutex poisoned"))?;
-        let mut depth_view = self
-            .water_reflection_depth_view
-            .lock()
-            .map_err(|_| anyhow!("water_reflection_depth_view mutex poisoned"))?;
+        let mut tex = self.water_reflection_texture.lock()
+            .or_failure("water_reflection_texture mutex poisoned")?;
+        let mut view = lock_scene_resource!(self, water_reflection_view)?;
+        let mut depth_tex = self.water_reflection_depth_texture.lock()
+            .or_failure("water_reflection_depth_texture mutex poisoned")?;
+        let mut depth_view = lock_scene_resource!(self, water_reflection_depth_view)?;
 
         *tex = new_texture;
         *view = new_view;
@@ -99,69 +60,13 @@ impl TerrainScene {
         let target_width = ((width as f32 * resolution_scale) as u32).max(1);
         let target_height = ((height as f32 * resolution_scale) as u32).max(1);
 
-        let mut size = self
-            .height_ao_size
-            .lock()
-            .map_err(|_| anyhow!("height_ao_size mutex poisoned"))?;
-
-        if size.0 == target_width && size.1 == target_height {
-            return Ok(false);
-        }
-
-        log::info!(
-            target: "terrain.height_ao",
-            "Recreating height AO texture: {}x{} -> {}x{} (scale={:.2} of {}x{})",
-            size.0, size.1, target_width, target_height, resolution_scale, width, height
-        );
-
-        let new_texture = tracked_create_texture(
+        self.height_ao_output.resize(
             &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.height_ao.texture"),
-                size: wgpu::Extent3d {
-                    width: target_width,
-                    height: target_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        )?;
-
-        let new_storage_view = new_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.height_ao.storage_view"),
-            ..Default::default()
-        });
-        let new_sample_view = new_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.height_ao.sample_view"),
-            ..Default::default()
-        });
-
-        let mut tex = self
-            .height_ao_texture
-            .lock()
-            .map_err(|_| anyhow!("height_ao_texture mutex poisoned"))?;
-        let mut storage_view = self
-            .height_ao_storage_view
-            .lock()
-            .map_err(|_| anyhow!("height_ao_storage_view mutex poisoned"))?;
-        let mut sample_view = self
-            .height_ao_sample_view
-            .lock()
-            .map_err(|_| anyhow!("height_ao_sample_view mutex poisoned"))?;
-
-        *tex = Some(new_texture);
-        *storage_view = Some(new_storage_view);
-        *sample_view = Some(new_sample_view);
-        *size = (target_width, target_height);
-
-        Ok(true)
+            HeightfieldPass::AmbientOcclusion,
+            (target_width, target_height),
+            (width, height),
+            resolution_scale,
+        )
     }
 
     pub(in crate::terrain::renderer) fn ensure_sun_vis_texture_size(
@@ -173,66 +78,61 @@ impl TerrainScene {
         let target_width = ((width as f32 * resolution_scale) as u32).max(1);
         let target_height = ((height as f32 * resolution_scale) as u32).max(1);
 
-        let mut size = self
-            .sun_vis_size
-            .lock()
-            .map_err(|_| anyhow!("sun_vis_size mutex poisoned"))?;
-
-        if size.0 == target_width && size.1 == target_height {
-            return Ok(false);
-        }
-
-        log::info!(
-            target: "terrain.sun_vis",
-            "Recreating sun visibility texture: {}x{} -> {}x{} (scale={:.2} of {}x{})",
-            size.0, size.1, target_width, target_height, resolution_scale, width, height
-        );
-
-        let new_texture = tracked_create_texture(
+        self.sun_vis_output.resize(
             &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.sun_vis.texture"),
-                size: wgpu::Extent3d {
-                    width: target_width,
-                    height: target_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+            HeightfieldPass::SunVisibility,
+            (target_width, target_height),
+            (width, height),
+            resolution_scale,
+        )
+    }
+}
+
+impl HeightfieldOutput {
+    #[track_caller]
+    fn resize(
+        &self,
+        device: &wgpu::Device,
+        pass: HeightfieldPass,
+        target: (u32, u32),
+        source: (u32, u32),
+        scale: f32,
+    ) -> Result<bool> {
+        let mut size = lock_resource(&self.size, pass_label!(pass, "", "_size mutex poisoned"))?;
+        return_if!(*size == target => Ok(false));
+
+        let (usage, description) = match pass {
+            HeightfieldPass::AmbientOcclusion => (texture_usage::SAMPLED_STORAGE_READBACK, "height AO"),
+            HeightfieldPass::SunVisibility => (texture_usage::SAMPLED_STORAGE, "sun visibility"),
+        };
+        log::info!(
+            target: pass_label!(pass, "terrain.", ""),
+            "Recreating {} texture: {}x{} -> {}x{} (scale={:.2} of {}x{})",
+            description, size.0, size.1, target.0, target.1, scale, source.0, source.1
+        );
+        let new_texture = tracked_texture_2d(
+            device,
+            pass_label!(pass, "terrain.", ".texture"),
+            target.0,
+            target.1,
+            wgpu::TextureFormat::R32Float,
+            usage,
         )?;
+        let view = |label| new_texture.create_view(&labeled_view_descriptor(label));
+        let new_storage = view(pass_label!(pass, "terrain.", ".storage_view"));
+        let new_sample = view(pass_label!(pass, "terrain.", ".sample_view"));
 
-        let new_storage_view = new_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.sun_vis.storage_view"),
-            ..Default::default()
-        });
-        let new_sample_view = new_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain.sun_vis.sample_view"),
-            ..Default::default()
-        });
-
-        let mut tex = self
-            .sun_vis_texture
-            .lock()
-            .map_err(|_| anyhow!("sun_vis_texture mutex poisoned"))?;
-        let mut storage_view = self
-            .sun_vis_storage_view
-            .lock()
-            .map_err(|_| anyhow!("sun_vis_storage_view mutex poisoned"))?;
-        let mut sample_view = self
-            .sun_vis_sample_view
-            .lock()
-            .map_err(|_| anyhow!("sun_vis_sample_view mutex poisoned"))?;
-
-        *tex = Some(new_texture);
-        *storage_view = Some(new_storage_view);
-        *sample_view = Some(new_sample_view);
-        *size = (target_width, target_height);
-
+        let mut texture = lock_resource(&self.texture, pass_label!(pass, "", "_texture mutex poisoned"))?;
+        let mut storage = lock_resource(
+            &self.storage_view,
+            pass_label!(pass, "", "_storage_view mutex poisoned"),
+        )?;
+        let mut sample =
+            lock_resource(&self.sample_view, pass_label!(pass, "", "_sample_view mutex poisoned"))?;
+        *texture = Some(new_texture);
+        *storage = Some(new_storage);
+        *sample = Some(new_sample);
+        *size = target;
         Ok(true)
     }
 }

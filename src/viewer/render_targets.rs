@@ -1,11 +1,9 @@
 //! Viewport allocation and installation. Preparation never changes the live viewer.
 
-use crate::core::error::{RenderError, RenderResult};
+use crate::core::{gpu_types::texture_2d_descriptor, error::{RenderError, RenderResult}};
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use crate::core::screen_space_effects::PreparedScreenSpaceTargets;
-use crate::core::taa::PreparedTaaTargets;
-use crate::viewer::init::sky_output_descriptor;
-use crate::viewer::Viewer;
+use crate::core::{screen_space_effects::PreparedScreenSpaceTargets, taa::PreparedTaaTargets};
+use crate::viewer::{init::sky_output_descriptor, Viewer};
 use wgpu::{Device, TextureDescriptor, TextureFormat, TextureUsages, TextureView};
 
 #[derive(Clone, Copy)]
@@ -28,9 +26,7 @@ impl TargetKind {
     pub(crate) fn descriptor(self, width: u32, height: u32) -> TextureDescriptor<'static> {
         use TargetKind::*;
         use TextureUsages as U;
-        if matches!(self, Sky) {
-            return sky_output_descriptor(width, height);
-        }
+        return_if!(matches!(self, Sky) => sky_output_descriptor(width, height));
         let (label, format, usage) = match self {
             Lit => (
                 "viewer.lit.output",
@@ -48,11 +44,8 @@ impl TargetKind {
                 U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
             ),
             FogHistory | FogHistoryHalf => (
-                if matches!(self, FogHistory) {
-                    "viewer.fog.history"
-                } else {
-                    "viewer.fog.history.half"
-                },
+                select_value!(matches!(self, FogHistory) =>
+                    "viewer.fog.history"; otherwise "viewer.fog.history.half"),
                 TextureFormat::Rgba16Float,
                 U::TEXTURE_BINDING | U::COPY_DST,
             ),
@@ -73,25 +66,9 @@ impl TargetKind {
                 )
             }
         };
-        let (width, height) = if matches!(self, FogOutputHalf | FogHistoryHalf) {
-            ((width / 2).max(1), (height / 2).max(1))
-        } else {
-            (width, height)
-        };
-        TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        }
+        let (width, height) = select_value!(matches!(self, FogOutputHalf | FogHistoryHalf) =>
+            ((width / 2).max(1), (height / 2).max(1)); otherwise (width, height));
+        texture_2d_descriptor(label, width, height, format, usage)
     }
 
     pub(crate) fn create(self, device: &Device, width: u32, height: u32) -> RenderResult<Target> {
@@ -107,7 +84,7 @@ pub(crate) struct Target {
 impl Target {
     fn create(device: &Device, descriptor: &TextureDescriptor<'_>) -> RenderResult<Self> {
         let texture = tracked_create_texture(device, descriptor)?;
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.default_view();
         Ok(Self { texture, view })
     }
 }
@@ -144,11 +121,10 @@ impl PreparedViewportTargets {
     ) -> RenderResult<Self> {
         let device = &viewer.device;
         let limit = device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > limit || height > limit {
-            return Err(RenderError::Render(format!(
+        reject_if!(width == 0 || height == 0 || width > limit || height > limit =>
+            RenderError::Render(format!(
                 "Invalid viewport size {width}x{height}; device maximum is {limit}"
             )));
-        }
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = (|| {
@@ -164,7 +140,7 @@ impl PreparedViewportTargets {
                 gi_debug: target(TargetKind::GiDebug)?,
                 sky: target(TargetKind::Sky)?,
                 depth: viewer
-                    .geom_pipeline
+                    .geometry.geom_pipeline
                     .as_ref()
                     .map(|_| target(TargetKind::Depth))
                     .transpose()?,
@@ -186,50 +162,35 @@ impl PreparedViewportTargets {
         })();
         let validation = pollster::block_on(device.pop_error_scope());
         let allocation = pollster::block_on(device.pop_error_scope());
-        if let Some(error) = validation.or(allocation) {
+        apply_if!(let Some(error) = validation.or(allocation) =>
             return Err(RenderError::Device(format!(
                 "Viewport allocation {width}x{height} failed: {error}"
-            )));
-        }
+            ))));
         result
     }
 
     /// No allocation or fallible operation may occur after preparation succeeds.
     pub(crate) fn install(self, viewer: &mut Viewer) {
-        macro_rules! install {
-            ($target:ident, $texture:ident, $view:ident) => {
-                viewer.$texture = self.$target.texture;
-                viewer.$view = self.$target.view;
-            };
-        }
-        install!(lit, lit_output, lit_output_view);
-        install!(gi_baseline, gi_baseline_hdr, gi_baseline_hdr_view);
-        install!(
-            gi_diffuse,
-            gi_baseline_diffuse_hdr,
-            gi_baseline_diffuse_hdr_view
-        );
-        install!(gi_specular, gi_baseline_spec_hdr, gi_baseline_spec_hdr_view);
-        install!(gi_output, gi_output_hdr, gi_output_hdr_view);
-        install!(gi_debug, gi_debug, gi_debug_view);
-        install!(sky, sky_output, sky_output_view);
-        install!(fog_output, fog_output, fog_output_view);
-        install!(fog_history, fog_history, fog_history_view);
-        install!(fog_output_half, fog_output_half, fog_output_half_view);
-        install!(fog_history_half, fog_history_half, fog_history_half_view);
-        (viewer.z_texture, viewer.z_view) = match self.depth {
+        viewer.lit.output = self.lit;
+        viewer.gi_targets.gi_baseline = self.gi_baseline;
+        viewer.gi_targets.gi_diffuse = self.gi_diffuse;
+        viewer.gi_targets.gi_specular = self.gi_specular;
+        viewer.gi_targets.gi_output = self.gi_output;
+        viewer.gi_targets.gi_debug = self.gi_debug;
+        viewer.sky_resources.sky = self.sky;
+        viewer.fog_resources.fog_output = self.fog_output;
+        viewer.fog_resources.fog_history = self.fog_history;
+        viewer.fog_resources.fog_output_half = self.fog_output_half;
+        viewer.fog_resources.fog_history_half = self.fog_history_half;
+        (viewer.geometry.z_texture, viewer.geometry.z_view) = match self.depth {
             Some(target) => (Some(target.texture), Some(target.view)),
             None => (None, None),
         };
-        if let (Some(gi), Some(prepared)) = (viewer.gi.as_mut(), self.gi) {
-            gi.install_resize(prepared, &viewer.queue);
-        }
-        if let Some(pass) = viewer.gi_pass.as_mut() {
-            pass.resize(self.width, self.height);
-        }
-        if let (Some(taa), Some(prepared)) = (viewer.taa_renderer.as_mut(), self.taa) {
-            taa.install_resize(prepared);
-        }
+        apply_if!(let (Some(gi), Some(prepared)) = (viewer.gi.as_mut(), self.gi) =>
+            gi.install_resize(prepared, &viewer.queue));
+        apply_if!(let Some(pass) = viewer.gi_pass.as_mut() => pass.resize(self.width, self.height));
+        apply_if!(let (Some(taa), Some(prepared)) = (viewer.taa_renderer.as_mut(), self.taa) =>
+            taa.install_resize(prepared));
         viewer.lit_bind_group_cache.borrow_mut().take();
         viewer.comp_bind_group_cache.borrow_mut().clear();
         viewer.sky_bg0_cache.borrow_mut().take();
@@ -245,7 +206,7 @@ impl PreparedViewportTargets {
 
 impl Viewer {
     pub(crate) fn render_targets_match(&self, width: u32, height: u32) -> bool {
-        (self.lit_output.width(), self.lit_output.height()) == (width, height)
+        (self.lit.output.texture.width(), self.lit.output.texture.height()) == (width, height)
     }
 }
 

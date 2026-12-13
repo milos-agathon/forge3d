@@ -23,11 +23,7 @@ impl TemporalHistoryState {
     }
 
     pub(crate) fn blend_alpha(self, configured: f32) -> f32 {
-        if self.valid {
-            configured
-        } else {
-            0.0
-        }
+        select_value!(self.valid => configured; otherwise 0.0)
     }
 }
 

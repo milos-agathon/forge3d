@@ -1,52 +1,21 @@
 //! Error types for Point Cloud module
 
-use std::fmt;
-
 pub type PointCloudResult<T> = Result<T, PointCloudError>;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PointCloudError {
-    Io(std::io::Error),
-    Json(serde_json::Error),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Invalid COPC: {0}")]
     InvalidCopc(String),
+    #[error("Invalid EPT: {0}")]
     InvalidEpt(String),
+    #[error("Invalid LAZ: {0}")]
     InvalidLaz(String),
+    #[error("Unsupported: {0}")]
     Unsupported(String),
+    #[error("HTTP error: {0}")]
     Http(String),
-}
-
-impl fmt::Display for PointCloudError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "IO error: {}", e),
-            Self::Json(e) => write!(f, "JSON error: {}", e),
-            Self::InvalidCopc(msg) => write!(f, "Invalid COPC: {}", msg),
-            Self::InvalidEpt(msg) => write!(f, "Invalid EPT: {}", msg),
-            Self::InvalidLaz(msg) => write!(f, "Invalid LAZ: {}", msg),
-            Self::Unsupported(msg) => write!(f, "Unsupported: {}", msg),
-            Self::Http(msg) => write!(f, "HTTP error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for PointCloudError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for PointCloudError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for PointCloudError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
 }

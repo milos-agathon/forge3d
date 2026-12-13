@@ -1,4 +1,6 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
+use crate::core::gpu_types::binding;
 
 /// PBR material with GPU resources
 #[derive(Debug)]
@@ -19,29 +21,47 @@ pub struct PbrMaterialGpu {
     pub bind_group: Option<BindGroup>,
 }
 
+macro_rules! material_texture_setter {
+    ($(#[$doc:meta])* $method:ident, $slot:ident, $flag:ident, $format:ident) => {
+        $(#[$doc])*
+        pub fn $method(
+            &mut self,
+            device: &Device,
+            queue: &Queue,
+            texture_data: &[u8],
+            width: u32,
+            height: u32,
+        ) -> RenderResult<()> {
+            let texture = create_texture_from_data(
+                device,
+                queue,
+                concat!("pbr_", stringify!($slot)),
+                texture_data,
+                width,
+                height,
+                TextureFormat::$format,
+            )?;
+            let view = texture.create_view(&TextureViewDescriptor::default());
+            self.textures.$slot = Some(texture);
+            self.texture_views.insert(stringify!($slot).to_string(), view);
+            self.material.texture_flags |= texture_flags::$flag;
+            Ok(())
+        }
+    };
+}
+
 impl PbrMaterialGpu {
     /// Create PBR material GPU resources
     pub fn new(device: &Device, material: PbrMaterial) -> RenderResult<Self> {
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("pbr_material_uniforms"),
-                contents: bytemuck::bytes_of(&material),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniform_buffer = device.tracked_updatable_uniform("pbr_material_uniforms", &material)?;
 
         Ok(Self {
             material,
             uniform_buffer,
-            textures: PbrTextures {
-                base_color: None,
-                metallic_roughness: None,
-                normal: None,
-                occlusion: None,
-                emissive: None,
-            },
+            textures: record_fields!(PbrTextures; (value None;
+                base_color, metallic_roughness, normal, occlusion, emissive,
+            )),
             texture_views: HashMap::new(),
             bind_group: None,
         })
@@ -49,147 +69,32 @@ impl PbrMaterialGpu {
 
     /// Update material properties on GPU
     pub fn update_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.material]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.material));
     }
 
-    /// Set base color texture
-    pub fn set_base_color_texture(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        texture_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> RenderResult<()> {
-        let texture = create_texture_from_data(
-            device,
-            queue,
-            "pbr_base_color",
-            texture_data,
-            width,
-            height,
-            TextureFormat::Rgba8UnormSrgb, // sRGB for color textures
-        )?;
-
-        let view = texture.create_view(&TextureViewDescriptor::default());
-
-        self.textures.base_color = Some(texture);
-        self.texture_views.insert("base_color".to_string(), view);
-        self.material.texture_flags |= texture_flags::BASE_COLOR;
-        Ok(())
+    material_texture_setter! {
+        /// Set base color texture
+        set_base_color_texture, base_color, BASE_COLOR, Rgba8UnormSrgb
     }
 
-    /// Set metallic-roughness texture
-    pub fn set_metallic_roughness_texture(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        texture_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> RenderResult<()> {
-        let texture = create_texture_from_data(
-            device,
-            queue,
-            "pbr_metallic_roughness",
-            texture_data,
-            width,
-            height,
-            TextureFormat::Rgba8Unorm, // Linear for material properties
-        )?;
-
-        let view = texture.create_view(&TextureViewDescriptor::default());
-
-        self.textures.metallic_roughness = Some(texture);
-        self.texture_views
-            .insert("metallic_roughness".to_string(), view);
-        self.material.texture_flags |= texture_flags::METALLIC_ROUGHNESS;
-        Ok(())
+    material_texture_setter! {
+        /// Set metallic-roughness texture
+        set_metallic_roughness_texture, metallic_roughness, METALLIC_ROUGHNESS, Rgba8Unorm
     }
 
-    /// Set normal map texture
-    pub fn set_normal_texture(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        texture_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> RenderResult<()> {
-        let texture = create_texture_from_data(
-            device,
-            queue,
-            "pbr_normal",
-            texture_data,
-            width,
-            height,
-            TextureFormat::Rgba8Unorm, // Linear for normal maps
-        )?;
-
-        let view = texture.create_view(&TextureViewDescriptor::default());
-
-        self.textures.normal = Some(texture);
-        self.texture_views.insert("normal".to_string(), view);
-        self.material.texture_flags |= texture_flags::NORMAL;
-        Ok(())
+    material_texture_setter! {
+        /// Set normal map texture
+        set_normal_texture, normal, NORMAL, Rgba8Unorm
     }
 
-    /// Set occlusion texture
-    pub fn set_occlusion_texture(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        texture_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> RenderResult<()> {
-        let texture = create_texture_from_data(
-            device,
-            queue,
-            "pbr_occlusion",
-            texture_data,
-            width,
-            height,
-            TextureFormat::R8Unorm, // Single channel for AO
-        )?;
-
-        let view = texture.create_view(&TextureViewDescriptor::default());
-
-        self.textures.occlusion = Some(texture);
-        self.texture_views.insert("occlusion".to_string(), view);
-        self.material.texture_flags |= texture_flags::OCCLUSION;
-        Ok(())
+    material_texture_setter! {
+        /// Set occlusion texture
+        set_occlusion_texture, occlusion, OCCLUSION, R8Unorm
     }
 
-    /// Set emissive texture
-    pub fn set_emissive_texture(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        texture_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> RenderResult<()> {
-        let texture = create_texture_from_data(
-            device,
-            queue,
-            "pbr_emissive",
-            texture_data,
-            width,
-            height,
-            TextureFormat::Rgba8UnormSrgb, // sRGB for emissive colors
-        )?;
-
-        let view = texture.create_view(&TextureViewDescriptor::default());
-
-        self.textures.emissive = Some(texture);
-        self.texture_views.insert("emissive".to_string(), view);
-        self.material.texture_flags |= texture_flags::EMISSIVE;
-        Ok(())
+    material_texture_setter! {
+        /// Set emissive texture
+        set_emissive_texture, emissive, EMISSIVE, Rgba8UnormSrgb
     }
 
     /// Create bind group for material
@@ -216,61 +121,17 @@ impl PbrMaterialGpu {
             default_metallic_roughness.create_view(&TextureViewDescriptor::default());
         let default_black_view = default_black.create_view(&TextureViewDescriptor::default());
 
-        let base_color_view = self
-            .texture_views
-            .get("base_color")
-            .unwrap_or(&default_white_view);
-        let metallic_roughness_view = self
-            .texture_views
-            .get("metallic_roughness")
-            .unwrap_or(&default_mr_view);
-        let normal_view = self
-            .texture_views
-            .get("normal")
-            .unwrap_or(&default_normal_view);
-        let occlusion_view = self
-            .texture_views
-            .get("occlusion")
-            .unwrap_or(&default_white_view);
-        let emissive_view = self
-            .texture_views
-            .get("emissive")
-            .unwrap_or(&default_black_view);
+        let view = |slot, fallback| self.texture_views.get(slot).unwrap_or(fallback);
 
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("pbr_material_bind_group"),
-            layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(base_color_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(metallic_roughness_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(normal_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::TextureView(occlusion_view),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: BindingResource::TextureView(emissive_view),
-                },
-                BindGroupEntry {
-                    binding: 6,
-                    resource: BindingResource::Sampler(sampler),
-                },
-            ],
-        });
+        let bind_group = device.bind_group("pbr_material_bind_group", layout, &[
+            binding::resource(0, self.uniform_buffer.as_entire_binding()),
+            binding::texture(1, view("base_color", &default_white_view)),
+            binding::texture(2, view("metallic_roughness", &default_mr_view)),
+            binding::texture(3, view("normal", &default_normal_view)),
+            binding::texture(4, view("occlusion", &default_white_view)),
+            binding::texture(5, view("emissive", &default_black_view)),
+            binding::sampler(6, sampler),
+        ]);
 
         self.bind_group = Some(bind_group);
         Ok(())

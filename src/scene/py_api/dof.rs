@@ -1,8 +1,11 @@
 use super::*;
 
-#[cfg(feature = "extension-module")]
-#[pymethods]
-impl Scene {
+impl OptionalSceneRenderer for crate::core::dof::DofRenderer {
+    const DISABLED_MESSAGE: &'static str = "DOF not enabled. Call enable_dof() first.";
+}
+
+scene_effect_methods! {
+    dof_renderer;
     // B6: Depth of Field API
     #[pyo3(text_signature = "($self, quality='medium')")]
     pub fn enable_dof(&mut self, quality: Option<&str>) -> PyResult<()> {
@@ -14,8 +17,7 @@ impl Scene {
             "ultra" => crate::core::dof::DofQuality::Ultra,
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid quality '{}'. Use 'low', 'medium', 'high', or 'ultra'",
-                    other
+                    "Invalid quality '{other}'. Use 'low', 'medium', 'high', or 'ultra'"
                 )))
             }
         };
@@ -104,40 +106,14 @@ impl Scene {
     }
 
     #[pyo3(text_signature = "($self, rotation)")]
-    pub fn set_dof_bokeh_rotation(&mut self, rotation: f32) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dof_renderer {
-            renderer.set_bokeh_rotation(rotation);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "DOF not enabled. Call enable_dof() first.",
-            ))
-        }
-    }
+    update set_dof_bokeh_rotation(rotation: f32) => set_bokeh_rotation(rotation);
 
     #[pyo3(text_signature = "($self, near_range, far_range)")]
-    pub fn set_dof_transition_ranges(&mut self, near_range: f32, far_range: f32) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dof_renderer {
-            renderer.set_transition_ranges(near_range, far_range);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "DOF not enabled. Call enable_dof() first.",
-            ))
-        }
-    }
+    update set_dof_transition_ranges(near_range: f32, far_range: f32)
+        => set_transition_ranges(near_range, far_range);
 
     #[pyo3(text_signature = "($self, bias)")]
-    pub fn set_dof_coc_bias(&mut self, bias: f32) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dof_renderer {
-            renderer.set_coc_bias(bias);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "DOF not enabled. Call enable_dof() first.",
-            ))
-        }
-    }
+    update set_dof_coc_bias(bias: f32) => set_coc_bias(bias);
 
     #[pyo3(text_signature = "($self, method)")]
     pub fn set_dof_method(&mut self, method: &str) -> PyResult<()> {
@@ -146,45 +122,21 @@ impl Scene {
             "separable" => crate::core::dof::DofMethod::Separable,
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid method '{}'. Use 'gather' or 'separable'",
-                    other
+                    "Invalid method '{other}'. Use 'gather' or 'separable'"
                 )))
             }
         };
 
-        if let Some(ref mut renderer) = self.dof_renderer {
-            renderer.set_method(method_enum);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "DOF not enabled. Call enable_dof() first.",
-            ))
-        }
+        let renderer = require_renderer(self.dof_renderer.as_mut())?;
+        renderer.set_method(method_enum);
+        Ok(())
     }
 
     #[pyo3(text_signature = "($self, mode)")]
-    pub fn set_dof_debug_mode(&mut self, mode: u32) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dof_renderer {
-            renderer.set_debug_mode(mode);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "DOF not enabled. Call enable_dof() first.",
-            ))
-        }
-    }
+    update set_dof_debug_mode(mode: u32) => set_debug_mode(mode);
 
     #[pyo3(text_signature = "($self, show)")]
-    pub fn set_dof_show_coc(&mut self, show: bool) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dof_renderer {
-            renderer.set_show_coc(show);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "DOF not enabled. Call enable_dof() first.",
-            ))
-        }
-    }
+    update set_dof_show_coc(show: bool) => set_show_coc(show);
 
     #[pyo3(text_signature = "($self)")]
     pub fn get_dof_params(&self) -> (f32, f32, f32) {

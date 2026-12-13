@@ -1,6 +1,7 @@
+use crate::core::{error::OrError as _, gpu_types::{extent_2d, DeviceSetup as _}};
 use super::*;
+use crate::terrain::renderer::{pipeline_cache::ForwardGeometry, core::TERRAIN_DEPTH_FORMAT};
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
 
 pub(in crate::terrain::renderer) struct RenderTargets {
     pub(in crate::terrain::renderer) concordia:
@@ -26,15 +27,42 @@ pub(in crate::terrain::renderer) struct RenderTargets {
     pub(in crate::terrain::renderer) linear_hdr: bool,
 }
 
+impl RenderTargets {
+    pub(in crate::terrain::renderer) const BACKGROUND_COLOR: wgpu::Color = wgpu::Color {
+        r: 0.1,
+        g: 0.1,
+        b: 0.15,
+        a: 1.0,
+    };
+
+    pub(in crate::terrain::renderer) fn color_attachment(
+        &self,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPassColorAttachment<'_> {
+        let multisampled = self.msaa_view.as_ref();
+        let mut attachment = crate::core::gpu_types::color_attachment(
+            multisampled.unwrap_or(&self.internal_view),
+            load,
+        );
+        attachment.resolve_target = multisampled.map(|_| &self.internal_view);
+        attachment
+    }
+
+    pub(in crate::terrain::renderer) fn terrain_color_attachment(
+        &self,
+        preserve_color: bool,
+    ) -> wgpu::RenderPassColorAttachment<'_> {
+        let load = select_value!(preserve_color =>
+            wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(Self::BACKGROUND_COLOR));
+        self.color_attachment(load)
+    }
+}
+
 pub(in crate::terrain::renderer) fn terrain_internal_color_format(
     media_enabled: bool,
     legacy_format: wgpu::TextureFormat,
 ) -> wgpu::TextureFormat {
-    if media_enabled {
-        wgpu::TextureFormat::Rgba16Float
-    } else {
-        legacy_format
-    }
+    select_value!(media_enabled => wgpu::TextureFormat::Rgba16Float; otherwise legacy_format)
 }
 
 impl TerrainScene {
@@ -42,15 +70,10 @@ impl TerrainScene {
         &self,
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
     ) -> Result<()> {
-        let override_lights = self
-            .light_override
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer light override mutex poisoned"))?
+        let override_lights = self.light_override.lock()
+            .or_failure("TerrainRenderer light override mutex poisoned")?
             .clone();
-        let mut light_buffer_guard = self
-            .light_buffer
-            .lock()
-            .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
+        let mut light_buffer_guard = self.lock_light_buffer()?;
         light_buffer_guard.next_frame();
 
         let lights = if let Some(lights) = override_lights {
@@ -114,31 +137,19 @@ impl TerrainScene {
         color_format: wgpu::TextureFormat,
         shader: crate::terrain::renderer::pipeline_cache::ForwardShader,
     ) -> Result<()> {
-        let mut pipeline_cache = self
-            .pipeline
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer pipeline mutex poisoned"))?;
+        let mut pipeline_cache = lock_scene_resource!(self, pipeline)?;
         if pipeline_cache.pipeline.is_none()
             || pipeline_cache.forward_shader != shader
             || pipeline_cache.sample_count != effective_msaa
             || pipeline_cache.color_format != color_format
         {
-            let light_buffer = self
-                .light_buffer
-                .lock()
-                .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
-            pipeline_cache.pipeline = Some(Self::create_render_pipeline(
+            let light_buffer = self.lock_light_buffer()?;
+            pipeline_cache.pipeline = Some(Self::create_forward_pipeline(
                 self.device.as_ref(),
-                &self.bind_group_layout,
-                light_buffer.bind_group_layout(),
-                &self.ibl_bind_group_layout,
-                &self.shadow_bind_group_layout,
-                &self.fog_bind_group_layout,
-                &self.water_reflection_bind_group_layout,
-                &self.material_layer_bind_group_layout,
+                self.terrain_layouts(light_buffer.bind_group_layout()),
                 color_format,
                 effective_msaa,
-                shader,
+                ForwardGeometry::Grid(shader),
             )?);
             pipeline_cache.forward_shader = shader;
             // Invalidate so the clipmap variant is rebuilt at the new sample
@@ -150,49 +161,25 @@ impl TerrainScene {
             pipeline_cache.color_format = color_format;
         }
         if needs_clipmap && pipeline_cache.clipmap_pipeline.is_none() {
-            let light_buffer = self
-                .light_buffer
-                .lock()
-                .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
-            pipeline_cache.clipmap_pipeline = Some(Self::create_clipmap_render_pipeline(
+            let light_buffer = self.lock_light_buffer()?;
+            pipeline_cache.clipmap_pipeline = Some(Self::create_forward_pipeline(
                 self.device.as_ref(),
-                &self.bind_group_layout,
-                light_buffer.bind_group_layout(),
-                &self.ibl_bind_group_layout,
-                &self.shadow_bind_group_layout,
-                &self.fog_bind_group_layout,
-                &self.water_reflection_bind_group_layout,
-                &self.material_layer_bind_group_layout,
+                self.terrain_layouts(light_buffer.bind_group_layout()),
                 color_format,
                 effective_msaa,
+                ForwardGeometry::Clipmap,
             )?);
         }
         #[cfg(feature = "enable-globe")]
         if needs_clipmap
             && self.orbis_capture_request.is_some()
-            && self
-                .orbis_coverage_pipeline
-                .lock()
-                .map_err(|_| anyhow!("ORBIS coverage pipeline mutex poisoned"))?
-                .is_none()
+            && lock_scene_resource!(self, orbis_coverage_pipeline)?.is_none()
         {
-            let light_buffer = self
-                .light_buffer
-                .lock()
-                .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
-            *self
-                .orbis_coverage_pipeline
-                .lock()
-                .map_err(|_| anyhow!("ORBIS coverage pipeline mutex poisoned"))? =
+            let light_buffer = self.lock_light_buffer()?;
+            *lock_scene_resource!(self, orbis_coverage_pipeline)? =
                 Some(Self::create_orbis_coverage_pipeline(
                     self.device.as_ref(),
-                    &self.bind_group_layout,
-                    light_buffer.bind_group_layout(),
-                    &self.ibl_bind_group_layout,
-                    &self.shadow_bind_group_layout,
-                    &self.fog_bind_group_layout,
-                    &self.water_reflection_bind_group_layout,
-                    &self.material_layer_bind_group_layout,
+                    self.terrain_layouts(light_buffer.bind_group_layout()),
                     self.color_format,
                 ));
         }
@@ -200,19 +187,15 @@ impl TerrainScene {
             && effective_msaa == 1
             && pipeline_cache.visibility_write_pipeline.is_none()
         {
-            if !self
-                .device
-                .features()
-                .contains(wgpu::Features::SHADER_PRIMITIVE_INDEX)
-            {
-                return Err(anyhow!(
+            reject_if! {
+                !self
+                    .device
+                    .features()
+                    .contains(wgpu::Features::SHADER_PRIMITIVE_INDEX) => anyhow!(
                     "terrain visibility rendering requires unavailable SHADER_PRIMITIVE_INDEX"
-                ));
+                ),
             }
-            let light_buffer = self
-                .light_buffer
-                .lock()
-                .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
+            let light_buffer = self.lock_light_buffer()?;
             pipeline_cache.visibility_write_pipeline =
                 Some(Self::create_clipmap_visibility_write_pipeline(
                     self.device.as_ref(),
@@ -221,13 +204,7 @@ impl TerrainScene {
             pipeline_cache.visibility_resolve_pipeline =
                 Some(Self::create_clipmap_visibility_resolve_pipeline(
                     self.device.as_ref(),
-                    &self.bind_group_layout,
-                    light_buffer.bind_group_layout(),
-                    &self.ibl_bind_group_layout,
-                    &self.shadow_bind_group_layout,
-                    &self.fog_bind_group_layout,
-                    &self.water_reflection_bind_group_layout,
-                    &self.material_layer_bind_group_layout,
+                    self.terrain_layouts(light_buffer.bind_group_layout()),
                     &self.visibility_resolve_bind_group_layout,
                     color_format,
                 ));
@@ -262,38 +239,17 @@ impl TerrainScene {
         let internal_height = ((out_height as f32 * render_scale).round().max(1.0)) as u32;
         let needs_scaling = internal_width != out_width || internal_height != out_height;
 
-        let internal_texture = Arc::new(tracked_create_texture(
-            self.device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.internal.render_target"),
-                size: wgpu::Extent3d {
-                    width: internal_width,
-                    height: internal_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let internal_texture = Arc::new(self.device.as_ref().tracked_sampled_target_transfer(
+            "terrain.internal.render_target", [internal_width, internal_height], color_format,
         )?);
-        let internal_view = internal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let internal_view = internal_texture.default_view();
 
-        let msaa_texture = if effective_msaa > 1 {
-            Some(Arc::new(tracked_create_texture(
+        let msaa_texture = option_if!(
+            effective_msaa > 1 => Arc::new(tracked_create_texture(
                 self.device.as_ref(),
                 &wgpu::TextureDescriptor {
                     label: Some("terrain.msaa.render_target"),
-                    size: wgpu::Extent3d {
-                        width: internal_width,
-                        height: internal_height,
-                        depth_or_array_layers: 1,
-                    },
+                    size: extent_2d(internal_width, internal_height),
                     mip_level_count: 1,
                     sample_count: effective_msaa,
                     dimension: wgpu::TextureDimension::D2,
@@ -301,23 +257,17 @@ impl TerrainScene {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                 },
-            )?))
-        } else {
-            None
-        };
+            )?),
+        );
         let msaa_view = msaa_texture
             .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            .map(|texture| texture.default_view());
 
         let depth_texture = Arc::new(tracked_create_texture(
             self.device.as_ref(),
             &wgpu::TextureDescriptor {
                 label: Some("terrain.depth.render_target"),
-                size: wgpu::Extent3d {
-                    width: internal_width,
-                    height: internal_height,
-                    depth_or_array_layers: 1,
-                },
+                size: extent_2d(internal_width, internal_height),
                 mip_level_count: 1,
                 sample_count: effective_msaa,
                 dimension: wgpu::TextureDimension::D2,
@@ -332,7 +282,7 @@ impl TerrainScene {
                 view_formats: &[],
             },
         )?);
-        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth_texture.default_view();
 
         #[cfg(feature = "enable-globe")]
         let orbis_coverage_texture = if self.orbis_capture_request.is_some() {
@@ -340,22 +290,9 @@ impl TerrainScene {
                 effective_msaa == 1,
                 "ORBIS coverage capture requires one sample"
             );
-            Some(Arc::new(tracked_create_texture(
-                self.device.as_ref(),
-                &wgpu::TextureDescriptor {
-                    label: Some("orbis.metric.terrain_coverage"),
-                    size: wgpu::Extent3d {
-                        width: internal_width,
-                        height: internal_height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                },
+            Some(Arc::new(self.device.as_ref().tracked_readback_target(
+                "orbis.metric.terrain_coverage",
+                [internal_width, internal_height], wgpu::TextureFormat::R8Unorm,
             )?))
         } else {
             None
@@ -363,39 +300,19 @@ impl TerrainScene {
         #[cfg(feature = "enable-globe")]
         let orbis_coverage_view = orbis_coverage_texture
             .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            .map(|texture| texture.default_view());
 
         let resolved_texture = if needs_scaling {
-            Arc::new(tracked_create_texture(
-                self.device.as_ref(),
-                &wgpu::TextureDescriptor {
-                    label: Some("terrain.output.resolved"),
-                    size: wgpu::Extent3d {
-                        width: out_width,
-                        height: out_height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: color_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
+            Arc::new(self.device.as_ref().tracked_sampled_target_transfer(
+                "terrain.output.resolved", [out_width, out_height], color_format,
             )?)
         } else {
             internal_texture.clone()
         };
-        let resolved_view = resolved_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let resolved_view = resolved_texture.default_view();
 
-        let color_attachment_sample_count = if effective_msaa > 1 {
-            effective_msaa
-        } else {
-            1
-        };
+        let color_attachment_sample_count = select_value!(effective_msaa > 1 =>
+            effective_msaa; otherwise 1);
         let resolve_sample_count = if effective_msaa > 1 { Some(1) } else { None };
 
         log_msaa_debug(
@@ -449,41 +366,22 @@ impl TerrainScene {
         &self,
         params: &crate::terrain::render_params::TerrainRenderParams,
     ) -> Result<RenderTargets> {
-        if params.msaa_samples.max(1) != 1 {
-            return Err(anyhow!(
+        reject_if! {
+            params.msaa_samples.max(1) != 1 => anyhow!(
                 "realtime media requires msaa_samples=1 so authoritative depth can be sampled"
-            ));
-        }
-        if (params.render_scale - 1.0).abs() > f32::EPSILON {
-            return Err(anyhow!(
+            ),
+            (params.render_scale - 1.0).abs() > f32::EPSILON => anyhow!(
                 "realtime media requires render_scale=1.0 until HDR presentation resampling is available"
-            ));
+            ),
         }
         let mut targets =
             self.create_render_targets_for_format(params, 1, 1, wgpu::TextureFormat::Rgba16Float)?;
-        let resolved_texture = Arc::new(tracked_create_texture(
-            self.device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some("nephele.media.output.single_tonemap"),
-                size: wgpu::Extent3d {
-                    width: targets.out_width,
-                    height: targets.out_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let resolved_texture = Arc::new(self.device.as_ref().tracked_storage_target_transfer(
+            "nephele.media.output.single_tonemap",
+            [targets.out_width, targets.out_height], self.color_format,
         )?);
         targets.resolved_view =
-            resolved_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            resolved_texture.default_view();
         targets.resolved_texture = resolved_texture;
         targets.linear_hdr = true;
         Ok(targets)

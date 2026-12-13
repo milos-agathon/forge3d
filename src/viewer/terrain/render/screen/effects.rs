@@ -1,6 +1,6 @@
-use super::{ScreenRenderFlags, ScreenRenderState};
-use crate::viewer::terrain::dof;
-use crate::viewer::terrain::post_process::PostProcessPass;
+use crate::core::error::OrError as _;
+use super::{ScreenRenderFlags, TerrainRenderState};
+use crate::viewer::terrain::{pbr_renderer::LensEffectsConfig, post_process::PostProcessPass};
 use crate::viewer::terrain::ViewerTerrainScene;
 
 impl ViewerTerrainScene {
@@ -10,114 +10,35 @@ impl ViewerTerrainScene {
         view: &wgpu::TextureView,
         width: u32,
         height: u32,
-        state: &ScreenRenderState,
+        state: &TerrainRenderState,
     ) -> anyhow::Result<()> {
-        let medium = self
-            .canonical_media
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("canonical media attachment disappeared"))?;
-        let mut pass = self.canonical_media_pass.take().map_or_else(
-            || {
-                crate::terrain::realtime_media::ViewerMediaPass::new(
-                    self.device.as_ref(),
-                    self.queue.as_ref(),
-                    (width, height),
-                    medium,
-                    self.canonical_media_version,
-                    self.canonical_media_options,
-                )
-            },
-            Ok,
-        )?;
+        let medium = self.canonical_media.clone()
+            .or_failure("canonical media attachment disappeared")?;
+        let mut pass = self.take_viewer_media_pass((width, height), medium)?;
         let input_view = self
             .post_process
             .as_mut()
             .and_then(|post| post.intermediate_view.take())
-            .ok_or_else(|| anyhow::anyhow!("canonical media input target is unavailable"))?;
-        let (media_near, media_far) =
-            self.canonical_media_clip(state.eye, state.render_origin_span, state.shader_z_scale);
+            .or_failure("canonical media input target is unavailable")?;
         let result = (|| {
-            let terrain = self
-                .terrain
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("canonical media requires loaded terrain"))?;
-            let depth_texture = self
-                .depth_texture
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("canonical media depth texture is unavailable"))?;
-            let depth_view = self
-                .depth_view
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("canonical media depth view is unavailable"))?;
-            let csm = self.csm_renderer.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("canonical media shadow resources are unavailable")
-            })?;
-            pass.prepare_viewer_terrain_trace(
-                self.device.as_ref(),
-                self.queue.as_ref(),
-                self.adapter.as_ref(),
-                (width, height),
-                &terrain.heightmap,
-                terrain.dimensions,
-                [state.render_origin_span[0], state.render_origin_span[1]],
-                [state.render_origin_span[2], state.render_origin_span[3]],
-                terrain.domain.0,
-                terrain.height_range(),
-                state.shader_z_scale,
-                terrain.revision,
-            )?;
-            let output = pass.encode(
-                self.device.as_ref(),
-                self.queue.as_ref(),
-                self.adapter.as_ref(),
-                encoder,
-                (width, height),
-                state.eye,
-                state.view_mat,
-                state.proj,
-                media_near,
-                media_far,
-                state.sun_dir,
-                [terrain.sun_intensity; 3],
-                terrain.revision,
-                depth_texture,
-                depth_view,
-                &input_view,
-                csm,
-            )?;
+            let output =
+                self.encode_viewer_media(&mut pass, encoder, state, None, &input_view)?;
             let lens = &self.pbr_config.lens_effects;
-            let (distortion, chromatic_aberration, vignette_strength) = if lens.enabled {
-                (
-                    lens.distortion,
-                    lens.chromatic_aberration,
-                    lens.vignette_strength,
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            self.post_process
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("canonical media post-process pass is unavailable"))?
+            self.post_process.as_mut()
+                .or_failure("canonical media post-process pass is unavailable")?
                 .apply_from_linear_hdr(
                     encoder,
                     &self.queue,
                     &output,
                     view,
-                    width,
-                    height,
-                    distortion,
-                    chromatic_aberration,
-                    vignette_strength,
-                    lens.vignette_radius,
-                    lens.vignette_softness,
+                    (width, height),
+                    lens,
                 );
             self.canonical_media_diagnostics = Some(pass.diagnostics(self.adapter.as_ref()));
             Ok(())
         })();
         self.canonical_media_pass = Some(pass);
-        self.post_process
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("canonical media post-process pass is unavailable"))?
+        self.post_process.as_mut().or_failure("canonical media post-process pass is unavailable")?
             .intermediate_view = Some(input_view);
         result
     }
@@ -129,11 +50,10 @@ impl ViewerTerrainScene {
         width: u32,
         height: u32,
         flags: &ScreenRenderFlags,
-        state: &ScreenRenderState,
+        state: &TerrainRenderState,
     ) -> anyhow::Result<()> {
-        if flags.needs_canonical_media {
-            return self.execute_canonical_screen_media(encoder, view, width, height, state);
-        }
+        return_if!(flags.needs_canonical_media =>
+            self.execute_canonical_screen_media(encoder, view, width, height, state));
         if flags.needs_denoise {
             let (iterations, sigma_color) = {
                 let config = &self.pbr_config.denoise;
@@ -153,10 +73,8 @@ impl ViewerTerrainScene {
 
             if let Some(denoise) = denoise_pass.as_mut() {
                 let depth_view = depth_view.as_ref().unwrap();
-                if let Err(e) = denoise.apply(encoder, depth_view, iterations, sigma_color) {
-                    eprintln!("[terrain] denoise apply failed: {e}");
-                    return Ok(());
-                }
+                exit_if!(let Err(e) = denoise.apply(encoder, depth_view, iterations, sigma_color) =>
+                    eprintln!("[terrain] denoise apply failed: {e}"); return Ok(()));
 
                 let denoise_result = denoise
                     .get_last_result_view(iterations)
@@ -193,18 +111,19 @@ impl ViewerTerrainScene {
                     queue,
                     denoise_result,
                     next_target,
-                    width,
-                    height,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
+                    (width, height),
+                    &LensEffectsConfig {
+                        enabled: false,
+                        distortion: 0.0,
+                        chromatic_aberration: 0.0,
+                        vignette_strength: 0.0,
+                        vignette_radius: 0.0,
+                        vignette_softness: 0.0,
+                    },
                 );
 
-                if let Some(view) = intermediate_view {
-                    post_process.intermediate_view = Some(view);
-                }
+                apply_if!(let Some(view) = intermediate_view =>
+                    post_process.intermediate_view = Some(view));
             }
         }
 
@@ -222,39 +141,18 @@ impl ViewerTerrainScene {
                     .as_ref()
                     .and_then(|pp| pp.intermediate_view.as_ref());
                 let color_input = taa_input.or(post_input).unwrap();
-                let vol_output = if flags.needs_dof || flags.needs_post_process {
-                    self.dof_pass.as_ref().unwrap().input_view.as_ref().unwrap()
-                } else {
-                    view
-                };
+                let vol_output = select_value!(flags.needs_dof || flags.needs_post_process =>
+                    self.dof_pass.as_ref().unwrap().input_view.as_ref().unwrap(); otherwise view);
 
                 if let Err(e) = vol_pass.apply(
                     encoder,
                     &self.queue,
                     color_input,
                     depth_view,
-                    &terrain.heightmap_view,
-                    &terrain.heightmap,
-                    terrain.dimensions,
-                    terrain.revision,
                     vol_output,
-                    width,
-                    height,
                     state.view_proj.inverse().to_cols_array_2d(),
-                    [state.eye.x, state.eye.y, state.eye.z],
-                    state.near,
-                    state.far,
-                    [state.sun_dir.x, state.sun_dir.y, state.sun_dir.z],
-                    terrain.sun_intensity,
-                    [
-                        state.render_origin_span[2]
-                            .abs()
-                            .max(state.render_origin_span[3].abs()),
-                        terrain.domain.0,
-                        state.shader_z_scale,
-                        state.h_range,
-                    ],
-                    state.render_origin_span,
+                    terrain,
+                    state,
                     &self.pbr_config.volumetrics,
                 ) {
                     eprintln!("[terrain] volumetrics apply failed: {e}");
@@ -281,16 +179,6 @@ impl ViewerTerrainScene {
                     .as_ref()
                     .filter(|_| flags.needs_taa && !flags.needs_volumetrics)
                     .map(crate::core::taa::TaaRenderer::history_view);
-                let dof_cfg = dof::DofConfig {
-                    focus_distance: self.pbr_config.dof.focus_distance,
-                    f_stop: self.pbr_config.dof.f_stop,
-                    focal_length: self.pbr_config.dof.focal_length,
-                    quality: self.pbr_config.dof.quality,
-                    max_blur_radius: self.pbr_config.dof.max_blur_radius,
-                    blur_strength: self.pbr_config.dof.blur_strength,
-                    tilt_pitch: self.pbr_config.dof.tilt_pitch,
-                    tilt_yaw: self.pbr_config.dof.tilt_yaw,
-                };
                 let result = if let Some(input_view) = taa_input {
                     dof.apply(
                         encoder,
@@ -301,7 +189,7 @@ impl ViewerTerrainScene {
                         width,
                         height,
                         self.surface_format,
-                        &dof_cfg,
+                        &self.pbr_config.dof,
                         state.near,
                         state.far,
                     )
@@ -314,7 +202,7 @@ impl ViewerTerrainScene {
                         width,
                         height,
                         self.surface_format,
-                        &dof_cfg,
+                        &self.pbr_config.dof,
                         state.near,
                         state.far,
                     )
@@ -328,16 +216,14 @@ impl ViewerTerrainScene {
         if flags.needs_post_process
             || (flags.needs_taa && !flags.needs_volumetrics && !flags.needs_dof)
         {
-            let external_input = if !flags.needs_dof && flags.needs_volumetrics {
-                self.dof_pass
+            let external_input = select_value! {
+                !flags.needs_dof && flags.needs_volumetrics => self.dof_pass
                     .as_ref()
-                    .and_then(|dof| dof.input_view.as_ref())
-            } else if flags.needs_taa && !flags.needs_dof {
-                self.taa_renderer
+                    .and_then(|dof| dof.input_view.as_ref()),
+                flags.needs_taa && !flags.needs_dof => self.taa_renderer
                     .as_ref()
-                    .map(crate::core::taa::TaaRenderer::history_view)
-            } else {
-                None
+                    .map(crate::core::taa::TaaRenderer::history_view);
+                otherwise None,
             };
 
             if let Some(ref mut pp) = self.post_process {
@@ -348,26 +234,16 @@ impl ViewerTerrainScene {
                         &self.queue,
                         input_view,
                         view,
-                        width,
-                        height,
-                        lens.distortion,
-                        lens.chromatic_aberration,
-                        lens.vignette_strength,
-                        lens.vignette_radius,
-                        lens.vignette_softness,
+                        (width, height),
+                        lens,
                     );
                 } else {
                     pp.apply(
                         encoder,
                         &self.queue,
                         view,
-                        width,
-                        height,
-                        lens.distortion,
-                        lens.chromatic_aberration,
-                        lens.vignette_strength,
-                        lens.vignette_radius,
-                        lens.vignette_softness,
+                        (width, height),
+                        lens,
                     );
                 }
             }

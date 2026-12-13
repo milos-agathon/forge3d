@@ -3,21 +3,14 @@
 use super::bounds::BoundingVolume;
 use glam::{DMat4, DVec3};
 
-/// Parameters for SSE computation
-#[derive(Debug, Clone, Copy)]
-pub struct SseParams {
-    /// Viewport height in pixels
-    pub viewport_height: f32,
-    /// Vertical field of view in radians
-    pub fov_y: f32,
-}
-
-impl Default for SseParams {
-    fn default() -> Self {
-        Self {
-            viewport_height: 1080.0,
-            fov_y: std::f32::consts::FRAC_PI_4, // 45 degrees
-        }
+settings_with_defaults! {
+    /// Parameters for SSE computation
+    #[derive(Debug, Clone, Copy)]
+    pub struct SseParams {
+        /// Viewport height in pixels
+        pub viewport_height: f32 = 1080.0,
+        /// Vertical field of view in radians
+        pub fov_y: f32 = std::f32::consts::FRAC_PI_4, // 45 degrees
     }
 }
 

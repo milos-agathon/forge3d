@@ -102,31 +102,27 @@ impl ValidationResult {
 
 /// H7: Polyline packing and validation
 pub fn pack_lines(paths: &[Vec<Vec2>]) -> Result<PackedPolyline, RenderError> {
-    if paths.is_empty() {
-        return Err(RenderError::Upload("No paths provided".to_string()));
-    }
+    reject_if!(paths.is_empty() => RenderError::upload("No paths provided"));
 
     let mut vertices = Vec::new();
     let mut path_offsets = Vec::new();
     let mut path_lengths = Vec::new();
 
     for (path_idx, path) in paths.iter().enumerate() {
-        if path.len() < 2 {
-            return Err(RenderError::Upload(format!(
+        reject_if!(path.len() < 2 =>
+            RenderError::Upload(format!(
                 "Path {} has only {} points; need at least 2",
                 path_idx,
                 path.len()
             )));
-        }
 
         // Check for invalid coordinates (NaN, infinite)
         for (pt_idx, point) in path.iter().enumerate() {
-            if !point.x.is_finite() || !point.y.is_finite() {
-                return Err(RenderError::Upload(format!(
+            reject_if!(!point.x.is_finite() || !point.y.is_finite() =>
+                RenderError::Upload(format!(
                     "Path {} point {} has non-finite coordinates: ({}, {})",
                     path_idx, pt_idx, point.x, point.y
                 )));
-            }
         }
 
         path_offsets.push(vertices.len() as u32);
@@ -169,42 +165,36 @@ pub fn pack_lines(paths: &[Vec<Vec2>]) -> Result<PackedPolyline, RenderError> {
 
 /// Validate polygon vertex data
 pub fn validate_polygon_vertices(vertices: &[PolygonVertex], indices: &[u32]) -> ValidationResult {
-    if vertices.is_empty() {
-        return ValidationResult::invalid("Empty vertex array".to_string());
-    }
+    return_if! {
+        vertices.is_empty() => ValidationResult::invalid("Empty vertex array".to_string()),
 
-    if indices.is_empty() {
-        return ValidationResult::invalid("Empty index array".to_string());
-    }
+        indices.is_empty() => ValidationResult::invalid("Empty index array".to_string()),
 
-    if !indices.len().is_multiple_of(3) {
-        return ValidationResult::invalid(format!(
+        !indices.len().is_multiple_of(3) => ValidationResult::invalid(format!(
             "Index count {} is not divisible by 3 (not triangles)",
             indices.len()
-        ));
+        )),
     }
 
     // Validate index bounds
     let max_vertex_index = vertices.len() as u32 - 1;
     for (i, &index) in indices.iter().enumerate() {
-        if index > max_vertex_index {
-            return ValidationResult::invalid(format!(
+        return_if!(index > max_vertex_index =>
+            ValidationResult::invalid(format!(
                 "Index {} at position {} exceeds vertex count {}",
                 index,
                 i,
                 vertices.len()
-            ));
-        }
+            )));
     }
 
     // Validate vertex coordinates are finite
     for (i, vertex) in vertices.iter().enumerate() {
-        if !vertex.position[0].is_finite() || !vertex.position[1].is_finite() {
-            return ValidationResult::invalid(format!(
+        return_if!(!vertex.position[0].is_finite() || !vertex.position[1].is_finite() =>
+            ValidationResult::invalid(format!(
                 "Vertex {} has non-finite position: ({}, {})",
                 i, vertex.position[0], vertex.position[1]
-            ));
-        }
+            )));
     }
 
     ValidationResult::valid(vertices.len(), indices.len())
@@ -212,35 +202,26 @@ pub fn validate_polygon_vertices(vertices: &[PolygonVertex], indices: &[u32]) ->
 
 /// Validate point instance data
 pub fn validate_point_instances(instances: &[PointInstance]) -> ValidationResult {
-    if instances.is_empty() {
-        return ValidationResult::invalid("Empty instance array".to_string());
-    }
+    return_if!(instances.is_empty() => ValidationResult::invalid("Empty instance array".to_string()));
 
     for (i, instance) in instances.iter().enumerate() {
         // Validate position
-        if !instance.position[0].is_finite() || !instance.position[1].is_finite() {
-            return ValidationResult::invalid(format!(
+        return_if!(!instance.position[0].is_finite() || !instance.position[1].is_finite() =>
+            ValidationResult::invalid(format!(
                 "Instance {} has non-finite position: ({}, {})",
                 i, instance.position[0], instance.position[1]
-            ));
-        }
+            )));
 
         // Validate size
-        if !instance.size.is_finite() || instance.size <= 0.0 {
-            return ValidationResult::invalid(format!(
-                "Instance {} has invalid size: {}",
-                i, instance.size
-            ));
-        }
+        return_if!(!instance.size.is_finite() || instance.size <= 0.0 =>
+            ValidationResult::invalid(format!("Instance {} has invalid size: {}", i, instance.size)));
 
         // Validate color components [0,1]
         for (c, &color_component) in instance.color.iter().enumerate() {
-            if !color_component.is_finite() || color_component < 0.0 || color_component > 1.0 {
-                return ValidationResult::invalid(format!(
-                    "Instance {} has invalid color component {}: {}",
-                    i, c, color_component
-                ));
-            }
+            return_if!(!color_component.is_finite() || color_component < 0.0 || color_component > 1.0 =>
+                ValidationResult::invalid(format!(
+                    "Instance {i} has invalid color component {c}: {color_component}"
+                )));
         }
     }
 

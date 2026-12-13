@@ -2,24 +2,21 @@
 
 use glam::Vec2;
 
-/// Axis-aligned bounding box for 2D primitives.
-#[derive(Debug, Clone, Copy)]
-pub struct AABB {
-    pub min: Vec2,
-    pub max: Vec2,
+crate::core::record_with_constructor! {
+    /// Axis-aligned bounding box for 2D primitives.
+    #[derive(Debug, Clone, Copy)]
+    pub struct AABB {
+        pub min: Vec2,
+        pub max: Vec2,
+    }
+    /// Create a new AABB with explicit min/max bounds.
+    pub fn new(fields);
 }
 
 impl AABB {
-    /// Create a new AABB with explicit min/max bounds.
-    pub fn new(min: Vec2, max: Vec2) -> Self {
-        Self { min, max }
-    }
-
     /// Compute AABB from a set of points.
     pub fn from_points(points: &[Vec2]) -> Option<Self> {
-        if points.is_empty() {
-            return None;
-        }
+        return_if!(points.is_empty() => None);
 
         let mut min = points[0];
         let mut max = points[0];

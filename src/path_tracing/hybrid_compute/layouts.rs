@@ -1,26 +1,107 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
+use crate::core::gpu_types::binding;
+use crate::core::gpu_types::layout::compute::{
+    storage as storage_entry, unfilterable_texture_2d as sampled_texture_entry,
+    uniform as uniform_entry, write_only_texture_2d as texture_entry,
+};
+
+pub(super) fn scene_bind_entries<'a>(
+    scene: &'a HybridScene,
+    context: &'a GpuGeneration,
+    scene_buffer: &'a wgpu::Buffer,
+    hybrid_uniforms: &'a wgpu::Buffer,
+) -> Result<Vec<wgpu::BindGroupEntry<'a>>, RenderError> {
+    let mut entries = vec![
+        binding::resource(0, scene_buffer.as_entire_binding()),
+        binding::resource(1, hybrid_uniforms.as_entire_binding()),
+    ];
+    entries.extend(
+        scene
+            .get_mesh_bind_entries_on(context)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut entry)| {
+                entry.binding = (i + 2) as u32;
+                entry
+            }),
+    );
+    Ok(entries)
+}
+
+pub(super) fn terrain_accum_views(scene: &TerrainPtScene) -> [wgpu::TextureView; 4] {
+    let view = |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let height = view(&scene.pyramid.height_texture);
+    let minmax = view(&scene.pyramid.minmax_texture);
+    let env = view(&scene.env_texture);
+    let albedo = view(&scene.albedo_texture);
+    [height, minmax, env, albedo]
+}
+
+pub(super) fn terrain_accum_entries<'a>(
+    [height, minmax, env, albedo]: [&'a wgpu::TextureView; 4],
+    [accum, welford, reservoir_curr, reservoir_prev]: [&'a wgpu::Buffer; 4],
+    [terrain, earth_curvature]: [&'a wgpu::Buffer; 2],
+) -> [wgpu::BindGroupEntry<'a>; 10] {
+    [
+        binding::resource(0, accum.as_entire_binding()),
+        binding::texture(1, height),
+        binding::texture(2, minmax),
+        binding::resource(3, terrain.as_entire_binding()),
+        binding::resource(4, welford.as_entire_binding()),
+        binding::resource(5, reservoir_curr.as_entire_binding()),
+        binding::texture(6, env),
+        binding::resource(7, reservoir_prev.as_entire_binding()),
+        binding::resource(10, earth_curvature.as_entire_binding()),
+        binding::texture(16, albedo),
+    ]
+}
 
 impl HybridPathTracer {
+    pub(super) fn create_scene_bind_group(
+        &self,
+        context: &GpuGeneration,
+        label: &str,
+        scene: &HybridScene,
+        scene_buffer: &wgpu::Buffer,
+        hybrid_uniforms: &wgpu::Buffer,
+    ) -> Result<wgpu::BindGroup, RenderError> {
+        let entries = scene_bind_entries(scene, context, scene_buffer, hybrid_uniforms)?;
+        Ok(context
+            .device
+            .bind_group(label, &self.layouts.scene, &entries))
+    }
+
+    pub(super) fn create_frame_bind_group(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        base_uniforms: &wgpu::Buffer,
+        lighting_uniforms: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.bind_buffers(label, &self.layouts.uniforms, [(0, base_uniforms), (1, lighting_uniforms)])
+    }
+
     /// Group 0: base uniforms + lighting uniforms. Lighting lives here (not a
     /// fifth group) so every hybrid pipeline fits max_bind_groups = 4.
     pub(super) fn create_uniforms_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl0-uniforms"),
-            entries: &[uniform_entry(0), uniform_entry(1)],
-        })
+        device.bind_group_layout(
+            "hybrid-pt-bgl0-uniforms",
+            &[uniform_entry(0), uniform_entry(1)],
+        )
     }
 
     pub(super) fn create_scene_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl1-scene"),
-            entries: &[
+        device.bind_group_layout(
+            "hybrid-pt-bgl1-scene",
+            &[
                 storage_entry(0, true),
                 uniform_entry(1),
                 storage_entry(2, true),
                 storage_entry(3, true),
                 storage_entry(4, true),
             ],
-        })
+        )
     }
 
     /// Group 1 of the fused (SPLAT-FUSED) kernel: the base scene bindings
@@ -29,9 +110,9 @@ impl HybridPathTracer {
     /// covariance, COPC point pages and the VolumetricParams block.
     #[cfg(feature = "splat-fusion")]
     pub(super) fn create_fused_scene_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl1-scene-fused"),
-            entries: &[
+        device.bind_group_layout(
+            "hybrid-pt-bgl1-scene-fused",
+            &[
                 storage_entry(0, true),
                 uniform_entry(1),
                 storage_entry(2, true),
@@ -45,14 +126,17 @@ impl HybridPathTracer {
                 storage_entry(10, true),
                 uniform_entry(11),
             ],
-        })
+        )
     }
 
     pub(super) fn create_accum_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         Self::create_terrain_accum_layout(device, false)
     }
 
-    pub(super) fn create_terrain_accum_layout(device: &wgpu::Device, categorical: bool) -> wgpu::BindGroupLayout {
+    pub(super) fn create_terrain_accum_layout(
+        device: &wgpu::Device,
+        categorical: bool,
+    ) -> wgpu::BindGroupLayout {
         let mut entries = vec![
             storage_entry(0, false),
             // PROMETHEUS terrain resources (dummy-bound for non-terrain
@@ -79,27 +163,26 @@ impl HybridPathTracer {
             };
             entries.extend([ids, sampled_texture_entry(18)]);
         }
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl2-accum"),
-            entries: &entries,
-        })
+        device.bind_group_layout("hybrid-pt-bgl2-accum", &entries)
     }
 
     pub(super) fn create_output_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         Self::create_terrain_output_layout(device, false)
     }
 
-    pub(super) fn create_terrain_output_layout(device: &wgpu::Device, categorical: bool) -> wgpu::BindGroupLayout {
+    pub(super) fn create_terrain_output_layout(
+        device: &wgpu::Device,
+        categorical: bool,
+    ) -> wgpu::BindGroupLayout {
         // The terrain-only entry does not write emission. Its categorical
         // variant exchanges that unused slot to stay within the same limit.
-        let emission_or_class = if categorical {
-            texture_entry(8, wgpu::TextureFormat::R32Uint)
-        } else {
-            texture_entry(6, wgpu::TextureFormat::Rgba16Float)
+        let emission_or_class = select_value! {
+            categorical => texture_entry(8, wgpu::TextureFormat::R32Uint);
+            otherwise texture_entry(6, wgpu::TextureFormat::Rgba16Float),
         };
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl3-out"),
-            entries: &[
+        device.bind_group_layout(
+            "hybrid-pt-bgl3-out",
+            &[
                 texture_entry(0, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(1, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(2, wgpu::TextureFormat::Rgba16Float),
@@ -109,122 +192,43 @@ impl HybridPathTracer {
                 emission_or_class,
                 texture_entry(7, wgpu::TextureFormat::Rgba8Unorm),
             ],
-        })
-    }
-
-    /// Group 2 variant for the `main_terrain_gbuffer` entry: terrain
-    /// textures/uniforms plus the ReSTIR G-buffer the spatial pass reads.
-    /// Kept out of the accum layout so the main kernels stay within 8 storage
-    /// buffers per stage.
-    pub(super) fn create_terrain_gbuffer_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl2-terrain-gbuffer"),
-            entries: &[
-                sampled_texture_entry(1),
-                sampled_texture_entry(2),
-                uniform_entry(3),
-                storage_entry(8, false),
-                storage_entry(9, false),
-                uniform_entry(10),
-            ],
-        })
-    }
-
-    /// Group 2 of pt_restir_temporal.wgsl: prev, curr -> out.
-    pub(super) fn create_restir_temporal_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl-restir-temporal"),
-            entries: &[
-                storage_entry(0, true),
-                storage_entry(1, true),
-                storage_entry(2, false),
-            ],
-        })
-    }
-
-    /// Group 1 of pt_restir_spatial.wgsl: scene lights + ReSTIR G-buffer.
-    pub(super) fn create_restir_spatial_scene_layout(
-        device: &wgpu::Device,
-    ) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl-restir-spatial-scene"),
-            entries: &[
-                storage_entry(4, true),
-                storage_entry(5, true),
-                storage_entry(10, true),
-                storage_entry(11, true),
-            ],
-        })
-    }
-
-    /// Group 2 of pt_restir_spatial.wgsl: in -> out reservoirs.
-    pub(super) fn create_restir_spatial_reuse_layout(
-        device: &wgpu::Device,
-    ) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl-restir-spatial-reuse"),
-            entries: &[storage_entry(0, true), storage_entry(1, false)],
-        })
-    }
-
-    /// Placeholder for pipeline-layout group slots a shader never touches
-    /// (e.g. group 1 of the temporal pass).
-    pub(super) fn create_empty_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hybrid-pt-bgl-empty"),
-            entries: &[],
-        })
+        )
     }
 }
 
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+pub(in crate::path_tracing) fn create_layout(
+    device: &wgpu::Device,
+    label: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> wgpu::BindGroupLayout {
+    device.bind_group_layout(label, entries)
 }
 
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
+/// Terrain textures and per-pixel G-buffer for main_terrain_gbuffer (group 2).
+pub(in crate::path_tracing) const TERRAIN_GBUFFER: [wgpu::BindGroupLayoutEntry; 6] = [
+    sampled_texture_entry(1),
+    sampled_texture_entry(2),
+    uniform_entry(3),
+    storage_entry(8, false),
+    storage_entry(9, false),
+    uniform_entry(10),
+];
 
-fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
+/// Group 2 of pt_restir_temporal.wgsl: prev, curr -> out.
+pub(in crate::path_tracing) const RESTIR_TEMPORAL: [wgpu::BindGroupLayoutEntry; 3] = [
+    storage_entry(0, true),
+    storage_entry(1, true),
+    storage_entry(2, false),
+];
 
-fn texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
-    }
-}
+/// Group 1 of pt_restir_spatial.wgsl: scene lights and ReSTIR G-buffer.
+pub(in crate::path_tracing) const RESTIR_SPATIAL_SCENE: [wgpu::BindGroupLayoutEntry; 4] = [
+    storage_entry(4, true),
+    storage_entry(5, true),
+    storage_entry(10, true),
+    storage_entry(11, true),
+];
+
+/// Group 2 of pt_restir_spatial.wgsl: in -> out reservoirs.
+pub(in crate::path_tracing) const RESTIR_SPATIAL_REUSE: [wgpu::BindGroupLayoutEntry; 2] =
+    [storage_entry(0, true), storage_entry(1, false)];

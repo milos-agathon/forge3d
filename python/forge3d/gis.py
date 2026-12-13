@@ -1060,9 +1060,7 @@ def _cache_or_none(value: os.PathLike[str] | str | dict[str, Any] | None):
         return None
     if isinstance(value, (str, os.PathLike)):
         return os.fspath(value)
-    if "cache_dir" in value:
-        return {**value, "cache_dir": os.fspath(value["cache_dir"])}
-    return value
+    return {**value, "cache_dir": os.fspath(value["cache_dir"])} if "cache_dir" in value else value
 
 
 __all__ = [

@@ -1,3 +1,4 @@
+use crate::core::error::{OrError as _, runtime_error, value_error};
 use super::super::*;
 use crate::{
     astro::{self, time::UtcDateTime, Body, Observer},
@@ -16,22 +17,17 @@ fn inputs(
     longitude_deg: f64,
     height_m: f64,
 ) -> PyResult<(UtcDateTime, Observer)> {
-    let utc = UtcDateTime::new(year, month, day, hour, minute, second)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let utc = UtcDateTime::new(year, month, day, hour, minute, second).map_err(value_error)?;
     let observer = Observer::new(
         Angle::new(latitude_deg),
         Angle::new(longitude_deg),
         height_m,
-    )
-    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    ).map_err(value_error)?;
     Ok((utc, observer))
 }
 
+py_signature! {
 #[pyfunction]
-#[pyo3(signature = (
-    body, year, month, day, hour, minute, second, latitude_deg, longitude_deg,
-    height_m=0.0, refraction=false
-))]
 pub(crate) fn astro_body_position(
     body: &str,
     year: i32,
@@ -42,8 +38,8 @@ pub(crate) fn astro_body_position(
     second: f64,
     latitude_deg: f64,
     longitude_deg: f64,
-    height_m: f64,
-    refraction: bool,
+    height_m: f64 = 0.0,
+    refraction: bool = false,
 ) -> PyResult<(f64, f64, f64)> {
     let (utc, observer) = inputs(
         year,
@@ -69,6 +65,7 @@ pub(crate) fn astro_body_position(
         position.distance_au,
     ))
 }
+}
 
 #[pyfunction]
 pub(crate) fn astro_moon_phase(
@@ -79,9 +76,8 @@ pub(crate) fn astro_moon_phase(
     minute: u8,
     second: f64,
 ) -> PyResult<(f64, f64, f64)> {
-    let utc = UtcDateTime::new(year, month, day, hour, minute, second)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let phase = astro::moon_phase(utc).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let utc = UtcDateTime::new(year, month, day, hour, minute, second).map_err(value_error)?;
+    let phase = astro::moon_phase(utc).map_err(value_error)?;
     Ok((
         phase.illuminated_fraction,
         phase.phase_angle.value(),
@@ -103,9 +99,8 @@ pub(crate) fn astro_delta_t_seconds(
     minute: u8,
     second: f64,
 ) -> PyResult<f64> {
-    let utc = UtcDateTime::new(year, month, day, hour, minute, second)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    astro::time::delta_t_seconds(utc).map_err(|error| PyValueError::new_err(error.to_string()))
+    let utc = UtcDateTime::new(year, month, day, hour, minute, second).map_err(value_error)?;
+    astro::time::delta_t_seconds(utc).map_err(value_error)
 }
 
 /// Greenwich mean and apparent sidereal time in degrees, IAU 2006 + the
@@ -119,12 +114,9 @@ pub(crate) fn astro_sidereal_time(
     minute: u8,
     second: f64,
 ) -> PyResult<(f64, f64)> {
-    let utc = UtcDateTime::new(year, month, day, hour, minute, second)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let jd_ut1 = astro::time::julian_day_ut1(utc)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let jd_tt = astro::time::julian_day_tt(utc)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let utc = UtcDateTime::new(year, month, day, hour, minute, second).map_err(value_error)?;
+    let jd_ut1 = astro::time::julian_day_ut1(utc).map_err(value_error)?;
+    let jd_tt = astro::time::julian_day_tt(utc).map_err(value_error)?;
     Ok((
         astro::frames::gmst(jd_ut1, jd_tt).to_degrees(),
         astro::frames::gast(jd_ut1, jd_tt).to_degrees(),
@@ -135,9 +127,8 @@ pub(crate) fn astro_sidereal_time(
 /// (1986) at the declared standard atmosphere. See `src/astro/frames.rs`.
 #[pyfunction]
 pub(crate) fn astro_refraction_arcminutes(true_altitude_deg: f64) -> PyResult<f64> {
-    if !true_altitude_deg.is_finite() {
-        return Err(PyValueError::new_err("true_altitude_deg must be finite"));
-    }
+    reject_if!(!true_altitude_deg.is_finite() =>
+        PyValueError::new_err("true_altitude_deg must be finite"));
     Ok(
         (astro::frames::refract_altitude(Angle::<Degree>::new(true_altitude_deg)).value()
             - true_altitude_deg)
@@ -145,12 +136,10 @@ pub(crate) fn astro_refraction_arcminutes(true_altitude_deg: f64) -> PyResult<f6
     )
 }
 
+py_signature! {
 #[pyfunction]
-#[pyo3(signature = (
-    year, month, day, hour, minute, second, latitude_deg, longitude_deg, height_m=0.0
-))]
 pub(crate) fn sky_set_observation(
-    py: Python<'_>,
+    #[python] py: Python<'_>,
     year: i32,
     month: u8,
     day: u8,
@@ -159,7 +148,7 @@ pub(crate) fn sky_set_observation(
     second: f64,
     latitude_deg: f64,
     longitude_deg: f64,
-    height_m: f64,
+    height_m: f64 = 0.0,
 ) -> PyResult<Py<PyDict>> {
     let (utc, observer) = inputs(
         year,
@@ -197,6 +186,7 @@ pub(crate) fn sky_set_observation(
     )?;
     Ok(result.unbind())
 }
+}
 
 /// CPU-only validation metrics backing DoD gates 4 and 5.
 ///
@@ -215,15 +205,11 @@ pub(crate) fn astro_validation_metrics(py: Python<'_>) -> PyResult<Py<PyDict>> {
     // fixed phase of either.
     const GMST_SWEEP_STRIDE_DAYS: f64 = 11.0;
     let window_start = julian_day_ut1(
-        UtcDateTime::new(2000, 1, 1, 0, 0, 0.0)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
-    )
-    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        UtcDateTime::new(2000, 1, 1, 0, 0, 0.0).map_err(crate::core::error::runtime_error)?,
+    ).map_err(runtime_error)?;
     let window_end = julian_day_ut1(
-        UtcDateTime::new(2050, 12, 31, 23, 0, 0.0)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
-    )
-    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        UtcDateTime::new(2050, 12, 31, 23, 0, 0.0).map_err(crate::core::error::runtime_error)?,
+    ).map_err(runtime_error)?;
     let mut gmst_max_seconds = 0.0_f64;
     let mut gmst_samples = 0u32;
     let mut jd_ut1 = window_start;
@@ -245,28 +231,24 @@ pub(crate) fn astro_validation_metrics(py: Python<'_>) -> PyResult<Py<PyDict>> {
     // fit at the same apparent altitude.
     const REFRACTION_GATE_APPARENT_DEG: f64 = 5.0;
     let gate_apparent = Angle::<Degree>::new(REFRACTION_GATE_APPARENT_DEG);
-    let true_altitude = astro::frames::unrefract_altitude(gate_apparent).ok_or_else(|| {
-        PyRuntimeError::new_err("5 deg apparent altitude is outside the refraction fit's image")
-    })?;
+    let true_altitude = astro::frames::unrefract_altitude(gate_apparent)
+        .or_runtime_error("5 deg apparent altitude is outside the refraction fit's image")?;
     let sidera_refraction_arcminutes =
         (REFRACTION_GATE_APPARENT_DEG - true_altitude.value()) * 60.0;
     let bennett_refraction_arcminutes = astro::frames::bennett_refraction_arcminutes(gate_apparent);
-    let utc = UtcDateTime::new(2026, 7, 26, 22, 0, 0.0)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let jd_tt = julian_day_tt(utc).map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let utc = UtcDateTime::new(2026, 7, 26, 22, 0, 0.0).map_err(runtime_error)?;
+    let jd_tt = julian_day_tt(utc).map_err(runtime_error)?;
     let observer = Observer::new(Angle::new(52.3676), Angle::new(4.9041), 0.0)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(runtime_error)?;
     // DoD gate 5 is about *star* positions, so measure it on the whole rendered
     // catalog through the real reduction chain, not on a synthetic axis vector.
     let (precession_min, precession_median, precession_max) =
-        astro::catalog::precession_ablation_arcminutes(utc, observer)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        astro::catalog::precession_ablation_arcminutes(utc, observer).map_err(runtime_error)?;
     let sidereal = astro::frames::gast(
-        julian_day_ut1(utc).map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
+        julian_day_ut1(utc).map_err(runtime_error)?,
         jd_tt,
     );
-    let lunar = astro::moon::geocentric_ecliptic(jd_tt)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let lunar = astro::moon::geocentric_ecliptic(jd_tt).map_err(runtime_error)?;
     let (dpsi, deps, obliquity) = astro::frames::nutation(jd_tt);
     let geocentric = DMat3::from_rotation_x(obliquity + deps)
         * DMat3::from_rotation_z(dpsi)
@@ -282,26 +264,19 @@ pub(crate) fn astro_validation_metrics(py: Python<'_>) -> PyResult<Py<PyDict>> {
     ) / 60.0;
 
     let result = PyDict::new_bound(py);
-    result.set_item("gmst_max_seconds", gmst_max_seconds)?;
-    result.set_item("gmst_samples", gmst_samples)?;
-    result.set_item(
-        "refraction_error_arcminutes",
-        (sidera_refraction_arcminutes - bennett_refraction_arcminutes).abs(),
-    )?;
-    result.set_item("refraction_sidera_arcminutes", sidera_refraction_arcminutes)?;
-    result.set_item(
-        "refraction_bennett_arcminutes",
-        bennett_refraction_arcminutes,
-    )?;
-    result.set_item("precession_arcminutes", precession_max)?;
-    result.set_item("precession_median_arcminutes", precession_median)?;
-    result.set_item("precession_min_arcminutes", precession_min)?;
-    result.set_item(
-        "precession_star_count",
-        astro::catalog::bright_star_catalog()
+    set_dict_fields!(result; gmst_max_seconds, gmst_samples);
+    set_dict_fields!(result; items
+        "refraction_error_arcminutes" =>
+            (sidera_refraction_arcminutes - bennett_refraction_arcminutes).abs(),
+        "refraction_sidera_arcminutes" => sidera_refraction_arcminutes,
+        "refraction_bennett_arcminutes" => bennett_refraction_arcminutes,
+        "precession_arcminutes" => precession_max,
+        "precession_median_arcminutes" => precession_median,
+        "precession_min_arcminutes" => precession_min,
+        "precession_star_count" => astro::catalog::bright_star_catalog()
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
             .len(),
-    )?;
+    );
     result.set_item("lunar_parallax_arcminutes", parallax_arcminutes)?;
     Ok(result.unbind())
 }
@@ -325,12 +300,10 @@ pub(crate) fn _astro_night_golden_frame(
     certificate: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<crate::py_types::frame::Frame>> {
     let capture = crate::core::certificate::begin_render_capture("_astro_night_golden_frame");
-    let utc = UtcDateTime::new(2026, 12, 27, 14, 0, 0.0)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let utc = UtcDateTime::new(2026, 12, 27, 14, 0, 0.0).map_err(runtime_error)?;
     let observer = Observer::new(Angle::new(19.8207), Angle::new(-155.4681), 4_205.0)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let observation = astro::observation::set_observation(utc, observer)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(runtime_error)?;
+    let observation = astro::observation::set_observation(utc, observer).map_err(runtime_error)?;
     let ctx = crate::core::gpu::try_ctx_generation()?;
     let texture = astro::night_gpu::render_test_frame(
         ctx.device.clone(),
@@ -339,8 +312,7 @@ pub(crate) fn _astro_night_golden_frame(
         &observation,
         width,
         height,
-    )
-    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    ).map_err(runtime_error)?;
     let frame = Py::new(
         py,
         crate::py_types::frame::Frame::new(

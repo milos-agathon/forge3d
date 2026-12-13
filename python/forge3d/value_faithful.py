@@ -13,6 +13,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from . import gis
 from ._png import load_png_rgba, save_png
 from .map_plate import BBox, MapPlate, MapPlateConfig
@@ -64,11 +65,9 @@ class ValueFaithfulRasterBinding:
             raise ValueError("Publication extent needs a safe ID and nonempty title")
         if any(type(code) is not int or code >= 0 for code in (self.missing_code, self.withheld_code)):
             raise ValueError("Missing and withheld codes must be negative integers")
-        if self.missing_code == self.withheld_code:
-            raise ValueError("Missing and withheld codes must differ")
+        _reject_if(self.missing_code == self.withheld_code, "Missing and withheld codes must differ")
         scale = _finite(self.height_scale, "height_scale")
-        if scale <= 0:
-            raise ValueError("height_scale must be positive")
+        _reject_if(scale <= 0, "height_scale must be positive")
         edges = tuple(_finite(x, "colour edge") for x in self.colour_edges)
         if len(edges) < 2 or edges[0] != 0 or any(a >= b for a, b in zip(edges, edges[1:])):
             raise ValueError("Colour edges must increase from zero to a finite maximum")
@@ -110,8 +109,7 @@ class ValueFaithfulRasterBinding:
             self.source, require_scale=False, expected_tags={
                 "measurement_field": field, "measurement_units": self.source.units,
             })
-        if resolution[0] != resolution[1]:
-            raise ValueError("Statistical relief requires square source cells")
+        _reject_if(resolution[0] != resolution[1], "Statistical relief requires square source cells")
         if description["nodata"] != [self.missing_code]:
             raise ValueError("Prepared GeoTIFF nodata must match missing_code")
         bounds = self.extent.bounds
@@ -125,8 +123,7 @@ class ValueFaithfulRasterBinding:
         withheld = raw == self.withheld_code
         known = valid & ~withheld
         counts = raw[known]
-        if not counts.size:
-            raise ValueError("The selected extent has no known counts for a relief surface")
+        _reject_if(not counts.size, "The selected extent has no known counts for a relief surface")
         if (np.any(counts < 0) or np.any(counts != np.floor(counts))
                 or np.any(counts > 2**53)):
             raise ValueError("Known cells must be nonnegative integers exactly representable in float64")
@@ -326,8 +323,7 @@ class _BoundRaster:
                 # C06's opaque albedo encodes empty pixels as black. Replace
                 # the validated background only; black cannot be a data key.
                 empty = np.all(relief[..., :3] == 0, axis=-1)
-                if empty.all():
-                    raise ValueError("Native statistical relief rendered no visible data cells")
+                _reject_if(empty.all(), "Native statistical relief rendered no visible data cells")
                 relief[empty] = (22, 31, 40, 255)
                 plate.set_map_region(relief, self.binding.extent.bounds)
                 image = plate.compose()

@@ -1,31 +1,18 @@
-/// SSAO/GTAO settings
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SsaoSettings {
-    pub radius: f32,
-    pub intensity: f32,
-    pub bias: f32,
-    pub num_samples: u32,
-    pub technique: u32,   // 0=SSAO, 1=GTAO
-    pub frame_index: u32, // frame counter for noise
-    pub inv_resolution: [f32; 2],
-    pub proj_scale: f32, // 0.5 * height / tan(fov/2) = 0.5 * height * P[1][1]
-    pub ao_min: f32,     // minimum AO value to prevent full black (default 0.35)
-}
-
-impl Default for SsaoSettings {
-    fn default() -> Self {
-        Self {
-            radius: 0.5,
-            intensity: 1.5, // Higher default intensity for stronger AO effect
-            bias: 0.025,
-            num_samples: 16,
-            technique: 0,
-            frame_index: 0,
-            inv_resolution: [1.0 / 1920.0, 1.0 / 1080.0],
-            proj_scale: 0.5 * 1080.0 * (1.0 / (45.0_f32.to_radians() * 0.5).tan()),
-            ao_min: 0.05, // Allow stronger crease darkening while keeping a floor
-        }
+settings_with_defaults! {
+    /// SSAO/GTAO settings
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct SsaoSettings {
+        pub radius: f32 = 0.5,
+        pub intensity: f32 = 1.5, // Higher default intensity for stronger AO effect
+        pub bias: f32 = 0.025,
+        pub num_samples: u32 = 16,
+        pub technique: u32 = 0,   // 0=SSAO, 1=GTAO
+        pub frame_index: u32 = 0, // frame counter for noise
+        pub inv_resolution: [f32; 2] = [1.0 / 1920.0, 1.0 / 1080.0],
+        pub proj_scale: f32 = 0.5 * 1080.0 * (1.0 / (45.0_f32.to_radians() * 0.5).tan()), // 0.5 * height / tan(fov/2) = 0.5 * height * P[1][1]
+        // Allow stronger crease darkening while keeping a floor
+        pub ao_min: f32 = 0.05,     // minimum AO value to prevent full black (default 0.35)
     }
 }
 
@@ -36,83 +23,47 @@ pub(crate) struct SsaoTemporalParamsUniform {
     pub(crate) _pad: [f32; 7],
 }
 
-/// SSGI settings
-/// Note: Size must be 80 bytes to match WGSL std140 layout where vec3<u32> is aligned to 16 bytes
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SsgiSettings {
-    pub radius: f32,
-    pub intensity: f32,
-    pub num_steps: u32,
-    pub step_size: f32,
-    pub inv_resolution: [f32; 2],
-    pub temporal_alpha: f32,
-    pub temporal_enabled: u32,
-    pub use_half_res: u32,
-    pub upsample_depth_sigma: f32,
-    pub upsample_normal_sigma: f32,
-    pub use_edge_aware: u32,
-    pub _pad1: u32,
-    pub frame_index: u32,
-    pub _pad3: u32,
-    pub _pad4: u32,
-    pub _pad5: u32,
-    pub _pad6: [u32; 4],
-    pub _pad7: [u32; 3],
-    pub _pad8: [u32; 4],
-    pub _pad9: [u32; 8],
-}
-
-impl Default for SsgiSettings {
-    fn default() -> Self {
-        Self {
-            radius: 1.0,
-            intensity: 0.5,
-            num_steps: 16,
-            step_size: 0.1,
-            inv_resolution: [1.0 / 1920.0, 1.0 / 1080.0],
-            temporal_alpha: 0.1,
-            temporal_enabled: 1,
-            use_half_res: 0,
-            upsample_depth_sigma: 0.02,
-            // Normal sigma controls bilateral falloff (radians)
-            upsample_normal_sigma: 0.25,
-            use_edge_aware: 1,
-            _pad1: 0,
-            _pad3: 0,
-            _pad4: 0,
-            _pad5: 0,
-            frame_index: 0,
-            _pad6: [0; 4],
-            _pad7: [0; 3],
-            _pad8: [0; 4],
-            _pad9: [0; 8],
-        }
+settings_with_defaults! {
+    /// SSGI settings
+    /// Note: Size must be 80 bytes to match WGSL std140 layout where vec3<u32> is aligned to 16 bytes
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct SsgiSettings {
+        pub radius: f32 = 1.0,
+        pub intensity: f32 = 0.5,
+        pub num_steps: u32 = 16,
+        pub step_size: f32 = 0.1,
+        pub inv_resolution: [f32; 2] = [1.0 / 1920.0, 1.0 / 1080.0],
+        pub temporal_alpha: f32 = 0.1,
+        pub temporal_enabled: u32 = 1,
+        pub use_half_res: u32 = 0,
+        pub upsample_depth_sigma: f32 = 0.02,
+        // Normal sigma controls bilateral falloff (radians)
+        pub upsample_normal_sigma: f32 = 0.25,
+        pub use_edge_aware: u32 = 1,
+        pub _pad1: u32 = 0,
+        pub frame_index: u32 = 0,
+        pub _pad3: u32 = 0,
+        pub _pad4: u32 = 0,
+        pub _pad5: u32 = 0,
+        pub _pad6: [u32; 4] = [0; 4],
+        pub _pad7: [u32; 3] = [0; 3],
+        pub _pad8: [u32; 4] = [0; 4],
+        pub _pad9: [u32; 8] = [0; 8],
     }
 }
 
-/// SSR settings
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SsrSettings {
-    pub max_steps: u32,
-    pub thickness: f32,
-    pub max_distance: f32,
-    pub intensity: f32,
-    pub inv_resolution: [f32; 2],
-    pub _pad0: [f32; 2],
-}
-
-impl Default for SsrSettings {
-    fn default() -> Self {
-        Self {
-            max_steps: 96,
-            thickness: 0.1,
-            max_distance: 32.0,
-            intensity: 5.0,
-            inv_resolution: [1.0 / 1920.0, 1.0 / 1080.0],
-            _pad0: [0.0; 2],
-        }
+settings_with_defaults! {
+    /// SSR settings
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct SsrSettings {
+        pub max_steps: u32 = 96,
+        pub thickness: f32 = 0.1,
+        pub max_distance: f32 = 32.0,
+        pub intensity: f32 = 5.0,
+        pub inv_resolution: [f32; 2] = [1.0 / 1920.0, 1.0 / 1080.0],
+        pub _pad0: [f32; 2] = [0.0; 2],
     }
 }
 

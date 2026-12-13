@@ -8,11 +8,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence, TypeAlias
 import json
 import math
 
 import numpy as np
+from ._checks import reject_if as _reject_if
+from ._rgba_composite import convert_rgb as _convert_rgb
+
+if TYPE_CHECKING:
+    from .map_scene import SceneRecipe as _SceneRecipe
+    from .raster_style import CategoricalRasterStyle as _CategoricalRasterStyle, RasterStyleResult as _RasterStyleResult
+    _OptionalCategoricalStyle: TypeAlias = _CategoricalRasterStyle | None
+else:
+    _SceneRecipe = _CategoricalRasterStyle = _RasterStyleResult = _OptionalCategoricalStyle = Any
+
 
 __all__ = ["MaterialGrid", "MaterialTexture", "MaterialMask", "TerrainMaterialLayer",
            "TerrainMaterialRecipe", "PreparedTerrainMaterial", "TerrainMaterialStyle"]
@@ -41,7 +51,7 @@ def _color(value: Sequence[int]) -> tuple[int, int, int]:
 
 
 def _linear(rgb: np.ndarray) -> np.ndarray:
-    return np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+    return _convert_rgb(rgb, "srgb", "linear")
 
 
 def _display(rgb: np.ndarray) -> np.ndarray:
@@ -98,14 +108,31 @@ class MaterialGrid:
             raise ValueError("grid origin and spacing need two coordinates")
         object.__setattr__(self, "origin", tuple(_finite(v, "origin") for v in self.origin))
         spacing = tuple(_finite(v, "spacing") for v in self.spacing)
-        if min(spacing) <= 0:
-            raise ValueError("grid spacing must be positive")
+        _reject_if(min(spacing) <= 0, "grid spacing must be positive")
         object.__setattr__(self, "spacing", spacing)
         object.__setattr__(self, "crs", crs.to_string())
 
     def to_dict(self) -> dict[str, Any]:
         return {"crs": self.crs, "origin": list(self.origin), "spacing": list(self.spacing),
                 "units": self.units, "elevation_units": self.elevation_units}
+
+
+def _bound_grid_metadata(scene: Any, grid: MaterialGrid, shape: tuple[int, int], mismatch: str) -> dict[str, Any]:
+    height, width = shape
+    x, y = grid.origin
+    sx, sy = grid.spacing
+    bounds = (x - sx / 2, y - (height - .5) * sy, x + (width - .5) * sx, y + sy / 2)
+    metadata = dict(scene.terrain.metadata or {})
+    if metadata.get("bounds") is not None and tuple(metadata["bounds"]) != bounds:
+        raise ValueError(mismatch)
+    metadata.update(bounds=list(bounds), resolution=list(grid.spacing), width=width, height=height)
+    return metadata
+
+
+def _readonly_copy(value: Any) -> np.ndarray:
+    array = np.asarray(value).copy()
+    array.flags.writeable = False
+    return array
 
 
 @dataclass(frozen=True)
@@ -127,6 +154,11 @@ class MaterialTexture:
     normal_convention: str | None = None
     variation_seed: int | None = 0
 
+    if TYPE_CHECKING:
+        def __init__(self, path: str, repeat_m: tuple[float, float], color_space: str, channel: str,
+                     anchor: tuple[float, float] = ..., *, normal_convention: str | None = ...,
+                     variation_seed: int | None = ...) -> None: ...
+
     def __post_init__(self) -> None:
         if not isinstance(self.path, str) or not self.path.strip():
             raise ValueError("texture path must be nonempty")
@@ -134,8 +166,7 @@ class MaterialTexture:
             if self.color_space != "srgb" or self.normal_convention is not None:
                 raise ValueError("albedo requires sRGB and no normal convention")
         elif self.channel in {"normal", "roughness"}:
-            if self.color_space != "linear":
-                raise ValueError("normal and roughness channels require linear data")
+            _reject_if(self.color_space != "linear", "normal and roughness channels require linear data")
             if self.channel == "normal" and self.normal_convention != "opengl":
                 raise ValueError("normal channel requires explicit opengl tangent convention")
             if self.channel == "roughness" and self.normal_convention is not None:
@@ -145,8 +176,7 @@ class MaterialTexture:
         if len(self.repeat_m) != 2 or len(self.anchor) != 2:
             raise ValueError("repeat_m and anchor need two coordinates")
         repeat = tuple(_finite(v, "repeat_m") for v in self.repeat_m)
-        if min(repeat) <= 0:
-            raise ValueError("repeat_m must be positive metres")
+        _reject_if(min(repeat) <= 0, "repeat_m must be positive metres")
         object.__setattr__(self, "repeat_m", repeat)
         object.__setattr__(self, "anchor", tuple(_finite(v, "anchor") for v in self.anchor))
         if self.variation_seed is not None and (isinstance(self.variation_seed, bool) or not isinstance(self.variation_seed, int)):
@@ -188,8 +218,7 @@ class MaterialTexture:
                     raise ValueError("albedo/normal texture must be RGB or RGBA, not an ambiguous data image")
                 pixels = np.asarray(image.convert("RGBA"), dtype=np.float64) / 255.0
                 if self.channel == "normal":
-                    if np.any(pixels[..., 3] != 1):
-                        raise ValueError("normal data images must be opaque")
+                    _reject_if(np.any(pixels[..., 3] != 1), "normal data images must be opaque")
                     pixels[..., :3] = pixels[..., :3] * 2 - 1
                 else:
                     pixels[..., :3] = _linear(pixels[..., :3]) * pixels[..., 3:4]
@@ -336,8 +365,7 @@ class MaterialMask:
 
     def evaluate(self, fields: Mapping[str, tuple[np.ndarray, str]], classes: np.ndarray | None, valid: np.ndarray) -> np.ndarray:
         if self.operation == "classes":
-            if classes is None:
-                raise ValueError("class mask needs an aligned categorical input")
+            _reject_if(classes is None, "class mask needs an aligned categorical input")
             return np.isin(classes, self.class_ids) & valid
         if self.operation in {"range", "ramp"}:
             if self.field not in fields:
@@ -434,7 +462,7 @@ class TerrainMaterialRecipe:
     relief_strength: float = 0.0
     relief_azimuth: float = 315.0
     relief_altitude: float = 45.0
-    categorical: Any | None = None
+    categorical: _CategoricalRasterStyle | None = None
     relief_mode: str = "single"
 
     def __post_init__(self) -> None:
@@ -447,8 +475,7 @@ class TerrainMaterialRecipe:
         object.__setattr__(self, "relief_strength", _unit(self.relief_strength, "relief_strength"))
         for name in ("relief_azimuth", "relief_altitude"):
             object.__setattr__(self, name, _finite(getattr(self, name), name))
-        if not 0 <= self.relief_altitude <= 90:
-            raise ValueError("relief_altitude must be in [0, 90]")
+        _reject_if(not 0 <= self.relief_altitude <= 90, "relief_altitude must be in [0, 90]")
         if self.relief_mode not in {"single", "multidirectional"}:
             raise ValueError("relief_mode must be 'single' or 'multidirectional'")
         if self.categorical is not None and not isinstance(self.categorical, CategoricalRasterStyle):
@@ -473,7 +500,7 @@ class TerrainMaterialRecipe:
         }) for layer in self.layers))
 
     @classmethod
-    def land_cover(cls, categorical: Any, *, albedo: Sequence[int], texture: MaterialTexture | None = None,
+    def land_cover(cls, categorical: _CategoricalRasterStyle, *, albedo: Sequence[int], texture: MaterialTexture | None = None,
                    relief_strength: float = 0.0) -> TerrainMaterialRecipe:
         """Approachable preset using the same composable recipe contract."""
         return cls((TerrainMaterialLayer("ground", tuple(albedo), texture=texture),),
@@ -483,7 +510,7 @@ class TerrainMaterialRecipe:
     def rock_snow(cls, ground: TerrainMaterialLayer, rock: TerrainMaterialLayer, snow: TerrainMaterialLayer, *,
                   rock_slope_degrees: tuple[float, float], snow_elevation_m: tuple[float, float],
                   snow_slope_degrees: tuple[float, float], presentation: str = "protected",
-                  categorical: Any = None, relief_strength: float = 0.0,
+                  categorical: _OptionalCategoricalStyle = None, relief_strength: float = 0.0,
                   relief_mode: str = "single") -> TerrainMaterialRecipe:
         """Compose supplied surfaces with explicit, measured-unit transitions.
 
@@ -651,8 +678,7 @@ class TerrainMaterialRecipe:
         protected = np.zeros_like(valid)
         legend = None
         if self.categorical is not None:
-            if class_values is None:
-                raise ValueError("categorical presentation requires aligned class IDs")
+            _reject_if(class_values is None, "categorical presentation requires aligned class IDs")
             styled = self.categorical.apply(class_values, valid_mask=valid)
             protected = styled.valid_mask
             rgba[protected] = styled.rgba[protected]
@@ -660,8 +686,8 @@ class TerrainMaterialRecipe:
         rgba[~valid] = 0
         return PreparedTerrainMaterial(rgba, valid, slope, aspect, masks, protected, legend, self, grid, normals, roughness)
 
-    def bind(self, scene: Any, grid: MaterialGrid, *, classes: Any = None,
-             fields: Mapping[str, tuple[Any, str]] | None = None, derivative_halo: Any = None) -> Any:
+    def bind(self, scene: _SceneRecipe, grid: MaterialGrid, *, classes: Any = None,
+             fields: Mapping[str, tuple[Any, str]] | None = None, derivative_halo: Any = None) -> _SceneRecipe:
         """Return a SceneRecipe using the native terrain raster path.
 
         Inputs must already share this grid. Existing other raster sources are
@@ -681,14 +707,8 @@ class TerrainMaterialRecipe:
             from .alignment import _require_rasterio
             if _require_rasterio().crs.CRS.from_user_input(scene.terrain.crs) != _require_rasterio().crs.CRS.from_user_input(grid.crs):
                 raise ValueError("terrain and material grid CRS must agree")
-        h, w = prepared.valid_mask.shape
-        x, y = grid.origin
-        sx, sy = grid.spacing
-        bounds = (x - sx / 2, y - (h - .5) * sy, x + (w - .5) * sx, y + sy / 2)
-        metadata = dict(scene.terrain.metadata or {})
-        if metadata.get("bounds") is not None and tuple(metadata["bounds"]) != bounds:
-            raise ValueError("material grid sample centres do not match terrain bounds")
-        metadata.update(bounds=list(bounds), resolution=list(grid.spacing), width=w, height=h)
+        metadata = _bound_grid_metadata(scene, grid, prepared.valid_mask.shape,
+                                        "material grid sample centres do not match terrain bounds")
         terrain = replace(scene.terrain, crs=grid.crs, metadata=metadata, nodata_policy="preserve", style=style)
         furniture = scene.map_furniture or MapFurnitureLayer()
         if prepared.legend is not None:
@@ -742,25 +762,22 @@ class TerrainMaterialStyle:
     recipe: TerrainMaterialRecipe
     grid: MaterialGrid
     classes: Any = None
-    fields: Mapping[str, tuple[Any, str]] | None = None
+    if TYPE_CHECKING:
+        fields: Mapping[str, tuple[Any, str]]
+        def __init__(self, recipe: TerrainMaterialRecipe, grid: MaterialGrid, classes: Any = ...,
+                     fields: Mapping[str, tuple[Any, str]] | None = ..., derivative_halo: Any = ...) -> None: ...
+    else:
+        fields: Mapping[str, tuple[Any, str]] | None = None
     derivative_halo: Any = None
 
     def __post_init__(self) -> None:
         from types import MappingProxyType
         if self.classes is not None:
-            values = np.asarray(self.classes).copy()
-            values.flags.writeable = False
-            object.__setattr__(self, "classes", values)
-        fields = {}
-        for name, (values, units) in (self.fields or {}).items():
-            values = np.asarray(values).copy()
-            values.flags.writeable = False
-            fields[name] = values, units
+            object.__setattr__(self, "classes", _readonly_copy(self.classes))
+        fields = {name: (_readonly_copy(values), units) for name, (values, units) in (self.fields or {}).items()}
         object.__setattr__(self, "fields", MappingProxyType(fields))
         if self.derivative_halo is not None:
-            halo = np.asarray(self.derivative_halo).copy()
-            halo.flags.writeable = False
-            object.__setattr__(self, "derivative_halo", halo)
+            object.__setattr__(self, "derivative_halo", _readonly_copy(self.derivative_halo))
 
     def prepare(self, source: Any) -> PreparedTerrainMaterial:
         return self._prepare(source)
@@ -773,7 +790,7 @@ class TerrainMaterialStyle:
             source, self.grid, classes=self.classes, fields=self.fields,
             valid_mask=valid_mask, derivative_halo=self.derivative_halo))
 
-    def apply(self, source: Any, *, valid_mask: Any = None) -> Any:
+    def apply(self, source: Any, *, valid_mask: Any = None) -> _RasterStyleResult:
         from .raster_style import RasterStyleResult, _single
         result = self._prepare(source, valid_mask)
         if np.any(result.rgba[result.valid_mask, 3] != 255):
@@ -782,7 +799,7 @@ class TerrainMaterialStyle:
             "kind": "material", "entries": [], "presentation": self.recipe.presentation},
             heights=np.where(result.valid_mask, _single(source), np.nan).astype(np.float32))
 
-    def validate_scene(self, scene: Any) -> None:
+    def validate_scene(self, scene: _SceneRecipe) -> None:
         from .map_scene import RasterOverlay, _is_3d_camera_mode, _mapscene_effective_camera_mode, _load_raw_heightmap
         rasters = [layer for layer in scene.layers if isinstance(layer, RasterOverlay)]
         if isinstance(scene.terrain.style, TerrainMaterialStyle):

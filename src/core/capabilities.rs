@@ -79,11 +79,8 @@ impl CapabilitySet {
     pub fn negotiate(adapter_features: Features) -> Self {
         let wanted = Self::wants();
         let granted = wanted & adapter_features;
-        for (name, feature, consequence) in WANTED {
-            if !granted.contains(*feature) {
-                record_degradation("capability_absent", name, consequence);
-            }
-        }
+        apply_if!(for (name, feature, consequence) in WANTED; !granted.contains(*feature) =>
+                record_degradation("capability_absent", name, consequence));
         CapabilitySet {
             wanted,
             required: Features::empty(),
@@ -92,29 +89,24 @@ impl CapabilitySet {
     }
 
     pub fn wanted_names(&self) -> Vec<&'static str> {
-        WANTED
-            .iter()
-            .filter(|(_, f, _)| self.wanted.contains(*f))
-            .map(|(n, _, _)| *n)
-            .collect()
+        Self::feature_names(self.wanted)
     }
+
     pub fn granted_names(&self) -> Vec<&'static str> {
-        WANTED
-            .iter()
-            .filter(|(_, f, _)| self.granted.contains(*f))
-            .map(|(n, _, _)| *n)
-            .collect()
+        Self::feature_names(self.granted)
+    }
+
+    fn feature_names(features: Features) -> Vec<&'static str> {
+        WANTED.iter().filter(|(_, bit, _)| features.contains(*bit))
+            .map(|(name, _, _)| *name).collect()
     }
 
     /// Record a driver rejection of the negotiated request and downgrade to
     /// an empty optional-feature set for one retry.
     pub fn downgrade_after_request_failure(&mut self, error: &str) {
         record_degradation("capability_request_failed", "negotiated_features", error);
-        for (name, feature, consequence) in WANTED {
-            if self.granted.contains(*feature) {
-                record_degradation("capability_absent", name, consequence);
-            }
-        }
+        apply_if!(for (name, feature, consequence) in WANTED; self.granted.contains(*feature) =>
+                record_degradation("capability_absent", name, consequence));
         self.granted = Features::empty();
     }
 }
@@ -202,26 +194,21 @@ pub fn bindless_bc_atlas_supported(granted: Features) -> bool {
 /// on a config change, so recording at construction leaves frames 2..N silent
 /// and the certified settled frame carries nothing.
 pub fn record_bindless_bc_fallbacks(granted: Features) {
-    if bindless_bc_atlas_supported(granted) {
-        return;
-    }
-    if !granted.contains(Features::TEXTURE_COMPRESSION_BC) {
+    return_if!(bindless_bc_atlas_supported(granted));
+    apply_if!(!granted.contains(Features::TEXTURE_COMPRESSION_BC) =>
         record_degradation(
             "rendering_fallback",
             "terrain_vt_bc_atlas",
             "adapter lacks TEXTURE_COMPRESSION_BC; using raw RGBA8 atlas uploads",
-        );
-    }
-    if !granted.contains(Features::TEXTURE_BINDING_ARRAY)
+        ));
+    apply_if!(!granted.contains(Features::TEXTURE_BINDING_ARRAY)
         || !granted
-            .contains(Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
-    {
+            .contains(Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING) =>
         record_degradation(
             "rendering_fallback",
             "terrain_vt_bindless_atlas",
             "adapter lacks descriptor indexing; using the single-atlas compatibility path",
-        );
-    }
+        ));
 }
 
 #[cfg(test)]

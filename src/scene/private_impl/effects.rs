@@ -1,3 +1,4 @@
+use crate::core::gpu_types::QueueUpload as _;
 impl Scene {
     pub(super) fn render_reflections(
         &mut self,
@@ -8,21 +9,15 @@ impl Scene {
         let camera_up = glam::Vec3::Y;
         let projection = self.scene.proj;
 
-        let Some(ref mut renderer) = self.reflection_renderer else {
-            return Ok(());
-        };
+        let_or!(Some(ref mut renderer) = self.reflection_renderer => return Ok(()));
 
         let g = self.gpu_generation.checked_lease().map_err(|e| e.to_string())?;
 
-        if !self.reflections_enabled {
-            renderer.set_enabled(false);
-            renderer.upload_uniforms(&g.queue);
-            return Ok(());
-        }
+        exit_if!(!self.reflections_enabled =>
+            renderer.set_enabled(false), renderer.upload_uniforms(&g.queue); return Ok(()));
 
-        if renderer.bind_group().is_none() {
-            renderer.create_bind_group(&g.device, &self.tp.bgl_reflection);
-        }
+        apply_if!(renderer.bind_group().is_none() =>
+            renderer.create_bind_group(&g.device, &self.tp.bgl_reflection));
 
         renderer.update_reflection_camera(camera_pos, camera_target, camera_up, projection);
 
@@ -44,8 +39,7 @@ impl Scene {
             .scene
             .globals
             .to_uniforms(reflection_view, reflection_proj);
-        g.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&reflection_uniforms));
+        g.queue.write_value(&self.ubo, &reflection_uniforms);
 
         {
             let mut rp = renderer.begin_reflection_pass(encoder);
@@ -69,17 +63,15 @@ impl Scene {
                     .as_ref()
                     .unwrap_or(&self.bg4_dummy_cloud_shadows);
                 rp.set_bind_group(4, cloud_bg, &[]);
-                if let Some(reflection_bg) = renderer.bind_group() {
-                    rp.set_bind_group(5, reflection_bg, &[]);
-                }
+                apply_if!(let Some(reflection_bg) = renderer.bind_group() =>
+                    rp.set_bind_group(5, reflection_bg, &[]));
             }
             rp.set_vertex_buffer(0, self.vbuf.slice(..));
             rp.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             rp.draw_indexed(0..self.nidx, 0, 0..1);
         }
 
-        g.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&self.last_uniforms));
+        g.queue.write_value(&self.ubo, &self.last_uniforms);
 
         // Restore reflection sampling for the main pass
         renderer.set_enabled(true);
@@ -110,16 +102,7 @@ impl Scene {
         };
 
         // Create bind group for DOF
-        let color_storage_view = self.color.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("scene-color-storage"),
-            format: Some(wgpu::TextureFormat::Rgba8Unorm),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: None,
-            base_array_layer: 0,
-            array_layer_count: None,
-        });
+        let color_storage_view = color_storage_view(&self.color);
         dof_renderer.create_bind_group(
             &g.device,
             &self.color_view,
@@ -153,9 +136,7 @@ impl Scene {
         let g = self.gpu_generation.checked_lease().map_err(|e| e.to_string())?;
 
         // Create bind group for cloud shadow generation if needed
-        if cloud_renderer.bind_group.is_none() {
-            cloud_renderer.create_bind_group(&g.device);
-        }
+        apply_if!(cloud_renderer.bind_group.is_none() => cloud_renderer.create_bind_group(&g.device));
 
         // Upload cloud shadow uniforms
         cloud_renderer.upload_uniforms(&g.queue);
@@ -165,13 +146,12 @@ impl Scene {
         cloud_renderer.generate_shadows(encoder);
 
         // Create terrain bind group for cloud shadows if needed
-        if self.bg3_cloud_shadows.is_none() {
+        apply_if!(self.bg3_cloud_shadows.is_none() =>
             self.bg3_cloud_shadows = Some(self.tp.make_bg_cloud_shadows(
                 &g.device,
                 cloud_renderer.shadow_view(),
                 cloud_renderer.shadow_sampler(),
-            ));
-        }
+            )));
 
         Ok(())
     }

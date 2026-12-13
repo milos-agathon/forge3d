@@ -29,10 +29,12 @@
 // RELEVANT FILES: src/shaders/pt_inverse_loss.wgsl, src/shaders/pt_inverse_shade.wgsl,
 //                 src/path_tracing/inverse/params.rs
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+use crate::core::{gpu_types::{QueueUpload as _, DeviceSetup as _}, error::RenderError};
+use crate::core::gpu::{read_mapped, read_mapped_vec};
+use crate::path_tracing::compute::readback::{
+    copy_readback_rows, map_idle_readback, stage_readback, stage_texture_readback,
 };
+use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer, TrackedTexture};
 
 /// Scalar-slot count at the head of `u32_buf` (matches GRAD_SCALAR_SLOTS).
 pub const INV_SCALARS_LEN: usize = 8;
@@ -79,6 +81,7 @@ impl InverseBuffers {
         slots: u32,
         target_rgba: &[u8],
     ) -> Result<Self, RenderError> {
+        use crate::core::gpu_types::unmapped_buffer_descriptor;
         let px = (width as u64) * (height as u64);
         let texels = (alb_dims.0 as u64) * (alb_dims.1 as u64);
         let slots = slots.max(1);
@@ -87,60 +90,14 @@ impl InverseBuffers {
             | wgpu::BufferUsages::COPY_SRC;
         let v4_len = px + px * slots as u64 + px;
         let u32_len = INV_SCALARS_LEN as u64 + px + texels * 4;
-        let v4_buf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-v4"),
-                size: (v4_len * 16).max(16),
-                usage,
-                mapped_at_creation: false,
-            },
+        repeat_calls! { bind [function tracked_create_buffer; before (device) then (?)];
+            v4_buf => (&unmapped_buffer_descriptor("inv-v4", (v4_len * 16).max(16), usage)),
+            u32_buf => (&unmapped_buffer_descriptor("inv-u32", (u32_len * 4).max(4), usage)),
+        };
+        let target_tex = device.tracked_sampled_upload(
+            "inv-target", [width, height], wgpu::TextureFormat::Rgba8Unorm,
         )?;
-        let u32_buf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-u32"),
-                size: (u32_len * 4).max(4),
-                usage,
-                mapped_at_creation: false,
-            },
-        )?;
-        let target_tex = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("inv-target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &target_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            target_rgba,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&target_tex, target_rgba, width * 4, width, height);
         Ok(Self {
             v4_buf,
             u32_buf,
@@ -154,34 +111,14 @@ impl InverseBuffers {
     /// Re-write the observed beauty image (used by tests that synthesize the
     /// target on-device after construction).
     pub fn upload_target(&self, queue: &wgpu::Queue, width: u32, height: u32, rgba: &[u8]) {
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.target_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&self.target_tex, rgba, width * 4, width, height);
     }
 }
 
 /// Decode the scalar gradient region (f32 bit patterns stored through the
 /// CAS accumulators) into floats.
 pub fn decode_scalars(raw: &[u8]) -> Vec<f32> {
-    raw.chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect()
+    crate::util::map_collect(raw.chunks_exact(4), |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// Tracked staging readback of a raw buffer (host-visible only for the map).
@@ -192,26 +129,18 @@ pub fn read_buffer(
     offset: u64,
     size: u64,
 ) -> Result<Vec<u8>, RenderError> {
-    let staging = tracked_create_buffer(
+    let (staging, _) = stage_readback(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("inv-readback"),
-            size: size.max(4),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        queue,
+        ("inv-readback", "inv-readback-enc"),
+        size.max(4),
+        |encoder, staging| {
+            encoder.copy_buffer_to_buffer(buffer, offset, staging, 0, size);
         },
     )?;
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("inv-readback-enc"),
-    });
-    enc.copy_buffer_to_buffer(buffer, offset, &staging, 0, size);
-    queue.submit([enc.finish()]);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    crate::core::gpu::wait_for_device_idle(&device);
-    let out = slice.get_mapped_range().to_vec();
-    staging.unmap();
-    Ok(out)
+
+    let slice = map_idle_readback(device, &staging);
+    Ok(read_mapped_vec(&staging, &slice))
 }
 
 /// Tracked staging readback of a texture, row-unpadded.
@@ -221,58 +150,25 @@ pub fn read_texture(
     texture: &wgpu::Texture,
     bytes_per_texel: u32,
 ) -> Result<Vec<u8>, RenderError> {
+    use crate::core::gpu_types::extent_2d;
     let width = texture.width();
     let height = texture.height();
     let unpadded = width * bytes_per_texel;
     let padded =
         unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let staging = tracked_create_buffer(
+    let (staging, _) = stage_texture_readback(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("inv-tex-readback"),
-            size: padded as u64 * height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
+        queue,
+        ("inv-tex-readback", "inv-tex-readback-enc"),
+        texture,
+        extent_2d(width, height),
+        padded,
     )?;
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("inv-tex-readback-enc"),
+    let slice = map_idle_readback(device, &staging);
+    let out = read_mapped(&staging, &slice, |data| {
+        let capacity = unpadded as usize * height as usize;
+        copy_readback_rows(data, padded as usize, unpadded as usize, height as usize, capacity)
     });
-    enc.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::ImageCopyBuffer {
-            buffer: &staging,
-            layout: wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([enc.finish()]);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    crate::core::gpu::wait_for_device_idle(&device);
-    let out = {
-        let data = slice.get_mapped_range();
-        let mut rows = Vec::with_capacity(unpadded as usize * height as usize);
-        for y in 0..height as usize {
-            let start = y * padded as usize;
-            rows.extend_from_slice(&data[start..start + unpadded as usize]);
-        }
-        rows
-    };
-    staging.unmap();
     Ok(out)
 }
 

@@ -2,30 +2,12 @@ use crate::lighting::types::{GiSettings, GiTechnique};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "GiSettings")]
-#[derive(Clone)]
-pub struct PyGiSettings {
-    #[pyo3(get, set)]
-    pub technique: String,
-    #[pyo3(get, set)]
-    pub ibl_intensity: f32,
-    #[pyo3(get, set)]
-    pub ibl_rotation: f32,
-}
-
-#[cfg(feature = "extension-module")]
-#[pymethods]
-impl PyGiSettings {
-    #[new]
-    #[pyo3(signature = (technique="IBL", ibl_intensity=1.0, ibl_rotation=0.0))]
-    pub fn new(technique: &str, ibl_intensity: f32, ibl_rotation: f32) -> PyResult<Self> {
-        Ok(Self {
-            technique: technique.to_string(),
-            ibl_intensity,
-            ibl_rotation,
-        })
-    }
+lighting_parameters! {
+    "GiSettings" => PyGiSettings(
+        technique: &str = "IBL" => to_string,
+        ibl_intensity: f32 = 1.0,
+        ibl_rotation: f32 = 0.0,
+    )
 }
 
 impl PyGiSettings {

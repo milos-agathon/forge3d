@@ -75,12 +75,8 @@ pub fn procedural_page_format(family: u8) -> Result<PageFormat, String> {
 /// Synthesize the one page `key` names. Deterministic across platforms and
 /// runs; the only inputs are the metadata's seed/slot size and the key.
 pub fn procedural_page(metadata: &StoreMetadata, key: PageKey) -> Result<PageBytes, String> {
-    if u32::from(key.family) >= metadata.family_count {
-        return Err(format!(
-            "procedural VT family {} is out of range",
-            key.family
-        ));
-    }
+    reject_if!(u32::from(key.family) >= metadata.family_count =>
+        format!("procedural VT family {} is out of range", key.family));
     let format = procedural_page_format(key.family)?;
     let side = metadata.slot_size();
     let quadrants = procedural_page_quadrants(metadata.procedural_seed, key);
@@ -98,10 +94,9 @@ fn encode_quadrant_page(
     quadrants: &[[u8; 4]; 4],
 ) -> Result<Vec<u8>, String> {
     let half = side / 2;
-    if half.is_multiple_of(4) {
-        replicate_quadrant_blocks(format, side, half, quadrants)
-    } else {
-        encode_full_image(format, side, half, quadrants)
+    select_value! {
+        half.is_multiple_of(4) => replicate_quadrant_blocks(format, side, half, quadrants);
+        otherwise encode_full_image(format, side, half, quadrants),
     }
 }
 
@@ -117,22 +112,17 @@ fn replicate_quadrant_blocks(
     quadrants: &[[u8; 4]; 4],
 ) -> Result<Vec<u8>, String> {
     let mut units = Vec::with_capacity(quadrants.len());
-    for colour in quadrants {
-        units.push(match format {
-            PageFormat::Bc5Unorm => encode_bc5_rg8(&[colour[0], colour[1]].repeat(16), 4, 4)?,
-            PageFormat::Bc7Srgb | PageFormat::Bc7Unorm => {
-                encode_bc7_rgba8(&colour.repeat(16), 4, 4)?
-            }
-            other => return Err(format!("procedural VT pages cannot use {other:?}")),
-        });
-    }
+    push_each!(units, for colour in quadrants => match format {
+        PageFormat::Bc5Unorm => encode_bc5_rg8(&[colour[0], colour[1]].repeat(16), 4, 4)?,
+        PageFormat::Bc7Srgb | PageFormat::Bc7Unorm => {
+            encode_bc7_rgba8(&colour.repeat(16), 4, 4)?
+        }
+        other => return Err(format!("procedural VT pages cannot use {other:?}")),
+    });
     let blocks = side / 4;
     let mut data = Vec::with_capacity((blocks * blocks) as usize * 16);
-    for block_y in 0..blocks {
-        for block_x in 0..blocks {
-            data.extend_from_slice(&units[quadrant_index(half, block_x * 4, block_y * 4)]);
-        }
-    }
+    extend_slices!(data, for (block_y, block_x) in crate::util::grid_indices(0..blocks, 0..blocks) =>
+        &units[quadrant_index(half, block_x * 4, block_y * 4)]);
     Ok(data)
 }
 
@@ -148,20 +138,14 @@ fn encode_full_image(
     match format {
         PageFormat::Bc5Unorm => {
             let mut rg = Vec::with_capacity(texels * 2);
-            for y in 0..side {
-                for x in 0..side {
-                    rg.extend_from_slice(&quadrants[quadrant_index(half, x, y)][0..2]);
-                }
-            }
+            extend_slices!(rg, for (y, x) in crate::util::grid_indices(0..side, 0..side) =>
+                &quadrants[quadrant_index(half, x, y)][0..2]);
             encode_bc5_rg8(&rg, side, side)
         }
         PageFormat::Bc7Srgb | PageFormat::Bc7Unorm => {
             let mut rgba = Vec::with_capacity(texels * 4);
-            for y in 0..side {
-                for x in 0..side {
-                    rgba.extend_from_slice(&quadrants[quadrant_index(half, x, y)]);
-                }
-            }
+            extend_slices!(rgba, for (y, x) in crate::util::grid_indices(0..side, 0..side) =>
+                &quadrants[quadrant_index(half, x, y)]);
             encode_bc7_rgba8(&rgba, side, side)
         }
         other => Err(format!("procedural VT pages cannot use {other:?}")),
@@ -196,36 +180,32 @@ impl MaterializationBand {
     }
 }
 
-/// The store's explicit statement of which page keys it materializes.
-///
-/// Recorded in the store header (bytes 80..92) and in the manifest, so a
-/// reader can enumerate the keys that exist without scanning the directory
-/// and "mip N is complete" is a checked claim rather than an assumption.
-///
-/// A store may hold pages beyond the plan; it may never hold fewer, and both
-/// `write_packed_store` and `MmapPageStore::open` reject a file that does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MaterializationPlan {
-    /// Every page at `mip >= coarse_min_mip` exists, for every family. Equal
-    /// to `StoreMetadata::mip_count()` when the store makes no completeness
-    /// claim at all (see [`MaterializationPlan::none`]).
-    pub coarse_min_mip: u32,
-    /// Finer mips `0..=detail_max_mip` exist only inside the detail window.
-    pub detail_max_mip: u32,
-    /// Side length in pages of the centred detail window; 0 disables it.
-    pub detail_window_pages: u32,
+crate::core::record_with_constructor! {
+    /// The store's explicit statement of which page keys it materializes.
+    ///
+    /// Recorded in the store header (bytes 80..92) and in the manifest, so a
+    /// reader can enumerate the keys that exist without scanning the directory
+    /// and "mip N is complete" is a checked claim rather than an assumption.
+    ///
+    /// A store may hold pages beyond the plan; it may never hold fewer, and both
+    /// `write_packed_store` and `MmapPageStore::open` reject a file that does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MaterializationPlan {
+        /// Every page at `mip >= coarse_min_mip` exists, for every family. Equal
+        /// to `StoreMetadata::mip_count()` when the store makes no completeness
+        /// claim at all (see [`MaterializationPlan::none`]).
+        pub coarse_min_mip: u32 = 0,
+        /// Finer mips `0..=detail_max_mip` exist only inside the detail window.
+        pub detail_max_mip: u32 = 0,
+        /// Side length in pages of the centred detail window; 0 disables it.
+        pub detail_window_pages: u32 = 0,
+    }
+
+    /// Every page of the whole pyramid.
+    pub fn full_pyramid();
 }
 
 impl MaterializationPlan {
-    /// Every page of the whole pyramid.
-    pub fn full_pyramid() -> Self {
-        Self {
-            coarse_min_mip: 0,
-            detail_max_mip: 0,
-            detail_window_pages: 0,
-        }
-    }
-
     /// No completeness claim: the store holds exactly the pages handed to the
     /// packer and a reader must not assume any mip is complete.
     pub fn none(metadata: &StoreMetadata) -> Self {
@@ -238,25 +218,20 @@ impl MaterializationPlan {
 
     pub fn validate(&self, metadata: &StoreMetadata) -> Result<(), String> {
         let mip_count = metadata.mip_count();
-        if self.coarse_min_mip > mip_count {
-            return Err(format!(
+        reject_if!(self.coarse_min_mip > mip_count =>
+            format!(
                 "materialization plan coarse_min_mip {} exceeds the store's {mip_count} mip levels",
                 self.coarse_min_mip
             ));
-        }
         if self.detail_window_pages > 0 {
-            if self.coarse_min_mip == 0 {
-                return Err(
-                    "materialization plan declares a detail window but coarse_min_mip 0 already materializes every page"
-                        .to_string(),
-                );
-            }
-            if self.detail_max_mip >= self.coarse_min_mip {
-                return Err(format!(
+            reject_if!(self.coarse_min_mip == 0 =>
+                "materialization plan declares a detail window but coarse_min_mip 0 already materializes every page"
+                        .to_string());
+            reject_if!(self.detail_max_mip >= self.coarse_min_mip =>
+                format!(
                     "materialization plan detail_max_mip {} must be below coarse_min_mip {}",
                     self.detail_max_mip, self.coarse_min_mip
                 ));
-            }
         }
         Ok(())
     }
@@ -302,10 +277,9 @@ impl MaterializationPlan {
 
     /// Every declared page key, in band order.
     pub fn keys(&self, metadata: &StoreMetadata) -> Vec<PageKey> {
-        self.bands(metadata)
-            .into_iter()
-            .flat_map(|band| band.keys().collect::<Vec<_>>())
-            .collect()
+        crate::util::flat_map_collect(self.bands(metadata).into_iter(), |band| {
+            band.keys().collect::<Vec<_>>()
+        })
     }
 
     pub fn page_count(&self, metadata: &StoreMetadata) -> u64 {

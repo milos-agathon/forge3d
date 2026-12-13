@@ -4,8 +4,11 @@
 //! bit pattern, never by text. The fixed header and every page-index record
 //! are 64 bytes so readers can range-fetch the index without decoding pages.
 
+use crate::core::error::OrError as _;
 use super::predict::PlaneModel;
 use super::{F3dzError, F3dzResult};
+pub(super) use crate::util::{get_u16, get_u32, put_u16, put_u32};
+use crate::util::{get_u64, put_u64};
 
 pub const MAGIC: [u8; 4] = *b"F3DZ";
 pub const PAGE_MAGIC: [u8; 4] = *b"F3PG";
@@ -58,35 +61,25 @@ impl ContainerHeader {
         progressive: bool,
         height_datum: String,
     ) -> F3dzResult<Self> {
-        if width == 0 || height == 0 {
-            return Err(F3dzError::InvalidArgument(
-                "grid dimensions must be non-zero".to_string(),
-            ));
-        }
-        if tile_size == 0 || tile_size > MAX_GPU_PAGE_SIZE {
-            return Err(F3dzError::InvalidArgument(format!(
-                "tile_size must be in 1..={MAX_GPU_PAGE_SIZE}"
-            )));
-        }
-        if !epsilon.is_finite() || epsilon <= 0.0 {
-            return Err(F3dzError::InvalidArgument(
+        reject_if! {
+            via F3dzError::InvalidArgument;
+            width == 0 || height == 0 => "grid dimensions must be non-zero".to_string(),
+            tile_size == 0 || tile_size > MAX_GPU_PAGE_SIZE =>
+                format!("tile_size must be in 1..={MAX_GPU_PAGE_SIZE}"),
+            !epsilon.is_finite() || epsilon <= 0.0 =>
                 "epsilon must be finite and greater than zero".to_string(),
-            ));
         }
         let pages_x = width.div_ceil(u32::from(tile_size));
         let pages_y = height.div_ceil(u32::from(tile_size));
-        let page_count = pages_x
-            .checked_mul(pages_y)
-            .ok_or_else(|| F3dzError::InvalidArgument("page count overflow".to_string()))?;
-        let datum_len = u32::try_from(height_datum.len()).map_err(|_| {
-            F3dzError::InvalidArgument("height datum exceeds u32 length".to_string())
-        })?;
-        let index_offset = (FIXED_HEADER_LEN as u64)
-            .checked_add(u64::from(datum_len))
-            .ok_or_else(|| F3dzError::InvalidArgument("index offset overflow".to_string()))?;
+        let page_count = pages_x.checked_mul(pages_y)
+            .or_message(F3dzError::InvalidArgument, "page count overflow")?;
+        let datum_len = u32::try_from(height_datum.len())
+            .or_message(F3dzError::InvalidArgument, "height datum exceeds u32 length")?;
+        let index_offset = (FIXED_HEADER_LEN as u64).checked_add(u64::from(datum_len))
+            .or_message(F3dzError::InvalidArgument, "index offset overflow")?;
         let payload_offset = index_offset
             .checked_add(u64::from(page_count) * PAGE_INDEX_LEN as u64)
-            .ok_or_else(|| F3dzError::InvalidArgument("payload offset overflow".to_string()))?;
+            .ok_or_else(|| F3dzError::argument("payload offset overflow"))?;
         Ok(Self {
             flags: if progressive { FLAG_PROGRESSIVE } else { 0 },
             width,
@@ -110,22 +103,24 @@ impl ContainerHeader {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PageIndexEntry {
-    pub page_x: u32,
-    pub page_y: u32,
-    pub width: u16,
-    pub height: u16,
-    pub predictor_id: u8,
-    pub flags: u8,
-    pub payload_offset: u64,
-    pub payload_len: u32,
-    pub base_layer_len: u32,
-    pub crc32: u32,
-    pub max_abs_err: f32,
-    pub base_max_abs_err: f32,
-    pub sample_count: u32,
-    pub nan_count: u32,
+little_endian_record! {
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PageIndexEntry {
+        0 => pub page_x: u32,
+        4 => pub page_y: u32,
+        8 => pub width: u16,
+        10 => pub height: u16,
+        12 => pub predictor_id: u8,
+        13 => pub flags: u8,
+        16 => pub payload_offset: u64,
+        24 => pub payload_len: u32,
+        28 => pub base_layer_len: u32,
+        32 => pub crc32: u32,
+        36 => pub max_abs_err: f32,
+        40 => pub base_max_abs_err: f32,
+        44 => pub sample_count: u32,
+        48 => pub nan_count: u32,
+    }
 }
 
 impl PageIndexEntry {
@@ -143,6 +138,19 @@ impl PageIndexEntry {
 
     pub fn gpu_direct(&self) -> bool {
         self.flags & PAGE_FLAG_GPU_DIRECT != 0
+    }
+
+    pub(crate) fn payload_bounds(&self, page: usize) -> F3dzResult<(usize, usize)> {
+        let corrupt = |reason: &str| F3dzError::CorruptPage {
+            page,
+            reason: reason.to_string(),
+        };
+        let start = usize::try_from(self.payload_offset)
+            .map_err(|_| corrupt("payload offset exceeds usize"))?;
+        let end = start
+            .checked_add(self.payload_len as usize)
+            .ok_or_else(|| corrupt("payload range overflow"))?;
+        Ok((start, end))
     }
 }
 
@@ -186,33 +194,21 @@ pub(crate) fn validate_pages<'a>(
             page: page_index,
             reason,
         };
-        if entry.page_x != page_index as u32 % pages_x
-            || entry.page_y != page_index as u32 / pages_x
-        {
-            return Err(corrupt(
+        reject_if! {
+            via corrupt;
+            entry.page_x != page_index as u32 % pages_x || entry.page_y != page_index as u32 / pages_x =>
                 "page index entries must appear once in canonical row-major order".to_string(),
-            ));
-        }
-        if entry.payload_offset != expected_payload_offset {
-            return Err(corrupt(format!(
+            entry.payload_offset != expected_payload_offset => format!(
                 "payload offset is not canonical/contiguous: expected={expected_payload_offset} actual={}",
                 entry.payload_offset
-            )));
+            ),
         }
-        let start = usize::try_from(entry.payload_offset)
-            .map_err(|_| corrupt("payload offset exceeds usize".to_string()))?;
-        let end = start
-            .checked_add(entry.payload_len as usize)
-            .ok_or_else(|| corrupt("payload range overflow".to_string()))?;
+        let (start, end) = entry.payload_bounds(page_index)?;
         require_len(data, end)?;
         let payload = &data[start..end];
         let actual_crc = crc32(payload);
-        if actual_crc != entry.crc32 {
-            return Err(corrupt(format!(
-                "CRC mismatch: stored=0x{:08x} actual=0x{actual_crc:08x}",
-                entry.crc32
-            )));
-        }
+        reject_if!(actual_crc != entry.crc32 =>
+            corrupt(format!("CRC mismatch: stored=0x{:08x} actual=0x{actual_crc:08x}", entry.crc32)));
         expected_payload_offset = entry
             .payload_offset
             .checked_add(u64::from(entry.payload_len))
@@ -221,12 +217,10 @@ pub(crate) fn validate_pages<'a>(
             validate_page(header, entry, payload).map_err(|error| corrupt(error.to_string()))?;
         pages.push(page);
     }
-    if expected_payload_offset != data.len() as u64 {
-        return Err(F3dzError::InvalidHeader(format!(
-            "container has trailing or missing payload bytes: indexed_end={expected_payload_offset} actual={}",
-            data.len()
-        )));
-    }
+    reject_if!(expected_payload_offset != data.len() as u64 => F3dzError::InvalidHeader(format!(
+        "container has trailing or missing payload bytes: indexed_end={expected_payload_offset} actual={}",
+        data.len()
+    )));
     Ok(pages)
 }
 
@@ -236,111 +230,74 @@ fn validate_page<'a>(
     payload: &'a [u8],
 ) -> F3dzResult<ValidatedPage<'a>> {
     require_len(payload, PAGE_HEADER_LEN)?;
-    if payload[0..4] != PAGE_MAGIC {
-        return Err(F3dzError::InvalidArgument(
-            "page payload magic must be F3PG".to_string(),
-        ));
-    }
-    if get_u16(payload, 4) != VERSION {
-        return Err(F3dzError::InvalidArgument(
-            "page payload version mismatch".to_string(),
-        ));
-    }
-    if get_u16(payload, 6) != u16::from(entry.flags)
-        || get_u16(payload, 10) != 0
-        || get_u32(payload, 52) != 0
-    {
-        return Err(F3dzError::InvalidArgument(
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        payload[0..4] != PAGE_MAGIC => "page payload magic must be F3PG".to_string(),
+        get_u16(payload, 4) != VERSION => "page payload version mismatch".to_string(),
+        get_u16(payload, 6) != u16::from(entry.flags)
+            || get_u16(payload, 10) != 0
+            || get_u32(payload, 52) != 0 =>
             "page payload flags/reserved fields disagree with its container".to_string(),
-        ));
     }
     let predictor_id = payload[8];
     let enhancement_predictor = payload[9];
-    if !matches!(
-        predictor_id,
-        PREDICTOR_LORENZO | PREDICTOR_PLANE | PREDICTOR_ORDER_ZERO
-    ) || (header.progressive() && enhancement_predictor != PREDICTOR_PREVIOUS_LOD)
-        || (!header.progressive() && enhancement_predictor != predictor_id)
-    {
-        return Err(F3dzError::InvalidArgument(
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        !matches!(
+                predictor_id,
+                PREDICTOR_LORENZO | PREDICTOR_PLANE | PREDICTOR_ORDER_ZERO
+            ) || (header.progressive() && enhancement_predictor != PREDICTOR_PREVIOUS_LOD)
+                || (!header.progressive() && enhancement_predictor != predictor_id) =>
             "invalid base/enhancement predictor ids".to_string(),
-        ));
-    }
-    if predictor_id != entry.predictor_id {
-        return Err(F3dzError::InvalidArgument(
-            "payload predictor disagrees with page index".to_string(),
-        ));
-    }
-    if get_u32(payload, 32) != entry.sample_count {
-        return Err(F3dzError::InvalidArgument(
+        predictor_id != entry.predictor_id => "payload predictor disagrees with page index".to_string(),
+        get_u32(payload, 32) != entry.sample_count =>
             "page token count disagrees with page index".to_string(),
-        ));
     }
     let fine_step = f32::from_bits(get_u32(payload, 36));
     let base_step = f32::from_bits(get_u32(payload, 40));
-    if !fine_step.is_finite() || fine_step <= 0.0 || !base_step.is_finite() || base_step <= 0.0 {
-        return Err(F3dzError::InvalidArgument(
-            "invalid page quantization steps".to_string(),
-        ));
+    reject_if! {
+        !fine_step.is_finite() || fine_step <= 0.0 || !base_step.is_finite() || base_step <= 0.0 =>
+            F3dzError::argument("invalid page quantization steps"),
     }
     let expected_fine_step = header.epsilon * 2.0;
-    let expected_base_step = if header.progressive() {
-        header.epsilon * 8.0
-    } else {
-        expected_fine_step
-    };
-    if fine_step.to_bits() != expected_fine_step.to_bits()
-        || base_step.to_bits() != expected_base_step.to_bits()
-    {
-        return Err(F3dzError::InvalidArgument(format!(
-            "page quantization steps disagree with container epsilon: fine=0x{:08x}/0x{:08x} base=0x{:08x}/0x{:08x}",
-            fine_step.to_bits(), expected_fine_step.to_bits(), base_step.to_bits(), expected_base_step.to_bits()
-        )));
-    }
+    let expected_base_step = select_value!(header.progressive() =>
+        header.epsilon * 8.0; otherwise expected_fine_step);
+    reject_if!(fine_step.to_bits() != expected_fine_step.to_bits()
+        || base_step.to_bits() != expected_base_step.to_bits() => F3dzError::InvalidArgument(format!(
+        "page quantization steps disagree with container epsilon: fine=0x{:08x}/0x{:08x} base=0x{:08x}/0x{:08x}",
+        fine_step.to_bits(), expected_fine_step.to_bits(), base_step.to_bits(), expected_base_step.to_bits()
+    )));
     let base_scale = get_u32(payload, 44);
     let enhancement_scale = get_u32(payload, 48);
-    if base_scale == 0
-        || base_scale > i32::MAX as u32
-        || enhancement_scale == 0
-        || enhancement_scale > i32::MAX as u32
-    {
-        return Err(F3dzError::InvalidArgument(
-            "page residual scales must be in 1..=i32::MAX".to_string(),
-        ));
+    reject_if! {
+        base_scale == 0
+            || base_scale > i32::MAX as u32
+            || enhancement_scale == 0
+            || enhancement_scale > i32::MAX as u32 =>
+                F3dzError::argument("page residual scales must be in 1..=i32::MAX"),
     }
     let base_layer_len = get_u32(payload, 24) as usize;
     let enhancement_layer_len = get_u32(payload, 28) as usize;
-    let base_end = PAGE_HEADER_LEN
-        .checked_add(base_layer_len)
-        .ok_or_else(|| F3dzError::InvalidArgument("base page layer overflow".to_string()))?;
-    let payload_end = base_end
-        .checked_add(enhancement_layer_len)
-        .ok_or_else(|| F3dzError::InvalidArgument("enhancement page layer overflow".to_string()))?;
-    if base_end != entry.base_layer_len as usize || payload_end != payload.len() {
-        return Err(F3dzError::InvalidArgument(
+    let base_end = PAGE_HEADER_LEN.checked_add(base_layer_len)
+        .or_message(F3dzError::InvalidArgument, "base page layer overflow")?;
+    let payload_end = base_end.checked_add(enhancement_layer_len)
+        .or_message(F3dzError::InvalidArgument, "enhancement page layer overflow")?;
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        base_end != entry.base_layer_len as usize || payload_end != payload.len() =>
             "page layer lengths disagree with the index/payload".to_string(),
-        ));
-    }
-    if (header.base_only() || !header.progressive()) && enhancement_layer_len != 0 {
-        return Err(F3dzError::InvalidArgument(format!(
-            "page quality mode forbids enhancement bytes: {enhancement_layer_len}"
-        )));
-    }
-    if header.progressive() && !header.base_only() && enhancement_layer_len == 0 {
-        return Err(F3dzError::InvalidArgument(
+        (header.base_only() || !header.progressive()) && enhancement_layer_len != 0 =>
+            format!("page quality mode forbids enhancement bytes: {enhancement_layer_len}"),
+        header.progressive() && !header.base_only() && enhancement_layer_len == 0 =>
             "refined progressive page is missing its enhancement layer".to_string(),
-        ));
     }
     let plane = PlaneModel {
         x_slope: get_u32(payload, 12) as i32,
         y_slope: get_u32(payload, 16) as i32,
         intercept: get_u32(payload, 20) as i32,
     };
-    if predictor_id != PREDICTOR_PLANE && plane != PlaneModel::default() {
-        return Err(F3dzError::InvalidArgument(
-            "non-plane predictor carries non-zero plane coefficients".to_string(),
-        ));
-    }
+    reject_if!(predictor_id != PREDICTOR_PLANE && plane != PlaneModel::default() =>
+        F3dzError::argument("non-plane predictor carries non-zero plane coefficients"));
     Ok(ValidatedPage {
         entry,
         enhancement_predictor,
@@ -358,13 +315,12 @@ fn validate_page<'a>(
 /// are appended by the encoder after this prefix.
 pub fn write_prefix(header: &ContainerHeader, entries: &[PageIndexEntry]) -> F3dzResult<Vec<u8>> {
     validate_header(header)?;
-    if entries.len() != header.page_count as usize {
-        return Err(F3dzError::InvalidArgument(format!(
+    reject_if!(entries.len() != header.page_count as usize =>
+        F3dzError::InvalidArgument(format!(
             "page index length {} does not match header page_count {}",
             entries.len(),
             header.page_count
         )));
-    }
     let mut fixed = vec![0u8; FIXED_HEADER_LEN];
     fixed[0..4].copy_from_slice(&MAGIC);
     put_u16(&mut fixed, 4, VERSION);
@@ -376,42 +332,26 @@ pub fn write_prefix(header: &ContainerHeader, entries: &[PageIndexEntry]) -> F3d
     fixed[22] = header.predictor_id;
     put_u32(&mut fixed, 24, header.epsilon.to_bits());
     put_u32(&mut fixed, 28, header.page_count);
-    put_u32(
+    put_len_u32(
         &mut fixed,
         32,
-        u32::try_from(header.height_datum.len()).map_err(|_| {
-            F3dzError::InvalidArgument("height datum exceeds u32 length".to_string())
-        })?,
-    );
+        header.height_datum.len(),
+        "height datum exceeds u32 length",
+    )?;
     put_u64(&mut fixed, 36, header.index_offset);
     put_u64(&mut fixed, 44, header.payload_offset);
 
-    let mut checksum_input = fixed.clone();
-    checksum_input.extend_from_slice(header.height_datum.as_bytes());
-    put_u32(&mut fixed, 52, crc32(&checksum_input));
+    let checksum = header_crc(&fixed, header.height_datum.as_bytes());
+    put_u32(&mut fixed, 52, checksum);
 
     let capacity = usize::try_from(header.payload_offset)
-        .map_err(|_| F3dzError::InvalidArgument("payload offset exceeds usize".to_string()))?;
+        .map_err(|_| F3dzError::argument("payload offset exceeds usize"))?;
     let mut out = Vec::with_capacity(capacity);
-    out.extend_from_slice(&fixed);
-    out.extend_from_slice(header.height_datum.as_bytes());
+    extend_slices!(out; &fixed, header.height_datum.as_bytes());
     for entry in entries {
         validate_entry(header, entry)?;
         let mut raw = [0u8; PAGE_INDEX_LEN];
-        put_u32(&mut raw, 0, entry.page_x);
-        put_u32(&mut raw, 4, entry.page_y);
-        put_u16(&mut raw, 8, entry.width);
-        put_u16(&mut raw, 10, entry.height);
-        raw[12] = entry.predictor_id;
-        raw[13] = entry.flags;
-        put_u64(&mut raw, 16, entry.payload_offset);
-        put_u32(&mut raw, 24, entry.payload_len);
-        put_u32(&mut raw, 28, entry.base_layer_len);
-        put_u32(&mut raw, 32, entry.crc32);
-        put_u32(&mut raw, 36, entry.max_abs_err.to_bits());
-        put_u32(&mut raw, 40, entry.base_max_abs_err.to_bits());
-        put_u32(&mut raw, 44, entry.sample_count);
-        put_u32(&mut raw, 48, entry.nan_count);
+        entry.write_record(&mut raw);
         out.extend_from_slice(&raw);
     }
     debug_assert_eq!(out.len(), capacity);
@@ -420,47 +360,34 @@ pub fn write_prefix(header: &ContainerHeader, entries: &[PageIndexEntry]) -> F3d
 
 pub fn parse_prefix(data: &[u8]) -> F3dzResult<(ContainerHeader, Vec<PageIndexEntry>)> {
     require_len(data, FIXED_HEADER_LEN)?;
-    if data[0..4] != MAGIC {
-        return Err(F3dzError::InvalidHeader("magic must be F3DZ".to_string()));
-    }
+    reject_if!(data[0..4] != MAGIC => F3dzError::header("magic must be F3DZ"));
     let version = get_u16(data, 4);
-    if version != VERSION {
-        return Err(F3dzError::UnsupportedVersion(version));
-    }
-    if get_u16(data, 6) as usize != FIXED_HEADER_LEN {
-        return Err(F3dzError::InvalidHeader(
-            "fixed header length must be 64".to_string(),
-        ));
-    }
-    if data[23] != 0 || data[56..64].iter().any(|&byte| byte != 0) {
-        return Err(F3dzError::InvalidHeader(
-            "reserved header bytes must be zero".to_string(),
-        ));
+    reject_if! {
+        version != VERSION => F3dzError::UnsupportedVersion(version),
+        get_u16(data, 6) as usize != FIXED_HEADER_LEN =>
+            F3dzError::header("fixed header length must be 64"),
+        data[23] != 0 || data[56..64].iter().any(|&byte| byte != 0) =>
+            F3dzError::header("reserved header bytes must be zero"),
     }
     let datum_len = get_u32(data, 32) as usize;
     let index_offset = get_u64(data, 36);
     let payload_offset = get_u64(data, 44);
-    let datum_end = FIXED_HEADER_LEN
-        .checked_add(datum_len)
-        .ok_or_else(|| F3dzError::InvalidHeader("datum length overflow".to_string()))?;
+    let datum_end = FIXED_HEADER_LEN.checked_add(datum_len)
+        .or_message(F3dzError::InvalidHeader, "datum length overflow")?;
     require_len(data, datum_end)?;
-    if index_offset != datum_end as u64 {
-        return Err(F3dzError::InvalidHeader(
-            "index_offset does not follow height datum".to_string(),
-        ));
-    }
+    reject_if!(index_offset != datum_end as u64 =>
+        F3dzError::header("index_offset does not follow height datum"));
     let stored_crc = get_u32(data, 52);
-    let mut checksum_input = data[..FIXED_HEADER_LEN].to_vec();
-    put_u32(&mut checksum_input, 52, 0);
-    checksum_input.extend_from_slice(&data[FIXED_HEADER_LEN..datum_end]);
-    let actual_crc = crc32(&checksum_input);
-    if stored_crc != actual_crc {
-        return Err(F3dzError::InvalidHeader(format!(
+    let actual_crc = header_crc(
+        &data[..FIXED_HEADER_LEN],
+        &data[FIXED_HEADER_LEN..datum_end],
+    );
+    reject_if!(stored_crc != actual_crc =>
+        F3dzError::InvalidHeader(format!(
             "header CRC mismatch: stored=0x{stored_crc:08x} actual=0x{actual_crc:08x}"
         )));
-    }
     let height_datum = std::str::from_utf8(&data[FIXED_HEADER_LEN..datum_end])
-        .map_err(|_| F3dzError::InvalidHeader("height datum is not UTF-8".to_string()))?
+        .map_err(|_| F3dzError::header("height datum is not UTF-8"))?
         .to_string();
     let header = ContainerHeader {
         flags: get_u32(data, 8),
@@ -478,14 +405,11 @@ pub fn parse_prefix(data: &[u8]) -> F3dzResult<(ContainerHeader, Vec<PageIndexEn
     let expected_payload = header
         .index_offset
         .checked_add(u64::from(header.page_count) * PAGE_INDEX_LEN as u64)
-        .ok_or_else(|| F3dzError::InvalidHeader("page index overflow".to_string()))?;
-    if header.payload_offset != expected_payload {
-        return Err(F3dzError::InvalidHeader(
-            "payload_offset does not follow page index".to_string(),
-        ));
-    }
+        .ok_or_else(|| F3dzError::header("page index overflow"))?;
+    reject_if!(header.payload_offset != expected_payload =>
+        F3dzError::header("payload_offset does not follow page index"));
     let payload_start = usize::try_from(header.payload_offset)
-        .map_err(|_| F3dzError::InvalidHeader("payload offset exceeds usize".to_string()))?;
+        .map_err(|_| F3dzError::header("payload offset exceeds usize"))?;
     require_len(data, payload_start)?;
     let mut entries = Vec::with_capacity(header.page_count as usize);
     let mut offset = datum_end;
@@ -499,33 +423,17 @@ pub fn parse_prefix(data: &[u8]) -> F3dzResult<(ContainerHeader, Vec<PageIndexEn
                 reason: "reserved page-index bytes must be zero".to_string(),
             });
         }
-        let entry = PageIndexEntry {
-            page_x: get_u32(raw, 0),
-            page_y: get_u32(raw, 4),
-            width: get_u16(raw, 8),
-            height: get_u16(raw, 10),
-            predictor_id: raw[12],
-            flags: raw[13],
-            payload_offset: get_u64(raw, 16),
-            payload_len: get_u32(raw, 24),
-            base_layer_len: get_u32(raw, 28),
-            crc32: get_u32(raw, 32),
-            max_abs_err: f32::from_bits(get_u32(raw, 36)),
-            base_max_abs_err: f32::from_bits(get_u32(raw, 40)),
-            sample_count: get_u32(raw, 44),
-            nan_count: get_u32(raw, 48),
-        };
+        let entry = PageIndexEntry::read_record(raw);
         validate_entry(&header, &entry).map_err(|error| F3dzError::CorruptPage {
             page,
             reason: error.to_string(),
         })?;
         let pages_x = header.width.div_ceil(u32::from(header.tile_size));
-        if entry.page_x != page as u32 % pages_x || entry.page_y != page as u32 / pages_x {
-            return Err(F3dzError::CorruptPage {
+        reject_if!(entry.page_x != page as u32 % pages_x || entry.page_y != page as u32 / pages_x =>
+            F3dzError::CorruptPage {
                 page,
                 reason: "page index entries must appear once in canonical row-major order".into(),
             });
-        }
         entries.push(entry);
         offset = end;
     }
@@ -533,213 +441,129 @@ pub fn parse_prefix(data: &[u8]) -> F3dzResult<(ContainerHeader, Vec<PageIndexEn
 }
 
 fn validate_header(header: &ContainerHeader) -> F3dzResult<()> {
-    if header.width == 0 || header.height == 0 {
-        return Err(F3dzError::InvalidHeader(
-            "grid dimensions must be non-zero".to_string(),
-        ));
-    }
-    if header.tile_size == 0 || header.tile_size > MAX_GPU_PAGE_SIZE {
-        return Err(F3dzError::InvalidHeader(format!(
-            "tile_size must be in 1..={MAX_GPU_PAGE_SIZE}"
-        )));
-    }
-    if !header.epsilon.is_finite() || header.epsilon <= 0.0 {
-        return Err(F3dzError::InvalidHeader(
+    reject_if! {
+        via F3dzError::InvalidHeader;
+        header.width == 0 || header.height == 0 => "grid dimensions must be non-zero".to_string(),
+        header.tile_size == 0 || header.tile_size > MAX_GPU_PAGE_SIZE =>
+            format!("tile_size must be in 1..={MAX_GPU_PAGE_SIZE}"),
+        !header.epsilon.is_finite() || header.epsilon <= 0.0 =>
             "epsilon must be finite and greater than zero".to_string(),
-        ));
     }
-    let expected_count = header
-        .width
-        .div_ceil(u32::from(header.tile_size))
-        .checked_mul(header.height.div_ceil(u32::from(header.tile_size)))
-        .ok_or_else(|| F3dzError::InvalidHeader("page count overflow".to_string()))?;
-    if header.page_count != expected_count {
-        return Err(F3dzError::InvalidHeader(format!(
+    let expected_count = header.width.div_ceil(u32::from(header.tile_size)).checked_mul(header.height.div_ceil(u32::from(header.tile_size)))
+        .or_message(F3dzError::InvalidHeader, "page count overflow")?;
+    reject_if! {
+        via F3dzError::InvalidHeader;
+        header.page_count != expected_count => format!(
             "page_count {} does not match grid-derived count {expected_count}",
             header.page_count
-        )));
-    }
-    if header.flags & !(FLAG_PROGRESSIVE | FLAG_BASE_ONLY) != 0 {
-        return Err(F3dzError::InvalidHeader(
+        ),
+        header.flags & !(FLAG_PROGRESSIVE | FLAG_BASE_ONLY) != 0 =>
             "unknown container flag bits are set".to_string(),
-        ));
-    }
-    if header.base_only() && !header.progressive() {
-        return Err(F3dzError::InvalidHeader(
+        header.base_only() && !header.progressive() =>
             "base-only flag requires progressive flag".to_string(),
-        ));
     }
     Ok(())
 }
 
 fn validate_entry(header: &ContainerHeader, entry: &PageIndexEntry) -> F3dzResult<()> {
-    if entry.width == 0
-        || entry.height == 0
-        || entry.width > header.tile_size
-        || entry.height > header.tile_size
-    {
-        return Err(F3dzError::InvalidArgument(
-            "page dimensions exceed tile_size or are zero".to_string(),
-        ));
+    reject_if! {
+        entry.width == 0
+            || entry.height == 0
+            || entry.width > header.tile_size
+            || entry.height > header.tile_size =>
+                F3dzError::argument("page dimensions exceed tile_size or are zero"),
     }
     let pages_x = header.width.div_ceil(u32::from(header.tile_size));
     let pages_y = header.height.div_ceil(u32::from(header.tile_size));
-    if entry.page_x >= pages_x || entry.page_y >= pages_y {
-        return Err(F3dzError::InvalidArgument(
-            "page coordinates are outside the container grid".to_string(),
-        ));
-    }
+    reject_if!(entry.page_x >= pages_x || entry.page_y >= pages_y =>
+        F3dzError::argument("page coordinates are outside the container grid"));
     let expected_width = (header.width - entry.page_x * u32::from(header.tile_size))
         .min(u32::from(header.tile_size));
     let expected_height = (header.height - entry.page_y * u32::from(header.tile_size))
         .min(u32::from(header.tile_size));
-    if u32::from(entry.width) != expected_width || u32::from(entry.height) != expected_height {
-        return Err(F3dzError::InvalidArgument(
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        u32::from(entry.width) != expected_width || u32::from(entry.height) != expected_height =>
             "page dimensions do not match their grid-edge extent".to_string(),
-        ));
-    }
-    if entry.predictor_id > PREDICTOR_ORDER_ZERO {
-        return Err(F3dzError::InvalidArgument(
-            "unknown page predictor id".to_string(),
-        ));
+        entry.predictor_id > PREDICTOR_ORDER_ZERO => "unknown page predictor id".to_string(),
     }
     let sample_count = u32::from(entry.width) * u32::from(entry.height);
-    if entry.sample_count != sample_count || entry.nan_count > sample_count {
-        return Err(F3dzError::InvalidArgument(
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        entry.sample_count != sample_count || entry.nan_count > sample_count =>
             "page sample/nodata counts are inconsistent".to_string(),
-        ));
-    }
-    if entry.payload_offset < header.payload_offset {
-        return Err(F3dzError::InvalidArgument(
+        entry.payload_offset < header.payload_offset =>
             "page payload precedes payload region".to_string(),
-        ));
-    }
-    if entry.payload_len == 0
-        || entry.base_layer_len == 0
-        || entry.base_layer_len > entry.payload_len
-    {
-        return Err(F3dzError::InvalidArgument(
+        entry.payload_len == 0
+            || entry.base_layer_len == 0
+            || entry.base_layer_len > entry.payload_len =>
             "page payload lengths are inconsistent".to_string(),
-        ));
     }
-    entry
-        .payload_offset
-        .checked_add(u64::from(entry.payload_len))
-        .ok_or_else(|| F3dzError::InvalidArgument("page payload range overflow".to_string()))?;
-    if !entry.max_abs_err.is_finite()
-        || entry.max_abs_err < 0.0
-        || !entry.base_max_abs_err.is_finite()
-        || entry.base_max_abs_err < 0.0
-    {
-        return Err(F3dzError::InvalidArgument(
+    entry.payload_offset.checked_add(u64::from(entry.payload_len))
+        .or_message(F3dzError::InvalidArgument, "page payload range overflow")?;
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        !entry.max_abs_err.is_finite()
+            || entry.max_abs_err < 0.0
+            || !entry.base_max_abs_err.is_finite()
+            || entry.base_max_abs_err < 0.0 =>
             "page error fields must be finite and non-negative".to_string(),
-        ));
-    }
-    if entry.flags
-        & !(PAGE_FLAG_PROGRESSIVE | PAGE_FLAG_BASE_ONLY | PAGE_FLAG_GPU_FAST | PAGE_FLAG_GPU_DIRECT)
-        != 0
-    {
-        return Err(F3dzError::InvalidArgument(
+        entry.flags
+            & !(PAGE_FLAG_PROGRESSIVE | PAGE_FLAG_BASE_ONLY | PAGE_FLAG_GPU_FAST | PAGE_FLAG_GPU_DIRECT)
+            != 0 =>
             "unknown page flag bits are set".to_string(),
-        ));
-    }
-    if entry.progressive() != header.progressive() || entry.base_only() != header.base_only() {
-        return Err(F3dzError::InvalidArgument(
+        entry.progressive() != header.progressive() || entry.base_only() != header.base_only() =>
             "page quality flags disagree with the container header".to_string(),
-        ));
-    }
-    if entry.gpu_fast() && entry.predictor_id == PREDICTOR_LORENZO && entry.nan_count != 0 {
-        return Err(F3dzError::InvalidArgument(
+        entry.gpu_fast() && entry.predictor_id == PREDICTOR_LORENZO && entry.nan_count != 0 =>
             "fast-path Lorenzo page cannot contain nodata".to_string(),
-        ));
-    }
-    if entry.gpu_direct() && !entry.gpu_fast() {
-        return Err(F3dzError::InvalidArgument(
+        entry.gpu_direct() && !entry.gpu_fast() =>
             "direct-token GPU page must also declare the low-barrier path".to_string(),
-        ));
-    }
-    if !entry.progressive() && entry.base_layer_len != entry.payload_len {
-        return Err(F3dzError::InvalidArgument(
+        !entry.progressive() && entry.base_layer_len != entry.payload_len =>
             "non-progressive page must contain exactly one layer".to_string(),
-        ));
-    }
-    if entry.max_abs_err > header.epsilon {
-        return Err(F3dzError::InvalidArgument(
+        entry.max_abs_err > header.epsilon =>
             "page max_abs_err exceeds the declared epsilon".to_string(),
-        ));
     }
-    let base_bound = if entry.progressive() {
-        header.epsilon * 4.0
-    } else {
-        header.epsilon
-    };
-    if entry.base_max_abs_err > base_bound {
-        return Err(F3dzError::InvalidArgument(
-            "page base_max_abs_err exceeds its declared bound".to_string(),
-        ));
-    }
+    let base_bound = select_value!(entry.progressive() =>
+        header.epsilon * 4.0; otherwise header.epsilon);
+    reject_if!(entry.base_max_abs_err > base_bound =>
+        F3dzError::argument("page base_max_abs_err exceeds its declared bound"));
     Ok(())
 }
 
-fn require_len(data: &[u8], needed: usize) -> F3dzResult<()> {
-    if data.len() < needed {
-        Err(F3dzError::Truncated {
+pub(super) fn require_len(data: &[u8], needed: usize) -> F3dzResult<()> {
+    result_if!(
+        unless data.len() < needed => (),
+        F3dzError::Truncated {
             needed,
             available: data.len(),
-        })
-    } else {
-        Ok(())
-    }
+        },
+    )
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
 }
 
-fn get_u16(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([data[offset], data[offset + 1]])
+fn header_crc(fixed: &[u8], datum: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(&fixed[..52]);
+    crc.update(&[0; 4]);
+    crc.update(&fixed[56..]);
+    crc.update(datum);
+    crc.sum()
 }
 
-fn get_u32(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ])
-}
-
-fn get_u64(data: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-        data[offset + 4],
-        data[offset + 5],
-        data[offset + 6],
-        data[offset + 7],
-    ])
-}
-
-fn put_u16(data: &mut [u8], offset: usize, value: u16) {
-    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(data: &mut [u8], offset: usize, value: u32) {
-    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(data: &mut [u8], offset: usize, value: u64) {
-    data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+pub(super) fn put_len_u32(
+    data: &mut [u8],
+    offset: usize,
+    len: usize,
+    error: &str,
+) -> F3dzResult<()> {
+    let len = u32::try_from(len).map_err(|_| F3dzError::InvalidArgument(error.to_string()))?;
+    put_u32(data, offset, len);
+    Ok(())
 }
 
 #[cfg(test)]

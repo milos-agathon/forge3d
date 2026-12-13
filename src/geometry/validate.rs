@@ -10,23 +10,12 @@ use glam::Vec3;
 use super::MeshBuffers;
 
 /// Basic statistics collected for a mesh.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MeshStats {
     pub vertex_count: usize,
     pub triangle_count: usize,
     pub bbox_min: [f32; 3],
     pub bbox_max: [f32; 3],
-}
-
-impl Default for MeshStats {
-    fn default() -> Self {
-        Self {
-            vertex_count: 0,
-            triangle_count: 0,
-            bbox_min: [0.0; 3],
-            bbox_max: [0.0; 3],
-        }
-    }
 }
 
 /// Issue categories detected by validation.
@@ -74,21 +63,15 @@ pub fn validate_mesh(mesh: &MeshBuffers) -> MeshValidationReport {
 }
 
 fn compute_stats(mesh: &MeshBuffers) -> MeshStats {
-    if mesh.positions.is_empty() {
-        return MeshStats::default();
-    }
+    return_if!(mesh.positions.is_empty() => MeshStats::default());
 
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
 
     for pos in &mesh.positions {
         for i in 0..3 {
-            if pos[i] < min[i] {
-                min[i] = pos[i];
-            }
-            if pos[i] > max[i] {
-                max[i] = pos[i];
-            }
+            apply_if!(pos[i] < min[i] => min[i] = pos[i]);
+            apply_if!(pos[i] > max[i] => max[i] = pos[i])
         }
     }
 
@@ -103,9 +86,7 @@ fn compute_stats(mesh: &MeshBuffers) -> MeshStats {
 fn detect_degenerate_triangles(mesh: &MeshBuffers, issues: &mut Vec<MeshValidationIssue>) {
     let mut triangle_index = 0usize;
     for chunk in mesh.indices.chunks_exact(3) {
-        if chunk.len() < 3 {
-            break;
-        }
+        break_if!(chunk.len() < 3);
         let (i0, i1, i2) = (chunk[0], chunk[1], chunk[2]);
         if i0 == i1 || i1 == i2 || i0 == i2 {
             issues.push(MeshValidationIssue::DegenerateTriangle {
@@ -119,19 +100,16 @@ fn detect_degenerate_triangles(mesh: &MeshBuffers, issues: &mut Vec<MeshValidati
         let p1 = Vec3::from(mesh.positions[i1 as usize]);
         let p2 = Vec3::from(mesh.positions[i2 as usize]);
         let cross = (p1 - p0).cross(p2 - p0);
-        if cross.length_squared() <= 1e-12 {
+        apply_if!(cross.length_squared() <= 1e-12 =>
             issues.push(MeshValidationIssue::DegenerateTriangle {
                 triangle: triangle_index,
-            });
-        }
+            }));
         triangle_index += 1;
     }
 }
 
 fn detect_duplicate_vertices(mesh: &MeshBuffers, issues: &mut Vec<MeshValidationIssue>) {
-    if mesh.positions.is_empty() {
-        return;
-    }
+    return_if!(mesh.positions.is_empty());
     let mut seen = BTreeMap::new();
     let eps = 1e-6;
     for (idx, pos) in mesh.positions.iter().enumerate() {
@@ -156,9 +134,7 @@ fn detect_non_manifold_edges(
     invalid_indices: &[u32],
     issues: &mut Vec<MeshValidationIssue>,
 ) {
-    if mesh.indices.len() < 3 {
-        return;
-    }
+    return_if!(mesh.indices.len() < 3);
 
     let mut invalid = BTreeMap::new();
     for &idx in invalid_indices {
@@ -168,18 +144,13 @@ fn detect_non_manifold_edges(
     let mut edge_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
 
     for chunk in mesh.indices.chunks_exact(3) {
-        if chunk.len() < 3 {
-            continue;
-        }
+        continue_if!(chunk.len() < 3);
         let tri = (chunk[0], chunk[1], chunk[2]);
-        if tri.0 == tri.1 || tri.1 == tri.2 || tri.0 == tri.2 {
-            continue;
-        }
-        if invalid.contains_key(&tri.0)
-            || invalid.contains_key(&tri.1)
-            || invalid.contains_key(&tri.2)
-        {
-            continue;
+        continue_if! {
+            tri.0 == tri.1 || tri.1 == tri.2 || tri.0 == tri.2,
+            invalid.contains_key(&tri.0)
+                || invalid.contains_key(&tri.1)
+                || invalid.contains_key(&tri.2),
         }
 
         add_edge(&mut edge_counts, tri.0, tri.1);
@@ -188,9 +159,7 @@ fn detect_non_manifold_edges(
     }
 
     for (edge, count) in edge_counts {
-        if count > 2 {
-            issues.push(MeshValidationIssue::NonManifoldEdge { edge, count });
-        }
+        apply_if!(count > 2 => issues.push(MeshValidationIssue::NonManifoldEdge { edge, count }))
     }
 }
 

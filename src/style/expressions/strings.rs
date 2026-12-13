@@ -9,18 +9,13 @@ pub(super) fn eval_concat(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
     Some(Value::String(result))
 }
 
-pub(super) fn eval_downcase(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    let s = dispatch::evaluate_expression(arr.get(1)?, ctx)?
-        .as_str()?
-        .to_lowercase();
-    Some(Value::String(s))
-}
-
-pub(super) fn eval_upcase(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    let s = dispatch::evaluate_expression(arr.get(1)?, ctx)?
-        .as_str()?
-        .to_uppercase();
-    Some(Value::String(s))
+pub(super) fn eval_string_case(
+    arr: &[Value],
+    ctx: &EvalContext,
+    convert: fn(&str) -> String,
+) -> Option<Value> {
+    let value = dispatch::evaluate_expression(arr.get(1)?, ctx)?;
+    Some(Value::String(convert(value.as_str()?)))
 }
 
 pub(super) fn eval_to_number(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
@@ -29,11 +24,7 @@ pub(super) fn eval_to_number(arr: &[Value], ctx: &EvalContext) -> Option<Value> 
         Value::Number(n) => n.as_f64()?,
         Value::String(s) => s.parse().ok()?,
         Value::Bool(b) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
+            flag_value!(float * b)
         }
         _ => return None,
     };
@@ -60,13 +51,12 @@ pub(super) fn eval_to_boolean(arr: &[Value], ctx: &EvalContext) -> Option<Value>
 pub(super) fn eval_to_color(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
     let val = dispatch::evaluate_expression(arr.get(1)?, ctx)?;
     if let Some(s) = val.as_str() {
-        if let Some(rgba) = parse_color_to_array(s) {
+        apply_if!(let Some(rgba) = parse_color_to_array(s) =>
             return Some(Value::Array(
                 rgba.iter()
                     .map(|v| Value::Number(serde_json::Number::from_f64(*v as f64).unwrap()))
                     .collect(),
-            ));
-        }
+            )));
     }
     Some(val)
 }

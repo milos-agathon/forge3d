@@ -22,8 +22,7 @@ mod upload;
 
 pub use types::{ImageImportConfig, ImageSourceFormat, ImportedTextureInfo};
 
-use crate::core::error::{RenderError, RenderResult};
-use crate::core::memory_tracker::global_tracker;
+use crate::core::{error::{RenderError, RenderResult}, memory_tracker::global_tracker};
 use decode::decode_image_file;
 use std::path::Path;
 use upload::{create_texture_for_import, upload_rgba_data_to_texture};
@@ -48,34 +47,26 @@ pub fn import_image_to_texture(
 ) -> RenderResult<ImportedTextureInfo> {
     let path = image_path.as_ref();
 
-    if !path.exists() {
-        return Err(RenderError::io(format!(
+    reject_if! {
+        !path.exists() => RenderError::io(format!(
             "Image file not found: {}",
             path.display()
-        )));
-    }
+        )),
 
-    if config.generate_mipmaps {
-        return Err(RenderError::Upload(
-            "External image mipmap generation is unsupported".into(),
-        ));
-    }
-    if !matches!(
-        config.target_format,
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
-    ) {
-        return Err(RenderError::Upload(
-            "External images require RGBA8 texture format".into(),
-        ));
+        config.generate_mipmaps =>
+            RenderError::upload("External image mipmap generation is unsupported"),
+        !matches!(
+            config.target_format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+        ) => RenderError::upload("External images require RGBA8 texture format"),
     }
     let (rgba_data, width, height, source_format) = decode_image_file(path, &config)?;
 
-    if width > config.max_dimension || height > config.max_dimension {
-        return Err(RenderError::Upload(format!(
+    reject_if!(width > config.max_dimension || height > config.max_dimension =>
+        RenderError::Upload(format!(
             "Image dimensions {}x{} exceed maximum allowed {}x{}",
             width, height, config.max_dimension, config.max_dimension
         )));
-    }
 
     let texture_size = (width as u64) * (height as u64) * 4;
     let _metrics = global_tracker().get_metrics();
@@ -104,12 +95,7 @@ pub fn probe_image_info(
 ) -> RenderResult<(u32, u32, ImageSourceFormat)> {
     let path = image_path.as_ref();
 
-    if !path.exists() {
-        return Err(RenderError::io(format!(
-            "Image file not found: {}",
-            path.display()
-        )));
-    }
+    reject_if!(!path.exists() => RenderError::io(format!("Image file not found: {}", path.display())));
 
     let (_, width, height, format) = decode_image_file(path, &ImageImportConfig::default())?;
     Ok((width, height, format))

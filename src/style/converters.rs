@@ -1,59 +1,42 @@
 //! Converters from Mapbox Style properties to forge3d native styles.
 
 use crate::labels::LabelStyle;
-use crate::style::types::{LayoutProps, PaintProps, StyleLayer};
+use crate::style::types::{ColorValue, LayoutProps, NumberValue, PaintProps, StyleLayer};
 use crate::vector::api::VectorStyle;
+
+fn apply_color(target: &mut [f32; 4], color: &Option<ColorValue>) {
+    apply_if!(let Some(rgba) = color.as_ref().and_then(ColorValue::to_rgba) => *target = rgba)
+}
 
 /// Convert paint properties to VectorStyle for polygons/lines.
 pub fn paint_to_vector_style(paint: &PaintProps) -> VectorStyle {
     let mut style = VectorStyle::default();
 
     // Fill color
-    if let Some(ref color) = paint.fill_color {
-        if let Some(rgba) = color.to_rgba() {
-            style.fill_color = rgba;
-        }
-    }
+    apply_color(&mut style.fill_color, &paint.fill_color);
 
     // Fill opacity modifies alpha
-    if let Some(opacity) = paint.fill_opacity {
-        style.fill_color[3] *= opacity;
-    }
+    apply_if!(let Some(opacity) = paint.fill_opacity => style.fill_color[3] *= opacity);
 
     // Fill outline color -> stroke color
-    if let Some(ref color) = paint.fill_outline_color {
-        if let Some(rgba) = color.to_rgba() {
-            style.stroke_color = rgba;
-        }
-    }
+    apply_color(&mut style.stroke_color, &paint.fill_outline_color);
 
     // Line color
-    if let Some(ref color) = paint.line_color {
-        if let Some(rgba) = color.to_rgba() {
-            style.stroke_color = rgba;
-            // For lines, stroke is primary, use same for fill
-            style.fill_color = rgba;
-        }
+    if let Some(rgba) = paint.line_color.as_ref().and_then(ColorValue::to_rgba) {
+        style.stroke_color = rgba;
+        // For lines, stroke is primary, use same for fill
+        style.fill_color = rgba;
     }
 
     // Line opacity modifies stroke alpha
-    if let Some(opacity) = paint.line_opacity {
-        style.stroke_color[3] *= opacity;
-    }
+    apply_if!(let Some(opacity) = paint.line_opacity => style.stroke_color[3] *= opacity);
 
     // Line width
-    if let Some(ref width) = paint.line_width {
-        if let Some(w) = width.as_f32() {
-            style.stroke_width = w;
-        }
-    }
+    apply_if!(let Some(w) = paint.line_width.as_ref().and_then(NumberValue::as_f32) =>
+        style.stroke_width = w);
 
     // Circle color -> fill color (for points)
-    if let Some(ref color) = paint.circle_color {
-        if let Some(rgba) = color.to_rgba() {
-            style.fill_color = rgba;
-        }
-    }
+    apply_color(&mut style.fill_color, &paint.circle_color);
 
     // Circle radius -> point size
     if let Some(radius) = paint.circle_radius {
@@ -61,9 +44,7 @@ pub fn paint_to_vector_style(paint: &PaintProps) -> VectorStyle {
     }
 
     // Circle opacity
-    if let Some(opacity) = paint.circle_opacity {
-        style.fill_color[3] *= opacity;
-    }
+    apply_if!(let Some(opacity) = paint.circle_opacity => style.fill_color[3] *= opacity);
 
     style
 }
@@ -73,35 +54,19 @@ pub fn layout_to_label_style(layout: &LayoutProps, paint: &PaintProps) -> LabelS
     let mut style = LabelStyle::default();
 
     // Text size
-    if let Some(ref size) = layout.text_size {
-        if let Some(s) = size.as_f32() {
-            style.size = s;
-        }
-    }
+    apply_if!(let Some(s) = layout.text_size.as_ref().and_then(NumberValue::as_f32) => style.size = s);
 
     // Text color
-    if let Some(ref color) = paint.text_color {
-        if let Some(rgba) = color.to_rgba() {
-            style.color = rgba;
-        }
-    }
+    apply_color(&mut style.color, &paint.text_color);
 
     // Text opacity modifies alpha
-    if let Some(opacity) = paint.text_opacity {
-        style.color[3] *= opacity;
-    }
+    apply_if!(let Some(opacity) = paint.text_opacity => style.color[3] *= opacity);
 
     // Halo color
-    if let Some(ref color) = paint.text_halo_color {
-        if let Some(rgba) = color.to_rgba() {
-            style.halo_color = rgba;
-        }
-    }
+    apply_color(&mut style.halo_color, &paint.text_halo_color);
 
     // Halo width
-    if let Some(width) = paint.text_halo_width {
-        style.halo_width = width;
-    }
+    apply_if!(let Some(width) = paint.text_halo_width => style.halo_width = width);
 
     // Text offset
     if let Some(ref offset) = layout.text_offset {

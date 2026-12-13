@@ -1,6 +1,5 @@
 use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct StreamingEvidence {
@@ -38,20 +37,11 @@ impl StreamingProgressSnapshot {
     }
 
     fn progress_state(self) -> [u64; 12] {
-        [
-            self.tiles_requested,
-            self.loader_completed,
-            self.tiles_uploaded,
-            self.pending_ring_tiles,
-            self.loader_pending,
-            self.resident_fine_tiles,
-            self.resident_ancestor_tiles,
-            self.loaded_ring_tiles,
-            self.page_table_updates,
-            self.coarse_prefilled,
-            self.ancestor_fallbacks,
-            self.required_leaf_tiles,
-        ]
+        field_values!(self;
+            tiles_requested, loader_completed, tiles_uploaded, pending_ring_tiles, loader_pending,
+            resident_fine_tiles, resident_ancestor_tiles, loaded_ring_tiles, page_table_updates,
+            coarse_prefilled, ancestor_fallbacks, required_leaf_tiles,
+        )
     }
 }
 
@@ -64,12 +54,10 @@ impl StreamingEvidence {
         let previous = self
             .previous
             .ok_or_else(|| "ORBIS streaming evidence has no pre-frame baseline".to_string())?;
-        if snapshot.bounded_step != previous.bounded_step.saturating_add(1) {
-            return Err(format!(
-                "ORBIS streaming bounded-step sequence did not advance exactly once: previous={}, current={}",
-                previous.bounded_step, snapshot.bounded_step
-            ));
-        }
+        reject_if!(snapshot.bounded_step != previous.bounded_step.saturating_add(1) => format!(
+            "ORBIS streaming bounded-step sequence did not advance exactly once: previous={}, current={}",
+            previous.bounded_step, snapshot.bounded_step
+        ));
         self.frames += 1;
         self.bounded_poll_frames += 1;
         self.progress_frames +=
@@ -82,30 +70,33 @@ impl StreamingEvidence {
     }
 }
 
-/// Physical measurements for a completed ORBIS descent. There is no public
-/// constructor and no optional/default value: a scene publishes this object
-/// only after the submitted GPU projection and depth readbacks complete.
-#[pyclass(module = "forge3d._forge3d", name = "GlobeMetrics")]
-#[derive(Clone)]
-pub struct GlobeMetrics {
-    max_vertex_jitter_px: f64,
-    naive_max_vertex_jitter_px: f64,
-    jitter_sample_count: u64,
-    peak_gpu_visible_bytes: u64,
-    lod_crack_pixels: u64,
-    crack_boundary_samples: u64,
-    crack_depth_variance: f64,
-    rendered_frames: u64,
-    bounded_poll_frames: u64,
-    streaming_progress_frames: u64,
-    pending_streaming_frames: u64,
-    coarse_fallback_frames: u64,
-    max_stream_uploads_per_frame: u64,
-    adapter_name: String,
-    adapter_backend: String,
-    adapter_vendor: u32,
-    adapter_device_type: String,
-    software_fallback: bool,
+crate::py_types::mapped_result! {
+    /// Physical measurements for a completed ORBIS descent. There is no public
+    /// constructor and no optional/default value: a scene publishes this object
+    /// only after the submitted GPU projection and depth readbacks complete.
+    #[pyclass(get_all, module = "forge3d._forge3d", name = "GlobeMetrics")]
+    #[derive(Clone)]
+    pub struct GlobeMetrics {
+        max_vertex_jitter_px: f64,
+        naive_max_vertex_jitter_px: f64,
+        jitter_sample_count: u64,
+        peak_gpu_visible_bytes: u64,
+        lod_crack_pixels: u64,
+        crack_boundary_samples: u64,
+        crack_depth_variance: f64,
+        rendered_frames: u64,
+        bounded_poll_frames: u64,
+        streaming_progress_frames: u64,
+        pending_streaming_frames: u64,
+        coarse_fallback_frames: u64,
+        max_stream_uploads_per_frame: u64,
+        adapter_name: String,
+        adapter_backend: String,
+        adapter_vendor: u32,
+        adapter_device_type: String,
+        software_fallback: bool,
+    }
+    unknown_key = |key: &str| PyKeyError::new_err(key.to_owned());
 }
 
 impl GlobeMetrics {
@@ -116,59 +107,44 @@ impl GlobeMetrics {
         adapter: wgpu::AdapterInfo,
         software_fallback: bool,
     ) -> Result<Self, String> {
-        if !physical.max_vertex_jitter_px.is_finite()
-            || !physical.naive_max_vertex_jitter_px.is_finite()
-            || physical.jitter_sample_count < 32
-        {
-            return Err("ORBIS jitter evidence is incomplete or non-finite".into());
-        }
-        if peak_gpu_visible_bytes == 0 {
-            return Err("ORBIS allocation capture reported no GPU-visible bytes".into());
-        }
-        if physical.max_vertex_jitter_px >= 0.5 {
-            return Err(format!(
+        reject_if! {
+            !physical.max_vertex_jitter_px.is_finite()
+                || !physical.naive_max_vertex_jitter_px.is_finite()
+                || physical.jitter_sample_count < 32 =>
+                "ORBIS jitter evidence is incomplete or non-finite".into(),
+            peak_gpu_visible_bytes == 0 =>
+                "ORBIS allocation capture reported no GPU-visible bytes".into(),
+            physical.max_vertex_jitter_px >= 0.5 => format!(
                 "ORBIS camera-relative jitter {:.9} px is not below 0.5 px",
                 physical.max_vertex_jitter_px
-            ));
-        }
-        if physical.naive_max_vertex_jitter_px
-            <= physical.max_vertex_jitter_px * 10.0
-        {
-            return Err(format!(
+            ),
+            physical.naive_max_vertex_jitter_px
+                <= physical.max_vertex_jitter_px * 10.0 => format!(
                 "ORBIS absolute-ECEF-f32 control was not materially worse: production={:.9} px, naive={:.9} px",
                 physical.max_vertex_jitter_px, physical.naive_max_vertex_jitter_px
-            ));
-        }
-        if peak_gpu_visible_bytes >= 512 * 1024 * 1024 {
-            return Err(format!(
+            ),
+            peak_gpu_visible_bytes >= 512 * 1024 * 1024 => format!(
                 "ORBIS measured GPU-visible peak {peak_gpu_visible_bytes} bytes is not below 512 MiB"
-            ));
-        }
-        if physical.crack_boundary_samples < 64
-            || !physical.crack_depth_variance.is_finite()
-            || physical.crack_depth_variance <= 0.0
-        {
-            return Err("ORBIS depth/coverage boundary evidence is incomplete".into());
-        }
-        if physical.lod_crack_pixels != 0 {
-            return Err(format!(
+            ),
+            physical.crack_boundary_samples < 64
+                || !physical.crack_depth_variance.is_finite()
+                || physical.crack_depth_variance <= 0.0 =>
+                "ORBIS depth/coverage boundary evidence is incomplete".into(),
+            physical.lod_crack_pixels != 0 => format!(
                 "ORBIS measured {} uncovered projected ring-boundary pixels",
                 physical.lod_crack_pixels
-            ));
-        }
-        if streaming.frames == 0 || streaming.bounded_poll_frames != streaming.frames {
-            return Err("ORBIS streaming did not execute one bounded poll on every waypoint frame".into());
-        }
-        if streaming.progress_frames > streaming.frames {
-            return Err("ORBIS streaming progress count exceeds rendered frames".into());
+            ),
+            streaming.frames == 0 || streaming.bounded_poll_frames != streaming.frames =>
+                "ORBIS streaming did not execute one bounded poll on every waypoint frame".into(),
+            streaming.progress_frames > streaming.frames =>
+                "ORBIS streaming progress count exceeds rendered frames".into(),
         }
         // A deliberately short custom path can complete before an ancestor is
         // needed. The counts remain measured (including an honest zero); the
         // dedicated default-descent acceptance test requires both pending and
         // coarse-fallback frames.
-        if software_fallback || adapter.device_type == wgpu::DeviceType::Cpu {
-            return Err("ORBIS metrics require a physical non-software GPU adapter".into());
-        }
+        reject_if!(software_fallback || adapter.device_type == wgpu::DeviceType::Cpu =>
+            "ORBIS metrics require a physical non-software GPU adapter".into());
         Ok(Self {
             max_vertex_jitter_px: physical.max_vertex_jitter_px,
             naive_max_vertex_jitter_px: physical.naive_max_vertex_jitter_px,
@@ -286,80 +262,11 @@ impl GlobeMetrics {
         ))
     }
 
-    #[getter]
-    fn max_vertex_jitter_px(&self) -> f64 { self.max_vertex_jitter_px }
-    #[getter]
-    fn naive_max_vertex_jitter_px(&self) -> f64 { self.naive_max_vertex_jitter_px }
-    #[getter]
-    fn jitter_sample_count(&self) -> u64 { self.jitter_sample_count }
-    #[getter]
-    fn peak_gpu_visible_bytes(&self) -> u64 { self.peak_gpu_visible_bytes }
-    #[getter]
-    fn lod_crack_pixels(&self) -> u64 { self.lod_crack_pixels }
-    #[getter]
-    fn crack_boundary_samples(&self) -> u64 { self.crack_boundary_samples }
-    #[getter]
-    fn crack_depth_variance(&self) -> f64 { self.crack_depth_variance }
-    #[getter]
-    fn rendered_frames(&self) -> u64 { self.rendered_frames }
-    #[getter]
-    fn bounded_poll_frames(&self) -> u64 { self.bounded_poll_frames }
-    #[getter]
-    fn streaming_progress_frames(&self) -> u64 { self.streaming_progress_frames }
-    #[getter]
-    fn pending_streaming_frames(&self) -> u64 { self.pending_streaming_frames }
-    #[getter]
-    fn coarse_fallback_frames(&self) -> u64 { self.coarse_fallback_frames }
-    #[getter]
-    fn max_stream_uploads_per_frame(&self) -> u64 { self.max_stream_uploads_per_frame }
-    #[getter]
-    fn adapter_name(&self) -> &str { &self.adapter_name }
-    #[getter]
-    fn adapter_backend(&self) -> &str { &self.adapter_backend }
-    #[getter]
-    fn adapter_vendor(&self) -> u32 { self.adapter_vendor }
-    #[getter]
-    fn adapter_device_type(&self) -> &str { &self.adapter_device_type }
-    #[getter]
-    fn software_fallback(&self) -> bool { self.software_fallback }
-
     fn __getitem__(&self, key: &str) -> PyResult<PyObject> {
-        Python::with_gil(|py| match key {
-            "max_vertex_jitter_px" => Ok(self.max_vertex_jitter_px.into_py(py)),
-            "naive_max_vertex_jitter_px" => Ok(self.naive_max_vertex_jitter_px.into_py(py)),
-            "jitter_sample_count" => Ok(self.jitter_sample_count.into_py(py)),
-            "peak_gpu_visible_bytes" => Ok(self.peak_gpu_visible_bytes.into_py(py)),
-            "lod_crack_pixels" => Ok(self.lod_crack_pixels.into_py(py)),
-            "crack_boundary_samples" => Ok(self.crack_boundary_samples.into_py(py)),
-            "crack_depth_variance" => Ok(self.crack_depth_variance.into_py(py)),
-            "rendered_frames" => Ok(self.rendered_frames.into_py(py)),
-            "bounded_poll_frames" => Ok(self.bounded_poll_frames.into_py(py)),
-            "streaming_progress_frames" => Ok(self.streaming_progress_frames.into_py(py)),
-            "pending_streaming_frames" => Ok(self.pending_streaming_frames.into_py(py)),
-            "coarse_fallback_frames" => Ok(self.coarse_fallback_frames.into_py(py)),
-            "max_stream_uploads_per_frame" => Ok(self.max_stream_uploads_per_frame.into_py(py)),
-            "adapter_name" => Ok(self.adapter_name.clone().into_py(py)),
-            "adapter_backend" => Ok(self.adapter_backend.clone().into_py(py)),
-            "adapter_vendor" => Ok(self.adapter_vendor.into_py(py)),
-            "adapter_device_type" => Ok(self.adapter_device_type.clone().into_py(py)),
-            "software_fallback" => Ok(self.software_fallback.into_py(py)),
-            _ => Err(PyKeyError::new_err(key.to_string())),
-        })
+        Python::with_gil(|py| self.value_for_key(py, key))
     }
 
     fn as_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let out = PyDict::new_bound(py);
-        for key in [
-            "max_vertex_jitter_px", "naive_max_vertex_jitter_px", "jitter_sample_count",
-            "peak_gpu_visible_bytes", "lod_crack_pixels", "crack_boundary_samples",
-            "crack_depth_variance", "rendered_frames", "bounded_poll_frames",
-            "streaming_progress_frames",
-            "pending_streaming_frames", "coarse_fallback_frames",
-            "max_stream_uploads_per_frame", "adapter_name", "adapter_backend",
-            "adapter_vendor", "adapter_device_type", "software_fallback",
-        ] {
-            out.set_item(key, self.__getitem__(key)?)?;
-        }
-        Ok(out.into())
+        self.as_dict_impl(py)
     }
 }

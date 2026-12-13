@@ -17,7 +17,8 @@
 //!   therefore a *convention shared with the oracle*, not a prediction of Earth
 //!   rotation — nobody can predict UT1 to a second decades ahead.
 
-use super::{AstroError, MAX_YEAR, MIN_YEAR};
+use crate::util::{days_in_month, is_leap_year};
+use super::{assets::cached_asset, AstroError, MAX_YEAR, MIN_YEAR};
 use std::sync::OnceLock;
 
 const DELTA_T_DATA: &str = include_str!("../../assets/astro/delta_t_fit.dat");
@@ -42,11 +43,9 @@ impl UtcDateTime {
         minute: u8,
         second: f64,
     ) -> Result<Self, AstroError> {
-        if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
-            return Err(AstroError::OutsideValidityWindow);
-        }
-        let max_day = days_in_month(year, month).ok_or(AstroError::InvalidDateTime)?;
-        if day == 0
+        reject_if!(!(MIN_YEAR..=MAX_YEAR).contains(&year) => AstroError::OutsideValidityWindow);
+        let max_day = days_in_month(year, u32::from(month)).ok_or(AstroError::InvalidDateTime)?;
+        reject_if!(day == 0
             || day > max_day
             || hour > 23
             || minute > 59
@@ -55,10 +54,7 @@ impl UtcDateTime {
                 && !((60.0..61.0).contains(&second)
                     && hour == 23
                     && minute == 59
-                    && is_positive_leap_second_day(year, month, day)))
-        {
-            return Err(AstroError::InvalidDateTime);
-        }
+                    && is_positive_leap_second_day(year, month, day))) => AstroError::InvalidDateTime);
         Ok(Self {
             year,
             month,
@@ -71,49 +67,32 @@ impl UtcDateTime {
 
     pub fn decimal_year(self) -> f64 {
         let elapsed_days: u32 = (1..self.month)
-            .map(|month| u32::from(days_in_month(self.year, month).unwrap_or(0)))
+            .map(|month| u32::from(days_in_month(self.year, u32::from(month)).unwrap_or(0)))
             .sum::<u32>()
             + u32::from(self.day - 1);
         let day_fraction =
             (f64::from(self.hour) + (f64::from(self.minute) + self.second / 60.0) / 60.0) / 24.0;
         self.year as f64
             + (elapsed_days as f64 + day_fraction)
-                / if is_leap_year(self.year) {
-                    366.0
-                } else {
-                    365.0
-                }
+                / select_value!(is_leap_year(self.year) => 366.0; otherwise 365.0)
     }
 
     pub fn components(self) -> (i32, u8, u8, u8, u8, f64) {
-        (
-            self.year,
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
-        )
+        field_values!(tuple self; year, month, day, hour, minute, second)
     }
 }
 
 pub fn julian_day_utc(utc: UtcDateTime) -> f64 {
     julian_day_midnight(utc)
         + elapsed_utc_seconds(utc)
-            / if is_positive_leap_second_day(utc.year, utc.month, utc.day) {
-                86_401.0
-            } else {
-                86_400.0
-            }
+            / select_value!(is_positive_leap_second_day(utc.year, utc.month, utc.day) =>
+                86_401.0; otherwise 86_400.0)
 }
 
 fn julian_day_midnight(utc: UtcDateTime) -> f64 {
     let mut year = utc.year;
     let mut month = i32::from(utc.month);
-    if month <= 2 {
-        year -= 1;
-        month += 12;
-    }
+    apply_if!(all month <= 2; year -= 1, month += 12);
     let a = year.div_euclid(100);
     let b = 2 - a + a.div_euclid(4);
     (365.25 * f64::from(year + 4716)).floor()
@@ -181,46 +160,35 @@ struct LeapSecond {
 }
 
 fn leap_seconds() -> Result<&'static [LeapSecond], AstroError> {
+    fn invalid() -> AstroError {
+        AstroError::InvalidData("leap_seconds.dat")
+    }
+
+    fn field<T: std::str::FromStr>(
+        values: &mut std::str::SplitWhitespace<'_>,
+    ) -> Result<T, AstroError> {
+        values.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())
+    }
+
     static LEAP_SECONDS: OnceLock<Result<Vec<LeapSecond>, AstroError>> = OnceLock::new();
-    LEAP_SECONDS
-        .get_or_init(|| {
-            LEAP_SECOND_DATA
-                .lines()
-                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-                .map(|line| {
-                    let mut values = line.split_whitespace();
-                    let invalid = || AstroError::InvalidData("leap_seconds.dat");
-                    let entry = LeapSecond {
-                        year: values
-                            .next()
-                            .ok_or_else(invalid)?
-                            .parse()
-                            .map_err(|_| invalid())?,
-                        month: values
-                            .next()
-                            .ok_or_else(invalid)?
-                            .parse()
-                            .map_err(|_| invalid())?,
-                        day: values
-                            .next()
-                            .ok_or_else(invalid)?
-                            .parse()
-                            .map_err(|_| invalid())?,
-                        offset: values
-                            .next()
-                            .ok_or_else(invalid)?
-                            .parse()
-                            .map_err(|_| invalid())?,
-                    };
-                    if values.next().is_some() {
-                        return Err(invalid());
-                    }
-                    Ok(entry)
-                })
-                .collect()
-        })
-        .as_deref()
-        .map_err(Clone::clone)
+    cached_asset(&LEAP_SECONDS, || {
+        LEAP_SECOND_DATA
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .map(|line| {
+                let mut values = line.split_whitespace();
+                let entry = LeapSecond {
+                    year: field(&mut values)?,
+                    month: field(&mut values)?,
+                    day: field(&mut values)?,
+                    offset: field(&mut values)?,
+                };
+                reject_if!(values.next().is_some() => invalid());
+                Ok(entry)
+            })
+            .collect()
+    })
+    .map(Vec::as_slice)
 }
 
 fn is_positive_leap_second_day(year: i32, month: u8, day: u8) -> bool {
@@ -236,7 +204,7 @@ fn is_positive_leap_second_day(year: i32, month: u8, day: u8) -> bool {
 
 fn delta_t_fit() -> Result<&'static [PolynomialFit], AstroError> {
     static FIT: OnceLock<Result<Vec<PolynomialFit>, AstroError>> = OnceLock::new();
-    FIT.get_or_init(|| {
+    cached_asset(&FIT, || {
         DELTA_T_DATA
             .lines()
             .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
@@ -246,9 +214,7 @@ fn delta_t_fit() -> Result<&'static [PolynomialFit], AstroError> {
                     .map(str::parse)
                     .collect::<Result<_, _>>()
                     .map_err(|_| AstroError::InvalidData("delta_t_fit.dat"))?;
-                if values.len() < 4 {
-                    return Err(AstroError::InvalidData("delta_t_fit.dat"));
-                }
+                reject_if!(values.len() < 4 => AstroError::InvalidData("delta_t_fit.dat"));
                 Ok(PolynomialFit {
                     start: values[0],
                     end: values[1],
@@ -258,22 +224,7 @@ fn delta_t_fit() -> Result<&'static [PolynomialFit], AstroError> {
             })
             .collect()
     })
-    .as_deref()
-    .map_err(Clone::clone)
-}
-
-const fn is_leap_year(year: i32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-const fn days_in_month(year: i32, month: u8) -> Option<u8> {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 if is_leap_year(year) => Some(29),
-        2 => Some(28),
-        _ => None,
-    }
+    .map(Vec::as_slice)
 }
 
 #[cfg(test)]

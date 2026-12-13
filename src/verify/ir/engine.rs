@@ -1,6 +1,6 @@
-use super::value::{Place, Root};
-use super::{EntryContract, ProofAlarm, Value};
+use super::{value::{Place, Root}, EntryContract, ProofAlarm, Value};
 use crate::verify::contract::{DimensionContract, InputContract, InvariantContract};
+use crate::verify::domain::Interval;
 use naga::{BinaryOperator, Expression, Handle, Statement};
 use std::collections::HashMap;
 
@@ -121,10 +121,9 @@ impl Evaluator<'_> {
             aliases,
             values: HashMap::new(),
             relations: HashMap::new(),
-            place_relations: arg_norm_min
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, minimum)| {
+            place_relations: crate::util::filter_map_collect(
+                arg_norm_min.into_iter().enumerate(),
+                |(index, minimum)| {
                     minimum.filter(|minimum| *minimum > 0.0).map(|_| {
                         (
                             Place {
@@ -134,13 +133,12 @@ impl Evaluator<'_> {
                             Relation::NonZeroNorm,
                         )
                     })
-                })
-                .collect(),
+                },
+            ),
             index_within: HashMap::new(),
-            abs_min: arg_abs_min
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, minimum)| {
+            abs_min: crate::util::filter_map_collect(
+                arg_abs_min.into_iter().enumerate(),
+                |(index, minimum)| {
                     minimum.map(|minimum| {
                         (
                             Place {
@@ -150,8 +148,8 @@ impl Evaluator<'_> {
                             minimum,
                         )
                     })
-                })
-                .collect(),
+                },
+            ),
             expr_abs_min: HashMap::new(),
         };
         for (_, local) in function.local_variables.iter() {
@@ -167,7 +165,7 @@ impl Evaluator<'_> {
             frame.locals.push(value);
         }
         if self.has_pinned_determinism_source() {
-            if let Some(value) = self.summarize_direct_return(function_ref, &frame) {
+            apply_if!(let Some(value) = self.summarize_direct_return(function_ref, &frame) =>
                 return Ok(Flow {
                     returns: vec![Returned {
                         value: Some(value),
@@ -179,8 +177,7 @@ impl Evaluator<'_> {
                             .map_or(1, |handle| self.expression_line(function_ref, handle)),
                     }],
                     ..Flow::default()
-                });
-            }
+                }));
         }
         self.exec_block(function_ref, &function.body, vec![frame])
     }
@@ -197,9 +194,8 @@ impl Evaluator<'_> {
             for mut state in states {
                 match statement {
                     Statement::Emit(range) => {
-                        for handle in range.clone() {
-                            self.eval_expr(function_ref, &mut state, handle)?;
-                        }
+                        try_each!(handle in range.clone() =>
+                            self.eval_expr(function_ref, &mut state, handle));
                         next.push(state);
                     }
                     Statement::Store { pointer, value } => {
@@ -212,20 +208,14 @@ impl Evaluator<'_> {
                             Value::Pointer(place) => Some(place.clone()),
                             _ => None,
                         };
-                        if !self.store(&mut state, place, stored_value) {
-                            self.alarm_expr(
-                                function_ref,
-                                *pointer,
-                                "unsupported_ir",
+                        apply_if!(!self.store(&mut state, place, stored_value) =>
+                            self.alarm_unsupported(function_ref, *pointer,
                                 "store target is not a supported pointer",
-                            );
-                        }
+                            ));
                         if let Some(target) = target {
-                            if let Some(relation) = relation {
+                            apply_if!(let Some(relation) = relation =>
                                 state.place_relations.insert(target, relation);
-                            } else {
-                                state.place_relations.remove(&target);
-                            }
+                                otherwise state.place_relations.remove(&target));
                         }
                         next.push(state);
                     }
@@ -240,13 +230,7 @@ impl Evaluator<'_> {
                             self.eval_expr(function_ref, &mut state, *coordinate)?;
                         if let Some(array_index) = array_index {
                             let layer = self.eval_expr(function_ref, &mut state, *array_index)?;
-                            coordinate_value = match coordinate_value {
-                                Value::Composite(mut coordinates) => {
-                                    coordinates.push(layer);
-                                    Value::Composite(coordinates)
-                                }
-                                coordinate => Value::Composite(vec![coordinate, layer]),
-                            };
+                            coordinate_value = image_coordinate_with_layer(coordinate_value, layer);
                         }
                         let _ = self.image_load(
                             function_ref,
@@ -263,18 +247,14 @@ impl Evaluator<'_> {
                             ..
                         }) = self.place_of_expr(function_ref, *image)
                         else {
-                            self.alarm_expr(
-                                function_ref,
-                                *image,
-                                "unsupported_ir",
+                            self.alarm_unsupported(function_ref, *image,
                                 "textureStore target is not a global image",
                             );
                             next.push(state);
                             continue;
                         };
-                        if let Value::Image { sample, .. } = &mut state.globals[index] {
-                            **sample = stored;
-                        }
+                        apply_if!(let Value::Image { sample, .. } = &mut state.globals[index] =>
+                            **sample = stored);
                         next.push(state);
                     }
                     Statement::If {
@@ -290,10 +270,7 @@ impl Evaluator<'_> {
                                 can_true,
                             } => (can_false, can_true),
                             _ => {
-                                self.alarm_expr(
-                                    function_ref,
-                                    *condition,
-                                    "unsupported_ir",
+                                self.alarm_unsupported(function_ref, *condition,
                                     "if condition is not boolean",
                                 );
                                 (true, true)
@@ -352,9 +329,8 @@ impl Evaluator<'_> {
                             .map(|handle| self.eval_expr(function_ref, &mut state, *handle))
                             .collect::<anyhow::Result<Vec<_>>>()?;
                         let mut aliases = Vec::new();
-                        let args: Vec<Value> = raw_args
-                            .into_iter()
-                            .map(|value| match value {
+                        let args: Vec<Value> =
+                            crate::util::map_collect(raw_args.into_iter(), |value| match value {
                                 Value::Pointer(place) => {
                                     let value = self
                                         .load(&state, Value::Pointer(place.clone()))
@@ -367,8 +343,7 @@ impl Evaluator<'_> {
                                     })
                                 }
                                 value => value,
-                            })
-                            .collect();
+                            });
                         if let Some((value, relation)) = self.summarize_call(
                             function_ref,
                             &state,
@@ -379,9 +354,8 @@ impl Evaluator<'_> {
                         ) {
                             if let Some(result) = result {
                                 state.values.insert(*result, value);
-                                if let Some(relation) = relation {
-                                    state.relations.insert(*result, relation);
-                                }
+                                apply_if!(let Some(relation) = relation =>
+                                    state.relations.insert(*result, relation));
                             }
                             next.push(state);
                             continue;
@@ -413,9 +387,8 @@ impl Evaluator<'_> {
                                         root.write_path(&target.path, value).then_some(root)
                                     });
                                 }
-                                if let (Some(result), Some(value)) = (result, returned.value) {
-                                    caller.values.insert(*result, value);
-                                }
+                                apply_if!(let (Some(result), Some(value)) = (result, returned.value) =>
+                                    caller.values.insert(*result, value));
                                 next.push(caller);
                             }
                         }
@@ -457,20 +430,13 @@ impl Evaluator<'_> {
                             naga::AtomicFunction::Exchange { compare: Some(_) } => None,
                         };
                         if let Some(updated) = updated {
-                            if !self.store(&mut state, pointer_value, updated) {
-                                self.alarm_expr(
-                                    function_ref,
-                                    *pointer,
-                                    "unsupported_ir",
+                            apply_if!(!self.store(&mut state, pointer_value, updated) =>
+                                self.alarm_unsupported(function_ref, *pointer,
                                     "atomic target is not a supported pointer",
-                                );
-                            }
+                                ));
                             state.values.insert(*result, current);
                         } else {
-                            self.alarm_expr(
-                                function_ref,
-                                *pointer,
-                                "unsupported_ir",
+                            self.alarm_unsupported(function_ref, *pointer,
                                 "compare-exchange atomic is not yet interpreted",
                             );
                         }
@@ -547,9 +513,7 @@ impl Evaluator<'_> {
                         .is_none_or(|(lo, hi)| lo <= value as i64 && value as i64 <= hi),
                     naga::SwitchValue::Default => true,
                 };
-            if !reachable {
-                continue;
-            }
+            continue_if!(!reachable);
             let mut states = vec![state.clone()];
             for case in &cases[start..] {
                 let flow = self.exec_block(function_ref, &case.body, states)?;
@@ -557,10 +521,8 @@ impl Evaluator<'_> {
                 result.continues.extend(flow.continues);
                 result.normal.extend(flow.breaks);
                 states = flow.normal;
-                if !case.fall_through || states.is_empty() {
-                    result.normal.extend(states);
-                    break;
-                }
+                exit_if!(!case.fall_through || states.is_empty() =>
+                    result.normal.extend(states); break)
             }
         }
         result.normal = Self::coalesce(result.normal);
@@ -568,9 +530,7 @@ impl Evaluator<'_> {
     }
 
     fn coalesce(mut states: Vec<Frame>) -> Vec<Frame> {
-        if states.len() <= 1 {
-            return states;
-        }
+        return_if!(states.len() <= 1 => states);
         let mut joined = states.remove(0);
         for state in states {
             joined.join(&state);
@@ -579,9 +539,7 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn load(&self, frame: &Frame, value: Value) -> Option<Value> {
-        let Value::Pointer(place) = value else {
-            return Some(value);
-        };
+        let_or!(Value::Pointer(place) = value => return Some(value));
         frame.root(&place.root)?.read_path(&place.path)
     }
 
@@ -597,12 +555,7 @@ impl Evaluator<'_> {
         let (lo, hi) = match index {
             Value::Int { lo, hi } => (lo, hi),
             _ => {
-                self.alarm_expr(
-                    function_ref,
-                    handle,
-                    "possible_oob",
-                    "dynamic index has no integer range",
-                );
+                self.alarm_bounds(function_ref, handle, "dynamic index has no integer range");
                 return Value::Opaque;
             }
         };
@@ -623,52 +576,34 @@ impl Evaluator<'_> {
                 let contract_bounded =
                     self.index_within_product(function_ref, frame, index_handle, &place.root)
                         || self.index_within_count(function_ref, frame, index_handle, &place.root);
-                if !(lo >= 0 && relationally_bounded)
+                apply_if!(!(lo >= 0 && relationally_bounded)
                     && !(lo >= 0 && contract_bounded)
-                    && !length.is_some_and(|length| lo >= 0 && hi < length as i64)
-                {
-                    self.alarm_expr(
-                        function_ref,
-                        handle,
-                        "possible_oob",
+                    && !length.is_some_and(|length| lo >= 0 && hi < length as i64) =>
+                    self.alarm_bounds(function_ref, handle,
                         "dynamic buffer/array index is not proved in bounds",
-                    );
-                }
+                    ));
                 place.path.push(usize::MAX);
                 Value::Pointer(place)
             }
             Value::Array { element, length } => {
-                if !length.is_some_and(|length| lo >= 0 && hi < length as i64) {
-                    self.alarm_expr(
-                        function_ref,
-                        handle,
-                        "possible_oob",
+                apply_if!(!length.is_some_and(|length| lo >= 0 && hi < length as i64) =>
+                    self.alarm_bounds(function_ref, handle,
                         "dynamic array index is not proved in bounds",
-                    );
-                }
+                    ));
                 *element
             }
             Value::Composite(values) => {
-                if lo < 0 || hi >= values.len() as i64 {
-                    self.alarm_expr(
-                        function_ref,
-                        handle,
-                        "possible_oob",
+                apply_if!(lo < 0 || hi >= values.len() as i64 =>
+                    self.alarm_bounds(function_ref, handle,
                         "dynamic vector index is not proved in bounds",
-                    );
-                }
+                    ));
                 values
                     .into_iter()
                     .reduce(|left, right| left.join(&right))
                     .unwrap_or(Value::Opaque)
             }
             _ => {
-                self.alarm_expr(
-                    function_ref,
-                    handle,
-                    "unsupported_ir",
-                    "dynamic access base is unsupported",
-                );
+                self.alarm_unsupported(function_ref, handle, "dynamic access base is unsupported");
                 Value::Opaque
             }
         };
@@ -691,12 +626,7 @@ impl Evaluator<'_> {
             dimensions,
         } = image
         else {
-            self.alarm_expr(
-                function_ref,
-                handle,
-                "unsupported_ir",
-                "loaded image has no texture contract",
-            );
+            self.alarm_unsupported(function_ref, handle, "loaded image has no texture contract");
             return Value::Opaque;
         };
         let coordinates = match coordinate {
@@ -724,23 +654,14 @@ impl Evaluator<'_> {
             })
             .unwrap_or(0);
         if let Some(array_index) = array_index_handle {
-            let layer_relation = frame
-                .relations
-                .get(&array_index)
-                .cloned()
-                .or_else(|| {
-                    self.place_of_expr(function_ref, array_index)
-                        .and_then(|place| frame.place_relations.get(&place).cloned())
-                })
+            let layer_relation = self
+                .expression_relation(function_ref, frame, array_index)
                 .or_else(|| {
                     let function = function_ref.function(self.module);
                     let Expression::As { expr, .. } = function.expressions[array_index] else {
                         return None;
                     };
-                    frame.relations.get(&expr).cloned().or_else(|| {
-                        self.place_of_expr(function_ref, expr)
-                            .and_then(|place| frame.place_relations.get(&place).cloned())
-                    })
+                    self.expression_relation(function_ref, frame, expr)
                 });
             let layer_fits_signed_index = coordinates
                 .last()
@@ -753,9 +674,7 @@ impl Evaluator<'_> {
                 }
                 _ => false,
             };
-            if layer_fits_signed_index && layer_axis_is_proven {
-                relation_mask |= layer_bit;
-            }
+            apply_if!(layer_fits_signed_index && layer_axis_is_proven => relation_mask |= layer_bit)
         }
         let in_bounds = coordinates.len() == dimensions.len()
             && coordinates.iter().zip(&dimensions).enumerate().all(
@@ -835,22 +754,16 @@ impl Evaluator<'_> {
                 }
                 back = looping;
             }
-            let Some(candidate) = Frame::join_all(back) else {
-                return Ok(exits);
-            };
-            let next = if iteration < 4 {
-                candidate
-            } else {
-                header.clone().widened(&candidate)
-            };
+            let_or!(Some(candidate) = Frame::join_all(back) => return Ok(exits));
+            let next = select_value!(iteration < 4 =>
+                candidate; otherwise header.clone().widened(&candidate));
             if next == header {
-                if exits.normal.is_empty() && exits.returns.is_empty() {
+                apply_if!(exits.normal.is_empty() && exits.returns.is_empty() =>
                     self.push_alarm(
                         1,
                         "loop_widening",
                         "loop has no reachable exit after abstract-state convergence",
-                    );
-                }
+                    ));
                 return Ok(exits);
             }
             header = next;
@@ -864,33 +777,14 @@ impl Evaluator<'_> {
     }
 
     fn invalidate_block_expressions(frame: &mut Frame, block: &naga::Block) {
-        for statement in block {
-            match statement {
-                Statement::Emit(range) => {
-                    for handle in range.clone() {
-                        frame.values.remove(&handle);
-                        frame.relations.remove(&handle);
-                    }
+        crate::verify::visit_statements(block, |statement, _| {
+            if let Statement::Emit(range) = statement {
+                for handle in range.clone() {
+                    frame.values.remove(&handle);
+                    frame.relations.remove(&handle);
                 }
-                Statement::Block(block) => Self::invalidate_block_expressions(frame, block),
-                Statement::If { accept, reject, .. } => {
-                    Self::invalidate_block_expressions(frame, accept);
-                    Self::invalidate_block_expressions(frame, reject);
-                }
-                Statement::Switch { cases, .. } => {
-                    for case in cases {
-                        Self::invalidate_block_expressions(frame, &case.body);
-                    }
-                }
-                Statement::Loop {
-                    body, continuing, ..
-                } => {
-                    Self::invalidate_block_expressions(frame, body);
-                    Self::invalidate_block_expressions(frame, continuing);
-                }
-                _ => {}
             }
-        }
+        });
     }
 
     fn refine_condition(
@@ -907,120 +801,73 @@ impl Evaluator<'_> {
         } = function.expressions[condition]
         {
             if let Expression::Binary { op, left, right } = function.expressions[argument] {
-                let excludes_zero = matches!(
-                    (op, truth),
-                    (BinaryOperator::Equal, false) | (BinaryOperator::NotEqual, true)
-                );
-                if excludes_zero
+                if branch_comparison(op, truth) == BinaryOperator::NotEqual
                     && frame
                         .values
                         .get(&right)
                         .is_some_and(|value| value.within(0.0, 0.0))
                 {
                     frame.relations.insert(left, Relation::NonZeroNorm);
-                    if let Some(place) = self.place_of_expr(function_ref, left) {
-                        frame.place_relations.insert(place, Relation::NonZeroNorm);
-                    }
+                    apply_if!(let Some(place) = self.place_of_expr(function_ref, left) =>
+                        frame.place_relations.insert(place, Relation::NonZeroNorm));
                 }
             }
             return;
         }
-        if let Expression::Binary { op, left, right } = function.expressions[condition] {
-            match (op, truth) {
-                (BinaryOperator::LogicalAnd, true) | (BinaryOperator::LogicalOr, false) => {
-                    self.refine_condition(function_ref, frame, left, truth);
-                    self.refine_condition(function_ref, frame, right, truth);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let Expression::Binary { op, left, right } = function.expressions[condition] else {
-            return;
-        };
+        let_or!(Expression::Binary { op, left, right } = function.expressions[condition] => return);
         if matches!(
             (op, truth),
-            (BinaryOperator::Less, true) | (BinaryOperator::GreaterEqual, false)
+            (BinaryOperator::LogicalAnd, true) | (BinaryOperator::LogicalOr, false)
         ) {
-            if let Some(Relation::ImageDimension(image, axis)) =
-                frame.relations.get(&right).cloned()
-            {
-                self.mark_image_axis(function_ref, frame, left, &image, axis);
-            }
+            self.refine_condition(function_ref, frame, left, truth);
+            self.refine_condition(function_ref, frame, right, truth);
+            return;
         }
-        let strict_less = matches!(
-            (op, truth),
-            (BinaryOperator::Less, true)
-                | (BinaryOperator::GreaterEqual, false)
-                | (BinaryOperator::Greater, true)
-                | (BinaryOperator::LessEqual, false)
+        let comparison = branch_comparison(op, truth);
+        let lower_bound = matches!(
+            comparison,
+            BinaryOperator::Greater | BinaryOperator::GreaterEqual
         );
-        if strict_less {
-            let (smaller, larger) = match op {
-                BinaryOperator::Less | BinaryOperator::GreaterEqual => (left, right),
-                BinaryOperator::Greater | BinaryOperator::LessEqual => (right, left),
-                _ => unreachable!(),
-            };
-            if let (Some(smaller), Some(larger)) = (
-                self.place_of_expr(function_ref, smaller),
-                self.place_of_expr(function_ref, larger),
-            ) {
-                frame
-                    .place_relations
-                    .insert(smaller, Relation::LessThan(larger));
+        if comparison == BinaryOperator::Less {
+            apply_if! {
+                let Some(Relation::ImageDimension(image, axis)) = frame.relations.get(&right).cloned() =>
+                    self.mark_image_axis(function_ref, frame, left, &image, axis),
             }
         }
-        if let (Some(Relation::NormOf(place)), Some(Value::Float(bound))) = (
-            frame.relations.get(&left).cloned(),
-            frame.values.get(&right).cloned(),
-        ) {
-            let proves_positive = bound.lo == bound.hi
-                && bound.lo > 0.0
-                && matches!(
-                    (op, truth),
-                    (BinaryOperator::Less, false)
-                        | (BinaryOperator::LessEqual, false)
-                        | (BinaryOperator::Greater, true)
-                        | (BinaryOperator::GreaterEqual, true)
-                );
-            if proves_positive {
-                frame.place_relations.insert(place, Relation::NonZeroNorm);
-            }
+        if matches!(comparison, BinaryOperator::Less | BinaryOperator::Greater) {
+            let (smaller, larger) = select_value!(comparison == BinaryOperator::Less =>
+                (left, right); otherwise (right, left));
+            apply_if!(
+                let (Some(smaller), Some(larger)) = (
+                        self.place_of_expr(function_ref, smaller),
+                        self.place_of_expr(function_ref, larger),
+                    ) =>
+                    frame.place_relations.insert(smaller, Relation::LessThan(larger)),
+            );
         }
-        if let (Some(Relation::NormOfExpr(source)), Some(Value::Float(bound))) = (
-            frame.relations.get(&left).cloned(),
-            frame.values.get(&right).cloned(),
-        ) {
-            let proves_positive = bound.lo == bound.hi
-                && bound.lo > 0.0
-                && matches!(
-                    (op, truth),
-                    (BinaryOperator::Less, false)
-                        | (BinaryOperator::LessEqual, false)
-                        | (BinaryOperator::Greater, true)
-                        | (BinaryOperator::GreaterEqual, true)
-                );
-            if proves_positive {
-                frame.relations.insert(source, Relation::NonZeroNorm);
+        if let Some(Value::Float(bound)) = frame.values.get(&right) {
+            if lower_bound && bound.lo == bound.hi && bound.lo > 0.0 {
+                match frame.relations.get(&left).cloned() {
+                    Some(Relation::NormOf(place)) => {
+                        frame.place_relations.insert(place, Relation::NonZeroNorm);
+                    }
+                    Some(Relation::NormOfExpr(source)) => {
+                        frame.relations.insert(source, Relation::NonZeroNorm);
+                    }
+                    _ => {}
+                }
             }
         }
         if let (Some(index), Some(Relation::ArrayLength(array))) = (
             self.place_of_expr(function_ref, left),
             frame.relations.get(&right),
         ) {
-            let bounded = matches!(
-                (op, truth),
-                (BinaryOperator::Less, true) | (BinaryOperator::GreaterEqual, false)
-            );
-            if bounded {
-                frame.index_within.insert(index, *array);
-                return;
-            }
+            exit_if!(comparison == BinaryOperator::Less =>
+                frame.index_within.insert(index, *array); return)
         }
-        let (place_handle, zero_handle) = if self.place_of_expr(function_ref, left).is_some() {
-            (left, right)
-        } else {
-            (right, left)
+        let (place_handle, zero_handle) = select_value! {
+            self.place_of_expr(function_ref, left).is_some() => (left, right);
+            otherwise (right, left),
         };
         if let (Some(Value::Float(current)), Some(Value::Float(bound))) = (
             frame.values.get(&left).cloned(),
@@ -1028,119 +875,65 @@ impl Evaluator<'_> {
         ) {
             if bound.lo == bound.hi && bound.is_finite_only() {
                 let b = bound.lo;
-                let (lo, hi) = match (op, truth) {
-                    (BinaryOperator::Less, true) => (current.lo, current.hi.min(next_down(b))),
-                    (BinaryOperator::Less, false) => (current.lo.max(b), current.hi),
-                    (BinaryOperator::LessEqual, true) => (current.lo, current.hi.min(b)),
-                    (BinaryOperator::LessEqual, false) => (current.lo.max(next_up(b)), current.hi),
-                    (BinaryOperator::Greater, true) => (current.lo.max(next_up(b)), current.hi),
-                    (BinaryOperator::Greater, false) => (current.lo, current.hi.min(b)),
-                    (BinaryOperator::GreaterEqual, true) => (current.lo.max(b), current.hi),
-                    (BinaryOperator::GreaterEqual, false) => {
-                        (current.lo, current.hi.min(next_down(b)))
-                    }
-                    _ => (current.lo, current.hi),
-                };
+                let (lo, hi) = refined_float_bounds(current.lo, current.hi, b, comparison)
+                    .unwrap_or((current.lo, current.hi));
                 if lo <= hi {
                     frame.values.insert(
                         left,
                         Value::Float(crate::verify::domain::Interval::new(lo, hi)),
                     );
-                    if b > 0.0
-                        && ((matches!(op, BinaryOperator::Greater | BinaryOperator::GreaterEqual)
-                            && truth)
-                            || (matches!(op, BinaryOperator::Less | BinaryOperator::LessEqual)
-                                && !truth))
-                    {
-                        frame.expr_abs_min.insert(left, b);
-                    }
+                    apply_if!(lower_bound && b > 0.0 => frame.expr_abs_min.insert(left, b))
                 }
             }
         }
-        let Some(place) = self.place_of_expr(function_ref, place_handle) else {
-            return;
-        };
-        let Some(constant) = frame.values.get(&zero_handle).cloned() else {
-            return;
-        };
+        let_or! {
+            Some(place) = self.place_of_expr(function_ref, place_handle) => return,
+            Some(constant) = frame.values.get(&zero_handle).cloned() => return,
+        }
         if let Value::Float(value) = constant {
             if value.lo == value.hi && value.is_finite_only() {
-                let excludes_zero = matches!(
-                    (op, truth),
-                    (BinaryOperator::Equal, false) | (BinaryOperator::NotEqual, true)
-                );
-                if excludes_zero && value.lo == 0.0 {
-                    frame.abs_min.insert(place.clone(), f32::MIN_POSITIVE);
+                apply_if!(comparison == BinaryOperator::NotEqual && value.lo == 0.0 =>
+                    frame.abs_min.insert(place.clone(), f32::MIN_POSITIVE));
+                let_or! {
+                    Some(Value::Float(current)) = frame
+                        .root(&place.root)
+                        .and_then(|root| root.read_path(&place.path)) => return,
                 }
-                let Some(Value::Float(current)) = frame
-                    .root(&place.root)
-                    .and_then(|root| root.read_path(&place.path))
-                else {
-                    return;
-                };
                 let bound = value.lo;
-                let (lo, hi) = match (op, truth) {
-                    (BinaryOperator::Less, true) => (current.lo, current.hi.min(next_down(bound))),
-                    (BinaryOperator::Less, false) => (current.lo.max(bound), current.hi),
-                    (BinaryOperator::LessEqual, true) => (current.lo, current.hi.min(bound)),
-                    (BinaryOperator::LessEqual, false) => {
-                        (current.lo.max(next_up(bound)), current.hi)
-                    }
-                    (BinaryOperator::Greater, true) => (current.lo.max(next_up(bound)), current.hi),
-                    (BinaryOperator::Greater, false) => (current.lo, current.hi.min(bound)),
-                    (BinaryOperator::GreaterEqual, true) => (current.lo.max(bound), current.hi),
-                    (BinaryOperator::GreaterEqual, false) => {
-                        (current.lo, current.hi.min(next_down(bound)))
-                    }
-                    _ => return,
-                };
+                let_or! {
+                    Some((lo, hi)) = refined_float_bounds(current.lo, current.hi, bound, comparison) =>
+                        return,
+                }
                 if lo <= hi {
                     let refined = Value::Float(crate::verify::domain::Interval::new(lo, hi));
                     let _ = frame
                         .root_mut(&place.root)
                         .unwrap()
                         .write_path(&place.path, refined);
-                    if (matches!(op, BinaryOperator::Greater | BinaryOperator::GreaterEqual)
-                        && truth
-                        || matches!(op, BinaryOperator::Less | BinaryOperator::LessEqual) && !truth)
-                        && bound > 0.0
-                    {
-                        frame.abs_min.insert(place, bound);
-                    }
+                    apply_if!(lower_bound && bound > 0.0 => frame.abs_min.insert(place, bound))
                 }
             }
         } else if let Value::Int { lo, hi } = constant {
-            if lo != hi {
-                return;
+            return_if!(lo != hi);
+            let_or! {
+                Some(Value::Int {
+                    lo: current_lo,
+                    hi: current_hi,
+                }) = frame
+                    .root(&place.root)
+                    .and_then(|root| root.read_path(&place.path)) => return,
             }
-            let Some(Value::Int {
-                lo: current_lo,
-                hi: current_hi,
-            }) = frame
-                .root(&place.root)
-                .and_then(|root| root.read_path(&place.path))
-            else {
-                return;
-            };
-            let (mut new_lo, mut new_hi) = (current_lo, current_hi);
-            match (op, truth) {
-                (BinaryOperator::Less, true) => new_hi = new_hi.min(hi - 1),
-                (BinaryOperator::Less, false) => new_lo = new_lo.max(lo),
-                (BinaryOperator::LessEqual, true) => new_hi = new_hi.min(hi),
-                (BinaryOperator::LessEqual, false) => new_lo = new_lo.max(lo + 1),
-                (BinaryOperator::Greater, true) => new_lo = new_lo.max(lo + 1),
-                (BinaryOperator::Greater, false) => new_hi = new_hi.min(hi),
-                (BinaryOperator::GreaterEqual, true) => new_lo = new_lo.max(lo),
-                (BinaryOperator::GreaterEqual, false) => new_hi = new_hi.min(hi - 1),
+            let (new_lo, new_hi) = match comparison {
+                BinaryOperator::Less => (current_lo, current_hi.min(hi - 1)),
+                BinaryOperator::LessEqual => (current_lo, current_hi.min(hi)),
+                BinaryOperator::Greater => (current_lo.max(lo + 1), current_hi),
+                BinaryOperator::GreaterEqual => (current_lo.max(lo), current_hi),
                 _ => return,
-            }
+            };
             if new_lo <= new_hi {
                 let _ = frame.root_mut(&place.root).unwrap().write_path(
                     &place.path,
-                    Value::Int {
-                        lo: new_lo,
-                        hi: new_hi,
-                    },
+                    Value::integer_range(new_lo, new_hi),
                 );
             }
         }
@@ -1182,10 +975,7 @@ impl Evaluator<'_> {
         let mut image_name = None::<String>;
         let mut mask = 0u8;
         for (axis, component) in components.iter().enumerate() {
-            let relation = frame.relations.get(component).cloned().or_else(|| {
-                self.place_of_expr(function_ref, *component)
-                    .and_then(|place| frame.place_relations.get(&place).cloned())
-            });
+            let relation = self.expression_relation(function_ref, frame, *component);
             let component_image = match relation {
                 Some(Relation::ImageUpperIndex(image)) => Some(image),
                 Some(Relation::ImageUpperIndexAxis(image, bound_axis)) if bound_axis == axis => {
@@ -1201,13 +991,9 @@ impl Evaluator<'_> {
                 }
                 _ => None,
             };
-            let Some(component_image) = component_image else {
-                continue;
-            };
+            let_or!(Some(component_image) = component_image => continue);
             if let Some(image) = &image_name {
-                if !self.same_dimensions(image, &component_image) {
-                    return None;
-                }
+                return_if!(!self.same_dimensions(image, &component_image) => None);
             } else {
                 image_name = Some(component_image);
             }
@@ -1224,33 +1010,26 @@ impl Evaluator<'_> {
     ) -> Option<String> {
         let symbol = self.place_name(function_ref, bound)?;
         for input in &self.contract.inputs {
-            let InputContract::Texture { range, dimensions } = input else {
-                continue;
-            };
-            if matches!(
+            let_or!(InputContract::Texture { range, dimensions } = input => continue);
+            return_if!(matches!(
                 dimensions.get(axis),
                 Some(DimensionContract::Symbol(dimension)) if dimension == &symbol
-            ) {
-                return Some(range.name.clone());
-            }
+            ) => Some(range.name.clone()));
         }
         for invariant in &self.contract.invariants {
-            let InvariantContract::DimensionsCover {
-                texture,
-                width,
-                height,
-            } = invariant
-            else {
-                continue;
-            };
+            let_or! {
+                InvariantContract::DimensionsCover {
+                    texture,
+                    width,
+                    height,
+                } = invariant => continue,
+            }
             let dimension = match axis {
                 0 => width,
                 1 => height,
                 _ => continue,
             };
-            if dimension == &symbol {
-                return Some(texture.clone());
-            }
+            return_if!(dimension == &symbol => Some(texture.clone()));
         }
         None
     }
@@ -1293,21 +1072,13 @@ impl Evaluator<'_> {
         index: Handle<Expression>,
         root: &Root,
     ) -> bool {
-        let Some(buffer) = self.root_name(root) else {
-            return false;
-        };
-        let Some((x, y, width)) = self.product_index_terms(function_ref, index) else {
-            return false;
-        };
-        let Some(Relation::LessThan(x_width)) = frame.place_relations.get(&x) else {
-            return false;
-        };
-        let Some(Relation::LessThan(y_height)) = frame.place_relations.get(&y) else {
-            return false;
-        };
-        if x_width != &width {
-            return false;
+        let_or! {
+            Some(buffer) = self.root_name(root) => return false,
+            Some((x, y, width)) = self.product_index_terms(function_ref, index) => return false,
+            Some(Relation::LessThan(x_width)) = frame.place_relations.get(&x) => return false,
+            Some(Relation::LessThan(y_height)) = frame.place_relations.get(&y) => return false,
         }
+        return_if!(x_width != &width => false);
         let (Some(width), Some(height)) = (
             self.place_name(function_ref, &width),
             self.place_name(function_ref, y_height),
@@ -1335,18 +1106,12 @@ impl Evaluator<'_> {
         index: Handle<Expression>,
         root: &Root,
     ) -> bool {
-        let Some(buffer) = self.root_name(root) else {
-            return false;
-        };
-        let Some(index) = self.place_of_expr(function_ref, index) else {
-            return false;
-        };
-        let Some(Relation::LessThan(count)) = frame.place_relations.get(&index) else {
-            return false;
-        };
-        let Some(count) = self.place_name(function_ref, count) else {
-            return false;
-        };
+        let_or! {
+            Some(buffer) = self.root_name(root) => return false,
+            Some(index) = self.place_of_expr(function_ref, index) => return false,
+            Some(Relation::LessThan(count)) = frame.place_relations.get(&index) => return false,
+            Some(count) = self.place_name(function_ref, count) => return false,
+        }
         self.contract.invariants.iter().any(|invariant| {
             matches!(
                 invariant,
@@ -1364,48 +1129,64 @@ impl Evaluator<'_> {
         handle: Handle<Expression>,
     ) -> Option<(Place, Place, Place)> {
         let function = function_ref.function(self.module);
-        let Expression::Binary {
-            op: BinaryOperator::Add,
-            left,
-            right,
-        } = function.expressions[handle]
-        else {
-            return None;
-        };
+        let_or! {
+            Expression::Binary {
+                op: BinaryOperator::Add,
+                left,
+                right,
+            } = function.expressions[handle] => return None,
+        }
         for (product, x) in [(left, right), (right, left)] {
-            let Expression::Binary {
-                op: BinaryOperator::Multiply,
-                left: product_left,
-                right: product_right,
-            } = function.expressions[product]
-            else {
-                continue;
-            };
+            let_or! {
+                Expression::Binary {
+                    op: BinaryOperator::Multiply,
+                    left: product_left,
+                    right: product_right,
+                } = function.expressions[product] => continue,
+            }
             let x = self.place_of_expr(function_ref, x)?;
-            if let (Some(y), Some(width)) = (
+            apply_if!(let (Some(y), Some(width)) = (
                 self.place_of_expr(function_ref, product_left),
                 self.place_of_expr(function_ref, product_right),
-            ) {
-                return Some((x, y, width));
-            }
-            if let (Some(y), Some(width)) = (
+            ) => return Some((x, y, width)));
+            apply_if!(let (Some(y), Some(width)) = (
                 self.place_of_expr(function_ref, product_right),
                 self.place_of_expr(function_ref, product_left),
-            ) {
-                return Some((x, y, width));
-            }
+            ) => return Some((x, y, width)));
         }
         None
     }
 
+    fn global_at(&self, index: usize) -> Option<&naga::GlobalVariable> {
+        self.module
+            .global_variables
+            .iter()
+            .find(|(handle, _)| handle.index() == index)
+            .map(|(_, global)| global)
+    }
+
+    fn root_symbol(
+        &self,
+        function_ref: FunctionRef,
+        root: &Root,
+    ) -> Option<(Option<&str>, Handle<naga::Type>)> {
+        let function = function_ref.function(self.module);
+        match *root {
+            Root::Argument(index) => {
+                let argument = function.arguments.get(index)?;
+                Some((argument.name.as_deref(), argument.ty))
+            }
+            Root::Global(index) => {
+                let global = self.global_at(index)?;
+                Some((global.name.as_deref(), global.ty))
+            }
+            Root::Local(_) | Root::Alias(_) => None,
+        }
+    }
+
     fn root_name(&self, root: &Root) -> Option<String> {
         match *root {
-            Root::Global(index) => self
-                .module
-                .global_variables
-                .iter()
-                .find(|(handle, _)| handle.index() == index)
-                .and_then(|(_, global)| global.name.clone()),
+            Root::Global(index) => self.global_at(index)?.name.clone(),
             Root::Argument(_) | Root::Local(_) | Root::Alias(_) => None,
         }
     }
@@ -1416,9 +1197,7 @@ impl Evaluator<'_> {
         frame: &Frame,
         handle: Handle<Expression>,
     ) -> Option<f32> {
-        if let Some(minimum) = frame.expr_abs_min.get(&handle) {
-            return Some(*minimum);
-        }
+        apply_if!(let Some(minimum) = frame.expr_abs_min.get(&handle) => return Some(*minimum));
         // A `x - y` expression whose operands name places carries a Difference
         // relation; the contract can then bound |x - y| from below with a
         // `difference_ge` invariant in either direction.
@@ -1426,22 +1205,20 @@ impl Evaluator<'_> {
             let left = self.place_name(function_ref, left);
             let right = self.place_name(function_ref, right);
             if let (Some(left), Some(right)) = (left, right) {
-                if let Some(minimum) =
-                    self.contract
-                        .invariants
-                        .iter()
-                        .find_map(|invariant| match invariant {
-                            InvariantContract::DifferenceGreaterEqual {
-                                left: lo,
-                                right: hi,
-                                minimum,
-                            } if (lo == &left && hi == &right) || (lo == &right && hi == &left) => {
-                                Some(*minimum)
-                            }
-                            _ => None,
-                        })
-                {
-                    return Some(minimum);
+                apply_if! {
+                    let Some(minimum) = self.contract
+                            .invariants
+                            .iter()
+                            .find_map(|invariant| match invariant {
+                                InvariantContract::DifferenceGreaterEqual {
+                                    left: lo,
+                                    right: hi,
+                                    minimum,
+                                } if (lo == &left && hi == &right) || (lo == &right && hi == &left) => {
+                                    Some(*minimum)
+                                }
+                                _ => None,
+                            }) => return Some(minimum),
                 }
             }
         }
@@ -1468,14 +1245,7 @@ impl Evaluator<'_> {
             .or_else(|| {
                 let name = self.place_name(function_ref, &place)?;
                 self.contract
-                    .invariants
-                    .iter()
-                    .find_map(|invariant| match invariant {
-                        InvariantContract::AbsGreaterEqual { value, minimum } if value == &name => {
-                            Some(*minimum)
-                        }
-                        _ => None,
-                    })
+                    .declared_abs_min(&name)
                     .or_else(|| self.lane_abs_min(function_ref, &place, &name))
             })
     }
@@ -1486,28 +1256,12 @@ impl Evaluator<'_> {
     fn lane_abs_min(&self, function_ref: FunctionRef, place: &Place, name: &str) -> Option<f32> {
         let ty = self.place_type(function_ref, place)?;
         let width = match self.module.types[ty].inner {
-            naga::TypeInner::Vector { size, .. } => match size {
-                naga::VectorSize::Bi => 2,
-                naga::VectorSize::Tri => 3,
-                naga::VectorSize::Quad => 4,
-            },
+            naga::TypeInner::Vector { size, .. } => size as usize,
             _ => return None,
         };
         let mut bound = f32::INFINITY;
         for lane in ["x", "y", "z", "w"].iter().take(width) {
-            let lane_name = format!("{name}.{lane}");
-            let minimum =
-                self.contract
-                    .invariants
-                    .iter()
-                    .find_map(|invariant| match invariant {
-                        InvariantContract::AbsGreaterEqual { value, minimum }
-                            if value == &lane_name =>
-                        {
-                            Some(*minimum)
-                        }
-                        _ => None,
-                    })?;
+            let minimum = self.contract.declared_abs_min(&format!("{name}.{lane}"))?;
             bound = bound.min(minimum);
         }
         Some(bound)
@@ -1516,19 +1270,7 @@ impl Evaluator<'_> {
     /// The naga type handle a place refers to, walking struct members and
     /// vector lanes through the place path.
     fn place_type(&self, function_ref: FunctionRef, place: &Place) -> Option<Handle<naga::Type>> {
-        let function = function_ref.function(self.module);
-        let mut ty = match place.root {
-            Root::Argument(index) => function.arguments.get(index)?.ty,
-            Root::Global(index) => {
-                let (_, global) = self
-                    .module
-                    .global_variables
-                    .iter()
-                    .find(|(handle, _)| handle.index() == index)?;
-                global.ty
-            }
-            Root::Local(_) | Root::Alias(_) => return None,
-        };
+        let (_, mut ty) = self.root_symbol(function_ref, &place.root)?;
         for &index in &place.path {
             ty = match &self.module.types[ty].inner {
                 naga::TypeInner::Struct { members, .. } => members.get(index)?.ty,
@@ -1563,9 +1305,8 @@ impl Evaluator<'_> {
         frame: &Frame,
         handle: Handle<Expression>,
     ) -> Option<f32> {
-        if frame.relations.get(&handle) == Some(&Relation::NonZeroNorm) {
-            return Some(f32::MIN_POSITIVE);
-        }
+        return_if!(frame.relations.get(&handle) == Some(&Relation::NonZeroNorm) =>
+            Some(f32::MIN_POSITIVE));
         if let Some(Relation::Difference(left, right)) = frame.relations.get(&handle) {
             let left = self.place_name(function_ref, left)?;
             let right = self.place_name(function_ref, right)?;
@@ -1587,19 +1328,10 @@ impl Evaluator<'_> {
                 });
         }
         let place = self.place_of_expr(function_ref, handle)?;
-        if frame.place_relations.get(&place) == Some(&Relation::NonZeroNorm) {
-            return Some(f32::MIN_POSITIVE);
-        }
+        return_if!(frame.place_relations.get(&place) == Some(&Relation::NonZeroNorm) =>
+            Some(f32::MIN_POSITIVE));
         let name = self.place_name(function_ref, &place)?;
-        self.contract
-            .invariants
-            .iter()
-            .find_map(|invariant| match invariant {
-                InvariantContract::NormGreaterEqual { value, minimum } if value == &name => {
-                    Some(*minimum)
-                }
-                _ => None,
-            })
+        self.contract.declared_norm_min(&name)
     }
 
     fn summarize_call(
@@ -1642,94 +1374,49 @@ impl Evaluator<'_> {
             }
         }
         if self.has_pinned_hybrid_terrain_source() {
-            match callee.name.as_deref() {
-                Some("xorshift32") => {
-                    return Some((
-                        Value::Float(crate::verify::domain::Interval::new(0.0, 1.0)),
-                        None,
-                    ));
-                }
+            let float = |lo, hi| Value::Float(Interval::new(lo, hi));
+            let vec3 = |lo, hi| float(lo, hi).splat(naga::VectorSize::Tri);
+            let value = match callee.name.as_deref() {
+                Some("xorshift32") => Some(float(0.0, 1.0)),
                 Some("terrain_tent_offset") if arguments.first()?.within(0.0, 1.0) => {
-                    return Some((
-                        Value::Float(crate::verify::domain::Interval::new(-1.0, 1.0)),
-                        None,
-                    ));
+                    Some(float(-1.0, 1.0))
                 }
-                Some("terrain_cosine_dir") => {
-                    return Some((
-                        super::ops::shape_like_float(
-                            arguments.first()?,
-                            crate::verify::domain::Interval::new(-1.001, 1.001),
-                        ),
-                        None,
-                    ));
-                }
-                Some("terrain_env_radiance") => {
-                    return Some((
-                        Value::Float(crate::verify::domain::Interval::new(0.0, 65504.0))
-                            .splat(naga::VectorSize::Tri),
-                        None,
-                    ));
-                }
+                Some("terrain_cosine_dir") => Some(super::ops::shape_like_float(
+                    arguments.first()?,
+                    Interval::new(-1.001, 1.001),
+                )),
+                Some("terrain_env_radiance") => Some(vec3(0.0, 65504.0)),
                 Some("terrain_reservoir_weight")
                     if arguments.first()?.within(0.0, 65_536.0)
                         && arguments.get(2)?.within(0.0, 65_536.0) =>
                 {
-                    return Some((
-                        Value::Float(crate::verify::domain::Interval::new(0.0, 65_536.0)),
-                        None,
-                    ));
+                    Some(float(0.0, 65_536.0))
                 }
                 Some("reinhard_tonemap") if arguments.first()?.within(0.0, 131_026.0) => {
-                    return Some((
-                        Value::Float(crate::verify::domain::Interval::new(0.0, 1.0))
-                            .splat(naga::VectorSize::Tri),
-                        None,
-                    ));
+                    Some(vec3(0.0, 1.0))
                 }
                 Some("intersect_hybrid") => {
-                    let finite_position =
-                        Value::Float(crate::verify::domain::Interval::new(-1.0e30, 1.0e30))
-                            .splat(naga::VectorSize::Tri);
-                    let normal = Value::Float(crate::verify::domain::Interval::new(-1.0, 1.0))
-                        .splat(naga::VectorSize::Tri);
                     let hit_distance = match arguments.first()? {
-                        Value::Composite(fields) => fields.get(3)?.join(&Value::Float(
-                            crate::verify::domain::Interval::constant(0.0),
-                        )),
+                        Value::Composite(fields) => {
+                            fields.get(3)?.join(&Value::Float(Interval::constant(0.0)))
+                        }
                         _ => return None,
                     };
-                    return Some((
-                        Value::Composite(vec![
-                            hit_distance,
-                            finite_position,
-                            normal,
-                            Value::Int { lo: 0, hi: 0 },
-                            Value::Int { lo: 0, hi: 3 },
-                            Value::Int { lo: 0, hi: 1 },
-                            Value::Int { lo: 0, hi: 0 }.splat(naga::VectorSize::Bi),
-                        ]),
-                        None,
-                    ));
+                    Some(Value::Composite(vec![
+                        hit_distance,
+                        vec3(-1.0e30, 1.0e30),
+                        vec3(-1.0, 1.0),
+                        Value::Int { lo: 0, hi: 0 },
+                        Value::Int { lo: 0, hi: 3 },
+                        Value::Int { lo: 0, hi: 1 },
+                        Value::Int { lo: 0, hi: 0 }.splat(naga::VectorSize::Bi),
+                    ]))
                 }
-                Some("get_surface_properties") => {
-                    return Some((
-                        Value::Float(crate::verify::domain::Interval::new(0.0, 1.0))
-                            .splat(naga::VectorSize::Tri),
-                        None,
-                    ));
-                }
-                Some("intersect_shadow_ray" | "intersect_ibl_occlusion_ray") => {
-                    return Some((
-                        Value::Bool {
-                            can_false: true,
-                            can_true: true,
-                        },
-                        None,
-                    ));
-                }
-                _ => {}
-            }
+                Some("get_surface_properties") => Some(vec3(0.0, 1.0)),
+                Some("intersect_shadow_ray" | "intersect_ibl_occlusion_ray") => Some(Value::ANY_BOOL),
+                _ => None,
+            };
+            apply_if!(let Some(value) = value => return Some((value, None)))
         }
         if self.has_pinned_terrain_source() {
             let range =
@@ -1857,9 +1544,8 @@ impl Evaluator<'_> {
                 Some((value, relation))
             }
             KernelKind::Dot => {
-                if argument_handles.len() != 2 || argument_handles[0] != argument_handles[1] {
-                    return None;
-                }
+                return_if!(argument_handles.len() != 2 || argument_handles[0] != argument_handles[1] =>
+                    None);
                 let place = self.place_of_expr(caller, argument_handles[0])?;
                 Some((
                     squared_norm(arguments.first()?)?,
@@ -1894,21 +1580,17 @@ impl Evaluator<'_> {
     }
 
     fn summarize_direct_return(&self, function_ref: FunctionRef, frame: &Frame) -> Option<Value> {
-        let FunctionRef::Regular(handle) = function_ref else {
-            return None;
-        };
+        let_or!(FunctionRef::Regular(handle) = function_ref => return None);
         let function = &self.module.functions[handle];
-        let abs_min = (0..frame.args.len())
-            .map(|index| {
-                frame
-                    .abs_min
-                    .get(&Place {
-                        root: Root::Argument(index),
-                        path: Vec::new(),
-                    })
-                    .copied()
-            })
-            .collect::<Vec<_>>();
+        let abs_min = crate::util::map_vec(0..frame.args.len(), |index| {
+            frame
+                .abs_min
+                .get(&Place {
+                    root: Root::Argument(index),
+                    path: Vec::new(),
+                })
+                .copied()
+        });
         self.summarize_determinism_value(function, &frame.args, &abs_min)
     }
 
@@ -1918,6 +1600,27 @@ impl Evaluator<'_> {
         arguments: &[Value],
         abs_min: &[Option<f32>],
     ) -> Option<Value> {
+        use std::f32::consts::{FRAC_PI_2, PI};
+
+        let half_angle = FRAC_PI_2 + 0.01;
+        let half_turn = PI + 0.01;
+        let float = |lo, hi| Value::Float(Interval::new(lo, hi));
+        let shaped = |value, lo, hi| super::ops::shape_like_float(value, Interval::new(lo, hi));
+        let map_lanes = |map: fn(&Value) -> Option<Value>| {
+            super::ops::float_lanes(arguments.first()?.clone())?
+                .into_iter()
+                .map(|lane| map(&Value::Float(lane)))
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Composite)
+        };
+        let math = |function| {
+            super::ops::eval_math(
+                function,
+                arguments.first()?.clone(),
+                arguments.get(1).cloned(),
+                arguments.get(2).cloned(),
+            )
+        };
         if let Some(kind) = deterministic_kernel_kind(self.module, function) {
             match kind {
                 KernelKind::Reciprocal => {
@@ -1932,23 +1635,31 @@ impl Evaluator<'_> {
                     )?));
                 }
                 KernelKind::Dot => {
-                    return dot_value(arguments.first()?, arguments.get(1)?);
+                    return math(naga::MathFunction::Dot);
                 }
             }
         }
         match function.name.as_deref()? {
+            "det_exp_2" | "det_exp4" | "det_exp" | "det_exp3" => math(naga::MathFunction::Exp),
+            "det_exp2_2" | "det_exp2_3" | "det_exp2_4" | "det_exp2" => {
+                math(naga::MathFunction::Exp2)
+            }
+            "det_log" | "det_log_2" | "det_log3" | "det_log4" => math(naga::MathFunction::Log),
+            "det_log2_2" | "det_log2_3" | "det_log2_4" | "det_log2" => {
+                math(naga::MathFunction::Log2)
+            }
+            "det_pow2" | "det_pow4" | "det_pow" | "det_pow3" => math(naga::MathFunction::Pow),
             "det_barrier" | "det_barrier2" | "det_barrier3" | "det_barrier4" => {
                 arguments.first().cloned()
             }
-            "det_fma" | "det_fma2" | "det_fma3" | "det_fma4" => fma_value(arguments),
-            "det_mix" | "det_mix3" => mix_value(arguments),
+            "det_fma" | "det_fma2" | "det_fma3" | "det_fma4" => math(naga::MathFunction::Fma),
             "det_mul3" | "det_mul4" | "det_mul5" | "det_mul3_2" | "det_mul3_3" | "det_mul4_3" => {
                 mul_chain_value(arguments)
             }
             "det_length2" | "det_length3" | "det_length4" => {
                 squared_norm(arguments.first()?).and_then(|norm| sqrt_like_value(&norm))
             }
-            "det_distance2" | "det_distance3" => distance_value(arguments),
+            "det_distance2" | "det_distance3" | "det_distance4" => distance_value(arguments),
             "det_smoothstep" => {
                 // t = clamp((x - lo)/(hi - lo), 0, 1); t*t*(3 - 2t) on
                 // [0, 1] lies in [0, 1]. Requires hi > lo provably or the
@@ -1961,99 +1672,36 @@ impl Evaluator<'_> {
                     && finite_value(arguments.first()?)
                     && finite_value(arguments.get(1)?)
                     && finite_value(arguments.get(2)?))
-                .then(|| Value::Float(crate::verify::domain::Interval::new(0.0, 1.0)))
+                .then(|| float(0.0, 1.0))
             }
             "det_rcp2" | "det_rcp3" | "det_rcp4" => vector_rcp_value(arguments),
             "det_div2" | "det_div3" | "det_div4" => vector_div_value(arguments, abs_min),
             "det_asin" | "det_asin2" | "det_asin3" | "det_asin4" => {
-                lanes_within(arguments.first()?, -1.0, 1.0).then(|| {
-                    super::ops::shape_like_float(
-                        arguments.first().unwrap(),
-                        crate::verify::domain::Interval::new(
-                            -std::f32::consts::FRAC_PI_2 - 0.01,
-                            std::f32::consts::FRAC_PI_2 + 0.01,
-                        ),
-                    )
-                })
+                let argument = arguments.first()?;
+                lanes_within(argument, -1.0, 1.0).then(|| shaped(argument, -half_angle, half_angle))
             }
-            "det_acos2" | "det_acos3" | "det_acos4" => lanes_within(arguments.first()?, -1.0, 1.0)
-                .then(|| {
-                    super::ops::shape_like_float(
-                        arguments.first().unwrap(),
-                        crate::verify::domain::Interval::new(0.0, std::f32::consts::PI + 0.01),
-                    )
-                }),
+            "det_acos2" | "det_acos3" | "det_acos4" => {
+                let argument = arguments.first()?;
+                lanes_within(argument, -1.0, 1.0).then(|| shaped(argument, 0.0, half_turn))
+            }
             "det_atan" | "det_atan_2" | "det_atan3" | "det_atan4" => {
-                finite_value(arguments.first()?).then(|| {
-                    super::ops::shape_like_float(
-                        arguments.first().unwrap(),
-                        crate::verify::domain::Interval::new(
-                            -std::f32::consts::FRAC_PI_2 - 0.01,
-                            std::f32::consts::FRAC_PI_2 + 0.01,
-                        ),
-                    )
-                })
+                let argument = arguments.first()?;
+                finite_value(argument).then(|| shaped(argument, -half_angle, half_angle))
             }
             "det_atan2_2" | "det_atan2_3" | "det_atan2_4" => {
-                (finite_value(arguments.first()?) && finite_value(arguments.get(1)?)).then(|| {
-                    super::ops::shape_like_float(
-                        arguments.first().unwrap(),
-                        crate::verify::domain::Interval::new(
-                            -std::f32::consts::PI,
-                            std::f32::consts::PI,
-                        ),
-                    )
-                })
+                let y = arguments.first()?;
+                (finite_value(y) && finite_value(arguments.get(1)?)).then(|| shaped(y, -PI, PI))
             }
             "det_tan" | "det_tan2" | "det_tan3" | "det_tan4" => {
-                lanes_within(arguments.first()?, -1.4, 1.4).then(|| {
-                    super::ops::shape_like_float(
-                        arguments.first().unwrap(),
-                        crate::verify::domain::Interval::new(-16.0, 16.0),
-                    )
-                })
+                let argument = arguments.first()?;
+                lanes_within(argument, -1.4, 1.4).then(|| shaped(argument, -16.0, 16.0))
             }
             "det_sin2" | "det_sin3" | "det_sin4" | "det_cos2" | "det_cos3" | "det_cos4" => {
-                finite_value(arguments.first()?).then(|| {
-                    super::ops::shape_like_float(
-                        arguments.first().unwrap(),
-                        crate::verify::domain::Interval::new(-1.1, 1.1),
-                    )
-                })
+                let argument = arguments.first()?;
+                finite_value(argument).then(|| shaped(argument, -1.1, 1.1))
             }
-            "det_exp_2" | "det_exp4" => super::ops::eval_math(
-                naga::MathFunction::Exp,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_exp2_2" | "det_exp2_3" | "det_exp2_4" => super::ops::eval_math(
-                naga::MathFunction::Exp2,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_log" | "det_log_2" | "det_log3" | "det_log4" => super::ops::eval_math(
-                naga::MathFunction::Log,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_log2_2" | "det_log2_3" | "det_log2_4" => super::ops::eval_math(
-                naga::MathFunction::Log2,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_pow2" | "det_pow4" => super::ops::eval_math(
-                naga::MathFunction::Pow,
-                arguments.first()?.clone(),
-                Some(arguments.get(1)?.clone()),
-                None,
-            ),
-            "det_mix2" | "det_mix4" | "det_mix2v" | "det_mix3v" | "det_mix4v" => {
-                mix_value(arguments)
-            }
+            "det_mix" | "det_mix2" | "det_mix3" | "det_mix4" | "det_mix2v" | "det_mix3v"
+            | "det_mix4v" => math(naga::MathFunction::Mix),
             "det_smoothstep2" | "det_smoothstep3" | "det_smoothstep4" => {
                 let ordered = match (
                     super::ops::float_lanes(arguments.first()?.clone()),
@@ -2064,49 +1712,22 @@ impl Evaluator<'_> {
                     }
                     _ => false,
                 };
-                (ordered && finite_value(arguments.get(2)?)).then(|| {
-                    super::ops::shape_like_float(
-                        arguments.get(2).unwrap(),
-                        crate::verify::domain::Interval::new(0.0, 1.0),
-                    )
-                })
+                return_if!(!ordered => None);
+                let argument = arguments.get(2)?;
+                finite_value(argument).then(|| shaped(argument, 0.0, 1.0))
             }
-            "det_sqrt2" | "det_sqrt3" | "det_sqrt4" => {
-                let lanes = super::ops::float_lanes(arguments.first()?.clone())?;
-                lanes
-                    .iter()
-                    .map(|lane| sqrt_like_value(&Value::Float(*lane)))
-                    .collect::<Option<Vec<_>>>()
-                    .map(Value::Composite)
-            }
+            "det_sqrt2" | "det_sqrt3" | "det_sqrt4" => map_lanes(sqrt_like_value),
             "det_inverse_sqrt2" | "det_inverse_sqrt3" | "det_inverse_sqrt4" => {
-                let lanes = super::ops::float_lanes(arguments.first()?.clone())?;
-                lanes
-                    .iter()
-                    .map(|lane| {
-                        deterministic_inverse_sqrt_interval(&Value::Float(*lane)).map(Value::Float)
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .map(Value::Composite)
+                map_lanes(|value| deterministic_inverse_sqrt_interval(value).map(Value::Float))
             }
-            "det_normalize4" => finite_value(arguments.first()?).then(|| {
-                super::ops::shape_like_float(
-                    arguments.first().unwrap(),
-                    crate::verify::domain::Interval::new(-1.01, 1.01),
-                )
-            }),
-            "det_reflect4" => (arguments.first()?.within(-1.0, 1.0)
-                && arguments.get(1)?.within(-1.0, 1.0))
-            .then(|| {
-                super::ops::shape_like_float(
-                    arguments.first().unwrap(),
-                    crate::verify::domain::Interval::new(-9.0, 9.0),
-                )
-            }),
-            "det_distance4" => distance_value(arguments),
-            "det_mat2_mul_vec2" | "det_vec2_mul_mat2" | "det_vec3_mul_mat3"
-            | "det_vec4_mul_mat4" | "det_mat2_mul_mat2" | "det_mat3_mul_mat3"
-            | "det_mat4_mul_mat4" => {
+            "det_reflect4" => {
+                let argument = arguments.first()?;
+                (argument.within(-1.0, 1.0) && arguments.get(1)?.within(-1.0, 1.0))
+                    .then(|| shaped(argument, -9.0, 9.0))
+            }
+            "det_mat2_mul_vec2" | "det_mat3_mul_vec3" | "det_mat4_mul_vec4"
+            | "det_vec2_mul_mat2" | "det_vec3_mul_mat3" | "det_vec4_mul_mat4"
+            | "det_mat2_mul_mat2" | "det_mat3_mul_mat3" | "det_mat4_mul_mat4" => {
                 super::ops::multiply_values(arguments.first()?.clone(), arguments.get(1)?.clone())
             }
             "det_div" => {
@@ -2117,95 +1738,54 @@ impl Evaluator<'_> {
                 arguments
                     .first()?
                     .clone()
-                    .binary_float(reciprocal, crate::verify::domain::Interval::mul)
+                    .binary_float(reciprocal, Interval::mul)
             }
             "det_sqrt" => sqrt_like_value(arguments.first()?),
-            "det_normalize2" | "det_normalize3" => finite_value(arguments.first()?).then(|| {
-                super::ops::shape_like_float(
-                    arguments.first().unwrap(),
-                    crate::verify::domain::Interval::new(-1.01, 1.01),
-                )
-            }),
-            "det_reflect3" => Some(super::ops::shape_like_float(
-                arguments.first()?,
-                crate::verify::domain::Interval::new(-7.0, 7.0),
-            )),
-            "det_cross3" => cross_value(arguments),
-            "det_mat3_mul_vec3" | "det_mat4_mul_vec4" => {
-                super::ops::multiply_values(arguments.first()?.clone(), arguments.get(1)?.clone())
+            "det_normalize2" | "det_normalize3" | "det_normalize4" => {
+                let argument = arguments.first()?;
+                finite_value(argument).then(|| shaped(argument, -1.01, 1.01))
             }
-            "det_pow" | "det_pow3" => super::ops::eval_math(
-                naga::MathFunction::Pow,
-                arguments.first()?.clone(),
-                Some(arguments.get(1)?.clone()),
-                None,
-            ),
-            "det_exp" | "det_exp3" => super::ops::eval_math(
-                naga::MathFunction::Exp,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_exp2" => super::ops::eval_math(
-                naga::MathFunction::Exp2,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_log2" => super::ops::eval_math(
-                naga::MathFunction::Log2,
-                arguments.first()?.clone(),
-                None,
-                None,
-            ),
-            "det_sin" => finite_value(arguments.first()?)
-                .then(|| Value::Float(crate::verify::domain::Interval::new(-1.1, 1.1))),
+            "det_reflect3" => Some(shaped(arguments.first()?, -7.0, 7.0)),
+            "det_cross3" => math(naga::MathFunction::Cross),
+            "det_sin" => finite_value(arguments.first()?).then(|| float(-1.1, 1.1)),
             "det_cos" => finite_value(arguments.first()?).then(|| {
                 match arguments.first() {
                     // cos(x) > 0 on (-pi/2, pi/2); the det_sin polynomial keeps
                     // the same sign with ~1e-4 absolute error, so 0.1 is a
                     // sound floor for |x| <= 1.4 < 1.57.
-                    Some(value) if value.within(-1.4, 1.4) => {
-                        Value::Float(crate::verify::domain::Interval::new(0.1, 1.1))
-                    }
-                    _ => Value::Float(crate::verify::domain::Interval::new(-1.1, 1.1)),
+                    Some(value) if value.within(-1.4, 1.4) => float(0.1, 1.1),
+                    _ => float(-1.1, 1.1),
                 }
             }),
-            "det_atan01" => arguments
-                .first()?
-                .within(0.0, 1.0)
-                .then(|| Value::Float(crate::verify::domain::Interval::new(0.0, 1.0))),
+            "det_atan01" => arguments.first()?.within(0.0, 1.0).then(|| float(0.0, 1.0)),
             "det_atan2" => {
                 // det_atan2(y, x): x >= 0 keeps the result in [-pi/2, pi/2];
                 // y >= 0 keeps it in [0, pi]. det_asin/det_acos/det_atan rely
                 // on these refinements to stay inside their declared outputs.
                 let (y, x) = (arguments.first()?, arguments.get(1)?);
-                if !finite_value(y) || !finite_value(x) {
-                    return None;
-                }
-                let range = if x.within(0.0, f32::MAX) {
-                    crate::verify::domain::Interval::new(
-                        -std::f32::consts::FRAC_PI_2 - 0.01,
-                        std::f32::consts::FRAC_PI_2 + 0.01,
-                    )
-                } else if y.within(0.0, f32::MAX) {
-                    crate::verify::domain::Interval::new(0.0, std::f32::consts::PI + 0.01)
-                } else {
-                    crate::verify::domain::Interval::new(
-                        -std::f32::consts::PI,
-                        std::f32::consts::PI,
-                    )
+                return_if!(!finite_value(y) || !finite_value(x) => None);
+                let value = select_value! {
+                    x.within(0.0, f32::MAX) => float(-half_angle, half_angle),
+                    y.within(0.0, f32::MAX) => float(0.0, half_turn);
+                    otherwise float(-PI, PI),
                 };
-                Some(Value::Float(range))
+                Some(value)
             }
-            "det_acos" => arguments.first()?.within(-1.0, 1.0).then(|| {
-                Value::Float(crate::verify::domain::Interval::new(
-                    0.0,
-                    std::f32::consts::PI,
-                ))
-            }),
+            "det_acos" => arguments.first()?.within(-1.0, 1.0).then(|| float(0.0, PI)),
             _ => None,
         }
+    }
+
+    pub(super) fn expression_relation(
+        &self,
+        function_ref: FunctionRef,
+        frame: &Frame,
+        handle: Handle<Expression>,
+    ) -> Option<Relation> {
+        frame.relations.get(&handle).cloned().or_else(|| {
+            self.place_of_expr(function_ref, handle)
+                .and_then(|place| frame.place_relations.get(&place).cloned())
+        })
     }
 
     pub(super) fn place_of_expr(
@@ -2214,48 +1794,27 @@ impl Evaluator<'_> {
         handle: Handle<Expression>,
     ) -> Option<Place> {
         let function = function_ref.function(self.module);
-        match function.expressions[handle] {
-            Expression::FunctionArgument(index) => Some(Place {
-                root: Root::Argument(index as usize),
-                path: Vec::new(),
-            }),
-            Expression::GlobalVariable(global) => Some(Place {
-                root: Root::Global(global.index()),
-                path: Vec::new(),
-            }),
-            Expression::LocalVariable(local) => Some(Place {
-                root: Root::Local(local.index()),
-                path: Vec::new(),
-            }),
-            Expression::Load { pointer } => self.place_of_expr(function_ref, pointer),
-            Expression::Unary { expr, .. } => self.place_of_expr(function_ref, expr),
-            Expression::AccessIndex { base, index } => {
-                let mut place = self.place_of_expr(function_ref, base)?;
-                place.path.push(index as usize);
-                Some(place)
+        repeat_calls! { match function.expressions[handle];
+            using [wrapped Some; [record Place; fields (root) after (path: Vec::new())]];
+            Expression::FunctionArgument(index) => (Root::Argument(index as usize)),
+            Expression::GlobalVariable(global) => (Root::Global(global.index())),
+            Expression::LocalVariable(local) => (Root::Local(local.index())),
+            ; after {
+                Expression::Load { pointer } => self.place_of_expr(function_ref, pointer),
+                Expression::Unary { expr, .. } => self.place_of_expr(function_ref, expr),
+                Expression::AccessIndex { base, index } => {
+                    let mut place = self.place_of_expr(function_ref, base)?;
+                    place.path.push(index as usize);
+                    Some(place)
+                }
+                _ => None,
             }
-            _ => None,
         }
     }
 
     pub(super) fn place_name(&self, function_ref: FunctionRef, place: &Place) -> Option<String> {
-        let function = function_ref.function(self.module);
-        let (mut name, mut ty) = match place.root {
-            Root::Argument(index) => {
-                let argument = function.arguments.get(index)?;
-                (argument.name.clone()?, argument.ty)
-            }
-            Root::Global(index) => {
-                let (handle, global) = self
-                    .module
-                    .global_variables
-                    .iter()
-                    .find(|(handle, _)| handle.index() == index)?;
-                let _ = handle;
-                (global.name.clone()?, global.ty)
-            }
-            Root::Local(_) | Root::Alias(_) => return None,
-        };
+        let (name, mut ty) = self.root_symbol(function_ref, &place.root)?;
+        let mut name = name?.to_owned();
         for &index in &place.path {
             match &self.module.types[ty].inner {
                 naga::TypeInner::Struct { members, .. } => {
@@ -2265,14 +1824,8 @@ impl Evaluator<'_> {
                     ty = member.ty;
                 }
                 naga::TypeInner::Vector { size, .. } => {
-                    let width = match size {
-                        naga::VectorSize::Bi => 2,
-                        naga::VectorSize::Tri => 3,
-                        naga::VectorSize::Quad => 4,
-                    };
-                    if index >= width {
-                        return None;
-                    }
+                    let width = *size as usize;
+                    return_if!(index >= width => None);
                     name.push('.');
                     name.push_str(["x", "y", "z", "w"][index]);
                 }
@@ -2283,9 +1836,7 @@ impl Evaluator<'_> {
     }
 
     fn store(&self, frame: &mut Frame, pointer: Value, value: Value) -> bool {
-        let Value::Pointer(place) = pointer else {
-            return false;
-        };
+        let_or!(Value::Pointer(place) = pointer => return false);
         frame
             .root_mut(&place.root)
             .is_some_and(|root| root.write_path(&place.path, value))
@@ -2300,6 +1851,16 @@ impl Evaluator<'_> {
             .line_number as usize
     }
 
+    pub(super) fn alarm_unsupported(
+        &mut self, function: FunctionRef, handle: Handle<Expression>, detail: &str,
+    ) {
+        self.alarm_expr(function, handle, "unsupported_ir", detail);
+    }
+
+    fn alarm_bounds(&mut self, function: FunctionRef, handle: Handle<Expression>, detail: &str) {
+        self.alarm_expr(function, handle, "possible_oob", detail);
+    }
+
     pub(super) fn alarm_expr(
         &mut self,
         function_ref: FunctionRef,
@@ -2311,17 +1872,12 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn push_alarm(&mut self, line: usize, kind: &'static str, detail: &str) {
-        if !self
-            .alarms
-            .iter()
-            .any(|alarm| alarm.line == line && alarm.kind == kind)
-        {
+        apply_if!(!self.alarms.iter().any(|alarm| alarm.line == line && alarm.kind == kind) =>
             self.alarms.push(ProofAlarm {
                 line,
                 kind,
                 detail: detail.to_string(),
-            });
-        }
+            }));
     }
 }
 
@@ -2351,14 +1907,11 @@ fn deterministic_kernel_kind(
         .iter()
         .filter(|(_, expression)| matches!(expression, Expression::Math { .. }))
         .count();
-    let calls: Vec<_> = function
-        .body
-        .iter()
-        .filter_map(|statement| match statement {
+    let calls: Vec<_> =
+        crate::util::filter_map_collect(function.body.iter(), |statement| match statement {
             Statement::Call { function, .. } => Some(*function),
             _ => None,
-        })
-        .collect();
+        });
     let simple_body = function.body.iter().all(|statement| {
         matches!(
             statement,
@@ -2368,9 +1921,8 @@ fn deterministic_kernel_kind(
                 | Statement::Return { .. }
         )
     });
-    if !simple_body || function.arguments.len() != 1 || function.result.is_none() {
-        return dot_kernel_kind(module, function);
-    }
+    return_if!(!simple_body || function.arguments.len() != 1 || function.result.is_none() =>
+        dot_kernel_kind(module, function));
     let literal = |expected| {
         function.expressions.iter().any(|(_, expression)| {
             matches!(expression, Expression::Literal(naga::Literal::U32(value)) if *value == expected)
@@ -2379,24 +1931,20 @@ fn deterministic_kernel_kind(
     let calls_are_barriers = calls
         .iter()
         .all(|handle| is_bitcast_barrier(module, &module.functions[*handle]));
-    if bitcast == 2
-        && math == 1
-        && binary == 11
-        && calls.len() == 3
-        && calls_are_barriers
-        && literal(0x7ef3_11c3)
-    {
-        Some(KernelKind::Reciprocal)
-    } else if bitcast == 2
-        && math == 1
-        && binary == 15
-        && calls.len() == 7
-        && calls_are_barriers
-        && literal(0x5f37_59df)
-    {
-        Some(KernelKind::InverseSqrt)
-    } else {
-        None
+    select_value! {
+        bitcast == 2
+            && math == 1
+            && binary == 11
+            && calls.len() == 3
+            && calls_are_barriers
+            && literal(0x7ef3_11c3) => Some(KernelKind::Reciprocal),
+        bitcast == 2
+            && math == 1
+            && binary == 15
+            && calls.len() == 7
+            && calls_are_barriers
+            && literal(0x5f37_59df) => Some(KernelKind::InverseSqrt);
+        otherwise None,
     }
 }
 
@@ -2407,15 +1955,13 @@ fn deterministic_kernel_kind(
 /// a vector splat/compose), two bitcasts, no math. det_zu is modeled as 0
 /// (see the Load arm in expr.rs), so both forms evaluate to identity.
 fn is_bitcast_barrier(module: &naga::Module, function: &naga::Function) -> bool {
-    if function.arguments.len() != 1
+    return_if!(function.arguments.len() != 1
         || function.result.is_none()
         || !function
             .body
             .iter()
-            .all(|statement| matches!(statement, Statement::Emit(_) | Statement::Return { .. }))
-    {
-        return false;
-    }
+            .all(|statement| matches!(statement, Statement::Emit(_) | Statement::Return { .. })) =>
+        false);
     let bitcasts = function
         .expressions
         .iter()
@@ -2441,10 +1987,8 @@ fn is_bitcast_barrier(module: &naga::Module, function: &naga::Function) -> bool 
     bitcasts == 2 && or_mask_ok && ors <= 1
 }
 
-/// Does this expression subtree load the private `det_zu` global? Free
-/// function mirror of `Engine::references_det_zu` for the structural
-/// kernel recognizers, which run without an engine instance.
-fn references_det_zu_global(
+/// Recognize a load of the private `det_zu` mask in the scalar or splatted OR barrier.
+pub(super) fn references_det_zu_global(
     module: &naga::Module,
     function: &naga::Function,
     handle: Handle<Expression>,
@@ -2475,17 +2019,14 @@ fn references_det_zu_global(
 }
 
 fn dot_kernel_kind(module: &naga::Module, function: &naga::Function) -> Option<KernelKind> {
-    if function.arguments.len() != 2 || function.result.is_none() {
-        return None;
-    }
+    return_if!(function.arguments.len() != 2 || function.result.is_none() => None);
     let naga::TypeInner::Vector { size, scalar } = module.types[function.arguments[0].ty].inner
     else {
         return None;
     };
-    if function.arguments[1].ty != function.arguments[0].ty
-        || scalar.kind != naga::ScalarKind::Float
-    {
-        return None;
+    return_if! {
+        function.arguments[1].ty != function.arguments[0].ty
+            || scalar.kind != naga::ScalarKind::Float => None,
     }
     let lanes = super::value::lanes(size);
     let mut multiplies = 0;
@@ -2500,14 +2041,11 @@ fn dot_kernel_kind(module: &naga::Module, function: &naga::Function) -> Option<K
             }
         }
     }
-    let calls: Vec<_> = function
-        .body
-        .iter()
-        .filter_map(|statement| match statement {
+    let calls: Vec<_> =
+        crate::util::filter_map_collect(function.body.iter(), |statement| match statement {
             Statement::Call { function, .. } => Some(*function),
             _ => None,
-        })
-        .collect();
+        });
     (!other_binary
         && multiplies == lanes
         && adds == lanes - 1
@@ -2519,9 +2057,7 @@ fn dot_kernel_kind(module: &naga::Module, function: &naga::Function) -> Option<K
 }
 
 fn squared_norm(value: &Value) -> Option<Value> {
-    let Value::Composite(values) = value else {
-        return None;
-    };
+    let_or!(Value::Composite(values) = value => return None);
     let interval = values.iter().try_fold(
         crate::verify::domain::Interval::constant(0.0),
         |sum, value| match value {
@@ -2544,54 +2080,9 @@ fn finite_value(value: &Value) -> bool {
     value.finite_only()
 }
 
-fn fma_value(arguments: &[Value]) -> Option<Value> {
-    super::ops::binary3(
-        arguments.first()?.clone(),
-        arguments.get(1)?.clone(),
-        arguments.get(2)?.clone(),
-        crate::verify::domain::Interval::fma,
-    )
-}
-
-fn mix_value(arguments: &[Value]) -> Option<Value> {
-    super::ops::binary3(
-        arguments.first()?.clone(),
-        arguments.get(1)?.clone(),
-        arguments.get(2)?.clone(),
-        crate::verify::domain::Interval::mix,
-    )
-}
-
-fn dot_value(left: &Value, right: &Value) -> Option<Value> {
-    let (left, right) = (
-        super::ops::float_lanes(left.clone())?,
-        super::ops::float_lanes(right.clone())?,
-    );
-    Some(Value::Float(crate::verify::domain::dot(&left, &right)))
-}
-
-fn cross_value(arguments: &[Value]) -> Option<Value> {
-    let (left, right) = (
-        super::ops::float_lanes(arguments.first()?.clone())?,
-        super::ops::float_lanes(arguments.get(1)?.clone())?,
-    );
-    if left.len() != 3 || right.len() != 3 {
-        return None;
-    }
-    Some(Value::Composite(vec![
-        Value::Float(left[1].mul(right[2]).sub(left[2].mul(right[1]))),
-        Value::Float(left[2].mul(right[0]).sub(left[0].mul(right[2]))),
-        Value::Float(left[0].mul(right[1]).sub(left[1].mul(right[0]))),
-    ]))
-}
-
 fn sqrt_like_value(value: &Value) -> Option<Value> {
-    let Value::Float(value) = value else {
-        return None;
-    };
-    if !value.is_finite_only() {
-        return None;
-    }
+    let_or!(Value::Float(value) = value => return None);
+    return_if!(!value.is_finite_only() => None);
     let upper = value.hi.max(0.0);
     Some(Value::Float(
         crate::verify::domain::Interval::new(0.0, upper).sqrt(),
@@ -2615,9 +2106,7 @@ fn distance_value(arguments: &[Value]) -> Option<Value> {
         super::ops::float_lanes(arguments.first()?.clone())?,
         super::ops::float_lanes(arguments.get(1)?.clone())?,
     );
-    if left.len() != right.len() {
-        return None;
-    }
+    return_if!(left.len() != right.len() => None);
     let norm = left.iter().zip(right.iter()).try_fold(
         crate::verify::domain::Interval::constant(0.0),
         |sum, (a, b)| Some(sum.add(a.sub(*b).square())),
@@ -2630,10 +2119,9 @@ fn distance_value(arguments: &[Value]) -> Option<Value> {
 fn vector_rcp_value(arguments: &[Value]) -> Option<Value> {
     let lanes = super::ops::float_lanes(arguments.first()?.clone())?;
     Some(Value::Composite(
-        lanes
-            .iter()
-            .map(|lane| deterministic_rcp_interval(&Value::Float(*lane), None).map(Value::Float))
-            .collect::<Option<Vec<_>>>()?,
+        crate::util::map_collect::<_, _, Option<Vec<_>>>(lanes.iter(), |lane| {
+            deterministic_rcp_interval(&Value::Float(*lane), None).map(Value::Float)
+        })?,
     ))
 }
 
@@ -2646,13 +2134,10 @@ fn vector_div_value(arguments: &[Value], abs_min: &[Option<f32>]) -> Option<Valu
         Value::Composite(_) => {
             let lanes = super::ops::float_lanes(divisor)?;
             Value::Composite(
-                lanes
-                    .iter()
-                    .map(|lane| {
-                        deterministic_rcp_interval(&Value::Float(*lane), *abs_min.get(1)?)
-                            .map(Value::Float)
-                    })
-                    .collect::<Option<Vec<_>>>()?,
+                crate::util::map_collect::<_, _, Option<Vec<_>>>(lanes.iter(), |lane| {
+                    deterministic_rcp_interval(&Value::Float(*lane), *abs_min.get(1)?)
+                        .map(Value::Float)
+                })?,
             )
         }
         _ => return None,
@@ -2664,18 +2149,12 @@ fn deterministic_rcp_interval(
     value: &Value,
     abs_min: Option<f32>,
 ) -> Option<crate::verify::domain::Interval> {
-    let Value::Float(value) = value else {
-        return None;
-    };
-    if !value.is_finite_only() {
-        return None;
-    }
-    let interval_minimum = if value.lo > 0.0 {
-        Some(value.lo)
-    } else if value.hi < 0.0 {
-        Some(-value.hi)
-    } else {
-        None
+    let_or!(Value::Float(value) = value => return None);
+    return_if!(!value.is_finite_only() => None);
+    let interval_minimum = select_value! {
+        value.lo > 0.0 => Some(value.lo),
+        value.hi < 0.0 => Some(-value.hi);
+        otherwise None,
     };
     let minimum = abs_min.or(interval_minimum)?.max(f32::MIN_POSITIVE);
     let mut candidates = Vec::new();
@@ -2693,9 +2172,7 @@ fn deterministic_rcp_interval(
     // Newton steps can overflow to inf/NaN — no finite bound exists there, so
     // the summary abstains (unproven) rather than manufacturing an interval.
     candidates.retain(|candidate| candidate.is_finite());
-    if candidates.is_empty() {
-        return None;
-    }
+    return_if!(candidates.is_empty() => None);
     Some(crate::verify::domain::Interval::new(
         candidates.iter().copied().fold(f32::INFINITY, f32::min),
         candidates.iter().copied().fold(f32::NEG_INFINITY, f32::max),
@@ -2703,21 +2180,15 @@ fn deterministic_rcp_interval(
 }
 
 fn deterministic_inverse_sqrt_interval(value: &Value) -> Option<crate::verify::domain::Interval> {
-    let Value::Float(value) = value else {
-        return None;
-    };
-    if !value.is_finite_only() {
-        return None;
-    }
+    let_or!(Value::Float(value) = value => return None);
+    return_if!(!value.is_finite_only() => None);
     let lo = value.lo.max(f32::MIN_POSITIVE);
     let hi = value.hi.max(f32::MIN_POSITIVE);
     // Same abstention as the reciprocal: huge inputs wrap the bit-trick seed
     // and the Newton steps can overflow, in which case no finite bound exists.
     let hi_inv = deterministic_inverse_sqrt_positive(hi);
     let lo_inv = deterministic_inverse_sqrt_positive(lo);
-    if !hi_inv.is_finite() || !lo_inv.is_finite() {
-        return None;
-    }
+    return_if!(!hi_inv.is_finite() || !lo_inv.is_finite() => None);
     Some(crate::verify::domain::Interval::new(hi_inv, lo_inv))
 }
 
@@ -2770,69 +2241,38 @@ impl Frame {
             .iter()
             .chain(rhs.place_relations.iter())
         {
-            if relation != &Relation::NonZeroNorm || nonzero_places.contains(place) {
-                continue;
-            }
-            let left_nonzero = self.place_relations.get(place) == Some(&Relation::NonZeroNorm)
-                || self
-                    .root(&place.root)
-                    .and_then(|root| root.read_path(&place.path))
-                    .is_some_and(|value| value.definitely_nonzero_norm());
-            let right_nonzero = rhs.place_relations.get(place) == Some(&Relation::NonZeroNorm)
-                || rhs
-                    .root(&place.root)
-                    .and_then(|root| root.read_path(&place.path))
-                    .is_some_and(|value| value.definitely_nonzero_norm());
-            if left_nonzero && right_nonzero {
-                nonzero_places.push(place.clone());
-            }
+            continue_if!(relation != &Relation::NonZeroNorm || nonzero_places.contains(place));
+            apply_if!(self.has_nonzero_norm(place) && rhs.has_nonzero_norm(place) =>
+                nonzero_places.push(place.clone()));
         }
-        for (left, right) in self.args.iter_mut().zip(&rhs.args) {
-            *left = left.join(right);
-        }
-        for (left, right) in self.globals.iter_mut().zip(&rhs.globals) {
-            *left = left.join(right);
-        }
-        for (left, right) in self.locals.iter_mut().zip(&rhs.locals) {
-            *left = left.join(right);
-        }
-        self.abs_min.retain(|place, minimum| {
-            rhs.abs_min.get(place).is_some_and(|right| {
-                *minimum = minimum.min(*right);
-                true
-            })
-        });
-        self.expr_abs_min.retain(|handle, minimum| {
-            rhs.expr_abs_min.get(handle).is_some_and(|right| {
-                *minimum = minimum.min(*right);
-                true
-            })
-        });
-        self.relations
-            .retain(|handle, relation| rhs.relations.get(handle) == Some(relation));
-        self.place_relations
-            .retain(|place, relation| rhs.place_relations.get(place) == Some(relation));
+        self.merge_values(rhs, Value::join);
         for place in nonzero_places {
             self.place_relations.insert(place, Relation::NonZeroNorm);
         }
-        self.index_within
-            .retain(|place, root| rhs.index_within.get(place) == Some(root));
-        self.values.retain(|handle, left| {
-            rhs.values.get(handle).is_some_and(|right| {
-                *left = left.join(right);
-                true
-            })
-        });
     }
+
+    fn has_nonzero_norm(&self, place: &Place) -> bool {
+        self.place_relations.get(place) == Some(&Relation::NonZeroNorm)
+            || self
+                .root(&place.root)
+                .and_then(|root| root.read_path(&place.path))
+                .is_some_and(|value| value.definitely_nonzero_norm())
+    }
+
     fn widened(mut self, rhs: &Self) -> Self {
-        for (left, right) in self.args.iter_mut().zip(&rhs.args) {
-            *left = left.widen(right);
-        }
-        for (left, right) in self.globals.iter_mut().zip(&rhs.globals) {
-            *left = left.widen(right);
-        }
-        for (left, right) in self.locals.iter_mut().zip(&rhs.locals) {
-            *left = left.widen(right);
+        self.merge_values(rhs, Value::widen);
+        self
+    }
+
+    fn merge_values(&mut self, rhs: &Self, combine: fn(&Value, &Value) -> Value) {
+        for (left, right) in self
+            .args
+            .iter_mut()
+            .zip(&rhs.args)
+            .chain(self.globals.iter_mut().zip(&rhs.globals))
+            .chain(self.locals.iter_mut().zip(&rhs.locals))
+        {
+            *left = combine(left, right);
         }
         self.abs_min.retain(|place, minimum| {
             rhs.abs_min.get(place).is_some_and(|right| {
@@ -2854,12 +2294,12 @@ impl Frame {
             .retain(|place, root| rhs.index_within.get(place) == Some(root));
         self.values.retain(|handle, left| {
             rhs.values.get(handle).is_some_and(|right| {
-                *left = left.widen(right);
+                *left = combine(left, right);
                 true
             })
         });
-        self
     }
+
     fn join_all(mut states: Vec<Self>) -> Option<Self> {
         let mut joined = states.pop()?;
         for state in states {
@@ -2876,6 +2316,16 @@ fn statement_return_handle(statement: &Statement) -> Option<Handle<Expression>> 
     }
 }
 
+pub(super) fn image_coordinate_with_layer(coordinate: Value, layer: Value) -> Value {
+    Value::Composite(match coordinate {
+        Value::Composite(mut coordinates) => {
+            coordinates.push(layer);
+            coordinates
+        }
+        coordinate => vec![coordinate, layer],
+    })
+}
+
 pub(super) fn stable_hash(bytes: &[u8]) -> u64 {
     bytes
         .iter()
@@ -2888,25 +2338,40 @@ pub(super) fn stable_hash(bytes: &[u8]) -> u64 {
 }
 
 fn next_up(value: f32) -> f32 {
-    if value.is_nan() || value == f32::INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return f32::MIN_POSITIVE;
-    }
-    let bits = value.to_bits();
-    f32::from_bits(if value > 0.0 { bits + 1 } else { bits - 1 })
+    select_value!(value == 0.0 => f32::MIN_POSITIVE; otherwise value.next_up())
 }
 
 fn next_down(value: f32) -> f32 {
-    if value.is_nan() || value == f32::NEG_INFINITY {
-        return value;
+    select_value!(value == 0.0 => -f32::MIN_POSITIVE; otherwise value.next_down())
+}
+
+/// Select the constraint recorded by the verifier for this branch.
+fn branch_comparison(op: BinaryOperator, truth: bool) -> BinaryOperator {
+    use BinaryOperator::*;
+    match (op, truth) {
+        (Less, false) => GreaterEqual,
+        (LessEqual, false) => Greater,
+        (Greater, false) => LessEqual,
+        (GreaterEqual, false) => Less,
+        (Equal, false) => NotEqual,
+        (NotEqual, false) => Equal,
+        _ => op,
     }
-    if value == 0.0 {
-        return -f32::MIN_POSITIVE;
+}
+
+fn refined_float_bounds(
+    lo: f32,
+    hi: f32,
+    bound: f32,
+    comparison: BinaryOperator,
+) -> Option<(f32, f32)> {
+    match comparison {
+        BinaryOperator::Less => Some((lo, hi.min(next_down(bound)))),
+        BinaryOperator::LessEqual => Some((lo, hi.min(bound))),
+        BinaryOperator::Greater => Some((lo.max(next_up(bound)), hi)),
+        BinaryOperator::GreaterEqual => Some((lo.max(bound), hi)),
+        _ => None,
     }
-    let bits = value.to_bits();
-    f32::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
 }
 
 pub(super) fn compare_values(left: &Value, right: &Value, op: BinaryOperator) -> Value {
@@ -2930,95 +2395,52 @@ pub(super) fn compare_values(left: &Value, right: &Value, op: BinaryOperator) ->
 }
 
 fn compare_bounds(ll: f64, lh: f64, rl: f64, rh: f64, op: BinaryOperator) -> (bool, bool) {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
     match op {
-        BinaryOperator::Less => (not_lt(lh, rl), ll < rh),
-        BinaryOperator::LessEqual => (not_le(lh, rl), ll <= rh),
-        BinaryOperator::Greater => (not_gt(ll, rh), lh > rl),
-        BinaryOperator::GreaterEqual => (not_ge(ll, rh), lh >= rl),
+        BinaryOperator::Less => (lh.partial_cmp(&rl) != Some(Less), ll < rh),
+        BinaryOperator::LessEqual => (!matches!(lh.partial_cmp(&rl), Some(Less | Equal)), ll <= rh),
+        BinaryOperator::Greater => (ll.partial_cmp(&rh) != Some(Greater), lh > rl),
+        BinaryOperator::GreaterEqual => (
+            !matches!(ll.partial_cmp(&rh), Some(Greater | Equal)),
+            lh >= rl,
+        ),
         BinaryOperator::Equal => (ll != lh || rl != rh || ll != rl, ll <= rh && rl <= lh),
         BinaryOperator::NotEqual => (
-            !(is_lt(ll, rl) || is_lt(rl, ll)),
+            matches!(ll.partial_cmp(&rl), None | Some(Equal)),
             ll != lh || rl != rh || ll != rl,
         ),
         _ => (true, true),
     }
 }
 
-fn not_lt(left: f64, right: f64) -> bool {
-    !matches!(left.partial_cmp(&right), Some(std::cmp::Ordering::Less))
-}
-
-fn is_lt(left: f64, right: f64) -> bool {
-    matches!(left.partial_cmp(&right), Some(std::cmp::Ordering::Less))
-}
-
-fn not_le(left: f64, right: f64) -> bool {
-    !matches!(
-        left.partial_cmp(&right),
-        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-    )
-}
-
-fn not_gt(left: f64, right: f64) -> bool {
-    !matches!(left.partial_cmp(&right), Some(std::cmp::Ordering::Greater))
-}
-
-fn not_ge(left: f64, right: f64) -> bool {
-    !matches!(
-        left.partial_cmp(&right),
-        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-    )
-}
-
 pub(super) fn logical_values(left: &Value, right: &Value, op: BinaryOperator) -> Value {
-    let (
-        Value::Bool {
-            can_false: lf,
-            can_true: lt,
-        },
-        Value::Bool {
-            can_false: rf,
-            can_true: rt,
-        },
-    ) = (left, right)
-    else {
-        return Value::Opaque;
-    };
-    match op {
-        BinaryOperator::LogicalAnd => Value::Bool {
-            can_false: *lf || *rf,
-            can_true: *lt && *rt,
-        },
-        BinaryOperator::LogicalOr => Value::Bool {
-            can_false: *lf && *rf,
-            can_true: *lt || *rt,
-        },
-        _ => Value::Opaque,
+    let_or! {
+        (
+            Value::Bool {
+                can_false: lf,
+                can_true: lt,
+            },
+            Value::Bool {
+                can_false: rf,
+                can_true: rt,
+            },
+        ) = (left, right) => return Value::Opaque,
+    }
+    repeat_calls! { match op; using [record Value::Bool; fields (can_false, can_true)];
+        BinaryOperator::LogicalAnd => (*lf || *rf, *lt && *rt),
+        BinaryOperator::LogicalOr => (*lf && *rf, *lt || *rt),
+        ; after {
+            _ => Value::Opaque,
+        }
     }
 }
 
 pub(super) fn divide_values(left: Value, right: Value, minimum: Option<f32>) -> Option<Value> {
-    match (left, right) {
-        (Value::Float(left), Value::Float(right)) => Some(Value::Float(minimum.map_or_else(
+    left.binary_float(right, |left, right| {
+        minimum.map_or_else(
             || left.div(right),
             |minimum| left.div_with_abs_min(right, minimum),
-        ))),
-        (Value::Composite(left), Value::Composite(right)) if left.len() == right.len() => left
-            .into_iter()
-            .zip(right)
-            .map(|(left, right)| divide_values(left, right, minimum))
-            .collect::<Option<Vec<_>>>()
-            .map(Value::Composite),
-        (Value::Composite(left), right @ Value::Float(_)) => left
-            .into_iter()
-            .map(|left| divide_values(left, right.clone(), minimum))
-            .collect::<Option<Vec<_>>>()
-            .map(Value::Composite),
-        (left @ Value::Float(_), Value::Composite(right)) => right
-            .into_iter()
-            .map(|right| divide_values(left.clone(), right, minimum))
-            .collect::<Option<Vec<_>>>()
-            .map(Value::Composite),
-        _ => None,
-    }
+        )
+    })
 }

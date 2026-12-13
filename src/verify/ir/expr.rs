@@ -1,10 +1,10 @@
 use super::engine::{
-    compare_values, divide_values, logical_values, Evaluator, Frame, FunctionRef, Relation,
+    compare_values, divide_values, image_coordinate_with_layer, logical_values,
+    references_det_zu_global, Evaluator, Frame, FunctionRef, Relation,
 };
 use super::ops::*;
 use super::value::{self, Place, Root, Value};
-use crate::verify::contract::InvariantContract;
-use crate::verify::domain::Interval;
+use crate::verify::{contract::InvariantContract, domain::Interval};
 use naga::{BinaryOperator, Expression, Handle, Literal, UnaryOperator};
 
 impl Evaluator<'_> {
@@ -14,27 +14,16 @@ impl Evaluator<'_> {
         frame: &mut Frame,
         handle: Handle<Expression>,
     ) -> anyhow::Result<Value> {
-        if let Some(value) = frame.values.get(&handle) {
-            return Ok(value.clone());
-        }
+        apply_if!(let Some(value) = frame.values.get(&handle) => return Ok(value.clone()));
         let function = function_ref.function(self.module);
         let value = match &function.expressions[handle] {
             Expression::Literal(Literal::F32(value)) => Value::Float(Interval::constant(*value)),
             Expression::Literal(Literal::AbstractFloat(value)) => {
                 Value::Float(Interval::constant(*value as f32))
             }
-            Expression::Literal(Literal::U32(value)) => Value::Int {
-                lo: *value as i64,
-                hi: *value as i64,
-            },
-            Expression::Literal(Literal::I32(value)) => Value::Int {
-                lo: *value as i64,
-                hi: *value as i64,
-            },
-            Expression::Literal(Literal::Bool(value)) => Value::Bool {
-                can_false: !*value,
-                can_true: *value,
-            },
+            Expression::Literal(Literal::U32(value)) => Value::integer(*value as i64),
+            Expression::Literal(Literal::I32(value)) => Value::integer(*value as i64),
+            Expression::Literal(Literal::Bool(value)) => Value::boolean(*value),
             Expression::Constant(constant) => {
                 self.eval_const(self.module.constants[*constant].init)
             }
@@ -70,18 +59,15 @@ impl Evaluator<'_> {
                             .iter()
                             .find(|(handle, _)| handle.index() == index)
                         {
-                            if global.name.as_deref() == Some("det_zu")
-                                && global.space == naga::AddressSpace::Private
-                            {
-                                return Ok(Value::Int { lo: 0, hi: 0 });
-                            }
+                            return_if!(global.name.as_deref() == Some("det_zu")
+                                && global.space == naga::AddressSpace::Private =>
+                                Ok(Value::integer(0)));
                         }
                     }
                 }
                 if let Value::Pointer(place) = &pointer {
-                    if let Some(relation) = frame.place_relations.get(place).cloned() {
-                        frame.relations.insert(handle, relation);
-                    }
+                    apply_if!(let Some(relation) = frame.place_relations.get(place).cloned() =>
+                        frame.relations.insert(handle, relation));
                 }
                 self.load(frame, pointer).unwrap_or(Value::Opaque)
             }
@@ -90,15 +76,13 @@ impl Evaluator<'_> {
                     .eval_expr(function_ref, frame, *base)?
                     .access_index(*index as usize)
                     .unwrap_or(Value::Opaque);
-                if let Some(Relation::ImageDimensions(name)) = frame.relations.get(base).cloned() {
-                    frame
-                        .relations
-                        .insert(handle, Relation::ImageDimension(name, *index as usize));
-                }
-                if let Some(relation @ Relation::BudgetTerms { .. }) =
-                    frame.relations.get(base).cloned()
-                {
-                    frame.relations.insert(handle, relation);
+                apply_if! {
+                    let Some(Relation::ImageDimensions(name)) = frame.relations.get(base).cloned() =>
+                        frame
+                            .relations
+                            .insert(handle, Relation::ImageDimension(name, *index as usize)),
+                    let Some(relation @ Relation::BudgetTerms { .. }) = frame.relations.get(base).cloned() =>
+                        frame.relations.insert(handle, relation),
                 }
                 value
             }
@@ -116,19 +100,15 @@ impl Evaluator<'_> {
                     .map(|component| self.eval_expr(function_ref, frame, *component))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 if matches!(self.module.types[*ty].inner, naga::TypeInner::Vector { .. }) {
-                    if let Some(relation) =
-                        self.compose_image_axes_relation(function_ref, frame, components)
-                    {
-                        frame.relations.insert(handle, relation);
+                    apply_if! {
+                        let Some(relation) = self.compose_image_axes_relation(function_ref, frame, components) =>
+                            frame.relations.insert(handle, relation),
                     }
                     Value::Composite(
-                        values
-                            .into_iter()
-                            .flat_map(|value| match value {
-                                Value::Composite(values) => values,
-                                value => vec![value],
-                            })
-                            .collect(),
+                        crate::util::flat_map_collect(values.into_iter(), |value| match value {
+                            Value::Composite(values) => values,
+                            value => vec![value],
+                        }),
                     )
                 } else {
                     Value::Composite(values)
@@ -186,28 +166,25 @@ impl Evaluator<'_> {
                 };
                 let mut result = match *op {
                     BinaryOperator::Add => {
-                        if let Some(relation) = self.offset_relation(
+                        apply_if!(let Some(relation) = self.offset_relation(
                             function_ref,
                             left_handle,
                             right_handle,
                             &left,
                             &right,
-                        ) {
-                            frame.relations.insert(handle, relation);
-                        }
+                        ) => frame.relations.insert(handle, relation));
                         self.correlated_unit_lerp(function_ref, frame, left_handle, right_handle)
                             .or_else(|| left.clone().binary_float(right.clone(), Interval::add))
                             .or_else(|| left.binary_int(right, |a, b| a.saturating_add(b)))
                     }
                     BinaryOperator::Subtract => {
-                        if let (Some(left), Some(right)) = (
-                            self.place_of_expr(function_ref, left_handle),
-                            self.place_of_expr(function_ref, right_handle),
-                        ) {
-                            frame
-                                .relations
-                                .insert(handle, Relation::Difference(left, right));
-                        }
+                        apply_if!(
+                            let (Some(left), Some(right)) = (
+                                    self.place_of_expr(function_ref, left_handle),
+                                    self.place_of_expr(function_ref, right_handle),
+                                ) =>
+                                frame.relations.insert(handle, Relation::Difference(left, right)),
+                        );
                         if is_uniform_one(&right) {
                             match frame.relations.get(&left_handle).cloned() {
                                 Some(Relation::ImageDimensions(name)) => {
@@ -236,9 +213,8 @@ impl Evaluator<'_> {
                             &left,
                             &right,
                         );
-                        if let Some(relation) = relation {
-                            frame.relations.insert(handle, relation);
-                        }
+                        apply_if!(let Some(relation) = relation =>
+                            frame.relations.insert(handle, relation));
                         correlated
                             .or_else(|| multiply_values(left.clone(), right.clone()))
                             .or_else(|| left.binary_int(right, |a, b| a.saturating_mul(b)))
@@ -271,10 +247,7 @@ impl Evaluator<'_> {
                     | BinaryOperator::InclusiveOr
                     | BinaryOperator::ShiftLeft
                     | BinaryOperator::ShiftRight => {
-                        eval_int_binary(left, right, *op).or(Some(Value::Int {
-                            lo: 0,
-                            hi: u32::MAX as i64,
-                        }))
+                        eval_int_binary(left, right, *op).or(Some(Value::U32_RANGE))
                     }
                 }
                 .unwrap_or(Value::Opaque);
@@ -282,17 +255,15 @@ impl Evaluator<'_> {
                     result = cap_budget(result, &relation);
                     frame.relations.insert(handle, relation);
                 }
-                if let Some(relation) = image_upper_relation {
-                    frame.relations.insert(handle, relation);
-                }
-                if !result.finite_only() {
+                apply_if!(let Some(relation) = image_upper_relation =>
+                    frame.relations.insert(handle, relation));
+                apply_if!(!result.finite_only() =>
                     self.alarm_expr(
                         function_ref,
                         handle,
                         "possible_nan_or_inf",
                         &format!("arithmetic result may be NaN or infinity: {result:?}"),
-                    );
-                }
+                    ));
                 result
             }
             Expression::Math {
@@ -363,17 +334,10 @@ impl Evaluator<'_> {
                     eval_math(*fun, arg.clone(), arg1, arg2)
                 }
                 .unwrap_or_else(|| {
-                    self.alarm_expr(
+                    self.unsupported_expression(
                         function_ref,
                         handle,
-                        "unsupported_ir",
                         &format!("unsupported math function {fun:?}"),
-                    );
-                    Value::unknown(
-                        self.module,
-                        function_ref.info(self.info)[handle]
-                            .ty
-                            .inner_with(&self.module.types),
                     )
                 });
                 if let Some(relation) =
@@ -382,9 +346,8 @@ impl Evaluator<'_> {
                     result = cap_budget(result, &relation);
                     frame.relations.insert(handle, relation);
                 }
-                if let Some(relation) = image_upper_relation {
-                    frame.relations.insert(handle, relation);
-                }
+                apply_if!(let Some(relation) = image_upper_relation =>
+                    frame.relations.insert(handle, relation));
                 if *fun == naga::MathFunction::Abs {
                     if let Some(minimum) = self.abs_min_for_expr(function_ref, frame, arg_handle) {
                         result = result
@@ -412,17 +375,15 @@ impl Evaluator<'_> {
                             .insert(handle, Relation::NormOfExpr(arg_handle));
                     }
                 }
-                if let Some(relation) = clamp_relation {
-                    frame.relations.insert(handle, relation);
-                }
-                if !result.finite_only() {
+                apply_if!(let Some(relation) = clamp_relation =>
+                    frame.relations.insert(handle, relation));
+                apply_if!(!result.finite_only() =>
                     self.alarm_expr(
                         function_ref,
                         handle,
                         "possible_nan_or_inf",
                         &format!("math result may be NaN or infinity: {result:?}"),
-                    );
-                }
+                    ));
                 result
             }
             Expression::Select {
@@ -467,24 +428,19 @@ impl Evaluator<'_> {
                 let Value::Composite(values) = self.eval_expr(function_ref, frame, *vector)? else {
                     return Ok(Value::Opaque);
                 };
-                let selected = pattern
-                    .iter()
-                    .take(value::lanes(*size))
-                    .map(|component| values.get(*component as usize).cloned())
-                    .collect::<Option<Vec<_>>>();
+                let selected = crate::util::map_collect::<_, _, Option<Vec<_>>>(
+                    pattern.iter().take(value::lanes(*size)),
+                    |component| values.get(*component as usize).cloned(),
+                );
                 let value = selected.map(Value::Composite).unwrap_or_else(|| {
-                    self.alarm_expr(
-                        function_ref,
-                        handle,
-                        "unsupported_ir",
+                    self.alarm_unsupported(function_ref, handle,
                         "swizzle component has no abstract lane",
                     );
                     Value::Opaque
                 });
-                if let Some(relation @ Relation::BudgetTerms { .. }) =
-                    frame.relations.get(vector).cloned()
-                {
-                    frame.relations.insert(handle, relation);
+                apply_if! {
+                    let Some(relation @ Relation::BudgetTerms { .. }) = frame.relations.get(vector).cloned() =>
+                        frame.relations.insert(handle, relation),
                 }
                 value
             }
@@ -493,12 +449,8 @@ impl Evaluator<'_> {
                 kind,
                 convert,
             } => {
-                if let Some(relation) = frame.relations.get(expr).cloned().or_else(|| {
-                    self.place_of_expr(function_ref, *expr)
-                        .and_then(|place| frame.place_relations.get(&place).cloned())
-                }) {
-                    frame.relations.insert(handle, relation);
-                }
+                apply_if!(let Some(relation) = self.expression_relation(function_ref, frame, *expr) =>
+                    frame.relations.insert(handle, relation));
                 if convert.is_none() {
                     if let Expression::As {
                         expr: original,
@@ -521,17 +473,16 @@ impl Evaluator<'_> {
                         // lemmas provable for negative inputs, where the
                         // integer-interval domain would otherwise lose the
                         // float range.
-                        let (data, mask) = if self.references_det_zu(function, right) {
-                            (left, right)
-                        } else {
-                            (right, left)
+                        let (data, mask) = select_value! {
+                            references_det_zu_global(self.module, function, right) => (left, right);
+                            otherwise (right, left),
                         };
                         match function.expressions[data] {
                             Expression::As {
                                 expr: original,
                                 convert: None,
                                 ..
-                            } if self.references_det_zu(function, mask) => {
+                            } if references_det_zu_global(self.module, function, mask) => {
                                 self.eval_expr(function_ref, frame, original)?
                             }
                             _ => bitcast_value(self.eval_expr(function_ref, frame, *expr)?, *kind),
@@ -553,25 +504,15 @@ impl Evaluator<'_> {
             Expression::ImageSample { image, .. } => {
                 match self.eval_expr(function_ref, frame, *image)? {
                     Value::Image { name, sample, .. } => {
-                        if let Some(relation) = self.budget_term(&name) {
-                            frame.relations.insert(handle, relation);
-                        }
+                        apply_if!(let Some(relation) = self.budget_term(&name) =>
+                            frame.relations.insert(handle, relation));
                         *sample
                     }
-                    _ => {
-                        self.alarm_expr(
-                            function_ref,
-                            handle,
-                            "unsupported_ir",
-                            "sampled value has no texture contract",
-                        );
-                        Value::unknown(
-                            self.module,
-                            function_ref.info(self.info)[handle]
-                                .ty
-                                .inner_with(&self.module.types),
-                        )
-                    }
+                    _ => self.unsupported_expression(
+                        function_ref,
+                        handle,
+                        "sampled value has no texture contract",
+                    ),
                 }
             }
             Expression::ImageLoad {
@@ -583,20 +524,13 @@ impl Evaluator<'_> {
                 let coordinate_handle = *coordinate;
                 let image = self.eval_expr(function_ref, frame, *image)?;
                 if let Value::Image { name, .. } = &image {
-                    if let Some(relation) = self.budget_term(name) {
-                        frame.relations.insert(handle, relation);
-                    }
+                    apply_if!(let Some(relation) = self.budget_term(name) =>
+                        frame.relations.insert(handle, relation));
                 }
                 let mut coordinate = self.eval_expr(function_ref, frame, coordinate_handle)?;
                 if let Some(array_index) = array_index {
                     let layer = self.eval_expr(function_ref, frame, *array_index)?;
-                    coordinate = match coordinate {
-                        Value::Composite(mut coordinates) => {
-                            coordinates.push(layer);
-                            Value::Composite(coordinates)
-                        }
-                        coordinate => Value::Composite(vec![coordinate, layer]),
-                    };
+                    coordinate = image_coordinate_with_layer(coordinate, layer);
                 }
                 self.image_load(
                     function_ref,
@@ -618,18 +552,11 @@ impl Evaluator<'_> {
                     frame
                         .relations
                         .insert(handle, Relation::ImageDimensions(name));
-                    let values = dimensions
-                        .into_iter()
-                        .map(|(lo, hi)| Value::Int {
-                            lo: lo as i64,
-                            hi: hi as i64,
-                        })
-                        .collect::<Vec<_>>();
-                    if values.len() == 1 {
-                        values.into_iter().next().unwrap()
-                    } else {
-                        Value::Composite(values)
-                    }
+                    let values = crate::util::map_vec(dimensions.into_iter(), |(lo, hi)| Value::integer_range(
+                        lo as i64, hi as i64,
+                    ));
+                    select_value!(values.len() == 1 =>
+                        values.into_iter().next().unwrap(); otherwise Value::Composite(values))
                 }
                 _ => Value::Opaque,
             },
@@ -650,10 +577,7 @@ impl Evaluator<'_> {
                         .insert(handle, Relation::ImageDimension(name, axis));
                     dimensions
                         .get(axis)
-                        .map(|&(lo, hi)| Value::Int {
-                            lo: lo as i64,
-                            hi: hi as i64,
-                        })
+                        .map(|&(lo, hi)| Value::integer_range(lo as i64, hi as i64))
                         .unwrap_or(Value::Opaque)
                 }
                 _ => Value::Opaque,
@@ -661,52 +585,42 @@ impl Evaluator<'_> {
             Expression::ImageQuery {
                 query: naga::ImageQuery::NumSamples,
                 ..
-            } => Value::Int {
-                lo: 1,
-                hi: u32::MAX as i64,
-            },
+            } => Value::integer_range(1, u32::MAX as i64),
             Expression::ArrayLength(pointer) => {
                 let pointer = self.eval_expr(function_ref, frame, *pointer)?;
-                if let Value::Pointer(place) = &pointer {
-                    frame
-                        .relations
-                        .insert(handle, Relation::ArrayLength(place.root));
-                }
+                apply_if!(let Value::Pointer(place) = &pointer =>
+                    frame.relations.insert(handle, Relation::ArrayLength(place.root)));
                 match self.load(frame, pointer) {
                     Some(Value::Array {
                         length: Some(length),
                         ..
-                    }) => Value::Int {
-                        lo: length as i64,
-                        hi: length as i64,
-                    },
-                    _ => Value::Int {
-                        lo: 0,
-                        hi: u32::MAX as i64,
-                    },
+                    }) => Value::integer(length as i64),
+                    _ => Value::U32_RANGE,
                 }
             }
             Expression::CallResult(_) => {
                 frame.values.get(&handle).cloned().unwrap_or(Value::Opaque)
             }
             Expression::ZeroValue(ty) => Value::zero(self.module, *ty),
-            other => {
-                self.alarm_expr(
-                    function_ref,
-                    handle,
-                    "unsupported_ir",
-                    &format!("unsupported reachable expression {other:?}"),
-                );
-                Value::unknown(
-                    self.module,
-                    function_ref.info(self.info)[handle]
-                        .ty
-                        .inner_with(&self.module.types),
-                )
-            }
+            other => self.unsupported_expression(
+                function_ref,
+                handle,
+                &format!("unsupported reachable expression {other:?}"),
+            ),
         };
         frame.values.insert(handle, value.clone());
         Ok(value)
+    }
+
+    fn unsupported_expression(
+        &mut self,
+        function_ref: FunctionRef,
+        handle: Handle<Expression>,
+        detail: &str,
+    ) -> Value {
+        self.alarm_unsupported(function_ref, handle, detail);
+        let ty = &function_ref.info(self.info)[handle].ty;
+        Value::unknown(self.module, ty.inner_with(&self.module.types))
     }
 
     fn contract_orders_bounds(
@@ -715,18 +629,14 @@ impl Evaluator<'_> {
         low: Handle<Expression>,
         high: Handle<Expression>,
     ) -> bool {
-        let Some(low) = self
-            .place_of_expr(function_ref, low)
-            .and_then(|place| self.place_name(function_ref, &place))
-        else {
-            return false;
-        };
-        let Some(high) = self
-            .place_of_expr(function_ref, high)
-            .and_then(|place| self.place_name(function_ref, &place))
-        else {
-            return false;
-        };
+        let_or! {
+            Some(low) = self
+                .place_of_expr(function_ref, low)
+                .and_then(|place| self.place_name(function_ref, &place)) => return false,
+            Some(high) = self
+                .place_of_expr(function_ref, high)
+                .and_then(|place| self.place_name(function_ref, &place)) => return false,
+        }
         self.contract.invariants.iter().any(|invariant| {
             matches!(
                 invariant,
@@ -748,19 +658,15 @@ impl Evaluator<'_> {
         left: &Value,
         right: &Value,
     ) -> (Option<Value>, Option<Relation>) {
-        if left_handle == right_handle {
-            return (square_value(left), None);
-        }
+        return_if!(left_handle == right_handle => (square_value(left), None));
         for (relation_handle, source_handle, relation_value, source_value) in [
             (left_handle, right_handle, left, right),
             (right_handle, left_handle, right, left),
         ] {
-            let Some(relation) = frame.relations.get(&relation_handle) else {
-                continue;
-            };
-            let Some(source) = self.place_of_expr(function_ref, source_handle) else {
-                continue;
-            };
+            let_or! {
+                Some(relation) = frame.relations.get(&relation_handle) => continue,
+                Some(source) = self.place_of_expr(function_ref, source_handle) => continue,
+            }
             match relation {
                 Relation::InverseNorm(expected) if expected == &source => {
                     return (
@@ -769,17 +675,12 @@ impl Evaluator<'_> {
                     );
                 }
                 Relation::InverseSqrt(expected) if expected == &source => {
-                    let Value::Float(input) = source_value else {
-                        continue;
-                    };
-                    let Value::Float(scale) = relation_value else {
-                        continue;
-                    };
-                    let lower = if input.lo < 0.0 {
-                        input.lo as f64 * scale.hi as f64
-                    } else {
-                        0.0
-                    };
+                    let_or! {
+                        Value::Float(input) = source_value => continue,
+                        Value::Float(scale) = relation_value => continue,
+                    }
+                    let lower = select_value!(input.lo < 0.0 =>
+                        input.lo as f64 * scale.hi as f64; otherwise 0.0);
                     let upper_input = input.hi.max(f32::MIN_POSITIVE);
                     let upper = if input.hi <= 0.0 {
                         0.0
@@ -814,25 +715,23 @@ impl Evaluator<'_> {
         } else {
             return None;
         };
-        let Expression::Binary {
-            op: BinaryOperator::Multiply,
-            left: product_left,
-            right: product_right,
-        } = function.expressions[product]
-        else {
-            return None;
-        };
+        let_or! {
+            Expression::Binary {
+                op: BinaryOperator::Multiply,
+                left: product_left,
+                right: product_right,
+            } = function.expressions[product] => return None,
+        }
         let (factor, endpoint) = [(product_left, product_right), (product_right, product_left)]
             .into_iter()
             .find_map(|(factor, delta)| {
-                let Expression::Binary {
-                    op: BinaryOperator::Subtract,
-                    left: endpoint,
-                    right: delta_one,
-                } = function.expressions[delta]
-                else {
-                    return None;
-                };
+                let_or! {
+                    Expression::Binary {
+                        op: BinaryOperator::Subtract,
+                        left: endpoint,
+                        right: delta_one,
+                    } = function.expressions[delta] => return None,
+                }
                 (frame.values.get(&factor)?.within(0.0, 1.0)
                     && frame.values.get(&delta_one)?.within(1.0, 1.0))
                 .then_some((factor, endpoint))
@@ -845,17 +744,16 @@ impl Evaluator<'_> {
 
     fn budget_term(&self, image: &str) -> Option<Relation> {
         self.contract.invariants.iter().find_map(|invariant| {
-            let InvariantContract::AdditiveTextureBudget {
-                diffuse,
-                indirect,
-                specular,
-                reflection,
-                maximum,
-                ..
-            } = invariant
-            else {
-                return None;
-            };
+            let_or! {
+                InvariantContract::AdditiveTextureBudget {
+                    diffuse,
+                    indirect,
+                    specular,
+                    reflection,
+                    maximum,
+                    ..
+                } = invariant => return None,
+            }
             [diffuse, indirect, specular, reflection]
                 .iter()
                 .position(|source| source.as_str() == image)
@@ -880,12 +778,10 @@ impl Evaluator<'_> {
         match op {
             BinaryOperator::Add => merge_budget(left_relation, right_relation),
             BinaryOperator::Multiply => {
-                if right.within(0.0, 1.0) {
-                    left_relation.cloned().filter(is_budget)
-                } else if left.within(0.0, 1.0) {
-                    right_relation.cloned().filter(is_budget)
-                } else {
-                    None
+                select_value! {
+                    right.within(0.0, 1.0) => left_relation.cloned().filter(is_budget),
+                    left.within(0.0, 1.0) => right_relation.cloned().filter(is_budget);
+                    otherwise None,
                 }
             }
             _ => None,
@@ -947,12 +843,10 @@ impl Evaluator<'_> {
             right,
         } = function.expressions[denominator_handle]
         {
-            let residual = if left == numerator_handle {
-                frame.values.get(&right)
-            } else if right == numerator_handle {
-                frame.values.get(&left)
-            } else {
-                None
+            let residual = select_value! {
+                left == numerator_handle => frame.values.get(&right),
+                right == numerator_handle => frame.values.get(&left);
+                otherwise None,
             };
             if let (
                 Value::Float(numerator),
@@ -960,24 +854,19 @@ impl Evaluator<'_> {
                 Value::Float(denominator),
             ) = (numerator, residual, denominator)
             {
-                if numerator.is_finite_only()
+                return_if!(numerator.is_finite_only()
                     && residual.is_finite_only()
                     && numerator.lo >= 0.0
-                    && residual.lo >= 0.0
-                {
-                    return Some(Value::Float(
-                        numerator.fraction_with_nonnegative_residual(*residual, *denominator),
-                    ));
-                }
+                    && residual.lo >= 0.0 => Some(Value::Float(
+                    numerator.fraction_with_nonnegative_residual(*residual, *denominator),
+                )));
             }
         }
         let numerator_place = self.place_of_expr(function_ref, numerator_handle)?;
         let Relation::Offset(source, offset) = frame.relations.get(&denominator_handle)? else {
             return None;
         };
-        if source != &numerator_place {
-            return None;
-        }
+        return_if!(source != &numerator_place => None);
         numerator
             .clone()
             .unary_float(|value| value.ratio_with_positive_offset(*offset))
@@ -999,16 +888,11 @@ impl Evaluator<'_> {
             return None;
         };
         let (source_handle, zero_handle, source_on_left) =
-            if self.place_of_expr(function_ref, left).is_some() {
-                (left, right, true)
-            } else {
-                (right, left, false)
-            };
+            select_value!(self.place_of_expr(function_ref, left).is_some() =>
+                (left, right, true); otherwise (right, left, false));
         let source = self.place_of_expr(function_ref, source_handle)?;
         let zero = frame.values.get(&zero_handle)?;
-        if !zero.within(0.0, 0.0) {
-            return None;
-        }
+        return_if!(!zero.within(0.0, 0.0) => None);
         let positive_on_true = matches!(
             (op, source_on_left),
             (BinaryOperator::Greater, true)
@@ -1016,52 +900,13 @@ impl Evaluator<'_> {
                 | (BinaryOperator::Less, false)
                 | (BinaryOperator::LessEqual, false)
         );
-        let (relation_handle, relation_value, other) = if positive_on_true {
-            (accept_handle, accept, reject)
-        } else {
-            (reject_handle, reject, accept)
-        };
-        if !other.within(0.0, 0.0)
-            || frame.relations.get(&relation_handle) != Some(&Relation::SqrtProduct(source))
-        {
-            return None;
-        }
+        let (relation_handle, relation_value, other) = select_value!(positive_on_true =>
+            (accept_handle, accept, reject); otherwise (reject_handle, reject, accept));
+        return_if!(!other.within(0.0, 0.0)
+            || frame.relations.get(&relation_handle) != Some(&Relation::SqrtProduct(source)) => None);
         relation_value
             .clone()
             .unary_float(|value| value.max(Interval::constant(0.0)))
-    }
-
-    /// Does this expression subtree load the determinism include's private
-    /// `det_zu` global? Used to recognize the opaque OR barrier
-    /// (`bitcast(x) | det_zu`, scalar or vector-splat form).
-    pub(super) fn references_det_zu(
-        &self,
-        function: &naga::Function,
-        handle: Handle<Expression>,
-    ) -> bool {
-        match &function.expressions[handle] {
-            Expression::Load { pointer } => match &function.expressions[*pointer] {
-                Expression::GlobalVariable(global) => {
-                    self.module.global_variables[*global].name.as_deref() == Some("det_zu")
-                }
-                Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
-                    self.references_det_zu(function, *base)
-                }
-                _ => false,
-            },
-            Expression::GlobalVariable(global) => {
-                self.module.global_variables[*global].name.as_deref() == Some("det_zu")
-            }
-            Expression::Splat { value, .. } => self.references_det_zu(function, *value),
-            Expression::Compose { components, .. } => components
-                .iter()
-                .any(|component| self.references_det_zu(function, *component)),
-            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
-                self.references_det_zu(function, *base)
-            }
-            Expression::Unary { expr, .. } => self.references_det_zu(function, *expr),
-            _ => false,
-        }
     }
 }
 
@@ -1128,9 +973,7 @@ fn merge_budget(left: Option<&Relation>, right: Option<&Relation>) -> Option<Rel
 }
 
 fn cap_budget(value: Value, relation: &Relation) -> Value {
-    let Relation::BudgetTerms { maximum_bits, .. } = relation else {
-        return value;
-    };
+    let_or!(Relation::BudgetTerms { maximum_bits, .. } = relation => return value);
     let maximum = f32::from_bits(*maximum_bits);
     value
         .clone()

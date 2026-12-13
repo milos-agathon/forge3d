@@ -2,44 +2,30 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::terrain::probes::types::{ProbeIrradianceSet, SHL2};
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct ProbeGridUniformsGpu {
-    pub grid_origin: [f32; 4],
-    pub grid_params: [f32; 4],
-    pub blend_params: [f32; 4],
-}
-
-impl ProbeGridUniformsGpu {
-    pub fn disabled() -> Self {
-        Self {
-            grid_origin: [0.0, 0.0, 0.0, 0.0],
-            grid_params: [1.0, 1.0, 1.0, 1.0],
-            blend_params: [1.0, 1.0, 0.0, 0.0],
-        }
+crate::core::record_with_constructor! {
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+    pub struct ProbeGridUniformsGpu {
+        pub grid_origin: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+        pub grid_params: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+        pub blend_params: [f32; 4] = [1.0, 1.0, 0.0, 0.0],
     }
+
+    pub fn disabled();
 }
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct ReflectionProbeGridUniformsGpu {
-    pub grid_origin: [f32; 4],
-    pub grid_params: [f32; 4],
-    pub blend_params: [f32; 4],
-    pub scene_bounds_min: [f32; 4],
-    pub scene_bounds_max: [f32; 4],
-}
-
-impl ReflectionProbeGridUniformsGpu {
-    pub fn disabled() -> Self {
-        Self {
-            grid_origin: [0.0, 0.0, 0.0, 0.0],
-            grid_params: [1.0, 1.0, 1.0, 1.0],
-            blend_params: [1.0, 1.0, 0.0, 0.0],
-            scene_bounds_min: [0.0, 0.0, 0.0, 1.0],
-            scene_bounds_max: [0.0, 0.0, 0.0, 1.0],
-        }
+crate::core::record_with_constructor! {
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+    pub struct ReflectionProbeGridUniformsGpu {
+        pub grid_origin: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+        pub grid_params: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+        pub blend_params: [f32; 4] = [1.0, 1.0, 0.0, 0.0],
+        pub scene_bounds_min: [f32; 4] = [0.0, 0.0, 0.0, 1.0],
+        pub scene_bounds_max: [f32; 4] = [0.0, 0.0, 0.0, 1.0],
     }
+
+    pub fn disabled();
 }
 
 #[repr(C, align(16))]

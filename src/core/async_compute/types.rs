@@ -7,27 +7,18 @@ use wgpu::{BindGroup, Buffer, CommandBuffer, ComputePipeline, Texture};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ComputePassId(pub(crate) usize);
 
-/// Configuration for async compute execution
-#[derive(Debug, Clone)]
-pub struct AsyncComputeConfig {
-    /// Maximum number of concurrent compute passes
-    pub max_concurrent_passes: usize,
-    /// Timeout for compute completion (milliseconds)
-    pub timeout_ms: u64,
-    /// Whether to enable profiling/timing
-    pub enable_profiling: bool,
-    /// Label prefix for compute passes
-    pub label_prefix: String,
-}
-
-impl Default for AsyncComputeConfig {
-    fn default() -> Self {
-        Self {
-            max_concurrent_passes: 4,
-            timeout_ms: 1000,
-            enable_profiling: false,
-            label_prefix: "async_compute".to_string(),
-        }
+settings_with_defaults! {
+    /// Configuration for async compute execution
+    #[derive(Debug, Clone)]
+    pub struct AsyncComputeConfig {
+        /// Maximum number of concurrent compute passes
+        pub max_concurrent_passes: usize = 4,
+        /// Timeout for compute completion (milliseconds)
+        pub timeout_ms: u64 = 1000,
+        /// Whether to enable profiling/timing
+        pub enable_profiling: bool = false,
+        /// Label prefix for compute passes
+        pub label_prefix: String = "async_compute".to_string(),
     }
 }
 
@@ -74,43 +65,30 @@ pub enum ResourceUsage {
     GraphicsTexture,
 }
 
-/// Compute shader dispatch parameters
-#[derive(Debug, Clone)]
-pub struct DispatchParams {
-    /// Workgroup count in X dimension
-    pub workgroups_x: u32,
-    /// Workgroup count in Y dimension
-    pub workgroups_y: u32,
-    /// Workgroup count in Z dimension
-    pub workgroups_z: u32,
+struct_with_constructor! {
+    /// Compute shader dispatch parameters
+    #[derive(Debug, Clone)]
+    pub struct DispatchParams {
+        /// Workgroup count in X dimension
+        pub workgroups_x: u32,
+        /// Workgroup count in Y dimension
+        pub workgroups_y: u32,
+        /// Workgroup count in Z dimension
+        pub workgroups_z: u32,
+    }
+    /// Create dispatch parameters for 3D workload
+    pub fn volumetric;
 }
 
 impl DispatchParams {
     /// Create dispatch parameters for 1D workload
     pub fn linear(workgroups: u32) -> Self {
-        Self {
-            workgroups_x: workgroups,
-            workgroups_y: 1,
-            workgroups_z: 1,
-        }
+        Self::volumetric(workgroups, 1, 1)
     }
 
     /// Create dispatch parameters for 2D workload
     pub fn planar(workgroups_x: u32, workgroups_y: u32) -> Self {
-        Self {
-            workgroups_x,
-            workgroups_y,
-            workgroups_z: 1,
-        }
-    }
-
-    /// Create dispatch parameters for 3D workload
-    pub fn volumetric(workgroups_x: u32, workgroups_y: u32, workgroups_z: u32) -> Self {
-        Self {
-            workgroups_x,
-            workgroups_y,
-            workgroups_z,
-        }
+        Self::volumetric(workgroups_x, workgroups_y, 1)
     }
 
     /// Calculate total workgroups

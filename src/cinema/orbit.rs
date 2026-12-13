@@ -42,11 +42,10 @@ impl Arc {
         )
     }
     pub fn valid(&self, segment: &Segment) -> bool {
-        if !self.sweep.is_finite()
-            || self.sweep == 0.0
-            || self.center.iter().any(|v| !v.is_finite())
-        {
-            return false;
+        return_if! {
+            !self.sweep.is_finite()
+                || self.sweep == 0.0
+                || self.center.iter().any(|v| !v.is_finite()) => false,
         }
         let center = DVec3::from(self.center);
         let (s, c) = self.sweep.sin_cos();
@@ -90,26 +89,22 @@ pub fn solve(
                 start.y - center.y,
                 radius * declared.sin(),
             );
-        if start.distance(expected) > 0.001 * start.distance(center) {
-            return Err(binding(
+        reject_if!(start.distance(expected) > 0.001 * start.distance(center) =>
+            binding(
                 "orbit_start_bearing",
                 "fixed start eye does not match the declared starting bearing",
             ));
-        }
         unwrapped
     };
     let sweep = (shot.bearing_deg[1] - shot.bearing_deg[0]).to_radians();
-    if sweep == 0.0 {
-        return Err(binding("orbit_angle", "orbit must sweep a nonzero angle"));
-    }
+    reject_if!(sweep == 0.0 => binding("orbit_angle", "orbit must sweep a nonzero angle"));
     let at = |a: f64, y: f64| center + DVec3::new(radius * a.cos(), y - center.y, radius * a.sin());
     let projected = at(angle + sweep, end.y);
-    if shot.end_eye.is_some() && projected.distance(end) > 0.001 * end.distance(center) {
-        return Err(binding(
+    reject_if!(shot.end_eye.is_some() && projected.distance(end) > 0.001 * end.distance(center) =>
+        binding(
             "orbit_endpoint",
             "fixed endpoint exceeds 0.1% of subject distance from the requested signed arc",
         ));
-    }
     let end = projected;
     solver::check_intent(shot, start, end)?;
     solver::endpoints(start, end, terrain, shot, shell)?;
@@ -118,11 +113,8 @@ pub fn solve(
     // Cardinal extrema divide an arc into intervals whose exact X/Z extrema
     // are at their endpoints. Their dilated rectangles enclose the full arcs.
     // Repeated turns visit the same four rectangles: no angular sampling cap.
-    let (lo, hi) = if sweep.abs() >= TAU {
-        (0.0, TAU)
-    } else {
-        (angle.min(angle + sweep), angle.max(angle + sweep))
-    };
+    let (lo, hi) = select_value!(sweep.abs() >= TAU =>
+        (0.0, TAU); otherwise (angle.min(angle + sweep), angle.max(angle + sweep)));
     let mut angles = vec![lo, hi];
     let mut cardinal = (lo / FRAC_PI_2).floor() + 1.0;
     while cardinal * FRAC_PI_2 < hi {
@@ -134,12 +126,8 @@ pub fn solve(
     for bounds in angles.windows(2) {
         let a = at(bounds[0], floor);
         let b = at(bounds[1], floor);
-        if !terrain.inside(a) || !terrain.inside(b) {
-            return Err(binding(
-                "terrain_bounds",
-                "orbit arc exits the heightfield footprint",
-            ));
-        }
+        reject_if!(!terrain.inside(a) || !terrain.inside(b) =>
+            binding("terrain_bounds", "orbit arc exits the heightfield footprint"));
         floor = floor.max(terrain.ceiling(a, b, shot.clearance) + shot.clearance + margin);
         for p in [a, b, at((bounds[0] + bounds[1]) * 0.5, floor)] {
             for subject in &subjects {
@@ -149,15 +137,14 @@ pub fn solve(
     }
     let up = DVec3::new(start.x, floor, start.z);
     let down = DVec3::new(end.x, floor, end.z);
-    if !solver::family(up, shot, shell)
-        || !solver::family(down, shot, shell)
-        || !solver::edge(start, up, terrain, shot, shell)
-        || !solver::edge(down, end, terrain, shot, shell)
-    {
-        return Err(binding(
+    reject_if! {
+        !solver::family(up, shot, shell)
+            || !solver::family(down, shot, shell)
+            || !solver::edge(start, up, terrain, shot, shell)
+            || !solver::edge(down, end, terrain, shot, shell) => binding(
             "clearance_framing_corridor",
             "orbit clearance loft leaves the framing shell",
-        ));
+        ),
     }
     let make = |a: DVec3, b: DVec3, arc| -> Result<Segment, String> {
         Ok(Segment {
@@ -171,9 +158,7 @@ pub fn solve(
         })
     };
     let mut segments = Vec::new();
-    if start != up {
-        segments.push(make(start, up, None)?);
-    }
+    apply_if!(start != up => segments.push(make(start, up, None)?));
     let arc = make(
         up,
         down,
@@ -182,52 +167,31 @@ pub fn solve(
             sweep,
         }),
     )?;
-    if !arc.arc.as_ref().unwrap().valid(&arc) {
-        return Err(binding(
-            "orbit_endpoint",
-            "fixed endpoint does not match the declared bearing and radius",
-        ));
-    }
+    reject_if!(!arc.arc.as_ref().unwrap().valid(&arc) =>
+        binding("orbit_endpoint", "fixed endpoint does not match the declared bearing and radius"));
     segments.push(arc);
-    if down != end {
-        segments.push(make(down, end, None)?);
-    }
-    let bounds: Vec<_> = segments
-        .iter()
-        .map(|s| {
-            let speed = s.arc.as_ref().map_or_else(
-                || {
-                    1.875
-                        * DVec3::from(s.eye0)
-                            .distance(DVec3::from(s.eye1))
-                            .max(DVec3::from(s.target0).distance(DVec3::from(s.target1)))
-                },
-                |arc| arc.unit_bounds(s).0,
-            );
-            (speed / shot.max_speed).max((s.jerk_bound() / shot.max_jerk).cbrt())
-        })
-        .collect();
+    apply_if!(down != end => segments.push(make(down, end, None)?));
+    let bounds: Vec<_> = crate::util::map_collect(segments.iter(), |s| {
+        let speed = s.unit_speed_bound();
+        (speed / shot.max_speed).max((s.jerk_bound() / shot.max_jerk).cbrt())
+    });
     let needed: f64 = bounds.iter().sum();
-    if needed > shot.duration_s {
-        return Err(binding(
+    reject_if!(needed > shot.duration_s =>
+        binding(
             "duration_speed_jerk",
             format!(
                 "minimum continuous-orbit duration {needed} exceeds {}",
                 shot.duration_s
             ),
         ));
-    }
     // Allocate spare time in proportion to the motion bounds, independently
     // of the DEM resolution or the number of clearance intervals.
     let mut time = 0.0;
     let count = segments.len();
     for (i, (segment, lower)) in segments.iter_mut().zip(bounds).enumerate() {
         segment.t0 = time;
-        time = if i + 1 == count {
-            shot.duration_s
-        } else {
-            time + lower * shot.duration_s / needed
-        };
+        time = select_value!(i + 1 == count =>
+            shot.duration_s; otherwise time + lower * shot.duration_s / needed);
         segment.t1 = time;
     }
     Ok(Solution { segments, expanded_nodes: 0,

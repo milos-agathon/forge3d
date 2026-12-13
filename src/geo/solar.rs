@@ -45,30 +45,25 @@ struct JulianDate {
 
 impl SolarTime {
     pub fn validate(&self) -> Result<(), String> {
-        if !(-2000..=6000).contains(&self.year) {
-            return Err("year must be in [-2000, 6000]".into());
-        }
-        if !(1..=12).contains(&self.month)
-            || self.day == 0
-            || self.day > days_in_month(self.year, self.month)
-            || self.hour > 23
-            || self.minute > 59
-            || !self.second.is_finite()
-            || !(0.0..60.0).contains(&self.second)
-        {
-            return Err("invalid civil date/time".into());
+        reject_if! {
+            !(-2000..=6000).contains(&self.year) => "year must be in [-2000, 6000]".into(),
+            self.day == 0
+                || self.day > u32::from(crate::util::days_in_month(self.year, self.month).unwrap_or(0))
+                || self.hour > 23
+                || self.minute > 59
+                || !self.second.is_finite()
+                || !(0.0..60.0).contains(&self.second) => "invalid civil date/time".into(),
         }
         finite_range("latitude", self.latitude_deg, -90.0, 90.0)?;
         finite_range("longitude", self.longitude_deg, -180.0, 180.0)?;
         finite_range("tz_offset_hours", self.tz_offset_hours, -18.0, 18.0)?;
-        if !self.delta_t_seconds.is_finite() || !self.elevation_m.is_finite() {
-            return Err("delta_t_seconds and elevation_m must be finite".into());
-        }
-        if !self.pressure_mbar.is_finite() || self.pressure_mbar <= 0.0 {
-            return Err("pressure_mbar must be finite and positive".into());
-        }
-        if !self.temperature_c.is_finite() || self.temperature_c <= -273.15 {
-            return Err("temperature_c must be above absolute zero".into());
+        reject_if! {
+            !self.delta_t_seconds.is_finite() || !self.elevation_m.is_finite() =>
+                "delta_t_seconds and elevation_m must be finite".into(),
+            !self.pressure_mbar.is_finite() || self.pressure_mbar <= 0.0 =>
+                "pressure_mbar must be finite and positive".into(),
+            !self.temperature_c.is_finite() || self.temperature_c <= -273.15 =>
+                "temperature_c must be above absolute zero".into(),
         }
         Ok(())
     }
@@ -159,9 +154,7 @@ pub fn solar_position(time: &SolarTime) -> Result<SolarVector, String> {
     let mut equation_of_time =
         4.0 * (mean_longitude - 0.0057183 - alpha + delta_psi * epsilon_rad.cos());
     equation_of_time = equation_of_time.rem_euclid(1440.0);
-    if equation_of_time > 20.0 {
-        equation_of_time -= 1440.0;
-    }
+    apply_if!(equation_of_time > 20.0 => equation_of_time -= 1440.0);
 
     Ok(SolarVector {
         zenith_deg: 90.0 - apparent_elevation,
@@ -176,10 +169,7 @@ pub fn solar_position(time: &SolarTime) -> Result<SolarVector, String> {
 fn julian_date(time: &SolarTime) -> JulianDate {
     let mut year = time.year;
     let mut month = time.month as i32;
-    if month <= 2 {
-        year -= 1;
-        month += 12;
-    }
+    apply_if!(all month <= 2; year -= 1, month += 12);
     let day = time.day as f64
         + (time.hour as f64 + time.minute as f64 / 60.0 + time.second / 3600.0
             - time.tz_offset_hours)
@@ -225,13 +215,7 @@ fn polynomial(coefficients: &[f64], x: f64) -> f64 {
 }
 
 fn nutation_terms(jce: f64) -> [f64; 5] {
-    [
-        polynomial(NUTATION_COEFFS[0], jce),
-        polynomial(NUTATION_COEFFS[1], jce),
-        polynomial(NUTATION_COEFFS[2], jce),
-        polynomial(NUTATION_COEFFS[3], jce),
-        polynomial(NUTATION_COEFFS[4], jce),
-    ]
+    [0, 1, 2, 3, 4].map(|i| polynomial(NUTATION_COEFFS[i], jce))
 }
 
 fn nutation(jce: f64, x: &[f64; 5]) -> (f64, f64) {
@@ -255,20 +239,10 @@ fn normalize_degrees(value: f64) -> f64 {
 }
 
 fn finite_range(name: &str, value: f64, min: f64, max: f64) -> Result<(), String> {
-    if value.is_finite() && (min..=max).contains(&value) {
-        Ok(())
-    } else {
-        Err(format!("{name} must be finite and in [{min}, {max}]"))
-    }
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
+    result_if!(
+        value.is_finite() && (min..=max).contains(&value) => (),
+        format!("{name} must be finite and in [{min}, {max}]"),
+    )
 }
 
 #[cfg(test)]

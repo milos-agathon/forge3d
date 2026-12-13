@@ -2,17 +2,12 @@
 //! an optional on-disk cache (`DiskCache`), both keyed by exact
 //! `(offset, length)` and bounded by an explicit byte budget.
 
+use super::cache::ByteBudgetLru;
 use super::error::CogError;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::{fs, io, path::PathBuf};
 
-pub(crate) struct ByteCache {
-    entries: HashMap<(u64, u64), Vec<u8>>,
-    lru: VecDeque<(u64, u64)>,
-    used_bytes: u64,
-    budget_bytes: u64,
-}
+pub(super) type ByteCache = ByteBudgetLru<(u64, u64), Vec<u8>>;
 
 pub(crate) struct DiskCache {
     dir: PathBuf,
@@ -50,9 +45,7 @@ impl DiskCache {
     pub(crate) fn insert(&mut self, key: (u64, u64), data: &[u8]) -> Result<(), CogError> {
         let len = data.len() as u64;
         let path = self.path_for(key);
-        if len > self.budget_bytes {
-            return Ok(());
-        }
+        return_if!(len > self.budget_bytes => Ok(()));
         let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.used_bytes = self.used_bytes.saturating_sub(existing_len);
         let _ = std::fs::remove_file(&path);
@@ -69,35 +62,27 @@ impl DiskCache {
         ))
     }
 
-    fn scan_used_bytes(&self) -> Result<u64, CogError> {
-        let mut total = 0u64;
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            if entry
+    fn source_entries(&self) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>> + '_> {
+        Ok(fs::read_dir(&self.dir)?.filter(|entry| match entry {
+            Ok(entry) => entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with(&self.source_prefix)
-            {
-                total = total.saturating_add(entry.metadata()?.len());
-            }
-        }
-        Ok(total)
+                .starts_with(&self.source_prefix),
+            Err(_) => true,
+        }))
+    }
+
+    fn scan_used_bytes(&self) -> Result<u64, CogError> {
+        self.source_entries()?.try_fold(0_u64, |total, entry| {
+            Ok(total.saturating_add(entry?.metadata()?.len()))
+        })
     }
 
     fn evict_to_budget(&mut self, incoming_bytes: u64) -> Result<(), CogError> {
-        if self.used_bytes.saturating_add(incoming_bytes) <= self.budget_bytes {
-            return Ok(());
-        }
+        return_if!(self.used_bytes.saturating_add(incoming_bytes) <= self.budget_bytes => Ok(()));
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
+        for entry in self.source_entries()? {
             let entry = entry?;
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&self.source_prefix)
-            {
-                continue;
-            }
             let metadata = entry.metadata()?;
             let modified = metadata.modified().ok();
             files.push((entry.path(), metadata.len(), modified));
@@ -105,76 +90,17 @@ impl DiskCache {
         files.sort_by_key(|(_, _, modified)| *modified);
 
         for (path, len, _) in files {
-            if self.used_bytes.saturating_add(incoming_bytes) <= self.budget_bytes {
-                break;
-            }
-            if std::fs::remove_file(path).is_ok() {
-                self.used_bytes = self.used_bytes.saturating_sub(len);
-            }
+            break_if!(self.used_bytes.saturating_add(incoming_bytes) <= self.budget_bytes);
+            apply_if!(std::fs::remove_file(path).is_ok() =>
+                self.used_bytes = self.used_bytes.saturating_sub(len));
         }
         Ok(())
     }
 
-    pub(crate) fn used_bytes(&self) -> u64 {
-        self.used_bytes
-    }
+    field_getters! {
+        pub(crate) fn used_bytes(&self) -> u64 = used_bytes;
 
-    pub(crate) fn budget_bytes(&self) -> u64 {
-        self.budget_bytes
-    }
-}
-
-impl ByteCache {
-    pub(crate) fn new(budget_bytes: u64) -> Self {
-        Self {
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
-            used_bytes: 0,
-            budget_bytes,
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &(u64, u64)) -> Option<Vec<u8>> {
-        let data = self.entries.get(key)?.clone();
-        self.lru.retain(|k| k != key);
-        self.lru.push_back(*key);
-        Some(data)
-    }
-
-    pub(crate) fn insert(&mut self, key: (u64, u64), data: Vec<u8>) {
-        let len = data.len() as u64;
-        if len > self.budget_bytes {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.len() as u64);
-            self.lru.retain(|k| k != &key);
-        }
-        while self.used_bytes.saturating_add(len) > self.budget_bytes {
-            let Some(old_key) = self.lru.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&old_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(old.len() as u64);
-            }
-        }
-        self.entries.insert(key, data);
-        self.lru.push_back(key);
-        self.used_bytes = self.used_bytes.saturating_add(len);
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.lru.clear();
-        self.used_bytes = 0;
-    }
-
-    pub(crate) fn used_bytes(&self) -> u64 {
-        self.used_bytes
-    }
-
-    pub(crate) fn budget_bytes(&self) -> u64 {
-        self.budget_bytes
+        pub(crate) fn budget_bytes(&self) -> u64 = budget_bytes;
     }
 }
 

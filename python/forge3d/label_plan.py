@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import MISSING as _MISSING, dataclass, field, fields as _dataclass_fields, replace
 import hashlib
 import json
 import math
@@ -116,6 +116,10 @@ def _coordinates(value: Any) -> list[float] | None:
     return coords[:3]
 
 
+def _record_world_anchor(record: Mapping[str, Any], geometry: Mapping[str, Any]) -> list[float] | None:
+    return _coordinates(geometry.get("coordinates", record.get("position", record.get("world_pos"))))
+
+
 def _viewport_size(viewport: Any) -> tuple[float, float] | None:
     if isinstance(viewport, Mapping):
         if "width" in viewport and "height" in viewport:
@@ -124,9 +128,7 @@ def _viewport_size(viewport: Any) -> tuple[float, float] | None:
         return (_number(viewport[0]), _number(viewport[1]))
     width = getattr(viewport, "width", None)
     height = getattr(viewport, "height", None)
-    if width is not None and height is not None:
-        return (_number(width), _number(height))
-    return None
+    return (_number(width), _number(height)) if width is not None and height is not None else None
 
 
 def _strict_projected_anchor(value: Any) -> list[float] | None:
@@ -345,6 +347,13 @@ def _rects_intersect(left: Sequence[float] | None, right: Sequence[float] | None
     )
 
 
+def _placement_bounds(value: Any) -> list[float] | None:
+    bounds = _rect_bounds(value)
+    if bounds is None or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+        return None
+    return bounds
+
+
 def _requires_terrain(record: Mapping[str, Any]) -> bool:
     mode = str(record.get("terrain_mode", "")).lower()
     return bool(record.get("requires_terrain")) or mode in {"required", "sample", "terrain"}
@@ -458,30 +467,23 @@ def _terrain_sample(
     return {}
 
 
-def _native_declutter_optimal() -> Any | None:
-    """Return the native bounded-optimal declutter solver, or ``None``."""
+def _label_native_module() -> Any | None:
     try:
         from ._native import get_native_module
 
-        native = get_native_module()
+        return get_native_module()
     except Exception:
         return None
-    if native is None:
-        return None
-    return getattr(native, "declutter_optimal", None)
+
+
+def _native_declutter_optimal() -> Any | None:
+    """Return the native bounded-optimal declutter solver, or ``None``."""
+    return getattr(_label_native_module(), "declutter_optimal", None)
 
 
 def _native_layout_label_candidates() -> Any | None:
     """Return the native geometry-authority producer, or ``None``."""
-    try:
-        from ._native import get_native_module
-
-        native = get_native_module()
-    except Exception:
-        return None
-    if native is None:
-        return None
-    return getattr(native, "layout_label_candidates", None)
+    return getattr(_label_native_module(), "layout_label_candidates", None)
 
 
 def _font_line_box(font_metrics: Any) -> tuple[float, float] | None:
@@ -583,12 +585,7 @@ def _produce_geometry_authority(
     ):
         return None
     normalized = _normalize_typography(typography or record.get("typography") or {})
-    font_size = _number(
-        normalized.get("font_size", normalized.get("size", normalized.get("text_size", 12.0))),
-        default=12.0,
-    )
-    if not math.isfinite(font_size) or font_size <= 0.0:
-        font_size = 12.0
+    font_size = _typography_font_size(normalized)
     tracking = _number(normalized.get("tracking", 0.0), default=0.0)
     if not math.isfinite(tracking):
         tracking = 0.0
@@ -654,20 +651,35 @@ _SUPPORTED_DEPTH_CONVENTIONS = frozenset(
         "linear_eye_depth",
     }
 )
+_DEPTH_PROJECTION_AUTHORITIES = frozenset({
+    "deterministic", "authoritative", "deterministic_camera_projection", "serialized_projected_anchor",
+})
+
+
+def _float_pair(value: Any) -> tuple[float, float]:
+    if len(value) != 2:
+        raise ValueError
+    return float(value[0]), float(value[1])
+
+
+def _increasing_depth_domain(domain: tuple[float, float]) -> bool:
+    return all(math.isfinite(item) for item in domain) and domain[0] < domain[1]
 
 
 def _depth_domain(value: Any) -> tuple[float, float] | None:
     if isinstance(value, (str, bytes)):
         return None
     try:
-        if len(value) != 2:
-            return None
-        domain = (float(value[0]), float(value[1]))
+        domain = _float_pair(value)
     except (TypeError, ValueError, IndexError):
         return None
-    if not all(math.isfinite(item) for item in domain) or domain[0] >= domain[1]:
-        return None
-    return domain
+    return domain if _increasing_depth_domain(domain) else None
+
+
+def _compare_label_depth(convention: str, label: float, scene: float, bias: float) -> tuple[bool, str]:
+    if convention == "reverse_normalized_device_depth":
+        return label >= scene - bias, "reverse_greater_equal"
+    return label <= scene + bias, "forward_less_equal"
 
 
 def _derive_authoritative_depth_sample(
@@ -683,19 +695,8 @@ def _derive_authoritative_depth_sample(
     """
     sample = dict(raw_sample)
     projection_authority = str(record.get("projection_authority", "")).lower()
-    if projection_authority not in {
-        "deterministic",
-        "authoritative",
-        "deterministic_camera_projection",
-        "serialized_projected_anchor",
-    }:
-        sample.update(
-            {
-                "visible": False,
-                "depth_tested": False,
-                "projection_authority_missing": True,
-            }
-        )
+    if projection_authority not in _DEPTH_PROJECTION_AUTHORITIES:
+        sample.update(visible=False, depth_tested=False, projection_authority_missing=True)
         return sample
 
     sample_convention = str(sample.get("depth_convention", "")).lower()
@@ -712,15 +713,9 @@ def _derive_authoritative_depth_sample(
         or sample_domain != projected_domain
     ):
         sample.update(
-            {
-                "visible": False,
-                "depth_tested": False,
-                "depth_convention_incompatible": True,
-                "depth_convention": sample_convention or None,
-                "depth_domain": (
-                    list(sample_domain) if sample_domain is not None else None
-                ),
-            }
+            visible=False, depth_tested=False, depth_convention_incompatible=True,
+            depth_convention=sample_convention or None,
+            depth_domain=list(sample_domain) if sample_domain is not None else None,
         )
         return sample
 
@@ -736,40 +731,30 @@ def _derive_authoritative_depth_sample(
         or not (sample_domain[0] <= scene_depth <= sample_domain[1])
         or not (sample_domain[0] <= label_depth <= sample_domain[1])
     ):
-        sample.update(
-            {
-                "scene_depth": scene_depth if math.isfinite(scene_depth) else None,
-                "label_depth": label_depth if math.isfinite(label_depth) else None,
-                "bias": bias if math.isfinite(bias) else None,
-                "visible": False,
-                "depth_tested": False,
-                "depth_sample_invalid": True,
-                "depth_convention": sample_convention,
-                "depth_domain": list(sample_domain),
-            }
-        )
-        return sample
-
-    if sample_convention == "reverse_normalized_device_depth":
-        visible = label_depth >= scene_depth - bias
-        comparison = "reverse_greater_equal"
+        scene_depth = scene_depth if math.isfinite(scene_depth) else None
+        label_depth = label_depth if math.isfinite(label_depth) else None
+        bias = bias if math.isfinite(bias) else None
+        visible, comparison = False, None
     else:
-        visible = label_depth <= scene_depth + bias
-        comparison = "forward_less_equal"
+        visible, comparison = _compare_label_depth(sample_convention, label_depth, scene_depth, bias)
     sample.update(
-        {
-            "scene_depth": scene_depth,
-            "label_depth": label_depth,
-            "bias": bias,
-            "visible": bool(visible),
-            "depth_tested": True,
-            "depth_convention": sample_convention,
-            "depth_domain": list(sample_domain),
-            "depth_comparison": comparison,
-            "visibility_authority": "label_plan.compile",
-        }
+        scene_depth=scene_depth, label_depth=label_depth, bias=bias,
+        visible=visible, depth_tested=comparison is not None,
     )
+    if comparison is None:
+        sample["depth_sample_invalid"] = True
+    sample.update(depth_convention=sample_convention, depth_domain=list(sample_domain))
+    if comparison is not None:
+        sample.update(depth_comparison=comparison, visibility_authority="label_plan.compile")
     return sample
+
+
+def _grounds_anchor(sample: Mapping[str, Any]) -> bool:
+    return (
+        sample.get("visible") is not False
+        and not sample.get("depth_tested", False)
+        and "elevation" in sample
+    )
 
 
 def _candidate_visibility_records(
@@ -793,9 +778,7 @@ def _candidate_visibility_records(
         sample_anchor = list(candidate.anchor)
         projected_depth = record.get("projected_depth")
         geometry = record.get("geometry") if isinstance(record.get("geometry"), Mapping) else {}
-        world_anchor = _coordinates(
-            geometry.get("coordinates", record.get("position", record.get("world_pos")))
-        )
+        world_anchor = _record_world_anchor(record, geometry)
         if projected_depth is not None:
             sample_anchor[2] = _number(projected_depth, default=sample_anchor[2])
         elif world_anchor is not None:
@@ -819,11 +802,7 @@ def _candidate_visibility_records(
             sample = _derive_authoritative_depth_sample(
                 record, sample, sample_anchor
             )
-        if (
-            sample.get("visible") is not False
-            and not sample.get("depth_tested", False)
-            and "elevation" in sample
-        ):
+        if _grounds_anchor(sample):
             elevation = _number(sample["elevation"], default=float("nan"))
             if math.isfinite(elevation):
                 candidate.anchor = (
@@ -875,6 +854,15 @@ def _candidate_constraint_records(
     keepouts: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+
+    def add_gate(candidate, gates, kind, **measurements):
+        gate = {"kind": kind, **measurements}
+        gates.append(gate)
+        records.append({
+            **gate, "kind": "candidate_ineligible", "gate": kind,
+            "label_id": label_id, "source_id": source_id, "candidate_id": candidate.candidate_id,
+        })
+
     for candidate in candidates:
         details = dict(candidate.details or {})
         gates = list(details.get("visibility_gates") or ())
@@ -887,42 +875,14 @@ def _candidate_constraint_records(
                 or bounds[2] > width
                 or bounds[3] > height
             ):
-                gate = {
-                    "kind": "viewport",
-                    "candidate_bounds": bounds,
-                    "viewport": [width, height],
-                }
-                gates.append(gate)
-                records.append(
-                    {
-                        **gate,
-                        "kind": "candidate_ineligible",
-                        "gate": "viewport",
-                        "label_id": label_id,
-                        "source_id": source_id,
-                        "candidate_id": candidate.candidate_id,
-                    }
-                )
+                add_gate(candidate, gates, "viewport", candidate_bounds=bounds, viewport=[width, height])
         for keepout in keepouts:
             if not _rects_intersect(candidate.bounds, keepout.get("bounds")):
                 continue
-            gate = {
-                "kind": "keepout",
-                "candidate_bounds": list(bounds or ()),
-                "keepout_bounds": list(keepout["bounds"]),
-                "keepout_kind": keepout["kind"],
-                "keepout_region_id": keepout["region_id"],
-            }
-            gates.append(gate)
-            records.append(
-                {
-                    **gate,
-                    "kind": "candidate_ineligible",
-                    "gate": "keepout",
-                    "label_id": label_id,
-                    "source_id": source_id,
-                    "candidate_id": candidate.candidate_id,
-                }
+            add_gate(
+                candidate, gates, "keepout", candidate_bounds=list(bounds or ()),
+                keepout_bounds=list(keepout["bounds"]), keepout_kind=keepout["kind"],
+                keepout_region_id=keepout["region_id"],
             )
         if gates:
             details["visible"] = False
@@ -945,6 +905,12 @@ def _ineligible_rejection_reason(candidates: Sequence["LabelCandidate"]) -> str:
     return "no_eligible_candidate"
 
 
+def _typography_font_size(typography: Mapping[str, Any]) -> float:
+    value = typography.get("font_size", typography.get("size", typography.get("text_size", 12.0)))
+    size = _number(value, default=12.0)
+    return size if math.isfinite(size) and size > 0.0 else 12.0
+
+
 def _label_screen_size(
     record: Mapping[str, Any],
     text: str,
@@ -957,8 +923,8 @@ def _label_screen_size(
     the already-shaped advances are used; this sizes the solver box without
     laying out glyphs a second time.
     """
-    explicit = _rect_bounds(record.get("screen_bounds"))
-    if explicit is not None and explicit[2] > explicit[0] and explicit[3] > explicit[1]:
+    explicit = _placement_bounds(record.get("screen_bounds"))
+    if explicit is not None:
         return explicit[2] - explicit[0], explicit[3] - explicit[1]
     size = record.get("label_size")
     if isinstance(size, Sequence) and not isinstance(size, (str, bytes)) and len(size) >= 2:
@@ -966,12 +932,7 @@ def _label_screen_size(
         if width > 0.0 and height > 0.0:
             return width, height
     normalized = _normalize_typography(typography or record.get("typography") or {})
-    font_size = _number(
-        normalized.get("font_size", normalized.get("size", normalized.get("text_size", 12.0))),
-        default=12.0,
-    )
-    if not math.isfinite(font_size) or font_size <= 0.0:
-        font_size = 12.0
+    font_size = _typography_font_size(normalized)
     positioned = shaping_details.get("positioned_glyphs")
     extents: list[float] = []
     if isinstance(positioned, Sequence) and not isinstance(positioned, (str, bytes)):
@@ -1014,11 +975,22 @@ def _ensure_candidate_bounds(
     candidates: Sequence["LabelCandidate"], size: tuple[float, float]
 ) -> None:
     for candidate in candidates:
-        bounds = _rect_bounds(candidate.bounds)
-        if bounds is None or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+        bounds = _placement_bounds(candidate.bounds)
+        if bounds is None:
             candidate.bounds = tuple(_bounds_at_anchor(candidate.anchor, size))
         else:
             candidate.bounds = tuple(bounds)
+
+
+def _glyph_vector(value: Any) -> list[float] | None:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) < 2:
+        return None
+    components = [_number(component, default=float("nan")) for component in value]
+    return components if all(math.isfinite(component) for component in components) else None
+
+
+def _invalid_glyph_index(value: Any) -> bool:
+    return isinstance(value, bool) or not isinstance(value, int) or value < 0
 
 
 def _validated_authority_glyphs(value: Any) -> list[dict[str, Any]] | None:
@@ -1056,41 +1028,19 @@ def _validated_authority_glyphs(value: Any) -> list[dict[str, Any]] | None:
             return None
 
         for key in ("glyph_id", "font_index"):
-            raw_integer = item.get(key)
-            if isinstance(raw_integer, bool) or not isinstance(raw_integer, int):
-                return None
-            if raw_integer < 0:
+            if _invalid_glyph_index(item.get(key)):
                 return None
 
-        origin = item.get("origin")
-        if (
-            not isinstance(origin, Sequence)
-            or isinstance(origin, (str, bytes))
-            or len(origin) < 2
-        ):
+        normalized_origin = _glyph_vector(item.get("origin"))
+        if normalized_origin is None:
             return None
-        normalized_origin = [
-            _number(component, default=float("nan")) for component in origin
-        ]
-        if not all(math.isfinite(component) for component in normalized_origin):
-            return None
-
         rotation = _number(item.get("rotation"), default=float("nan"))
         if not math.isfinite(rotation):
             return None
 
         if "advance" in item:
-            advance = item["advance"]
-            if (
-                not isinstance(advance, Sequence)
-                or isinstance(advance, (str, bytes))
-                or len(advance) < 2
-            ):
-                return None
-            normalized_advance = [
-                _number(component, default=float("nan")) for component in advance
-            ]
-            if not all(math.isfinite(component) for component in normalized_advance):
+            normalized_advance = _glyph_vector(item["advance"])
+            if normalized_advance is None:
                 return None
             item["advance"] = normalized_advance
 
@@ -1103,10 +1053,7 @@ def _validated_authority_glyphs(value: Any) -> list[dict[str, Any]] | None:
         for key in ("cluster", "line_index"):
             if key not in item:
                 continue
-            raw_integer = item[key]
-            if isinstance(raw_integer, bool) or not isinstance(raw_integer, int):
-                return None
-            if raw_integer < 0:
+            if _invalid_glyph_index(item[key]):
                 return None
         if "has_outline" in item and not isinstance(item["has_outline"], bool):
             return None
@@ -1151,8 +1098,8 @@ def _authority_candidates(
         if not isinstance(raw, Mapping):
             return None
         anchor = _strict_projected_anchor(raw.get("anchor"))
-        bounds = _rect_bounds(raw.get("bounds"))
-        if anchor is None or bounds is None or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+        bounds = _placement_bounds(raw.get("bounds"))
+        if anchor is None or bounds is None:
             return None
         details = dict(raw.get("details") or {})
         details["geometry_authority"] = source
@@ -1184,9 +1131,7 @@ def _authority_candidates(
                 ordering_key=f"{ordering_key}:{index:04d}:{source}",
             )
         )
-    if not candidates:
-        return None
-    return candidates, shared_positioned
+    return None if not candidates else (candidates, shared_positioned)
 
 
 def _candidate_policy(record: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1203,6 +1148,23 @@ def _priority_score(record: Mapping[str, Any], priority_ranks: Mapping[str, int]
     # objective weight after non-negative clamping, so an optimal solver may
     # select an arbitrary alternative or drop a conflict-free label entirely.
     return 1.0 + max(0.0, (rank * 1_000_000.0) + local_priority)
+
+
+def _anchor_candidate(
+    label_id: str, ordering_key: str, terrain_sample: Mapping[str, Any],
+    suffix: str, candidate_type: str, anchor: Sequence[float], *,
+    order: int, score: float, details: Mapping[str, Any] | None = None,
+) -> LabelCandidate:
+    return LabelCandidate(
+        candidate_id=f"{label_id}:{suffix}",
+        candidate_type=candidate_type,
+        anchor=anchor,
+        score=score,
+        bounds=[anchor[0], anchor[1], anchor[0], anchor[1]],
+        terrain_sample=terrain_sample,
+        details=details,
+        ordering_key=f"{ordering_key}:{order:02d}:{suffix}",
+    )
 
 
 def _point_label_candidates(
@@ -1238,18 +1200,10 @@ def _point_label_candidates(
         *,
         details: Mapping[str, Any] | None = None,
     ) -> None:
-        candidates.append(
-            LabelCandidate(
-                candidate_id=f"{label_id}:{suffix}",
-                candidate_type=candidate_type,
-                anchor=anchor,
-                score=max(0.0, score - (order * 0.001)),
-                bounds=[anchor[0], anchor[1], anchor[0], anchor[1]],
-                terrain_sample=terrain_sample,
-                details=details or {},
-                ordering_key=f"{ordering_key}:{order:02d}:{suffix}",
-            )
-        )
+        candidates.append(_anchor_candidate(
+            label_id, ordering_key, terrain_sample, suffix, candidate_type, anchor,
+            order=order, score=max(0.0, score - (order * 0.001)), details=details,
+        ))
 
     add_candidate("center", "center", [x, y, z], 0)
     add_candidate("above", "above", [x, y - offset, z], 1, details={"offset_px": offset})
@@ -1258,7 +1212,7 @@ def _point_label_candidates(
     add_candidate("right", "right", [x + offset, y, z], 4, details={"offset_px": offset})
 
     for index in range(radial_count):
-        base_angle = (360.0 / radial_count) * index if radial_count else 0.0
+        base_angle = (360.0 / radial_count) * index
         jitter = (_stable_unit_interval(seed, label_id, index, "radial") - 0.5) * 2.0 * radial_jitter_deg
         angle = (base_angle + jitter) % 360.0
         radians = math.radians(angle)
@@ -1282,24 +1236,17 @@ def _point_label_candidates(
 
     if bool(record.get("leader_line")) or str(record.get("placement_preset", "")).lower() in {"callout", "leader"}:
         leader_anchor = [x + offset, y - offset, z]
-        candidates.insert(
-            0,
-            LabelCandidate(
-                candidate_id=f"{label_id}:leader",
-                candidate_type="leader_line",
-                anchor=leader_anchor,
-                score=score + 0.01,
-                bounds=[leader_anchor[0], leader_anchor[1], leader_anchor[0], leader_anchor[1]],
-                terrain_sample=terrain_sample,
-                details={
-                    "leader_line": True,
-                    "placement_preset": str(record.get("placement_preset", "callout")),
-                    "anchor": [x, y, z],
-                    "offset_px": offset,
-                },
-                ordering_key=f"{ordering_key}:00:leader",
-            ),
+        leader = _anchor_candidate(
+            label_id, ordering_key, terrain_sample, "leader", "leader_line", leader_anchor,
+            order=0, score=score + 0.01,
+            details={
+                "leader_line": True,
+                "placement_preset": str(record.get("placement_preset", "callout")),
+                "anchor": [x, y, z],
+                "offset_px": offset,
+            },
         )
+        candidates.insert(0, leader)
 
     return candidates
 
@@ -1322,9 +1269,7 @@ def _polygon_ring(geometry: Mapping[str, Any]) -> list[list[float]] | None:
     if ring[0][:2] != ring[-1][:2]:
         ring.append(list(ring[0]))
     unique_xy = {(point[0], point[1]) for point in ring[:-1]}
-    if len(unique_xy) < 3:
-        return None
-    return ring
+    return None if len(unique_xy) < 3 else ring
 
 
 def _ring_area(ring: Sequence[Sequence[float]]) -> float:
@@ -1379,9 +1324,7 @@ def _polygon_visual_center(ring: Sequence[Sequence[float]], fallback: Sequence[f
             if best is None or candidate > best:
                 best = candidate
 
-    if best is None:
-        return [fallback[0], fallback[1], 0.0]
-    return [best[1], best[2], 0.0]
+    return [fallback[0], fallback[1], 0.0] if best is None else [best[1], best[2], 0.0]
 
 
 def _polygon_label_candidates(
@@ -1403,41 +1346,16 @@ def _polygon_label_candidates(
     centroid_inside = _point_in_polygon(centroid[0], centroid[1], ring)
     visual_center = _polygon_visual_center(ring, centroid)
 
-    centroid_candidate = LabelCandidate(
-        candidate_id=f"{label_id}:centroid",
-        candidate_type="centroid",
-        anchor=centroid,
-        score=score,
-        bounds=[centroid[0], centroid[1], centroid[0], centroid[1]],
-        terrain_sample=terrain_sample,
-        details={
-            "area": abs(area),
-            "inside_polygon": centroid_inside,
-            "visible": centroid_inside,
-            **(
-                {}
-                if centroid_inside
-                else {
-                    "visibility_gates": [
-                        {
-                            "kind": "geometry",
-                            "reason": "centroid_outside_polygon",
-                        }
-                    ]
-                }
-            ),
-        },
-        ordering_key=f"{ordering_key}:00:centroid",
+    centroid_details: dict[str, Any] = {"area": abs(area), "inside_polygon": centroid_inside, "visible": centroid_inside}
+    if not centroid_inside:
+        centroid_details["visibility_gates"] = [{"kind": "geometry", "reason": "centroid_outside_polygon"}]
+    centroid_candidate = _anchor_candidate(
+        label_id, ordering_key, terrain_sample, "centroid", "centroid", centroid,
+        order=0, score=score, details=centroid_details,
     )
-    visual_candidate = LabelCandidate(
-        candidate_id=f"{label_id}:visual-center",
-        candidate_type="visual_center",
-        anchor=visual_center,
-        score=max(0.0, score - 0.001),
-        bounds=[visual_center[0], visual_center[1], visual_center[0], visual_center[1]],
-        terrain_sample=terrain_sample,
-        details={"area": abs(area), "fallback_for": "centroid"},
-        ordering_key=f"{ordering_key}:01:visual-center",
+    visual_candidate = _anchor_candidate(
+        label_id, ordering_key, terrain_sample, "visual-center", "visual_center", visual_center,
+        order=1, score=max(0.0, score - 0.001), details={"area": abs(area), "fallback_for": "centroid"},
     )
     selected = centroid_candidate if centroid_inside else visual_candidate
     return selected, [centroid_candidate, visual_candidate]
@@ -1468,6 +1386,40 @@ def _normalize_typography(value: Mapping[str, Any] | None) -> dict[str, Any]:
     return typography
 
 
+def _optional_bounds(values):
+    return tuple(float(value) for value in values) if values is not None else None
+
+
+def _plan_item(item, model):
+    return item if isinstance(item, model) else model.from_dict(item)
+
+
+def _sorted_plan_items(items, model, key):
+    return sorted((_plan_item(item, model) for item in items), key=key)
+
+
+def _read_label_record(cls, data, fields):
+    values = {}
+    for field, _ in fields:
+        name = field.name
+        if field.default_factory is tuple:
+            value = data.get(name)
+            if not value:
+                value = (data["candidate"],) if name == "candidates" else ()
+        elif field.default is _MISSING:
+            value = data[name]
+            if name not in ("anchor", "bounds", "candidate"):
+                value = str(value)
+        elif field.default is None:
+            value = data.get(name)
+            if name in ("terrain_sample", "details", "typography"):
+                value = value or {}
+        else:
+            value = type(field.default)(data.get(name, field.default))
+        values[name] = value
+    return cls(**values)
+
+
 @dataclass
 class LabelCandidate:
     candidate_id: str
@@ -1481,35 +1433,17 @@ class LabelCandidate:
 
     def __post_init__(self) -> None:
         self.anchor = tuple(float(value) for value in self.anchor)
-        self.bounds = tuple(float(value) for value in self.bounds) if self.bounds is not None else None
+        self.bounds = _optional_bounds(self.bounds)
         self.terrain_sample = _json_safe(dict(self.terrain_sample or {}))
         self.details = _json_safe(dict(self.details or {}))
         self.ordering_key = self.ordering_key or self.candidate_id
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "candidate_id": self.candidate_id,
-            "candidate_type": self.candidate_type,
-            "anchor": list(self.anchor),
-            "score": float(self.score),
-            "bounds": list(self.bounds) if self.bounds is not None else None,
-            "terrain_sample": dict(self.terrain_sample or {}),
-            "details": dict(self.details or {}),
-            "ordering_key": self.ordering_key,
-        }
+        return _write_label_record(self, _CANDIDATE_FIELDS)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LabelCandidate":
-        return cls(
-            candidate_id=str(data["candidate_id"]),
-            candidate_type=str(data["candidate_type"]),
-            anchor=data["anchor"],
-            score=float(data.get("score", 0.0)),
-            bounds=data.get("bounds"),
-            terrain_sample=data.get("terrain_sample") or {},
-            details=data.get("details") or {},
-            ordering_key=data.get("ordering_key"),
-        )
+        return _read_label_record(cls, data, _CANDIDATE_FIELDS)
 
 
 @dataclass
@@ -1533,21 +1467,14 @@ class AcceptedLabel:
         if not isinstance(self.candidate, LabelCandidate):
             self.candidate = LabelCandidate.from_dict(self.candidate)
         candidate_items = self.candidates or (self.candidate,)
-        self.candidates = sorted(
-            (
-                candidate if isinstance(candidate, LabelCandidate) else LabelCandidate.from_dict(candidate)
-                for candidate in candidate_items
-            ),
+        self.candidates = _sorted_plan_items(
+            candidate_items, LabelCandidate,
             key=lambda candidate: candidate.ordering_key or candidate.candidate_id,
         )
         if not any(candidate.candidate_id == self.candidate.candidate_id for candidate in self.candidates):
             self.candidates.insert(0, self.candidate)
-        self.screen_bounds = (
-            tuple(float(value) for value in self.screen_bounds) if self.screen_bounds is not None else None
-        )
-        self.world_bounds = (
-            tuple(float(value) for value in self.world_bounds) if self.world_bounds is not None else None
-        )
+        self.screen_bounds = _optional_bounds(self.screen_bounds)
+        self.world_bounds = _optional_bounds(self.world_bounds)
         self.typography = _json_safe(_normalize_typography(self.typography))
         self.glyphs = tuple(str(glyph) for glyph in self.glyphs)
         self.line_ranges = tuple(
@@ -1557,41 +1484,11 @@ class AcceptedLabel:
         self.ordering_key = self.ordering_key or self.label_id
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "label_id": self.label_id,
-            "source_id": self.source_id,
-            "text": self.text,
-            "geometry_type": self.geometry_type,
-            "candidate": self.candidate.to_dict(),
-            "candidates": [candidate.to_dict() for candidate in self.candidates],
-            "priority_class": self.priority_class,
-            "screen_bounds": list(self.screen_bounds) if self.screen_bounds is not None else None,
-            "world_bounds": list(self.world_bounds) if self.world_bounds is not None else None,
-            "typography": dict(self.typography or {}),
-            "glyphs": list(self.glyphs),
-            "line_ranges": [list(item) for item in self.line_ranges],
-            "positioned_glyphs": [dict(glyph) for glyph in self.positioned_glyphs],
-            "ordering_key": self.ordering_key,
-        }
+        return _write_label_record(self, _ACCEPTED_FIELDS)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AcceptedLabel":
-        return cls(
-            label_id=str(data["label_id"]),
-            source_id=str(data["source_id"]),
-            text=str(data["text"]),
-            geometry_type=str(data["geometry_type"]),
-            candidate=data["candidate"],
-            candidates=data.get("candidates") or (data["candidate"],),
-            priority_class=str(data.get("priority_class", "default")),
-            screen_bounds=data.get("screen_bounds"),
-            world_bounds=data.get("world_bounds"),
-            typography=data.get("typography") or {},
-            glyphs=data.get("glyphs") or (),
-            line_ranges=data.get("line_ranges") or (),
-            positioned_glyphs=data.get("positioned_glyphs") or (),
-            ordering_key=data.get("ordering_key"),
-        )
+        return _read_label_record(cls, data, _ACCEPTED_FIELDS)
 
 
 @dataclass
@@ -1612,27 +1509,11 @@ class RejectedLabel:
         self.ordering_key = self.ordering_key or f"{self.label_id}:{self.reason}"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "label_id": self.label_id,
-            "source_id": self.source_id,
-            "candidate_id": self.candidate_id,
-            "reason": self.reason,
-            "diagnostic_refs": list(self.diagnostic_refs),
-            "ordering_key": self.ordering_key,
-            "details": dict(self.details or {}),
-        }
+        return _write_label_record(self, _REJECTED_OUTPUT)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RejectedLabel":
-        return cls(
-            label_id=str(data["label_id"]),
-            source_id=str(data["source_id"]),
-            reason=str(data["reason"]),
-            candidate_id=data.get("candidate_id"),
-            diagnostic_refs=data.get("diagnostic_refs") or (),
-            ordering_key=data.get("ordering_key"),
-            details=data.get("details") or {},
-        )
+        return _read_label_record(cls, data, _REJECTED_FIELDS)
 
 
 @dataclass
@@ -1646,21 +1527,11 @@ class KeepoutRegion:
         self.bounds = tuple(float(value) for value in self.bounds)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "region_id": self.region_id,
-            "kind": self.kind,
-            "bounds": list(self.bounds),
-            "priority": int(self.priority),
-        }
+        return _write_label_record(self, _KEEPOUT_FIELDS)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "KeepoutRegion":
-        return cls(
-            region_id=str(data["region_id"]),
-            kind=str(data["kind"]),
-            bounds=data["bounds"],
-            priority=int(data.get("priority", 0)),
-        )
+        return _read_label_record(cls, data, _KEEPOUT_FIELDS)
 
 
 @dataclass
@@ -1670,19 +1541,66 @@ class PriorityClass:
     tie_break_policy: str = "stable_ordering_key"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "rank": int(self.rank),
-            "tie_break_policy": self.tie_break_policy,
-        }
+        return _write_label_record(self, _PRIORITY_FIELDS)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PriorityClass":
-        return cls(
-            name=str(data["name"]),
-            rank=int(data.get("rank", 0)),
-            tie_break_policy=str(data.get("tie_break_policy", "stable_ordering_key")),
-        )
+        return _read_label_record(cls, data, _PRIORITY_FIELDS)
+
+
+def _optional_list(value):
+    return list(value) if value is not None else None
+
+
+def _copy_mapping(value):
+    return dict(value or {})
+
+
+_LABEL_ENCODERS = {
+    **dict.fromkeys(("bounds", "screen_bounds", "world_bounds"), _optional_list),
+    **dict.fromkeys(("terrain_sample", "details", "typography"), _copy_mapping),
+    **dict.fromkeys(("anchor", "glyphs", "diagnostic_refs"), list),
+    "score": float,
+    "rank": int,
+    "priority": int,
+    "candidate": lambda item: item.to_dict(),
+    "candidates": lambda items: [item.to_dict() for item in items],
+    "line_ranges": lambda items: [list(item) for item in items],
+    "positioned_glyphs": lambda glyphs: [dict(glyph) for glyph in glyphs],
+}
+
+
+def _label_fields(model, *names, **overrides):
+    fields = {field.name: field for field in _dataclass_fields(model)}
+    encoders = {**_LABEL_ENCODERS, **overrides}
+    return tuple((fields[name], encoders.get(name)) for name in names)
+
+
+def _write_label_record(item, fields):
+    output = {}
+    for field, encode in fields:
+        value = getattr(item, field.name)
+        output[field.name] = encode(value) if encode else value
+    return output
+
+
+# These are the persisted constructor fields, in decoding order.
+_CANDIDATE_FIELDS = _label_fields(
+    LabelCandidate, "candidate_id", "candidate_type", "anchor", "score", "bounds", "terrain_sample", "details", "ordering_key",
+)
+_ACCEPTED_FIELDS = _label_fields(
+    AcceptedLabel, "label_id", "source_id", "text", "geometry_type", "candidate", "candidates", "priority_class",
+    "screen_bounds", "world_bounds", "typography", "glyphs", "line_ranges", "positioned_glyphs", "ordering_key",
+)
+_REJECTED_FIELDS = _label_fields(
+    RejectedLabel, "label_id", "source_id", "reason", "candidate_id", "diagnostic_refs", "ordering_key", "details",
+)
+# Rejected records have historically written candidate_id before reason.
+_REJECTED_OUTPUT = _label_fields(
+    RejectedLabel, "label_id", "source_id", "candidate_id", "reason", "diagnostic_refs", "ordering_key", "details",
+)
+_KEEPOUT_FIELDS = _label_fields(KeepoutRegion, "region_id", "kind", "bounds", "priority", bounds=list)
+_PRIORITY_FIELDS = _label_fields(PriorityClass, "name", "rank", "tie_break_policy")
 
 
 def _priority_payload(priority_rules: Sequence[PriorityClass | Mapping[str, Any]] | str | None) -> list[dict[str, Any]]:
@@ -1692,10 +1610,7 @@ def _priority_payload(priority_rules: Sequence[PriorityClass | Mapping[str, Any]
         if priority_rules == "cartographic":
             return [dict(item) for item in CARTOGRAPHIC_PRIORITY_PRESET]
         raise ValueError(f"Unknown priority preset: {priority_rules!r}")
-    return [
-        item.to_dict() if isinstance(item, PriorityClass) else PriorityClass.from_dict(item).to_dict()
-        for item in priority_rules
-    ]
+    return [_plan_item(item, PriorityClass).to_dict() for item in priority_rules]
 
 
 @dataclass
@@ -1710,29 +1625,12 @@ class LabelPlan:
 
     def __post_init__(self) -> None:
         self.rationale = tuple(_json_safe(dict(record)) for record in self.rationale or ())
-        self.accepted = sorted(
-            (
-                label if isinstance(label, AcceptedLabel) else AcceptedLabel.from_dict(label)
-                for label in self.accepted
-            ),
-            key=lambda label: label.ordering_key or label.label_id,
-        )
-        self.rejected = sorted(
-            (
-                label if isinstance(label, RejectedLabel) else RejectedLabel.from_dict(label)
-                for label in self.rejected
-            ),
-            key=lambda label: label.ordering_key or label.label_id,
-        )
-        self.diagnostics = sorted(
-            (
-                diagnostic
-                if isinstance(diagnostic, Diagnostic)
-                else Diagnostic.from_dict(diagnostic)
-                for diagnostic in self.diagnostics
-            ),
-            key=lambda diagnostic: diagnostic.sort_key(),
-        )
+        def label_order(label):
+            return label.ordering_key or label.label_id
+
+        self.accepted = _sorted_plan_items(self.accepted, AcceptedLabel, label_order)
+        self.rejected = _sorted_plan_items(self.rejected, RejectedLabel, label_order)
+        self.diagnostics = _sorted_plan_items(self.diagnostics, Diagnostic, lambda item: item.sort_key())
         self.bounds = _json_safe(dict(self.bounds or {"screen": None, "world": None}))
         self.seed = int(self.seed)
         self.payload_version = int(self.payload_version)
@@ -1771,10 +1669,7 @@ class LabelPlan:
             or not all(math.isfinite(value) and value > 0.0 for value in viewport_size)
         ):
             raise ValueError("LabelPlan.compile viewport must be finite and positive")
-        keepout_payload = [
-            region.to_dict() if isinstance(region, KeepoutRegion) else KeepoutRegion.from_dict(region).to_dict()
-            for region in keepouts
-        ]
+        keepout_payload = [_plan_item(region, KeepoutRegion).to_dict() for region in keepouts]
         priority_payload = _priority_payload(priority_rules)
         priority_ranks = {str(item["name"]): int(item["rank"]) for item in priority_payload}
         atlas_glyphs = _glyph_set(glyph_atlas)
@@ -1792,6 +1687,31 @@ class LabelPlan:
             ),
         )
         instance_occurrences: dict[str, int] = {}
+
+        def reject(
+            reason: str, *, candidate_id: str | None = None,
+            diagnostic_refs: Sequence[str] = (), details: Mapping[str, Any] | None = None,
+        ) -> None:
+            rejected.append(
+                RejectedLabel(
+                    label_id=label_id,
+                    source_id=source_id,
+                    ordering_key=ordering_key,
+                    reason=reason,
+                    candidate_id=candidate_id,
+                    diagnostic_refs=diagnostic_refs,
+                    details=details,
+                )
+            )
+
+        def reject_projection(required: str | None = None) -> None:
+            diagnostic = _projection_diagnostic(label_id)
+            diagnostics.append(diagnostic)
+            reject(
+                "missing_projection_authority", diagnostic_refs=[diagnostic.code],
+                details={"required": required} if required is not None else None,
+            )
+
         for fallback_key, raw_record in records:
             # Compile against an owned copy because projection metadata is
             # resolved below.  A deterministic occurrence ordinal below keeps
@@ -1812,14 +1732,7 @@ class LabelPlan:
             font_line_box = _font_line_box(shaping_details.pop("font_metrics", None))
 
             if not text.strip():
-                rejected.append(
-                    RejectedLabel(
-                        label_id=label_id,
-                        source_id=source_id,
-                        reason="empty_text",
-                        ordering_key=ordering_key,
-                    )
-                )
+                reject("empty_text")
                 continue
 
             if glyph_sequence is None:
@@ -1832,29 +1745,19 @@ class LabelPlan:
                 native_reason = str(shaping_details.get("native_reason", reason))
                 if reason not in REJECTION_REASONS:
                     reason = "shaping_failed"
-                rejected.append(
-                    RejectedLabel(
-                        label_id=label_id,
-                        source_id=source_id,
-                        reason=reason,
-                        ordering_key=ordering_key,
-                        details={**dict(shaping_details), "native_reason": native_reason},
-                    )
+                reject(
+                    reason,
+                    details={**dict(shaping_details), "native_reason": native_reason},
                 )
                 continue
 
             missing = sorted({char for char in glyph_sequence if atlas_glyphs is not None and char not in atlas_glyphs})
             if missing:
                 missing_by_label[label_id] = missing
-                rejected.append(
-                    RejectedLabel(
-                        label_id=label_id,
-                        source_id=source_id,
-                        reason="missing_glyph",
-                        diagnostic_refs=["missing_glyphs"],
-                        ordering_key=ordering_key,
-                        details={"missing_glyphs": missing},
-                    )
+                reject(
+                    "missing_glyph",
+                    diagnostic_refs=["missing_glyphs"],
+                    details={"missing_glyphs": missing},
                 )
                 continue
 
@@ -1936,15 +1839,10 @@ class LabelPlan:
                         details={"required_authority": required_authority},
                     )
                 )
-                rejected.append(
-                    RejectedLabel(
-                        label_id=label_id,
-                        source_id=source_id,
-                        reason="missing_geometry_authority",
-                        diagnostic_refs=["label_geometry_authority_missing"],
-                        ordering_key=ordering_key,
-                        details={"required_authority": required_authority},
-                    )
+                reject(
+                    "missing_geometry_authority",
+                    diagnostic_refs=["label_geometry_authority_missing"],
+                    details={"required_authority": required_authority},
                 )
                 continue
             if authority is not None and requires_projection:
@@ -1954,84 +1852,39 @@ class LabelPlan:
                     else ""
                 ).lower()
                 if projection_declaration not in {"deterministic", "authoritative"}:
-                    diagnostics.append(_projection_diagnostic(label_id))
-                    rejected.append(
-                        RejectedLabel(
-                            label_id=label_id,
-                            source_id=source_id,
-                            reason="missing_projection_authority",
-                            diagnostic_refs=["label_projection_authority_missing"],
-                            ordering_key=ordering_key,
-                            details={
-                                "required": "geometry_authority.projection_authority"
-                            },
-                        )
-                    )
+                    reject_projection("geometry_authority.projection_authority")
                     continue
                 record["projection_authority"] = projection_declaration
 
             authority_positioned: Sequence[Mapping[str, Any]] = ()
             if authority is not None:
-                candidates, authority_positioned = authority
+                candidates, _ = authority
                 candidate = candidates[0]
                 authority_positioned = tuple(
                     (candidate.details or {}).get("positioned_glyphs") or ()
                 )
-                x, y, z = candidate.anchor
-                screen_bounds = list(candidate.bounds or ())
-                world_coords = _coordinates(
-                    geometry.get("coordinates", record.get("position", record.get("world_pos")))
+                coords = _record_world_anchor(record, geometry)
+                world_anchor = (
+                    coords if geometry_type_key == "point" and coords is not None else candidate.anchor
                 )
-                if world_coords is None or geometry_type_key != "point":
-                    world_bounds = [x, y, z, x, y, z]
-                else:
-                    world_bounds = [*world_coords, *world_coords]
             elif geometry_type_key == "point":
-                world_coords = _coordinates(
-                    geometry.get(
-                        "coordinates", record.get("position", record.get("world_pos"))
-                    )
-                )
-                coords = world_coords
-                if coords is None:
-                    rejected.append(
-                        RejectedLabel(
-                            label_id=label_id,
-                            source_id=source_id,
-                            reason="invalid_geometry",
-                            ordering_key=ordering_key,
-                        )
-                    )
+                world_anchor = _record_world_anchor(record, geometry)
+                if world_anchor is None:
+                    reject("invalid_geometry")
                     continue
 
                 projected, projection_authority = _project_anchor(
-                    record, camera, viewport, coords
+                    record, camera, viewport, world_anchor
                 )
                 if requires_projection and projected is None:
-                    diagnostics.append(_projection_diagnostic(label_id))
-                    rejected.append(
-                        RejectedLabel(
-                            label_id=label_id,
-                            source_id=source_id,
-                            reason="missing_projection_authority",
-                            diagnostic_refs=["label_projection_authority_missing"],
-                            ordering_key=ordering_key,
-                            details={"required": "finite projected_anchor[x,y,depth]"},
-                        )
-                    )
+                    reject_projection("finite projected_anchor[x,y,depth]")
                     continue
-                coords = projected if projected is not None else list(coords)
+                coords = projected if projected is not None else world_anchor
                 if projected is not None:
+                    assert world_anchor is not None
                     record["projected_depth"] = coords[2]
                     record["projection_authority"] = projection_authority
 
-                x, y, z = coords
-                screen_bounds = [x, y, x, y]
-                if projected is not None:
-                    assert world_coords is not None
-                    world_bounds = [*world_coords, *world_coords]
-                else:
-                    world_bounds = [x, y, z, x, y, z]
                 candidates = _point_label_candidates(
                     label_id=label_id,
                     coords=coords,
@@ -2051,14 +1904,7 @@ class LabelPlan:
                     terrain_sample=terrain_sample,
                 )
                 if polygon_candidates is None:
-                    rejected.append(
-                        RejectedLabel(
-                            label_id=label_id,
-                            source_id=source_id,
-                            reason="invalid_geometry",
-                            ordering_key=ordering_key,
-                        )
-                    )
+                    reject("invalid_geometry")
                     continue
                 candidate, candidates = polygon_candidates
                 if callable(getattr(camera, "project", None)) and getattr(camera, "projection_authority", None) in {"deterministic", "authoritative"}:
@@ -2070,25 +1916,13 @@ class LabelPlan:
                     record["projected_depth_convention"] = "normalized_device_depth"
                     record["projected_depth_domain"] = [0.0, 1.0]
                 elif requires_projection:
-                    diagnostics.append(_projection_diagnostic(label_id))
-                    rejected.append(RejectedLabel(label_id=label_id, source_id=source_id,
-                        reason="missing_projection_authority", diagnostic_refs=["label_projection_authority_missing"],
-                        ordering_key=ordering_key))
+                    reject_projection()
                     continue
 
                 x, y, z = candidate.anchor
-                screen_bounds = list(candidate.bounds or [x, y, x, y])
-                world_bounds = [x, y, z, x, y, z]
+                world_anchor = (x, y, z)
             else:
-                rejected.append(
-                    RejectedLabel(
-                        label_id=label_id,
-                        source_id=source_id,
-                        reason="unsupported_geometry_type",
-                        ordering_key=ordering_key,
-                        details={"geometry_type": geometry_type},
-                    )
-                )
+                reject("unsupported_geometry_type", details={"geometry_type": geometry_type})
                 continue
 
             _ensure_candidate_bounds(
@@ -2104,16 +1938,10 @@ class LabelPlan:
                 for item in candidates:
                     dx = float(item.anchor[0]) - float(primary_x)
                     dy = float(item.anchor[1]) - float(primary_y)
-                    item.bounds = tuple(
-                        (
-                            explicit_bounds[0] + dx,
-                            explicit_bounds[1] + dy,
-                            explicit_bounds[2] + dx,
-                            explicit_bounds[3] + dy,
-                        )
+                    item.bounds = (
+                        explicit_bounds[0] + dx, explicit_bounds[1] + dy,
+                        explicit_bounds[2] + dx, explicit_bounds[3] + dy,
                     )
-            screen_bounds = list(candidate.bounds or screen_bounds)
-
             visibility_records = _candidate_visibility_records(
                 record, terrain, label_id, source_id, candidates
             )
@@ -2122,20 +1950,9 @@ class LabelPlan:
                 authority is None
                 and geometry_type_key == "point"
                 and not record.get("projection_authority")
-                and world_coords is not None
-                and terrain_sample.get("visible") is not False
-                and not terrain_sample.get("depth_tested", False)
-                and "elevation" in terrain_sample
+                and _grounds_anchor(terrain_sample)
             ):
-                grounded_z = float(candidate.anchor[2])
-                world_bounds = [
-                    float(world_coords[0]),
-                    float(world_coords[1]),
-                    grounded_z,
-                    float(world_coords[0]),
-                    float(world_coords[1]),
-                    grounded_z,
-                ]
+                world_anchor = (*world_anchor[:2], float(candidate.anchor[2]))
             rationale_records.extend(visibility_records)
             rationale_records.extend(
                 _candidate_constraint_records(
@@ -2146,28 +1963,18 @@ class LabelPlan:
                     keepouts=keepout_payload,
                 )
             )
-            visible_candidates = [
-                item
-                for item in candidates
-                if (item.details or {}).get("visible") is not False
-                and (item.terrain_sample or {}).get("visible") is not False
-            ]
-            if not visible_candidates:
+            if not any(_candidate_visible(item) for item in candidates):
                 diagnostic_refs = ["label_rejection_summary"]
-                projection_missing = any(
-                    bool((item.terrain_sample or {}).get("projection_authority_missing"))
-                    for item in candidates
-                )
-                if projection_missing:
-                    diagnostics.append(_projection_diagnostic(label_id))
-                    diagnostic_refs.append("label_projection_authority_missing")
-                depth_incompatible = any(
-                    bool((item.terrain_sample or {}).get("depth_convention_incompatible"))
-                    for item in candidates
-                )
-                if depth_incompatible:
-                    diagnostics.append(_depth_convention_diagnostic(label_id))
-                    diagnostic_refs.append("label_depth_convention_incompatible")
+                reason = None
+                for flag, rejection, make_diagnostic in (
+                    ("projection_authority_missing", "missing_projection_authority", _projection_diagnostic),
+                    ("depth_convention_incompatible", "incompatible_depth_convention", _depth_convention_diagnostic),
+                ):
+                    if any((item.terrain_sample or {}).get(flag) for item in candidates):
+                        diagnostic = make_diagnostic(label_id)
+                        diagnostics.append(diagnostic)
+                        diagnostic_refs.append(diagnostic.code)
+                        reason = reason or rejection
                 if terrain_sample.get("unavailable") is True:
                     diagnostics.append(
                         placeholder_fallback_diagnostic(
@@ -2177,15 +1984,7 @@ class LabelPlan:
                         )
                     )
                     diagnostic_refs.append("placeholder_fallback")
-                reason = (
-                    "missing_projection_authority"
-                    if projection_missing
-                    else (
-                        "incompatible_depth_convention"
-                        if depth_incompatible
-                        else _ineligible_rejection_reason(candidates)
-                    )
-                )
+                reason = reason or _ineligible_rejection_reason(candidates)
                 gate_details = {
                     item.candidate_id: list(
                         (item.details or {}).get("visibility_gates") or ()
@@ -2219,16 +2018,11 @@ class LabelPlan:
                                 )
                             }
                         )
-                rejected.append(
-                    RejectedLabel(
-                        label_id=label_id,
-                        source_id=source_id,
-                        reason=reason,
-                        candidate_id=candidate.candidate_id,
-                        diagnostic_refs=diagnostic_refs,
-                        ordering_key=ordering_key,
-                        details=rejection_details,
-                    )
+                reject(
+                    reason,
+                    candidate_id=candidate.candidate_id,
+                    diagnostic_refs=diagnostic_refs,
+                    details=rejection_details,
                 )
                 continue
             accepted.append(
@@ -2240,8 +2034,8 @@ class LabelPlan:
                     candidate=candidate,
                     candidates=candidates,
                     priority_class=str(record.get("priority_class", "default")),
-                    screen_bounds=screen_bounds,
-                    world_bounds=world_bounds,
+                    screen_bounds=candidate.bounds,
+                    world_bounds=[*world_anchor, *world_anchor],
                     typography={
                         **_normalize_typography(typography or record.get("typography") or {}),
                         **{
@@ -2375,108 +2169,67 @@ class LabelPlan:
         )
 
 
+def _bounds_envelope(values: Sequence[Sequence[float]], dimensions: int) -> list[float] | None:
+    if not values:
+        return None
+    lower = [min(bounds[axis] for bounds in values) for axis in range(dimensions)]
+    upper = [max(bounds[axis] for bounds in values) for axis in range(dimensions, 2 * dimensions)]
+    return lower + upper
+
+
 def _plan_bounds(accepted: Sequence[AcceptedLabel]) -> dict[str, Any]:
     if not accepted:
         return {"screen": None, "world": None}
 
     screen_values = [label.screen_bounds for label in accepted if label.screen_bounds is not None]
     world_values = [label.world_bounds for label in accepted if label.world_bounds is not None]
-    screen = None
-    world = None
-    if screen_values:
-        screen = [
-            min(bounds[0] for bounds in screen_values),
-            min(bounds[1] for bounds in screen_values),
-            max(bounds[2] for bounds in screen_values),
-            max(bounds[3] for bounds in screen_values),
-        ]
-    if world_values:
-        world = [
-            min(bounds[0] for bounds in world_values),
-            min(bounds[1] for bounds in world_values),
-            min(bounds[2] for bounds in world_values),
-            max(bounds[3] for bounds in world_values),
-            max(bounds[4] for bounds in world_values),
-            max(bounds[5] for bounds in world_values),
-        ]
-    return {"screen": screen, "world": world}
+    return {"screen": _bounds_envelope(screen_values, 2), "world": _bounds_envelope(world_values, 3)}
 
 
-def _resolve_label_collisions(
-    accepted: Sequence[AcceptedLabel],
-) -> tuple[list[AcceptedLabel], list[RejectedLabel]]:
-    winners: list[AcceptedLabel] = []
-    rejected: list[RejectedLabel] = []
-    solve_order = sorted(
-        accepted,
-        key=lambda label: (
-            -float(label.candidate.score),
-            label.ordering_key or label.label_id,
-            label.label_id,
-        ),
+def _placement_priority(label: AcceptedLabel) -> tuple[float, str, str]:
+    return -float(label.candidate.score), label.ordering_key or label.label_id, label.label_id
+
+
+def _candidate_visible(candidate: LabelCandidate) -> bool:
+    return (
+        (candidate.details or {}).get("visible") is not False
+        and (candidate.terrain_sample or {}).get("visible") is not False
     )
 
-    for label in solve_order:
-        winner = next(
-            (
-                accepted_label
-                for accepted_label in winners
-                if _rects_intersect(label.screen_bounds, accepted_label.screen_bounds)
-            ),
-            None,
-        )
-        if winner is None:
-            winners.append(label)
-            continue
 
-        label_score = float(label.candidate.score)
+def _place_candidate(label: AcceptedLabel, candidate: LabelCandidate) -> AcceptedLabel:
+    positioned = (candidate.details or {}).get("positioned_glyphs")
+    return replace(
+        label,
+        candidate=candidate,
+        screen_bounds=tuple(candidate.bounds or ()),
+        positioned_glyphs=positioned if positioned is not None else label.positioned_glyphs,
+    )
+
+
+def _placement_rejection(
+    label: AcceptedLabel, candidate: LabelCandidate, winner: AcceptedLabel | None,
+) -> RejectedLabel:
+    score = float(candidate.score)
+    # The optimal solver can drop a non-positive candidate without a blocker.
+    reason = "priority_lost"
+    details = {"candidate_priority": score}
+    if winner is not None:
         winner_score = float(winner.candidate.score)
-        reason = "priority_lost" if label_score < winner_score else "collision"
-        rejected.append(
-            RejectedLabel(
-                label_id=label.label_id,
-                source_id=label.source_id,
-                reason=reason,
-                candidate_id=label.candidate.candidate_id,
-                diagnostic_refs=["label_rejection_summary"],
-                ordering_key=label.ordering_key,
-                details={
-                    "collides_with": winner.label_id,
-                    "collides_with_source_id": winner.source_id,
-                    "candidate_bounds": list(label.screen_bounds or ()),
-                    "winner_bounds": list(winner.screen_bounds or ()),
-                    "candidate_priority": label_score,
-                    "candidate_priority_class": label.priority_class,
-                    "winner_priority": winner_score,
-                    "winner_priority_class": winner.priority_class,
-                },
-            )
-        )
-
-    return winners, rejected
-
-
-def _collision_rejection(label: AcceptedLabel, winner: AcceptedLabel) -> RejectedLabel:
-    label_score = float(label.candidate.score)
-    winner_score = float(winner.candidate.score)
-    reason = "priority_lost" if label_score < winner_score else "collision"
-    return RejectedLabel(
-        label_id=label.label_id,
-        source_id=label.source_id,
-        reason=reason,
-        candidate_id=label.candidate.candidate_id,
-        diagnostic_refs=["label_rejection_summary"],
-        ordering_key=label.ordering_key,
-        details={
+        reason = "priority_lost" if score < winner_score else "collision"
+        details.update({
             "collides_with": winner.label_id,
             "collides_with_source_id": winner.source_id,
-            "candidate_bounds": list(label.screen_bounds or ()),
+            "candidate_bounds": list(candidate.bounds or ()),
             "winner_bounds": list(winner.screen_bounds or ()),
-            "candidate_priority": label_score,
             "candidate_priority_class": label.priority_class,
             "winner_priority": winner_score,
             "winner_priority_class": winner.priority_class,
-        },
+        })
+    return RejectedLabel(
+        label_id=label.label_id, source_id=label.source_id, reason=reason,
+        candidate_id=candidate.candidate_id, diagnostic_refs=["label_rejection_summary"],
+        ordering_key=label.ordering_key, details=details,
     )
 
 
@@ -2583,25 +2336,15 @@ def _resolve_label_placements_optimal(
     candidate_lookup: dict[tuple[int, int], LabelCandidate] = {}
     for index, label in enumerate(ordered):
         for candidate_index, candidate in enumerate(label.candidates):
-            bounds = _rect_bounds(candidate.bounds)
-            if bounds is None or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+            bounds = _placement_bounds(candidate.bounds)
+            if bounds is None:
                 raise ValueError(
                     f"label candidate {candidate.candidate_id!r} lacks non-degenerate "
                     "screen-space bounds"
                 )
-            visible = (
-                (candidate.details or {}).get("visible") is not False
-                and (candidate.terrain_sample or {}).get("visible") is not False
-            )
             candidate_lookup[(index, candidate_index)] = candidate
             solver_input.append(
-                (
-                    index,
-                    candidate_index,
-                    (float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3])),
-                    float(candidate.score),
-                    bool(visible),
-                )
+                (index, candidate_index, tuple(bounds), float(candidate.score), _candidate_visible(candidate))
             )
     placements, _gap, native_rationale = solver(
         solver_input,
@@ -2610,76 +2353,28 @@ def _resolve_label_placements_optimal(
         margin=0.0,
     )
     placed_choices = {(int(index), int(candidate)) for index, candidate in placements}
-    placed_by_label = {
-        label_index: candidate_index for label_index, candidate_index in placed_choices
-    }
-
-    winners: list[AcceptedLabel] = []
+    selected = [
+        (index, _place_candidate(ordered[index], candidate_lookup[index, candidate_index]))
+        for index, candidate_index in sorted(placed_choices)
+    ]
+    winners = dict(selected)
     rejections: list[RejectedLabel] = []
-    placed_labels: list[AcceptedLabel] = []
-    placed_by_index: dict[int, AcceptedLabel] = {}
-    for label_index, candidate_index in sorted(placed_choices):
-        label = ordered[label_index]
-        candidate = candidate_lookup[(label_index, candidate_index)]
-        positioned = (candidate.details or {}).get("positioned_glyphs")
-        placed = replace(
-                label,
-                candidate=candidate,
-                screen_bounds=tuple(candidate.bounds or ()),
-                positioned_glyphs=(positioned if positioned is not None else label.positioned_glyphs),
-            )
-        placed_labels.append(placed)
-        placed_by_index[label_index] = placed
     for index, label in enumerate(ordered):
-        if index in placed_by_label:
-            winners.append(placed_by_index[index])
+        if index in winners:
             continue
-        conflicts = [
-            (candidate, placed)
+        conflicts = (
+            (candidate, winner)
             for candidate in label.candidates
-            if (candidate.details or {}).get("visible") is not False
-            and (candidate.terrain_sample or {}).get("visible") is not False
-            for placed in placed_labels
-            if _rects_intersect(candidate.bounds, placed.screen_bounds)
-        ]
-        blockers = sorted(
-            (placed for _candidate, placed in conflicts),
-            key=lambda placed: (
-                -float(placed.candidate.score),
-                placed.ordering_key or placed.label_id,
-                placed.label_id,
-            ),
+            if _candidate_visible(candidate)
+            for _, winner in selected
+            if _rects_intersect(candidate.bounds, winner.screen_bounds)
         )
-        if not blockers:
-            # Native may legitimately drop a non-positive candidate without a
-            # geometric blocker. Preserve that exact solve outcome.
-            rejections.append(
-                RejectedLabel(
-                    label_id=label.label_id,
-                    source_id=label.source_id,
-                    reason="priority_lost",
-                    candidate_id=label.candidate.candidate_id,
-                    diagnostic_refs=["label_rejection_summary"],
-                    ordering_key=label.ordering_key,
-                    details={"candidate_priority": float(label.candidate.score)},
-                )
-            )
-            continue
-        rejected_candidate = next(
-            candidate for candidate, placed in conflicts if placed is blockers[0]
+        candidate, blocker = min(
+            conflicts, key=lambda pair: _placement_priority(pair[1]), default=(label.candidate, None),
         )
-        rejections.append(
-            _collision_rejection(
-                replace(
-                    label,
-                    candidate=rejected_candidate,
-                    screen_bounds=tuple(rejected_candidate.bounds or ()),
-                ),
-                blockers[0],
-            )
-        )
+        rejections.append(_placement_rejection(label, candidate, blocker))
 
-    return winners, rejections, _translate_native_rationale(
+    return list(winners.values()), rejections, _translate_native_rationale(
         native_rationale, ordered, candidate_lookup
     )
 
@@ -2713,34 +2408,23 @@ def _resolve_label_placements(
         )
     visible_fallback: list[AcceptedLabel] = []
     for label in accepted:
-        candidate = next(
-            (
-                item
-                for item in label.candidates
-                if (item.details or {}).get("visible") is not False
-                and (item.terrain_sample or {}).get("visible") is not False
-            ),
-            None,
-        )
+        candidate = next((item for item in label.candidates if _candidate_visible(item)), None)
         if candidate is None:
             continue
-        positioned = (candidate.details or {}).get("positioned_glyphs")
-        visible_fallback.append(
-            replace(
-                label,
-                candidate=candidate,
-                screen_bounds=tuple(candidate.bounds or ()),
-                positioned_glyphs=(
-                    positioned
-                    if positioned is not None
-                    else label.positioned_glyphs
-                ),
-            )
-        )
-    winners, rejections = _resolve_label_collisions(visible_fallback)
+        visible_fallback.append(_place_candidate(label, candidate))
+    winners: list[AcceptedLabel] = []
+    rejections: list[RejectedLabel] = []
     records: list[dict[str, Any]] = []
-    for rejection in rejections:
-        details = dict(rejection.details or {})
+    for label in sorted(visible_fallback, key=_placement_priority):
+        winner = next(
+            (placed for placed in winners if _rects_intersect(label.screen_bounds, placed.screen_bounds)),
+            None,
+        )
+        if winner is None:
+            winners.append(label)
+            continue
+        rejection = _placement_rejection(label, label.candidate, winner)
+        rejections.append(rejection)
         records.append(
             {
                 "kind": "dropped",
@@ -2748,12 +2432,7 @@ def _resolve_label_placements(
                 "source_id": rejection.source_id,
                 "candidate_id": rejection.candidate_id,
                 "priority_lost": rejection.reason == "priority_lost",
-                "blocking": [
-                    {
-                        "label_id": details.get("collides_with"),
-                        "source_id": details.get("collides_with_source_id"),
-                    }
-                ],
+                "blocking": [{"label_id": winner.label_id, "source_id": winner.source_id}],
             }
         )
     records.append(

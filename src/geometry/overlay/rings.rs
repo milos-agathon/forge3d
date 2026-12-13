@@ -1,20 +1,19 @@
 //! DCEL boundary traversal, canonical ring orientation, and hole assignment.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}};
 
 use crate::geometry::exact::predicates::{orient2d, sign_ordering, signed_area2};
 
-use super::faces::{locate_in_ring, Location, PointKey};
+use super::faces::{locate_in_ring, Location};
+use super::PointKey;
 use super::{MultiPolygon, OverlayError, Point, Polygon, Ring, Segment};
 
 pub(crate) fn stitch(edges: &[Segment]) -> Result<Vec<Ring>, OverlayError> {
     let mut outgoing: BTreeMap<PointKey, Vec<usize>> = BTreeMap::new();
-    for (index, edge) in edges.iter().enumerate() {
+    push_each! {
         outgoing
             .entry(PointKey::of(edge.start))
-            .or_default()
-            .push(index);
+            .or_default(), for (index, edge) in edges.iter().enumerate() => index,
     }
     for indices in outgoing.values_mut() {
         indices.sort_by_key(|index| PointKey::of(edges[*index].end));
@@ -26,31 +25,22 @@ pub(crate) fn stitch(edges: &[Segment]) -> Result<Vec<Ring>, OverlayError> {
         let mut ring = vec![start];
         let mut current = first;
         loop {
-            if !unused.remove(&current) {
-                return Err(OverlayError(
-                    "boundary edge reused while stitching".to_string(),
-                ));
-            }
+            reject_if!(!unused.remove(&current) =>
+                OverlayError("boundary edge reused while stitching".to_string()));
             let end = edges[current].end;
             ring.push(end);
-            if end == start {
-                break;
-            }
+            break_if!(end == start);
             let candidates = outgoing.get(&PointKey::of(end)).ok_or_else(|| {
                 OverlayError(format!(
                     "open boundary after snap-rounded subdivision at {end:?}; edges={edges:?}"
                 ))
             })?;
-            let mut available = candidates
-                .iter()
-                .copied()
-                .filter(|candidate| unused.contains(candidate))
-                .collect::<Vec<_>>();
-            if available.is_empty() {
-                return Err(OverlayError(
-                    "no unused outgoing boundary edge while stitching".to_string(),
-                ));
-            }
+            let mut available = crate::util::filter_collect::<_, Vec<_>>(
+                candidates.iter().copied(),
+                |candidate| unused.contains(candidate),
+            );
+            reject_if!(available.is_empty() =>
+                OverlayError("no unused outgoing boundary edge while stitching".to_string()));
             // DCEL left-face traversal: choose the outgoing half-edge
             // immediately clockwise from the incoming edge's twin.  Direction
             // ordering uses exact orient2d, never a raw cross-product sign.
@@ -79,13 +69,10 @@ pub(crate) fn stitch(edges: &[Segment]) -> Result<Vec<Ring>, OverlayError> {
                     ) == Ordering::Less
                 })
                 .unwrap_or_else(|| *available.last().unwrap());
-            if ring.len() > edges.len() + 1 {
-                return Err(OverlayError("boundary stitching did not close".to_string()));
-            }
+            reject_if!(ring.len() > edges.len() + 1 =>
+                OverlayError("boundary stitching did not close".to_string()));
         }
-        if ring.len() >= 4 {
-            rings.push(ring);
-        }
+        apply_if!(ring.len() >= 4 => rings.push(ring))
     }
     Ok(rings)
 }
@@ -112,15 +99,9 @@ fn compare_points(left: Point, right: Point) -> Ordering {
 fn canonicalize(mut ring: Ring, want_ccw: bool) -> Ring {
     ring.pop();
     let area_positive = signed_area2(
-        &ring
-            .iter()
-            .copied()
-            .map(Point::as_array)
-            .collect::<Vec<_>>(),
+        &crate::util::map_vec(ring.iter().copied(), Point::as_array),
     ) > 0.0;
-    if area_positive != want_ccw {
-        ring.reverse();
-    }
+    apply_if!(area_positive != want_ccw => ring.reverse());
     let first = ring
         .iter()
         .enumerate()
@@ -133,9 +114,7 @@ fn canonicalize(mut ring: Ring, want_ccw: bool) -> Ring {
 }
 
 fn ring_area_abs(ring: &Ring) -> f64 {
-    let Some(anchor) = ring.first().copied() else {
-        return 0.0;
-    };
+    let_or!(Some(anchor) = ring.first().copied() => return 0.0);
     let mut area2 = 0.0f64;
     for index in 1..ring.len().saturating_sub(2) {
         area2 += orient2d(
@@ -151,24 +130,17 @@ pub(crate) fn build_polygonal(rings: Vec<Ring>) -> Result<MultiPolygon, OverlayE
     let mut shells = Vec::new();
     let mut holes = Vec::new();
     for ring in rings {
-        let points = ring
-            .iter()
-            .copied()
-            .map(Point::as_array)
-            .collect::<Vec<_>>();
+        let points = crate::util::map_vec(ring.iter().copied(), Point::as_array);
         match sign_ordering(signed_area2(&points)) {
             Ordering::Greater => shells.push(canonicalize(ring, true)),
             Ordering::Less => holes.push(canonicalize(ring, false)),
             Ordering::Equal => {}
         }
     }
-    let mut polygons = shells
-        .into_iter()
-        .map(|exterior| Polygon {
-            exterior,
-            holes: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+    let mut polygons = crate::util::map_vec(shells.into_iter(), |exterior| Polygon {
+        exterior,
+        holes: Vec::new(),
+    });
     for hole in holes {
         let sample = hole[0];
         let owner = polygons

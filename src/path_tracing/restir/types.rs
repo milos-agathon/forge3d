@@ -20,39 +20,29 @@ pub struct LightSample {
     pub _pad: [u32; 4],
 }
 
-/// Reservoir for weighted sampling
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct Reservoir {
-    /// Current sample
-    pub sample: LightSample,
-    /// Sum of weights (w_sum)
-    pub w_sum: f32,
-    /// Number of samples seen (M)
-    pub m: u32,
-    /// Weight of current sample (W = w_sum / (M * p_hat))
-    pub weight: f32,
-    /// Target PDF for the current sample
-    pub target_pdf: f32,
-}
-
-impl Default for Reservoir {
-    fn default() -> Self {
-        Self {
-            sample: LightSample {
-                position: [0.0; 3],
-                light_index: 0,
-                direction: [0.0; 3],
-                intensity: 0.0,
-                light_type: 0,
-                params: [0.0; 3],
-                _pad: [0; 4],
-            },
-            w_sum: 0.0,
-            m: 0,
-            weight: 0.0,
-            target_pdf: 0.0,
-        }
+settings_with_defaults! {
+    /// Reservoir for weighted sampling
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+    pub struct Reservoir {
+        /// Current sample
+        pub sample: LightSample = LightSample {
+            position: [0.0; 3],
+            light_index: 0,
+            direction: [0.0; 3],
+            intensity: 0.0,
+            light_type: 0,
+            params: [0.0; 3],
+            _pad: [0; 4],
+        },
+        /// Sum of weights (w_sum)
+        pub w_sum: f32 = 0.0,
+        /// Number of samples seen (M)
+        pub m: u32 = 0,
+        /// Weight of current sample (W = w_sum / (M * p_hat))
+        pub weight: f32 = 0.0,
+        /// Target PDF for the current sample
+        pub target_pdf: f32 = 0.0,
     }
 }
 
@@ -122,32 +112,21 @@ impl Reservoir {
     }
 }
 
-/// ReSTIR configuration parameters
-#[derive(Clone, Debug)]
-pub struct RestirConfig {
-    /// Number of initial light candidates to consider
-    pub initial_candidates: u32,
-    /// Number of temporal neighbors to consider
-    pub temporal_neighbors: u32,
-    /// Number of spatial neighbors to consider
-    pub spatial_neighbors: u32,
-    /// Spatial radius for neighbor search
-    pub spatial_radius: f32,
-    /// Maximum temporal reuse age (in frames)
-    pub max_temporal_age: u32,
-    /// Bias correction mode
-    pub bias_correction: bool,
-}
-
-impl Default for RestirConfig {
-    fn default() -> Self {
-        Self {
-            initial_candidates: 32,
-            temporal_neighbors: 1,
-            spatial_neighbors: 4,
-            spatial_radius: 16.0,
-            max_temporal_age: 20,
-            bias_correction: true,
-        }
+settings_with_defaults! {
+    /// ReSTIR configuration parameters
+    #[derive(Clone, Debug)]
+    pub struct RestirConfig {
+        /// Number of initial light candidates to consider
+        pub initial_candidates: u32 = 32,
+        /// Number of temporal neighbors to consider
+        pub temporal_neighbors: u32 = 1,
+        /// Number of spatial neighbors to consider
+        pub spatial_neighbors: u32 = 4,
+        /// Spatial radius for neighbor search
+        pub spatial_radius: f32 = 16.0,
+        /// Maximum temporal reuse age (in frames)
+        pub max_temporal_age: u32 = 20,
+        /// Bias correction mode
+        pub bias_correction: bool = true,
     }
 }

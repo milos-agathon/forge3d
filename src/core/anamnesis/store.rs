@@ -4,15 +4,11 @@ use super::key::{
     reconstruct_pass_key, sha256, EngineFingerprint, InputKey, PassKey, PassKeyMaterial,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{Error, ErrorKind, Result};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{collections::BTreeMap, fs, io::{Error, ErrorKind, Result}, path::{Path, PathBuf}};
+use std::{sync::{atomic::{AtomicU64, Ordering}, Arc}, time::{SystemTime, UNIX_EPOCH}};
 
 const ACCESS_LOG: &str = "access.log";
+const PACKED_INDEX_SCHEMA: &str = "forge3d.anamnesis.packed-index/2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -61,18 +57,21 @@ struct PackedRecord {
     metadata: StoreMetadata,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PackedIndex {
-    schema: String,
-    entries: BTreeMap<String, PackedRecord>,
+settings_with_defaults! {
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct PackedIndex {
+        schema: String = PACKED_INDEX_SCHEMA.into(),
+        entries: BTreeMap<String, PackedRecord> = BTreeMap::new(),
+    }
 }
 
-impl Default for PackedIndex {
-    fn default() -> Self {
-        Self {
-            schema: "forge3d.anamnesis.packed-index/2".into(),
-            entries: BTreeMap::new(),
-        }
+impl PackedIndex {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let index: Self = serde_json::from_slice(bytes)
+            .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+        reject_if!(index.schema != PACKED_INDEX_SCHEMA =>
+            Error::new(ErrorKind::InvalidData, "unsupported packed index"));
+        Ok(index)
     }
 }
 
@@ -85,15 +84,9 @@ pub(crate) struct PackedReadSnapshot {
 
 impl PackedReadSnapshot {
     pub(crate) fn from_index(index: &[u8]) -> Result<Self> {
-        let index: PackedIndex = serde_json::from_slice(index)
-            .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-        if index.schema != "forge3d.anamnesis.packed-index/2" {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "unsupported packed index",
-            ));
-        }
-        Ok(Self { index })
+        Ok(Self {
+            index: PackedIndex::parse(index)?,
+        })
     }
 
     pub(crate) fn verify<'a>(
@@ -105,25 +98,21 @@ impl PackedReadSnapshot {
             .map(usize::from)
             .unwrap_or(1)
             .min(4);
-        if keys.len() < 256 || workers == 1 {
-            return self.verify_chunk(keys, data);
-        }
+        return_if!(keys.len() < 256 || workers == 1 => self.verify_chunk(keys, data));
         // The caller has frozen this read set. Every chunk uses the same
         // integrity predicate over immutable owned bytes, and all workers
         // join before returning. Keep small reads and thread-spawn failures
         // on the serial path, without dropping or trusting any requested key.
         std::thread::scope(|scope| {
             let chunks: Vec<_> = keys.chunks(keys.len().div_ceil(workers)).collect();
-            let pending: Vec<_> = chunks[..chunks.len() - 1]
-                .iter()
-                .map(|chunk| {
+            let pending: Vec<_> =
+                crate::util::map_collect(chunks[..chunks.len() - 1].iter(), |chunk| {
                     let chunk = *chunk;
                     let handle = std::thread::Builder::new()
                         .spawn_scoped(scope, move || self.verify_chunk(chunk, data))
                         .ok();
                     (handle, chunk)
-                })
-                .collect();
+                });
             let last = self.verify_chunk(chunks[chunks.len() - 1], data);
             let mut verified = Vec::with_capacity(keys.len());
             for (handle, chunk) in pending {
@@ -142,16 +131,14 @@ impl PackedReadSnapshot {
         keys: &[PassKey],
         data: &'a [u8],
     ) -> Vec<(String, Option<&'a [u8]>)> {
-        keys.iter()
-            .filter_map(|key| {
-                let name = key.to_hex();
-                self.index.entries.get(&name).map(|record| {
-                    let blob = ContentStore::slice(record, data)
-                        .filter(|blob| metadata_is_valid(&record.metadata, *key, blob));
-                    (name, blob)
-                })
+        crate::util::filter_map_collect(keys.iter(), |key| {
+            let name = key.to_hex();
+            self.index.entries.get(&name).map(|record| {
+                let blob = ContentStore::slice(record, data)
+                    .filter(|blob| metadata_is_valid(&record.metadata, *key, blob));
+                (name, blob)
             })
-            .collect()
+        })
     }
 }
 
@@ -160,9 +147,7 @@ impl ContentStore {
     const INDEX: &'static str = "index.v2.json";
 
     pub fn new(root: impl Into<PathBuf>, max_bytes: u64, verify_reads: bool) -> Result<Self> {
-        if max_bytes == 0 {
-            return Err(bound_error());
-        }
+        reject_if!(max_bytes == 0 => bound_error());
         let store = Self {
             root: root.into(),
             max_bytes,
@@ -172,20 +157,16 @@ impl ContentStore {
         if store.root.try_exists()? {
             store.admit()?;
         } else {
-            if directory_bytes(store.root.parent().unwrap_or(Path::new(".")))?.saturating_mul(2)
-                > max_bytes
-            {
-                return Err(bound_error());
+            reject_if! {
+                directory_bytes(store.root.parent().unwrap_or(Path::new(".")))?.saturating_mul(2)
+                    > max_bytes => bound_error(),
             }
             fs::create_dir_all(&store.root)?;
         }
         let quarantine = store.root.join("quarantine");
         if !quarantine.try_exists()? {
-            let growth = if cfg!(windows) && tree_bytes(&store.root)? == 0 {
-                0
-            } else {
-                directory_bytes(&store.root)? + index_bytes(&store.root)?
-            };
+            let growth = select_value!(cfg!(windows) && tree_bytes(&store.root)? == 0 =>
+                0; otherwise directory_bytes(&store.root)? + index_bytes(&store.root)?);
             store.reserve(growth, None)?;
             store.checkpoint("quarantine directory", true, 0)?;
             fs::create_dir(quarantine)?;
@@ -209,10 +190,8 @@ impl ContentStore {
             }
             Err(error) => return Err(error),
         };
-        let valid = serde_json::from_slice::<PackedIndex>(&bytes)
-            .map(|index| index.schema == PackedIndex::default().schema)
-            .unwrap_or(false)
-            && self.root.join(Self::DATA).try_exists()?;
+        let valid =
+            PackedIndex::parse(&bytes).is_ok() && self.root.join(Self::DATA).try_exists()?;
         Ok((!valid).then_some(bytes))
     }
 
@@ -227,29 +206,14 @@ impl ContentStore {
         }
         let mut packet = b"ANAMNESIS invalid packed index\n".to_vec();
         packet.extend_from_slice(raw);
-        let quarantine = self.root.join("quarantine");
-        let growth = if cfg!(windows)
-            && quarantine.metadata()?.len() == 0
-            && fs::read_dir(&quarantine)?.next().is_none()
-        {
-            0
-        } else {
-            2 * index_bytes(&self.root)?
-        };
-        self.reserve(packet.len() as u64 + growth, None)?;
-        self.write_file(
-            &quarantine.join(format!("index-{}.invalid", now_ms())),
-            &packet,
-            "quarantine index",
-        )
+        self.write_quarantine_packet(&packet, None)
     }
 
     fn load(&self) -> Result<(PackedIndex, Vec<u8>)> {
         // Version 1 directories are deliberately never read or migrated.
         let index = fs::read(self.root.join(Self::INDEX))
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<PackedIndex>(&bytes).ok())
-            .filter(|index| index.schema == PackedIndex::default().schema)
+            .and_then(|bytes| PackedIndex::parse(&bytes).ok())
             .unwrap_or_default();
         let data = fs::read(self.root.join(Self::DATA)).unwrap_or_default();
         Ok((index, data))
@@ -286,22 +250,20 @@ impl ContentStore {
                 Err(error) => return Err(error),
             }
         }
-        if base
-            .saturating_add(creation)
-            .saturating_add(data.len() as u64)
-            .saturating_add(encoded.len() as u64)
-            > self.max_bytes
-        {
-            return Err(bound_error());
+        reject_if! {
+            base
+                .saturating_add(creation)
+                .saturating_add(data.len() as u64)
+                .saturating_add(encoded.len() as u64)
+                > self.max_bytes => bound_error(),
         }
         // Invalidate the index before relocating bytes. A torn publication is
         // a miss, never an entry whose unverified bytes can be served. Shrink
         // first so admission cleanup has removed its excess before any write.
         for name in [Self::INDEX, Self::DATA] {
             let path = self.root.join(name);
-            if path.try_exists()? {
-                fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
-            }
+            apply_if!(path.try_exists()? =>
+                fs::OpenOptions::new().write(true).open(path)?.set_len(0)?);
         }
         self.write_file(&self.root.join(Self::DATA), data, "payload")?;
         self.write_file(&self.root.join(Self::INDEX), &encoded, "packed index")
@@ -343,12 +305,8 @@ impl ContentStore {
         blob: &[u8],
         label: impl Into<String>,
     ) -> Result<StoreMetadata> {
-        if super::key::leaf_key(blob) != key {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "ANAMNESIS leaf key does not match leaf content",
-            ));
-        }
+        reject_if!(super::key::leaf_key(blob) != key =>
+            Error::new(ErrorKind::InvalidInput, "ANAMNESIS leaf key does not match leaf content"));
         self.put_derivation(
             key,
             blob,
@@ -373,9 +331,7 @@ impl ContentStore {
         measured_wall_ms: f64,
     ) -> Result<StoreMetadata> {
         self.admit()?;
-        if let Some((_, meta)) = self.get(key)? {
-            return Ok(meta);
-        }
+        apply_if!(let Some((_, meta)) = self.get(key)? => return Ok(meta));
         let now = now_ms();
         let metadata = StoreMetadata {
             schema: "forge3d.anamnesis.store/2".into(),
@@ -411,33 +367,22 @@ impl ContentStore {
             let mut growth = (blob.len() as u64)
                 .saturating_add((encoded.len() as u64).saturating_sub(previous_index));
             for name in [Self::DATA, Self::INDEX] {
-                if !self.root.join(name).try_exists()? {
-                    growth += index_bytes(&self.root)?;
-                }
+                apply_if!(!self.root.join(name).try_exists()? => growth += index_bytes(&self.root)?)
             }
             let before = tree_bytes(&self.root)?;
-            if before.saturating_add(growth) <= self.max_bytes {
-                data.extend_from_slice(blob);
-                self.publish(&index, &data)?;
-                return Ok(metadata);
-            }
+            exit_if!(before.saturating_add(growth) <= self.max_bytes =>
+                data.extend_from_slice(blob), self.publish(&index, &data)?; return Ok(metadata));
             self.gc_packed(self.max_bytes.saturating_sub(growth), None, true)?;
-            if tree_bytes(&self.root)? >= before {
-                return Err(bound_error());
-            }
+            reject_if!(tree_bytes(&self.root)? >= before => bound_error());
         }
     }
 
     pub fn get(&self, key: PassKey) -> Result<Option<(Vec<u8>, StoreMetadata)>> {
         self.admit()?;
-        if let Some(raw) = self.invalid_index()? {
-            self.quarantine_index(&raw)?;
-            return Ok(None);
-        }
+        exit_if!(let Some(raw) = self.invalid_index()? =>
+            self.quarantine_index(&raw)?; return Ok(None));
         let (mut index, data) = self.load()?;
-        let Some(record) = index.entries.get(&key.to_hex()) else {
-            return Ok(None);
-        };
+        let_or!(Some(record) = index.entries.get(&key.to_hex()) => return Ok(None));
         let valid = Self::slice(record, &data)
             .filter(|blob| metadata_is_valid(&record.metadata, key, blob));
         let Some(blob) = valid else {
@@ -449,17 +394,15 @@ impl ContentStore {
         let blob = blob.to_vec();
         let mut meta = record.metadata.clone();
         meta.last_access_unix_ms = now_ms();
-        if let Some(record) = index.entries.get_mut(&key.to_hex()) {
-            record.metadata = meta.clone();
-        }
+        apply_if!(let Some(record) = index.entries.get_mut(&key.to_hex()) =>
+            record.metadata = meta.clone());
         let encoded = json_bytes(&index)?;
         let old_len = self.root.join(Self::INDEX).metadata()?.len();
         self.reserve((encoded.len() as u64).saturating_sub(old_len), Some(key))?;
         // GC may have compacted offsets while reserving access-clock growth.
         let (mut latest, _) = self.load()?;
-        if let Some(record) = latest.entries.get_mut(&key.to_hex()) {
-            record.metadata = meta.clone();
-        }
+        apply_if!(let Some(record) = latest.entries.get_mut(&key.to_hex()) =>
+            record.metadata = meta.clone());
         self.write_file(
             &self.root.join(Self::INDEX),
             &json_bytes(&latest)?,
@@ -489,9 +432,7 @@ impl ContentStore {
         let (index, data) = self.load()?;
         let mut report = VerifyReport::default();
         for (name, record) in &index.entries {
-            let Ok(key) = PassKey::from_hex(name) else {
-                continue;
-            };
+            let_or!(Ok(key) = PassKey::from_hex(name) => continue);
             let blob = Self::slice(record, &data);
             report.bytes_checked += blob.map_or(0, |bytes| bytes.len()) as u64;
             if blob
@@ -517,21 +458,17 @@ impl ContentStore {
         let before = tree_bytes(&self.root)?;
         let (mut index, data) = self.load()?;
         let clocks = self.access_times()?;
-        let mut order: Vec<_> = index
-            .entries
-            .iter()
-            .map(|(name, record)| {
-                (
-                    record.metadata.last_access_unix_ms.max(
-                        clocks
-                            .get(&record.metadata.key)
-                            .copied()
-                            .unwrap_or_default(),
-                    ),
-                    name.clone(),
-                )
-            })
-            .collect();
+        let mut order: Vec<_> = crate::util::map_collect(index.entries.iter(), |(name, record)| {
+            (
+                record.metadata.last_access_unix_ms.max(
+                    clocks
+                        .get(&record.metadata.key)
+                        .copied()
+                        .unwrap_or_default(),
+                ),
+                name.clone(),
+            )
+        });
         order.sort();
         let file_size = |name| {
             self.root
@@ -545,42 +482,30 @@ impl ContentStore {
             .saturating_sub(file_size(Self::INDEX));
         for (_, name) in order {
             let (compacted, packed) = Self::compact(&index, &data);
-            if base + packed.len() as u64 + json_bytes(&compacted)?.len() as u64 <= target {
-                break;
-            }
-            if protected.map(|key| key.to_hex() == name).unwrap_or(false) {
-                continue;
-            }
+            break_if!(base + packed.len() as u64 + json_bytes(&compacted)?.len() as u64 <= target);
+            continue_if!(protected.map(|key| key.to_hex() == name).unwrap_or(false));
             index.entries.remove(&name);
         }
         // Old schemas, quarantine and staging remain part of the complete bound.
         let mut extras = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry.path().is_dir() && entry.file_name().len() == 2 {
-                extras.push(entry.path());
-            }
+            apply_if!(entry.path().is_dir() && entry.file_name().len() == 2 =>
+                extras.push(entry.path()));
         }
-        if self.root.join("quarantine").try_exists()? {
+        apply_if!(self.root.join("quarantine").try_exists()? =>
             extras.extend(
                 fs::read_dir(self.root.join("quarantine"))?
                     .map(|e| e.map(|e| e.path()))
                     .collect::<Result<Vec<_>>>()?,
-            );
-        }
+            ));
         extras.sort_by_key(|path| path.metadata().and_then(|m| m.modified()).ok());
         let (compacted, packed) = Self::compact(&index, &data);
         for path in extras {
-            if base + packed.len() as u64 + json_bytes(&compacted)?.len() as u64 <= target {
-                break;
-            }
+            break_if!(base + packed.len() as u64 + json_bytes(&compacted)?.len() as u64 <= target);
             let size = tree_bytes(&path)?;
             self.invalidate_manifest()?;
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
+            apply_if!(path.is_dir() => fs::remove_dir_all(path)?; otherwise fs::remove_file(path)?);
             base = base.saturating_sub(size);
         }
         if before > target {
@@ -609,27 +534,20 @@ impl ContentStore {
             eprintln!("ANAMNESIS admission_cleanup starting_excess_bytes={excess}");
             self.gc_packed(self.max_bytes, None, false)?;
         }
-        if tree_bytes(&self.root)? > self.max_bytes {
-            return Err(bound_error());
-        }
+        reject_if!(tree_bytes(&self.root)? > self.max_bytes => bound_error());
         Ok(())
     }
 
     fn reserve(&self, additional: u64, protected: Option<PassKey>) -> Result<()> {
         self.admit()?;
-        if tree_bytes(&self.root)?.saturating_add(additional) > self.max_bytes {
-            self.gc_packed(self.max_bytes.saturating_sub(additional), protected, true)?;
-        }
-        if tree_bytes(&self.root)?.saturating_add(additional) > self.max_bytes {
-            return Err(bound_error());
-        }
+        apply_if!(tree_bytes(&self.root)?.saturating_add(additional) > self.max_bytes =>
+            self.gc_packed(self.max_bytes.saturating_sub(additional), protected, true)?);
+        reject_if!(tree_bytes(&self.root)?.saturating_add(additional) > self.max_bytes => bound_error());
         Ok(())
     }
 
     fn quarantine(&self, key: PassKey, index: &PackedIndex, data: &[u8]) -> Result<()> {
-        let Some(record) = index.entries.get(&key.to_hex()) else {
-            return Ok(());
-        };
+        let_or!(Some(record) = index.entries.get(&key.to_hex()) => return Ok(()));
         let mut packet = json_bytes(record)?;
         packet.push(b'\n');
         packet.extend_from_slice(Self::slice(record, data).unwrap_or_default());
@@ -638,6 +556,10 @@ impl ContentStore {
         let (retained, bytes) = Self::compact(&retained, data);
         self.invalidate_manifest()?;
         self.publish(&retained, &bytes)?;
+        self.write_quarantine_packet(&packet, Some(key))
+    }
+
+    fn write_quarantine_packet(&self, packet: &[u8], key: Option<PassKey>) -> Result<()> {
         let quarantine = self.root.join("quarantine");
         let growth = if cfg!(windows)
             && quarantine.metadata()?.len() == 0
@@ -648,11 +570,11 @@ impl ContentStore {
             2 * index_bytes(&self.root)?
         };
         self.reserve(packet.len() as u64 + growth, None)?;
-        self.write_file(
-            &quarantine.join(format!("{}-{}", key, now_ms())),
-            &packet,
-            "quarantine",
-        )
+        let (name, operation) = match key {
+            Some(key) => (format!("{}-{}", key, now_ms()), "quarantine"),
+            None => (format!("index-{}.invalid", now_ms()), "quarantine index"),
+        };
+        self.write_file(&quarantine.join(name), packet, operation)
     }
 
     fn invalidate_manifest(&self) -> Result<()> {
@@ -678,9 +600,7 @@ impl ContentStore {
         });
         #[cfg(not(test))]
         let _ = (operation, before);
-        if actual.saturating_add(growth) > self.max_bytes {
-            return Err(bound_error());
-        }
+        reject_if!(actual.saturating_add(growth) > self.max_bytes => bound_error());
         Ok(())
     }
 
@@ -695,9 +615,7 @@ impl ContentStore {
         let mut result = BTreeMap::new();
         let value = fs::read_to_string(self.root.join(ACCESS_LOG)).unwrap_or_default();
         for line in value.lines() {
-            let Some((timestamp, key)) = line.split_once('\t') else {
-                continue;
-            };
+            let_or!(Some((timestamp, key)) = line.split_once('\t') => continue);
             if let (Ok(timestamp), Ok(key)) = (timestamp.parse::<u64>(), PassKey::from_hex(key)) {
                 result
                     .entry(key)
@@ -724,11 +642,7 @@ fn metadata_is_valid(meta: &StoreMetadata, key: PassKey, blob: &[u8]) -> bool {
     let derivation_key = match &meta.derivation {
         KeyDerivation::Pass { material } => reconstruct_pass_key(material).ok(),
         KeyDerivation::Leaf { content_sha256 } => {
-            if *content_sha256 == sha256(blob) {
-                Some(super::key::leaf_key(blob))
-            } else {
-                None
-            }
+            option_if!(*content_sha256 == sha256(blob) => super::key::leaf_key(blob))
         }
     };
     meta.schema == "forge3d.anamnesis.store/2"
@@ -791,11 +705,7 @@ fn index_bytes(path: &Path) -> Result<u64> {
 }
 
 fn directory_bytes(path: &Path) -> Result<u64> {
-    if cfg!(windows) {
-        Ok(0)
-    } else {
-        index_bytes(path)
-    }
+    select_value!(cfg!(windows) => Ok(0); otherwise index_bytes(path))
 }
 
 #[cfg(test)]

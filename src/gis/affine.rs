@@ -1,5 +1,5 @@
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::types::{AffineTransform, RasterBounds, RasterInfo};
+use crate::core::error::OrError as _;
+use crate::gis::{error::{GisError, GisResult}, types::{AffineTransform, RasterBounds, RasterInfo}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelWindow {
@@ -22,9 +22,8 @@ pub fn transform_from_tuple(values: (f64, f64, f64, f64, f64, f64)) -> GisResult
 }
 
 pub fn require_transform(info: &RasterInfo) -> GisResult<AffineTransform> {
-    transform_from_tuple(info.transform.ok_or_else(|| {
-        GisError::MissingTransform("missing_transform: raster has no affine transform".to_string())
-    })?)
+    transform_from_tuple(info.transform
+        .or_message(GisError::MissingTransform, "missing_transform: raster has no affine transform")?)
 }
 
 pub fn transform_from_origin(
@@ -33,15 +32,14 @@ pub fn transform_from_origin(
     xsize: f64,
     ysize: f64,
 ) -> GisResult<AffineTransform> {
-    if [west, north, xsize, ysize]
-        .iter()
-        .any(|value| !value.is_finite())
-        || xsize <= 0.0
-        || ysize <= 0.0
-    {
-        return Err(GisError::InvalidTransform(
-            "origin transform requires finite origin and positive pixel sizes".to_string(),
-        ));
+    reject_if! {
+        [west, north, xsize, ysize]
+            .iter()
+            .any(|value| !value.is_finite())
+            || xsize <= 0.0
+            || ysize <= 0.0 => GisError::transform_message(
+                "origin transform requires finite origin and positive pixel sizes",
+            ),
     }
     AffineTransform::new([xsize, 0.0, west, 0.0, -ysize, north])
 }
@@ -51,11 +49,8 @@ pub fn transform_from_bounds(
     width: u32,
     height: u32,
 ) -> GisResult<AffineTransform> {
-    if width == 0 || height == 0 {
-        return Err(GisError::InvalidShape(
-            "width and height must be positive".to_string(),
-        ));
-    }
+    reject_if!(width == 0 || height == 0 =>
+        GisError::InvalidShape("width and height must be positive".to_string()));
     validate_bounds_tuple(bounds.tuple(), false)?;
     AffineTransform::new([
         (bounds.right - bounds.left) / width as f64,
@@ -71,23 +66,13 @@ pub fn validate_bounds_tuple(
     values: (f64, f64, f64, f64),
     allow_antimeridian: bool,
 ) -> GisResult<RasterBounds> {
-    if [values.0, values.1, values.2, values.3]
-        .iter()
-        .any(|value| !value.is_finite())
-    {
-        return Err(GisError::InvalidBounds(
+    reject_if! {
+        via GisError::InvalidBounds;
+        [values.0, values.1, values.2, values.3].iter().any(|value| !value.is_finite()) =>
             "bounds values must be finite".to_string(),
-        ));
-    }
-    if values.1 >= values.3 {
-        return Err(GisError::InvalidBounds(
+        values.1 >= values.3 => "bounds order must be (left, bottom, right, top)".to_string(),
+        values.0 >= values.2 && !allow_antimeridian =>
             "bounds order must be (left, bottom, right, top)".to_string(),
-        ));
-    }
-    if values.0 >= values.2 && !allow_antimeridian {
-        return Err(GisError::InvalidBounds(
-            "bounds order must be (left, bottom, right, top)".to_string(),
-        ));
     }
     Ok(RasterBounds {
         left: values.0,
@@ -117,11 +102,8 @@ pub fn array_bounds(
     width: u32,
     transform: AffineTransform,
 ) -> GisResult<RasterBounds> {
-    if height == 0 || width == 0 {
-        return Err(GisError::InvalidShape(
-            "height and width must be positive".to_string(),
-        ));
-    }
+    reject_if!(height == 0 || width == 0 =>
+        GisError::InvalidShape("height and width must be positive".to_string()));
     let bounds = transform.bounds(width, height);
     validate_bounds_tuple(bounds.tuple(), false)
 }
@@ -142,11 +124,8 @@ pub fn window_from_bounds(
     let min_row = row0.min(row1).min(row2).min(row3).floor() as i64;
     let max_row = row0.max(row1).max(row2).max(row3).ceil() as i64;
 
-    if max_col <= min_col || max_row <= min_row {
-        return Err(GisError::InvalidBounds(
-            "bounds produce an empty raster window".to_string(),
-        ));
-    }
+    reject_if!(max_col <= min_col || max_row <= min_row =>
+        GisError::InvalidBounds("bounds produce an empty raster window".to_string()));
 
     let (col_off, row_off, end_col, end_row) = if boundless {
         (min_col, min_row, max_col, max_row)
@@ -155,19 +134,15 @@ pub fn window_from_bounds(
         let row_off = min_row.clamp(0, info.height as i64);
         let end_col = max_col.clamp(0, info.width as i64);
         let end_row = max_row.clamp(0, info.height as i64);
-        if end_col <= col_off || end_row <= row_off {
-            return Err(GisError::InvalidBounds(
-                "bounds do not intersect raster extent".to_string(),
-            ));
-        }
+        reject_if!(end_col <= col_off || end_row <= row_off =>
+            GisError::InvalidBounds("bounds do not intersect raster extent".to_string()));
         (col_off, row_off, end_col, end_row)
     };
 
     let width = u32::try_from(end_col - col_off)
         .map_err(|_| GisError::InvalidBounds("window width exceeds supported range".to_string()))?;
-    let height = u32::try_from(end_row - row_off).map_err(|_| {
-        GisError::InvalidBounds("window height exceeds supported range".to_string())
-    })?;
+    let height = u32::try_from(end_row - row_off)
+        .or_message(GisError::InvalidBounds, "window height exceeds supported range")?;
     let output_transform = translated_transform(transform, col_off, row_off)?;
     let clipped_bounds = output_transform.bounds(width, height);
 
@@ -193,11 +168,8 @@ pub fn xy(transform: AffineTransform, row: i64, col: i64) -> GisResult<(f64, f64
     let row = row as f64 + 0.5;
     let col = col as f64 + 0.5;
     let (x, y) = transform.apply(col, row);
-    if !x.is_finite() || !y.is_finite() {
-        return Err(GisError::InvalidTransform(
-            "pixel coordinate produced non-finite world coordinate".to_string(),
-        ));
-    }
+    reject_if!(!x.is_finite() || !y.is_finite() =>
+        GisError::transform_message("pixel coordinate produced non-finite world coordinate"));
     Ok((x, y))
 }
 
@@ -248,11 +220,8 @@ pub fn require_invertible(transform: AffineTransform) -> GisResult<()> {
 
 pub fn inverse_apply(transform: AffineTransform, x: f64, y: f64) -> GisResult<(f64, f64)> {
     let det = transform.a * transform.e - transform.b * transform.d;
-    if !det.is_finite() || det.abs() <= f64::EPSILON {
-        return Err(GisError::InvalidTransform(
-            "transform is not invertible".to_string(),
-        ));
-    }
+    reject_if!(!det.is_finite() || det.abs() <= f64::EPSILON =>
+        GisError::transform_message("transform is not invertible"));
     let x = x - transform.c;
     let y = y - transform.f;
     Ok((

@@ -1,5 +1,4 @@
-use crate::accel::cpu_bvh::{Aabb, BuildStats};
-use crate::core::resource_tracker::TrackedBuffer;
+use crate::{accel::cpu_bvh::{Aabb, BuildStats}, core::resource_tracker::TrackedBuffer};
 use bytemuck::{Pod, Zeroable};
 
 /// GPU-compatible vertex layout (matches WGSL Vertex struct)

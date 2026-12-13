@@ -85,11 +85,46 @@ pub(super) fn apply_positioning_data(
     }
 }
 
+pub(super) fn apply_latin_gpos(
+    data: &[u8],
+    buffer: &mut [PositioningGlyph],
+    selection: &[u16],
+) -> Result<(), TextError> {
+    apply_positioning_data(
+        Some(data),
+        None,
+        buffer,
+        selection,
+        Tag::from_bytes(b"latn"),
+    )
+}
+
+pub(super) fn mark_fixture(kind: u16) -> Vec<u8> {
+    let mut table = vec![0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let mark_cov = table.len();
+    table.extend_from_slice(&coverage(20));
+    let parent_cov = table.len();
+    table.extend_from_slice(&coverage(10));
+    let marks = table.len();
+    table.extend_from_slice(&[0, 1, 0, 0, 0, 6, 0, 1, 0, 30, 0, 40]);
+    let parents = table.len();
+    if kind == 5 {
+        table.extend_from_slice(&[0, 1, 0, 4, 0, 2, 0, 6, 0, 12]);
+        table.extend_from_slice(&[0, 1, 0, 100, 0, 200, 0, 1, 0, 150, 1, 124]);
+    } else {
+        table.extend_from_slice(&[0, 1, 0, 4, 0, 1, 0, 150, 1, 124]);
+    }
+    for (at, value) in [(2, mark_cov), (4, parent_cov), (8, marks), (10, parents)] {
+        table[at..at + 2].copy_from_slice(&(value as u16).to_be_bytes());
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_positioning_data, coverage, glyphs, gpos, lookup, lookup_with_subtables,
-        PositioningGlyph,
+        apply_latin_gpos, apply_positioning_data, coverage, glyphs, gpos, lookup,
+        lookup_with_subtables, mark_fixture, PositioningGlyph,
     };
     use ttf_parser::{GlyphId, Tag};
 
@@ -101,12 +136,10 @@ mod tests {
         pair.extend_from_slice(&[0, 1, 0, 20, 0xFF, 0xCE]);
         pair.extend_from_slice(&coverage(10));
         let mut buffer = glyphs(&[10, 20]);
-        apply_positioning_data(
-            Some(&gpos(vec![lookup(1, single), lookup(2, pair)])),
-            None,
+        apply_latin_gpos(
+            &gpos(vec![lookup(1, single), lookup(2, pair)]),
             &mut buffer,
             &[0, 1],
-            Tag::from_bytes(b"latn"),
         )
         .unwrap();
         assert_eq!((buffer[0].x_offset, buffer[0].y_offset), (10, 20));
@@ -124,36 +157,8 @@ mod tests {
             class_pair[at..at + 2].copy_from_slice(&(value as u16).to_be_bytes());
         }
         let mut buffer = glyphs(&[10, 20]);
-        apply_positioning_data(
-            Some(&gpos(vec![lookup(2, class_pair)])),
-            None,
-            &mut buffer,
-            &[0],
-            Tag::from_bytes(b"latn"),
-        )
-        .unwrap();
+        apply_latin_gpos(&gpos(vec![lookup(2, class_pair)]), &mut buffer, &[0]).unwrap();
         assert_eq!(buffer[0].x_advance, -80);
-    }
-
-    fn mark_fixture(kind: u16) -> Vec<u8> {
-        let mut table = vec![0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-        let mark_cov = table.len();
-        table.extend_from_slice(&coverage(20));
-        let parent_cov = table.len();
-        table.extend_from_slice(&coverage(10));
-        let marks = table.len();
-        table.extend_from_slice(&[0, 1, 0, 0, 0, 6, 0, 1, 0, 30, 0, 40]);
-        let parents = table.len();
-        if kind == 5 {
-            table.extend_from_slice(&[0, 1, 0, 4, 0, 2, 0, 6, 0, 12]);
-            table.extend_from_slice(&[0, 1, 0, 100, 0, 200, 0, 1, 0, 150, 1, 124]);
-        } else {
-            table.extend_from_slice(&[0, 1, 0, 4, 0, 1, 0, 150, 1, 124]);
-        }
-        for (at, value) in [(2, mark_cov), (4, parent_cov), (8, marks), (10, parents)] {
-            table[at..at + 2].copy_from_slice(&(value as u16).to_be_bytes());
-        }
-        table
     }
 
     #[test]
@@ -161,12 +166,10 @@ mod tests {
         for kind in [4, 6] {
             let mut buffer = glyphs(&[10, 20]);
             buffer[1].x_advance = 50;
-            apply_positioning_data(
-                Some(&gpos(vec![lookup(kind, mark_fixture(kind))])),
-                None,
+            apply_latin_gpos(
+                &gpos(vec![lookup(kind, mark_fixture(kind))]),
                 &mut buffer,
                 &[0],
-                Tag::from_bytes(b"latn"),
             )
             .unwrap();
             assert_eq!((buffer[1].x_offset, buffer[1].y_offset), (120, 340));
@@ -176,24 +179,15 @@ mod tests {
 
         let mut buffer = glyphs(&[10, 20]);
         buffer[0].x_advance = 500;
-        apply_positioning_data(
-            Some(&gpos(vec![lookup(4, mark_fixture(4))])),
-            None,
-            &mut buffer,
-            &[0],
-            Tag::from_bytes(b"latn"),
-        )
-        .unwrap();
+        apply_latin_gpos(&gpos(vec![lookup(4, mark_fixture(4))]), &mut buffer, &[0]).unwrap();
         assert_eq!(buffer[1].x_offset, -380);
 
         for kind in [4, 5, 6] {
             let mut buffer = glyphs(&[10, 30, 20]);
-            apply_positioning_data(
-                Some(&gpos(vec![lookup(kind, mark_fixture(kind))])),
-                None,
+            apply_latin_gpos(
+                &gpos(vec![lookup(kind, mark_fixture(kind))]),
                 &mut buffer,
                 &[0],
-                Tag::from_bytes(b"latn"),
             )
             .unwrap();
             assert_eq!(buffer[2].attached_to, None);
@@ -250,14 +244,7 @@ mod tests {
         let mut mark = PositioningGlyph::new(GlyphId(20), 4);
         mark.x_advance = 50;
         let mut buffer = vec![PositioningGlyph::from(&ligature), mark];
-        apply_positioning_data(
-            Some(&gpos(vec![lookup(5, mark_fixture(5))])),
-            None,
-            &mut buffer,
-            &[0],
-            Tag::from_bytes(b"latn"),
-        )
-        .unwrap();
+        apply_latin_gpos(&gpos(vec![lookup(5, mark_fixture(5))]), &mut buffer, &[0]).unwrap();
         assert_eq!((buffer[1].x_offset, buffer[1].y_offset), (120, 340));
         assert_eq!(buffer[1].ligature_component, Some(1));
     }
@@ -272,14 +259,7 @@ mod tests {
         };
         let mut buffer = glyphs(&[10]);
         let lookup = lookup_with_subtables(1, vec![single(10), single(20)]);
-        apply_positioning_data(
-            Some(&gpos(vec![lookup])),
-            None,
-            &mut buffer,
-            &[0],
-            Tag::from_bytes(b"latn"),
-        )
-        .unwrap();
+        apply_latin_gpos(&gpos(vec![lookup]), &mut buffer, &[0]).unwrap();
         assert_eq!(buffer[0].x_advance, 10);
 
         let pair = |value: i16| {
@@ -291,14 +271,7 @@ mod tests {
         };
         let mut buffer = glyphs(&[10, 20]);
         let lookup = lookup_with_subtables(2, vec![pair(30), pair(40)]);
-        apply_positioning_data(
-            Some(&gpos(vec![lookup])),
-            None,
-            &mut buffer,
-            &[0],
-            Tag::from_bytes(b"latn"),
-        )
-        .unwrap();
+        apply_latin_gpos(&gpos(vec![lookup]), &mut buffer, &[0]).unwrap();
         assert_eq!(buffer[0].x_advance, 30);
     }
 

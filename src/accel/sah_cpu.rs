@@ -4,7 +4,7 @@
 // RELEVANT FILES:src/accel/lbvh_gpu.rs,src/accel/types.rs,src/accel/mod.rs
 
 use crate::accel::types::{Aabb, BuildOptions, BuildStats, BvhHandle, BvhNode, Triangle};
-use crate::accel::{BvhBackend, CpuBvhData};
+use crate::accel::{BuildRange, BvhBackend, CpuBvhData};
 use anyhow::Result;
 use std::time::Instant;
 
@@ -30,40 +30,20 @@ impl CpuSahBuilder {
         let triangle_count = triangles.len() as u32;
 
         // Compute scene bounds and primitive information
-        let world_aabb = crate::accel::types::compute_scene_aabb(triangles);
         let primitive_aabbs = crate::accel::types::compute_triangle_aabbs(triangles);
+        let world_aabb = Aabb::enclosing(primitive_aabbs.iter().copied());
         let mut primitive_indices: Vec<u32> = (0..triangle_count).collect();
 
         let mut nodes = Vec::new();
-        let mut stats = BuildStats {
-            build_time_ms: 0.0,
-            morton_time_ms: 0.0, // N/A for SAH
-            sort_time_ms: 0.0,   // N/A for SAH
-            link_time_ms: 0.0,   // N/A for SAH
-            memory_usage_bytes: 0,
-            leaf_count: 0,
-            internal_count: 0,
-            max_depth: 0,
-            avg_leaf_size: 0.0,
-        };
-
-        // Build BVH recursively using SAH
-        let root_info = BuildInfo {
-            aabb: world_aabb,
-            first: 0,
-            count: triangle_count,
-            depth: 0,
-        };
-
+        let mut stats = BuildStats::default();
         let root_node = self.build_recursive(
-            &triangles,
             &primitive_aabbs,
             &mut primitive_indices,
             &mut nodes,
-            root_info,
+            BuildRange::root(world_aabb, triangle_count),
             options,
             &mut stats,
-        )?;
+        );
 
         // Add root node
         nodes.push(root_node);
@@ -128,132 +108,60 @@ impl CpuSahBuilder {
     /// Recursively build BVH using SAH
     fn build_recursive(
         &self,
-        triangles: &[Triangle],
         primitive_aabbs: &[Aabb],
         primitive_indices: &mut [u32],
         nodes: &mut Vec<BvhNode>,
-        info: BuildInfo,
+        info: BuildRange<Aabb>,
         options: &BuildOptions,
         stats: &mut BuildStats,
-    ) -> Result<BvhNode> {
+    ) -> BvhNode {
         stats.max_depth = stats.max_depth.max(info.depth);
-
-        // Check if we should create a leaf
-        if info.count <= options.max_leaf_size || info.depth > 64 {
-            stats.leaf_count += 1;
-            return Ok(BvhNode::leaf(info.aabb, info.first, info.count));
-        }
-
-        // Find best split using SAH
-        let split_result = self.find_best_split(
-            triangles,
-            primitive_aabbs,
-            &primitive_indices[info.first as usize..(info.first + info.count) as usize],
-            &info.aabb,
-            options,
-        )?;
-
-        // If no good split found, create leaf
-        if split_result.is_none() {
-            stats.leaf_count += 1;
-            return Ok(BvhNode::leaf(info.aabb, info.first, info.count));
-        }
-
-        let split = split_result.unwrap();
-
-        // Partition primitives
-        let split_index = self.partition_primitives(
+        let Some(children) = info.children(
             primitive_indices,
-            info.first,
-            info.count,
-            split.axis,
-            split.position,
-            primitive_aabbs,
-        )?;
-
-        let left_count = split_index - info.first;
-        let right_count = info.count - left_count;
-
-        if left_count == 0 || right_count == 0 {
+            options.max_leaf_size,
+            |indices, bounds| self.find_best_split(primitive_aabbs, indices, bounds, options),
+            |index| primitive_aabbs[index].center(),
+            |indices| Aabb::enclosing_indices(primitive_aabbs, indices),
+        ) else {
             stats.leaf_count += 1;
-            return Ok(BvhNode::leaf(info.aabb, info.first, info.count));
-        }
-
-        // Build left and right subtrees
-        let left_aabb = self.compute_bounds(
-            primitive_aabbs,
-            &primitive_indices[info.first as usize..split_index as usize],
-        );
-        let right_aabb = self.compute_bounds(
-            primitive_aabbs,
-            &primitive_indices[split_index as usize..(info.first + info.count) as usize],
-        );
-
-        let left_info = BuildInfo {
-            aabb: left_aabb,
-            first: info.first,
-            count: left_count,
-            depth: info.depth + 1,
+            return BvhNode::leaf(info.bounds, info.first, info.count);
         };
-
-        let right_info = BuildInfo {
-            aabb: right_aabb,
-            first: split_index,
-            count: right_count,
-            depth: info.depth + 1,
-        };
-
-        let left_child = self.build_recursive(
-            triangles,
-            primitive_aabbs,
-            primitive_indices,
-            nodes,
-            left_info,
-            options,
-            stats,
-        )?;
-
-        let right_child = self.build_recursive(
-            triangles,
-            primitive_aabbs,
-            primitive_indices,
-            nodes,
-            right_info,
-            options,
-            stats,
-        )?;
-
+        let [left, right] = children.map(|child| {
+            self.build_recursive(
+                primitive_aabbs,
+                primitive_indices,
+                nodes,
+                child,
+                options,
+                stats,
+            )
+        });
         let left_idx = nodes.len() as u32;
-        nodes.push(left_child);
+        nodes.push(left);
         let right_idx = nodes.len() as u32;
-        nodes.push(right_child);
-
-        Ok(BvhNode::internal(info.aabb, left_idx, right_idx))
+        nodes.push(right);
+        BvhNode::internal(info.bounds, left_idx, right_idx)
     }
 
     /// Find best split using Surface Area Heuristic
     fn find_best_split(
         &self,
-        _triangles: &[Triangle],
         primitive_aabbs: &[Aabb],
         indices: &[u32],
         parent_aabb: &Aabb,
         options: &BuildOptions,
-    ) -> Result<Option<SplitInfo>> {
-        if indices.len() < 2 {
-            return Ok(None);
-        }
+    ) -> Option<(usize, f32)> {
+        return_if!(indices.len() < 2 => None);
 
-        let mut best_split: Option<SplitInfo> = None;
+        let mut best_split = None;
         let mut best_cost = f32::INFINITY;
 
         // Try splitting on each axis
         for axis in 0..3 {
             // Collect primitive centroids for this axis
-            let mut centroids: Vec<f32> = indices
-                .iter()
-                .map(|&idx| primitive_aabbs[idx as usize].center()[axis])
-                .collect();
+            let mut centroids: Vec<f32> = crate::util::map_collect(indices.iter(), |&idx| {
+                primitive_aabbs[idx as usize].center()[axis]
+            });
             centroids.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
             // Try splits between unique centroid values
@@ -268,15 +176,11 @@ impl CpuSahBuilder {
                 let (left_aabb, right_aabb, left_count, right_count) =
                     self.evaluate_split(primitive_aabbs, indices, axis, split_pos);
 
-                if left_count == 0 || right_count == 0 {
-                    continue;
-                }
+                continue_if!(left_count == 0 || right_count == 0);
 
                 // Compute SAH cost
                 let parent_sa = parent_aabb.surface_area();
-                if parent_sa <= 0.0 {
-                    continue;
-                }
+                continue_if!(parent_sa <= 0.0);
 
                 let left_sa = left_aabb.surface_area();
                 let right_sa = right_aabb.surface_area();
@@ -288,21 +192,14 @@ impl CpuSahBuilder {
 
                 if cost < best_cost {
                     best_cost = cost;
-                    best_split = Some(SplitInfo {
-                        axis,
-                        position: split_pos,
-                    });
+                    best_split = Some((axis, split_pos));
                 }
             }
         }
 
         // Only return split if it's better than leaf cost
         let leaf_cost = options.intersection_cost * indices.len() as f32;
-        if best_cost < leaf_cost {
-            Ok(best_split)
-        } else {
-            Ok(None)
-        }
+        select_value!(best_cost < leaf_cost => best_split; otherwise None)
     }
 
     /// Evaluate a potential split
@@ -334,43 +231,6 @@ impl CpuSahBuilder {
         (left_aabb, right_aabb, left_count, right_count)
     }
 
-    /// Partition primitives around split
-    fn partition_primitives(
-        &self,
-        indices: &mut [u32],
-        first: u32,
-        count: u32,
-        axis: usize,
-        split_pos: f32,
-        primitive_aabbs: &[Aabb],
-    ) -> Result<u32> {
-        let range = &mut indices[first as usize..(first + count) as usize];
-
-        let mut left = 0;
-        let mut right = range.len();
-
-        while left < right {
-            let centroid = primitive_aabbs[range[left] as usize].center();
-            if centroid[axis] < split_pos {
-                left += 1;
-            } else {
-                right -= 1;
-                range.swap(left, right);
-            }
-        }
-
-        Ok(first + left as u32)
-    }
-
-    /// Compute bounding box for a set of primitives
-    fn compute_bounds(&self, primitive_aabbs: &[Aabb], indices: &[u32]) -> Aabb {
-        let mut aabb = Aabb::empty();
-        for &idx in indices {
-            aabb.expand_aabb(&primitive_aabbs[idx as usize]);
-        }
-        aabb
-    }
-
     /// Recursively refit BVH nodes bottom-up
     fn refit_recursive(
         &self,
@@ -379,59 +239,27 @@ impl CpuSahBuilder {
         primitive_aabbs: &[Aabb],
         node_idx: usize,
     ) -> Result<()> {
-        if node_idx >= nodes.len() {
-            return Ok(());
-        }
+        return_if!(node_idx >= nodes.len() => Ok(()));
 
         let node = nodes[node_idx];
 
-        if node.is_leaf() {
-            // Update leaf AABB from primitives
-            let (first, count) = node.primitives().unwrap();
-            let mut aabb = Aabb::empty();
-
-            for i in 0..count {
+        nodes[node_idx].aabb = if let Some((first, count)) = node.primitives() {
+            Aabb::enclosing((0..count).map(|i| {
                 let prim_idx = indices[(first + i) as usize];
-                aabb.expand_aabb(&primitive_aabbs[prim_idx as usize]);
-            }
-
-            nodes[node_idx].aabb = aabb;
+                primitive_aabbs[prim_idx as usize]
+            }))
         } else {
-            // Update internal node from children
             let (left_idx, right_idx) = node.children().unwrap();
-
-            // Recursively refit children first
             self.refit_recursive(nodes, indices, primitive_aabbs, left_idx as usize)?;
             self.refit_recursive(nodes, indices, primitive_aabbs, right_idx as usize)?;
-
-            // Update this node's AABB from children
-            let mut aabb = Aabb::empty();
-            aabb.expand_aabb(&nodes[left_idx as usize].aabb);
-            aabb.expand_aabb(&nodes[right_idx as usize].aabb);
-
-            nodes[node_idx].aabb = aabb;
-        }
+            Aabb::enclosing([
+                nodes[left_idx as usize].aabb,
+                nodes[right_idx as usize].aabb,
+            ])
+        };
 
         Ok(())
     }
 }
 
-impl Default for CpuSahBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Information for recursive BVH construction
-struct BuildInfo {
-    aabb: Aabb,
-    first: u32,
-    count: u32,
-    depth: u32,
-}
-
-/// Information about a potential split
-struct SplitInfo {
-    axis: usize,
-    position: f32,
-}
+default_from_constructor!(CpuSahBuilder => new());

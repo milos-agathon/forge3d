@@ -94,23 +94,8 @@ pub fn validate_mesh(mesh: &MeshCPU) -> Result<()> {
 
     // Check for degenerate triangles
     let mut degenerate_count = 0;
-    for (tri_idx, _) in mesh.indices.iter().enumerate() {
-        if let Some((v0, v1, v2)) = mesh.get_triangle(tri_idx) {
-            let edge1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let edge2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-
-            // Cross product magnitude
-            let cross = [
-                edge1[1] * edge2[2] - edge1[2] * edge2[1],
-                edge1[2] * edge2[0] - edge1[0] * edge2[2],
-                edge1[0] * edge2[1] - edge1[1] * edge2[0],
-            ];
-            let area = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
-
-            if area < 1e-6 {
-                degenerate_count += 1;
-            }
-        }
+    for triangle in (0..mesh.indices.len()).filter_map(|i| mesh.triangle(i)) {
+        apply_if!(triangle.double_area() < 1e-6 => degenerate_count += 1)
     }
 
     if degenerate_count > 0 {
@@ -124,23 +109,9 @@ pub fn compute_mesh_stats(mesh: &MeshCPU) -> MeshStats {
     let mut world_aabb = Aabb::empty();
     let mut total_area = 0.0;
 
-    for i in 0..mesh.triangle_count() {
-        if let Some(aabb) = mesh.triangle_aabb(i as usize) {
-            world_aabb.expand_aabb(&aabb);
-        }
-
-        if let Some((v0, v1, v2)) = mesh.get_triangle(i as usize) {
-            let edge1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let edge2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-            let cross = [
-                edge1[1] * edge2[2] - edge1[2] * edge2[1],
-                edge1[2] * edge2[0] - edge1[0] * edge2[2],
-                edge1[0] * edge2[1] - edge1[1] * edge2[0],
-            ];
-            let area =
-                (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt() * 0.5;
-            total_area += area;
-        }
+    for triangle in (0..mesh.triangle_count()).filter_map(|i| mesh.triangle(i as usize)) {
+        world_aabb.expand_aabb(&Aabb::from_triangle(&triangle));
+        total_area += triangle.area();
     }
 
     let avg_area = if mesh.triangle_count() > 0 {

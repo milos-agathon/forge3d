@@ -18,9 +18,8 @@ pub(super) fn terrain_graph_leaf_keys(
             (handles.history_previous, media.history),
             (handles.history_depth_previous, media.history_depth),
         ]);
-        if handles.directional_buffers.is_some() {
-            keys.insert(handles.radiance_provider, media.radiance_provider);
-        }
+        apply_if!(handles.directional_buffers.is_some() =>
+            keys.insert(handles.radiance_provider, media.radiance_provider));
         if let Some(handles) = handles.directional_buffers {
             let contents = media.directional_buffers.ok_or_else(||
                 crate::core::error::RenderError::render("directional graph requires buffer content identities"))?;

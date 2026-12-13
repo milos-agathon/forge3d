@@ -202,13 +202,6 @@ expect = 0
 reason = "Provenance serialization unwraps fixed JSON-compatible internal records."
 
 [[source_allowlist]]
-path = "src/terrain/colormap_lut.rs"
-panic = 0
-unwrap = 6
-expect = 0
-reason = "Colormap anchors are validated non-empty and sorted before endpoint/interpolation access."
-
-[[source_allowlist]]
 path = "src/terrain/pipeline/bind_groups.rs"
 panic = 1
 unwrap = 0
@@ -265,13 +258,6 @@ expect = 0
 reason = "Setup context option is read only inside its matched Some branch."
 
 [[source_allowlist]]
-path = "src/terrain/renderer/offline.rs"
-panic = 0
-unwrap = 0
-expect = 1
-reason = "Offline renderer constructs LightBuffer and its bind group atomically."
-
-[[source_allowlist]]
 path = "src/terrain/renderer/probes.rs"
 panic = 0
 unwrap = 0
@@ -312,27 +298,6 @@ panic = 0
 unwrap = 1
 expect = 0
 reason = "Scatter LOD list tail access follows non-empty level generation."
-
-[[source_allowlist]]
-path = "src/terrain/spike/constructor.rs"
-panic = 0
-unwrap = 2
-expect = 0
-reason = "Texture upload row constants are compile-time non-zero values."
-
-[[source_allowlist]]
-path = "src/terrain/spike/render.rs"
-panic = 0
-unwrap = 2
-expect = 0
-reason = "TerrainSpike render resources are accessed after successful constructor initialization."
-
-[[source_allowlist]]
-path = "src/terrain/stream/color.rs"
-panic = 0
-unwrap = 2
-expect = 0
-reason = "Color stream cache entries are read after insertion under the same lock."
 
 
 # Release 1.39.0 source ownership reviewed and approved by Milos, 2026-09-28.

@@ -20,178 +20,134 @@ impl<'a> Reader<'a> {
             .ok_or(TextError::OutOfBounds { offset, length })
     }
 
+    fn bytes<const N: usize>(&self, offset: usize) -> Result<[u8; N], TextError> {
+        self.slice_at(offset, N)?.try_into()
+            .map_err(|_| TextError::OutOfBounds { offset, length: N })
+    }
+
     pub fn u16(&self, offset: usize) -> Result<u16, TextError> {
-        Ok(u16::from_be_bytes(
-            self.slice_at(offset, 2)?
-                .try_into()
-                .map_err(|_| TextError::OutOfBounds { offset, length: 2 })?,
-        ))
+        self.bytes(offset).map(u16::from_be_bytes)
     }
 
     pub fn i16(&self, offset: usize) -> Result<i16, TextError> {
-        Ok(i16::from_be_bytes(
-            self.slice_at(offset, 2)?
-                .try_into()
-                .map_err(|_| TextError::OutOfBounds { offset, length: 2 })?,
-        ))
+        self.bytes(offset).map(i16::from_be_bytes)
     }
 
     pub fn u32(&self, offset: usize) -> Result<u32, TextError> {
-        Ok(u32::from_be_bytes(
-            self.slice_at(offset, 4)?
-                .try_into()
-                .map_err(|_| TextError::OutOfBounds { offset, length: 4 })?,
-        ))
+        self.bytes(offset).map(u32::from_be_bytes)
     }
+
+    fn words(&self, offset: usize, count: u16) -> Result<&'a [Word], TextError> {
+        Ok(bytemuck::cast_slice(self.slice_at(offset, usize::from(count) * 2)?))
+    }
+}
+
+// Both format-2 tables use sorted, disjoint (start, end, value) ranges.
+// Keep bytes big-endian and alignment one so lookup borrows the original data.
+type Word = [u8; 2];
+type GlyphRange = [Word; 3];
+
+#[derive(Clone, Copy)]
+enum Records<'a> {
+    Words(&'a [Word]),
+    Ranges(&'a [GlyphRange]),
+}
+
+impl<'a> Records<'a> {
+    fn ranges(reader: Reader<'a>, count: u16, coverage: bool) -> Result<Self, TextError> {
+        let bytes = reader.slice_at(4, usize::from(count) * 6)?;
+        let ranges: &[GlyphRange] = bytemuck::cast_slice(bytes);
+        let table = if coverage { "coverage" } else { "class definition" };
+        let mut previous = None;
+        let mut expected = 0u32;
+        for range in ranges {
+            let [start, end, value] = range.map(u16::from_be_bytes);
+            reject_if!(start > end || previous.is_some_and(|last| start <= last) =>
+                TextError::MalformedOpenType(table));
+            if coverage {
+                reject_if!(u32::from(value) != expected => TextError::MalformedOpenType(table));
+                expected += u32::from(end - start) + 1;
+                reject_if!(expected > u32::from(u16::MAX) + 1 => TextError::MalformedOpenType(table));
+            }
+            previous = Some(end);
+        }
+        Ok(Self::Ranges(ranges))
+    }
+}
+
+fn range_for(ranges: &[GlyphRange], glyph: u16) -> Option<(u16, u16)> {
+    let index = ranges.partition_point(|range| u16::from_be_bytes(range[1]) < glyph);
+    let [start, _, value] = ranges.get(index)?.map(u16::from_be_bytes);
+    (start <= glyph).then_some((start, value))
 }
 
 #[derive(Clone, Copy)]
 pub struct Coverage<'a> {
-    data: &'a [u8],
-    format: u16,
-    count: usize,
+    records: Records<'a>,
 }
 
 impl<'a> Coverage<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, TextError> {
         let reader = Reader::new(data);
         let format = reader.u16(0)?;
-        let count = usize::from(reader.u16(2)?);
-        let record_size = match format {
-            1 => 2,
-            2 => 6,
+        let count = reader.u16(2)?;
+        let records = match format {
+            1 => {
+                let glyphs = reader.words(4, count)?;
+                reject_if!(glyphs.windows(2).any(|w| w[0] >= w[1]) =>
+                    TextError::MalformedOpenType("coverage"));
+                Records::Words(glyphs)
+            }
+            2 => Records::ranges(reader, count, true)?,
             _ => return Err(TextError::MalformedOpenType("coverage")),
         };
-        reader.slice_at(4, count * record_size)?;
-        let coverage = Self {
-            data,
-            format,
-            count,
-        };
-        coverage.validate()?;
-        Ok(coverage)
-    }
-
-    fn validate(&self) -> Result<(), TextError> {
-        let reader = Reader::new(self.data);
-        let mut previous_end = None;
-        let mut expected_coverage_index = 0u32;
-        for index in 0..self.count {
-            let offset = 4 + index * if self.format == 1 { 2 } else { 6 };
-            let start = reader.u16(offset)?;
-            let end = if self.format == 1 {
-                start
-            } else {
-                reader.u16(offset + 2)?
-            };
-            if start > end || previous_end.is_some_and(|previous| start <= previous) {
-                return Err(TextError::MalformedOpenType("coverage"));
-            }
-            if self.format == 2 {
-                if u32::from(reader.u16(offset + 4)?) != expected_coverage_index {
-                    return Err(TextError::MalformedOpenType("coverage"));
-                }
-                expected_coverage_index += u32::from(end - start) + 1;
-                if expected_coverage_index > u32::from(u16::MAX) + 1 {
-                    return Err(TextError::MalformedOpenType("coverage"));
-                }
-            }
-            previous_end = Some(end);
-        }
-        Ok(())
+        Ok(Self { records })
     }
 
     pub fn index(&self, glyph: GlyphId) -> Option<u16> {
-        let reader = Reader::new(self.data);
-        if self.format == 1 {
-            (0..self.count).find_map(|index| {
-                (reader.u16(4 + index * 2).ok()? == glyph.0).then_some(index as u16)
-            })
-        } else {
-            (0..self.count).find_map(|index| {
-                let offset = 4 + index * 6;
-                let start = reader.u16(offset).ok()?;
-                let end = reader.u16(offset + 2).ok()?;
-                let base = reader.u16(offset + 4).ok()?;
-                (start <= glyph.0 && glyph.0 <= end)
-                    .then(|| base.checked_add(glyph.0 - start))
-                    .flatten()
-            })
+        match self.records {
+            Records::Words(glyphs) => glyphs
+                .binary_search(&glyph.0.to_be_bytes())
+                .ok()
+                .map(|i| i as u16),
+            Records::Ranges(ranges) => {
+                let (start, base) = range_for(ranges, glyph.0)?;
+                base.checked_add(glyph.0 - start)
+            }
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct ClassDef<'a> {
-    data: &'a [u8],
-    format: u16,
-    count: usize,
+    start: u16,
+    records: Records<'a>,
 }
 
 impl<'a> ClassDef<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, TextError> {
         let reader = Reader::new(data);
-        let format = reader.u16(0)?;
-        let (count_offset, records_offset, record_size) = match format {
-            1 => (4, 6, 2),
-            2 => (2, 4, 6),
+        let (start, records) = match reader.u16(0)? {
+            1 => {
+                let count = reader.u16(4)?;
+                let words = reader.words(6, count)?;
+                let start = reader.u16(2)?;
+                reject_if!(u32::from(start) + u32::from(count) > u32::from(u16::MAX) + 1 =>
+                    TextError::MalformedOpenType("ClassDef glyph range"));
+                (start, Records::Words(words))
+            }
+            2 => (0, Records::ranges(reader, reader.u16(2)?, false)?),
             _ => return Err(TextError::MalformedOpenType("class definition")),
         };
-        let count = usize::from(reader.u16(count_offset)?);
-        reader.slice_at(records_offset, count * record_size)?;
-        let classes = Self {
-            data,
-            format,
-            count,
-        };
-        classes.validate()?;
-        Ok(classes)
-    }
-
-    fn validate(&self) -> Result<(), TextError> {
-        if self.format == 1 {
-            let start = u32::from(Reader::new(self.data).u16(2)?);
-            if start + self.count as u32 > u32::from(u16::MAX) + 1 {
-                return Err(TextError::MalformedOpenType("ClassDef glyph range"));
-            }
-            return Ok(());
-        }
-        let reader = Reader::new(self.data);
-        let mut previous_end = None;
-        for index in 0..self.count {
-            let offset = 4 + index * 6;
-            let start = reader.u16(offset)?;
-            let end = reader.u16(offset + 2)?;
-            if start > end || previous_end.is_some_and(|previous| start <= previous) {
-                return Err(TextError::MalformedOpenType("class definition"));
-            }
-            previous_end = Some(end);
-        }
-        Ok(())
+        Ok(Self { start, records })
     }
 
     pub fn get(&self, glyph: GlyphId) -> u16 {
-        let reader = Reader::new(self.data);
-        if self.format == 1 {
-            let start = reader.u16(2).unwrap_or(0);
-            let Some(index) = glyph.0.checked_sub(start).map(usize::from) else {
-                return 0;
-            };
-            if index >= self.count {
-                return 0;
-            }
-            reader.u16(6 + index * 2).unwrap_or(0)
-        } else {
-            (0..self.count)
-                .find_map(|index| {
-                    let offset = 4 + index * 6;
-                    let start = reader.u16(offset).ok()?;
-                    let end = reader.u16(offset + 2).ok()?;
-                    (start <= glyph.0 && glyph.0 <= end)
-                        .then(|| reader.u16(offset + 4).ok())
-                        .flatten()
-                })
-                .unwrap_or(0)
+        match self.records {
+            Records::Words(words) => glyph.0.checked_sub(self.start)
+                .and_then(|i| words.get(usize::from(i)))
+                .map_or(0, |w| u16::from_be_bytes(*w)),
+            Records::Ranges(ranges) => range_for(ranges, glyph.0).map_or(0, |(_, class)| class),
         }
     }
 }

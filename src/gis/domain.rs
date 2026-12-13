@@ -8,24 +8,25 @@ pub use py::{
 
 #[cfg(feature = "extension-module")]
 mod py {
-    use std::collections::{BTreeMap, HashMap};
-    use std::path::{Path, PathBuf};
+    use crate::core::error::OrError as _;
+    use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
     use pyo3::prelude::*;
-    use pyo3::types::{PyAny, PyDict, PyDictMethods, PyList, PyTuple};
-    use pyo3::IntoPy;
+    use pyo3::{types::{PyAny, PyDict, PyDictMethods, PyList}, IntoPy};
     use serde_json::{json, Map, Value};
 
-    use crate::gis::affine::{validate_bounds_tuple, window_from_bounds, PixelWindow};
+    use crate::gis::affine::{transform_from_tuple, validate_bounds_tuple, window_from_bounds, PixelWindow};
     use crate::gis::error::GisError;
-    use crate::gis::osm::{parse_osm_features_value, query_osm_features_value};
-    use crate::gis::py_json::{json_to_py, py_to_json, warnings_to_py};
+    use crate::gis::osm::{bounds_for_features, parse_osm_features_value, query_osm_features_value};
+    use crate::gis::py_json::{
+        string_or_sequence, supplied_field,
+        array_info, band_dtypes, band_nodata, json_to_py, optional_field, py_to_json,
+        read_raster_info, warnings_to_py,
+    };
     use crate::gis::raster_info::{self, copy_window, raster_to_f64, valid_mask};
-    use crate::gis::raster_values::sample_valid;
-    use crate::gis::raster_write::{RasterArray, RasterData};
+    use crate::gis::{raster_values::sample_valid, raster_write::{RasterArray, RasterData}, warp};
     use crate::gis::types::{AffineTransform, RasterBounds, RasterInfo, RasterWarning};
     use crate::gis::vector::{read_vector, VectorReadOptions};
-    use crate::gis::warp;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum DemHeightSystem {
@@ -45,8 +46,8 @@ mod py {
                 "orthometric_egm96" => Ok(Self::OrthometricEgm96),
                 "ellipsoidal" => Ok(Self::Ellipsoidal),
                 "chart_datum" => Ok(Self::ChartDatum),
-                _ => Err(GisError::InvalidArgument(format!(
-                    "invalid_argument: unsupported height_system {value:?}"
+                _ => Err(GisError::invalid_argument(format_args!(
+                    "unsupported height_system {value:?}"
                 ))),
             }
         }
@@ -78,10 +79,9 @@ mod py {
                     .map(|mask| crate::gis::raster_values::mask_plane(mask, band, plane));
                 let dtype = self.array.dtype();
                 for (pixel, value) in samples.iter_mut().enumerate() {
-                    if coverage.is_some_and(|mask| !mask[pixel])
-                        || !sample_valid(*value, marker, dtype)
-                    {
-                        *value = f64::NAN;
+                    apply_if! {
+                        coverage.is_some_and(|mask| !mask[pixel])
+                            || !sample_valid(*value, marker, dtype) => *value = f64::NAN,
                     }
                 }
             }
@@ -98,13 +98,11 @@ mod py {
     ) -> PyResult<PyObject> {
         // Validate cheap arguments BEFORE any network fetch so an unsupported
         // request (e.g. overview != 0) fails fast instead of downloading first.
-        if overview.unwrap_or(0) != 0 {
-            return Err(GisError::InvalidArgument(
-                "metadata_unavailable: local TIFF reader has no overview selection support"
-                    .to_string(),
+        reject_if!(overview.unwrap_or(0) != 0 =>
+            GisError::argument_message(
+                "metadata_unavailable: local TIFF reader has no overview selection support",
             )
             .into());
-        }
         let pixel_window = window.map(|(col_off, row_off, width, height)| PixelWindow {
             col_off,
             row_off,
@@ -137,11 +135,7 @@ mod py {
             // Cache diagnostics describe the fetch of the full object. They stay
             // distinct from the range diagnostics recorded below.
             remote_warnings.push(RasterWarning::new(
-                if info.from_cache {
-                    "cache_hit"
-                } else {
-                    "cache_miss"
-                },
+                select_value!(info.from_cache => "cache_hit"; otherwise "cache_miss"),
                 format!(
                     "read_cog downloaded the full remote COG ({}); \
                      any window is applied after decode",
@@ -149,9 +143,8 @@ mod py {
                 ),
                 Some("path_or_url"),
             ));
-            info.cache_path.ok_or_else(|| {
-                GisError::Io("io: remote COG fetch produced no cache path".to_string())
-            })?
+            info.cache_path
+                .ok_or_else(|| GisError::io("remote COG fetch produced no cache path"))?
         } else {
             PathBuf::from(&path_or_url)
         };
@@ -226,25 +219,15 @@ mod py {
         let mut warnings = extra_warnings.to_vec();
         warnings.extend(result.warnings.iter().cloned());
         let dict = PyDict::new_bound(py);
-        dict.set_item(
-            "array",
-            super::super::raster_array_to_py(py, &result.array)?,
-        )?;
-        dict.set_item(
-            "info",
-            super::super::raster_info_to_py_dict(py, &result.info)?,
-        )?;
-        dict.set_item(
-            "window",
-            result
+        set_dict_fields!(dict; items
+            "array" => super::super::raster_array_to_py(py, &result.array)?,
+            "info" => super::super::raster_info_to_py_dict(py, &result.info)?,
+            "window" => result
                 .window
                 .map(|w| (w.col_off, w.row_off, w.width, w.height)),
-        )?;
-        dict.set_item("overview", py.None())?;
-        dict.set_item(
-            "is_cog_like",
-            result.info.tiling.as_deref() == Some("tiled"),
-        )?;
+            "overview" => py.None(),
+            "is_cog_like" => result.info.tiling.as_deref() == Some("tiled"),
+        );
         let tile_info = PyDict::new_bound(py);
         tile_info.set_item("tiling", result.info.tiling.clone())?;
         tile_info.set_item("block_size", result.info.block_size.clone())?;
@@ -259,7 +242,7 @@ mod py {
     fn remote_cog_cache_dir() -> Result<PathBuf, GisError> {
         let dir = std::env::temp_dir().join("forge3d").join("cog_cache");
         std::fs::create_dir_all(&dir)
-            .map_err(|err| GisError::Io(format!("io: cannot create COG cache dir: {err}")))?;
+            .map_err(|err| GisError::io(format_args!("cannot create COG cache dir: {err}")))?;
         Ok(dir)
     }
 
@@ -286,18 +269,17 @@ mod py {
             out.set_item(name, summary.1)?;
         }
         let dict = PyDict::new_bound(py);
-        dict.set_item("layers", out)?;
-        dict.set_item(
-            "operation",
-            operation_py(
-                py,
-                "load_context_vectors",
-                layer_map.len(),
-                total,
-                false,
-                Vec::new(),
-            )?,
-        )?;
+        set_dict_fields!(dict; items
+            "layers" => out,
+            "operation" => operation_py(
+                    py,
+                    "load_context_vectors",
+                    layer_map.len(),
+                    total,
+                    false,
+                    Vec::new(),
+                )?,
+        );
         dict.set_item("warnings", Vec::<String>::new())?;
         Ok(dict.into_py(py))
     }
@@ -311,11 +293,8 @@ mod py {
         let dst_crs = crate::gis::extract_crs(dst_crs)?;
         let value = input_geojson_or_cityjson(path_or_features)?;
         let is_cityjson = value.get("type").and_then(Value::as_str) == Some("CityJSON");
-        let source_crs = if is_cityjson {
-            None
-        } else {
-            crate::gis::vector::geojson_crs(&value)?
-        };
+        let source_crs = select_value!(is_cityjson =>
+            None; otherwise crate::gis::vector::geojson_crs(&value)?);
         let mut features = if is_cityjson {
             cityjson_building_features(&value)?
         } else {
@@ -324,12 +303,9 @@ mod py {
                 .filter(|feature| feature.get("geometry").is_some_and(is_polygonal))
                 .collect::<Vec<_>>()
         };
-        if features.is_empty() {
-            return Err(GisError::InvalidArgument(
-                "empty_feature_set: no building footprints were found".to_string(),
-            )
+        reject_if!(features.is_empty() =>
+            GisError::argument_message("empty_feature_set: no building footprints were found")
             .into());
-        }
         let output_crs = if let Some(dst_crs) = dst_crs {
             let result = crate::gis::vector::reproject_vector(
                 crate::gis::vector::VectorReprojectInput::Features {
@@ -348,40 +324,33 @@ mod py {
         let collection = feature_collection(features);
         let bounds = bounds_for_features(collection.get("features").unwrap().as_array().unwrap());
         let dict = PyDict::new_bound(py);
-        dict.set_item("type", "FeatureCollection")?;
-        dict.set_item(
-            "features",
-            json_to_py(py, collection.get("features").unwrap())?,
-        )?;
-        dict.set_item("feature_count", feature_count(&collection))?;
-        dict.set_item("bounds", bounds.map(RasterBounds::tuple))?;
-        dict.set_item(
-            "crs",
-            json_to_py(
-                py,
-                &output_crs
-                    .as_ref()
-                    .map(|crs| {
-                        json!({
-                            "source_kind": "vector",
-                            "wkt": crs.wkt.clone(),
-                            "authority": crate::gis::crs::authority_map(crs),
+        set_dict_fields!(dict; items
+            "type" => "FeatureCollection",
+            "features" => json_to_py(py, collection.get("features").unwrap())?,
+            "feature_count" => feature_count(&collection),
+            "bounds" => bounds.map(RasterBounds::tuple),
+            "crs" => json_to_py(
+                    py,
+                    &output_crs
+                        .as_ref()
+                        .map(|crs| {
+                            json!({
+                                "source_kind": "vector",
+                                "wkt": crs.wkt.clone(),
+                                "authority": crate::gis::crs::authority_map(crs),
+                            })
                         })
-                    })
-                    .unwrap_or(Value::Null),
-            )?,
-        )?;
-        dict.set_item(
-            "operation",
-            operation_py(
-                py,
-                "load_building_footprints",
-                1,
-                feature_count(&collection),
-                false,
-                Vec::new(),
-            )?,
-        )?;
+                        .unwrap_or(Value::Null),
+                )?,
+            "operation" => operation_py(
+                    py,
+                    "load_building_footprints",
+                    1,
+                    feature_count(&collection),
+                    false,
+                    Vec::new(),
+                )?,
+        );
         dict.set_item("warnings", Vec::<String>::new())?;
         Ok(dict.into_py(py))
     }
@@ -409,9 +378,7 @@ mod py {
                 Ok((height, attr, fallback)) => {
                     heights.push(height);
                     attrs.push(attr);
-                    if fallback {
-                        fallback_count += 1;
-                    }
+                    apply_if!(fallback => fallback_count += 1)
                 }
                 Err(message) => {
                     warnings.push(RasterWarning::new(
@@ -462,7 +429,7 @@ mod py {
             data, &[source.array.bands, source.array.height, source.array.width],
         )?;
         if let Some(target) = target_info {
-            let target = raster_info_from_py(target)?;
+            let target = read_raster_info(target, info_from_dict)?;
             warp::require_matching_registration(source.info.registration, target.registration)?;
             if source.info.transform.is_some() || target.transform.is_some() {
                 // Keep absence distinct from any valid value rounded to the output dtype.
@@ -476,20 +443,15 @@ mod py {
                 array = aligned.array;
                 source.info = aligned.info;
             } else {
-                if target.crs_wkt != source.info.crs_wkt
-                    || target.crs_authority != source.info.crs_authority
-                {
-                    return Err(GisError::CrsMismatch(
-                        "crs_mismatch: DEM target requires a matching CRS and an affine for alignment".into(),
-                    ).into());
-                }
+                reject_if!(target.crs_wkt != source.info.crs_wkt
+                    || target.crs_authority != source.info.crs_authority => GisError::crs_mismatch(
+                    "DEM target requires a matching CRS and an affine for alignment",
+                )
+                .into());
                 if array.width != target.width as usize || array.height != target.height as usize {
                     array = resize_nearest_f32(&array, target.width as usize, target.height as usize)?;
                 }
-                source.info.width = target.width;
-                source.info.height = target.height;
-                source.info.bounds = target.bounds;
-                source.info.resolution = target.resolution;
+                assign_fields!(source.info; from target => width, height, bounds, resolution);
             }
         }
         let mut datum_warnings = Vec::new();
@@ -505,10 +467,7 @@ mod py {
             // reports any datum operation that inversion applies.
             let lon_lat: Box<dyn Fn(usize, usize) -> Result<(f64, f64), GisError>> = if is_wgs84 {
                 let (left, bottom, right, top) = source.info.bounds.ok_or_else(|| {
-                    GisError::InvalidArgument(
-                        "invalid_argument: orthometric_egm96 DEM requires EPSG:4326 bounds"
-                            .to_string(),
-                    )
+                    GisError::invalid_argument("orthometric_egm96 DEM requires EPSG:4326 bounds")
                 })?;
                 let (height, width) = (array.height as f64, array.width as f64);
                 Box::new(move |row, col| {
@@ -538,17 +497,14 @@ mod py {
                                         .is_some()
                                 })
                     });
-                if !has_supported_projected_epsg {
-                    return Err(unsupported().into());
-                }
+                reject_if!(!has_supported_projected_epsg => unsupported().into());
                 let src_crs = crate::gis::raster_write::CrsSpec::from_raster_info(&source.info)
                     .ok_or_else(unsupported)?;
                 let wgs84 = crate::gis::raster_write::CrsSpec::from_string("EPSG:4326".into())?;
-                if crate::gis::crs::transform_pair_supported(&src_crs, &wgs84).is_err() {
-                    return Err(unsupported().into());
-                }
+                reject_if!(crate::gis::crs::transform_pair_supported(&src_crs, &wgs84).is_err() =>
+                    unsupported().into());
                 let t = source.info.transform.ok_or_else(unsupported)?;
-                let transform = AffineTransform::new([t.0, t.1, t.2, t.3, t.4, t.5])?;
+                let transform = transform_from_tuple(t)?;
                 datum_warnings = crate::gis::crs::datum_step_warnings(&src_crs, &wgs84)?;
                 Box::new(move |row, col| {
                     let (x, y) = transform.apply(col as f64 + 0.5, row as f64 + 0.5);
@@ -583,12 +539,8 @@ mod py {
         }
         let nodata_per_band = markers;
         let valid_count = mask.iter().filter(|&&valid| valid).count();
-        if valid_count == 0 {
-            return Err(GisError::InvalidRaster(
-                "empty_raster: DEM source has no valid pixels".to_string(),
-            )
-            .into());
-        }
+        reject_if!(valid_count == 0 =>
+            GisError::raster_message("empty_raster: DEM source has no valid pixels").into());
         let mut info = source.info.clone();
         info.warnings.extend(datum_warnings);
         info.dtype_per_band = vec![array.dtype().name().to_string(); array.bands];
@@ -626,18 +578,9 @@ mod py {
     ) -> PyResult<PyObject> {
         let source = raster_source_from_py(dem, true)?;
         let transform = source.info.transform.ok_or_else(|| {
-            GisError::MissingTransform(
-                "missing_transform: terrain derivatives require an affine transform".to_string(),
-            )
+            GisError::missing_transform("terrain derivatives require an affine transform")
         })?;
-        let transform = AffineTransform::new([
-            transform.0,
-            transform.1,
-            transform.2,
-            transform.3,
-            transform.4,
-            transform.5,
-        ])?;
+        let transform = transform_from_tuple(transform)?;
         let requested = optional_string_list(derivatives)?
             .unwrap_or_else(|| vec!["slope".to_string(), "hillshade".to_string()]);
         let values = source.terrain_values(None);
@@ -672,22 +615,18 @@ mod py {
         }
         let dict = PyDict::new_bound(py);
         let derivative_count = out.len();
-        dict.set_item("derivatives", out)?;
-        dict.set_item(
-            "info",
-            super::super::raster_info_to_py_dict(py, &source.info)?,
-        )?;
-        dict.set_item(
-            "operation",
-            operation_py(
-                py,
-                "prepare_terrain_derivatives",
-                1,
-                derivative_count,
-                false,
-                Vec::new(),
-            )?,
-        )?;
+        set_dict_fields!(dict; items
+            "derivatives" => out,
+            "info" => super::super::raster_info_to_py_dict(py, &source.info)?,
+            "operation" => operation_py(
+                    py,
+                    "prepare_terrain_derivatives",
+                    1,
+                    derivative_count,
+                    false,
+                    Vec::new(),
+                )?,
+        );
         dict.set_item("warnings", warnings_to_py(py, &source.info.warnings)?)?;
         Ok(dict.into_py(py))
     }
@@ -703,41 +642,26 @@ mod py {
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if matches!(ext.as_str(), "nc" | "netcdf" | "h5" | "hdf5") {
-            return Err(GisError::BackendUnavailable(
-                "backend_unavailable: netcdf backend required for read_gridded_dataset".to_string(),
-            )
-            .into());
-        }
+        reject_if!(matches!(ext.as_str(), "nc" | "netcdf" | "h5" | "hdf5") =>
+            GisError::backend_unavailable("netcdf backend required for read_gridded_dataset",).into());
         let result = raster_info::read_raster(&path, None, None, false)?;
-        let variables = (1..=result.array.bands)
-            .map(|band| format!("band_{band}"))
-            .collect::<Vec<_>>();
-        if variable.is_none() && variables.len() > 1 {
-            return Err(GisError::InvalidArgument(
-                "ambiguous_variable: variable must be selected for multiband raster-like grids"
-                    .to_string(),
+        let variables = crate::util::map_vec(1..=result.array.bands, |band| format!("band_{band}"));
+        reject_if!(variable.is_none() && variables.len() > 1 =>
+            GisError::argument_message(
+                "ambiguous_variable: variable must be selected for multiband raster-like grids",
             )
             .into());
-        }
         let dict = PyDict::new_bound(py);
-        dict.set_item(
-            "array",
-            super::super::raster_array_to_py(py, &result.array)?,
-        )?;
-        dict.set_item(
-            "info",
-            super::super::raster_info_to_py_dict(py, &result.info)?,
-        )?;
-        dict.set_item("variables", variables)?;
-        dict.set_item("variable", variable.unwrap_or_else(|| "band_1".to_string()))?;
-        dict.set_item(
-            "dimensions",
-            json_to_py(
-                py,
-                &json!({"band": result.array.bands, "y": result.array.height, "x": result.array.width}),
-            )?,
-        )?;
+        set_dict_fields!(dict; items
+            "array" => super::super::raster_array_to_py(py, &result.array)?,
+            "info" => super::super::raster_info_to_py_dict(py, &result.info)?,
+            "variables" => variables,
+            "variable" => variable.unwrap_or_else(|| "band_1".to_string()),
+            "dimensions" => json_to_py(
+                    py,
+                    &json!({"band": result.array.bands, "y": result.array.height, "x": result.array.width}),
+                )?,
+        );
         dict.set_item("warnings", warnings_to_py(py, &result.warnings)?)?;
         Ok(dict.into_py(py))
     }
@@ -749,19 +673,13 @@ mod py {
         bounds_or_coords: (f64, f64, f64, f64),
         variable: Option<String>,
     ) -> PyResult<PyObject> {
-        let path = source.extract::<String>().map_err(|_| {
-            GisError::InvalidArgument(
-                "unsupported_layout: subset_grid first pass supports raster-like path sources"
-                    .to_string(),
-            )
-        })?;
+        let path = source.extract::<String>().or_message(
+            GisError::InvalidArgument,
+            "unsupported_layout: subset_grid first pass supports raster-like path sources",
+        )?;
         let loaded = raster_info::read_raster_data(&path)?;
-        if loaded.info.crs_wkt.is_none() && loaded.info.crs_authority.is_none() {
-            return Err(GisError::MissingCrs(
-                "missing_crs: spatial grid subset requires CRS metadata".to_string(),
-            )
-            .into());
-        }
+        reject_if!(loaded.info.crs_wkt.is_none() && loaded.info.crs_authority.is_none() =>
+            GisError::missing_crs("spatial grid subset requires CRS metadata").into());
         let bounds = validate_bounds_tuple(bounds_or_coords, false)?;
         let window = window_from_bounds(&loaded.info, bounds, false)?.window;
         let array = copy_window(&loaded.array, &loaded.info.nodata_per_band, window)?;
@@ -791,7 +709,7 @@ mod py {
         classes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyObject> {
         let mut source = raster_source_from_py(source, false)?;
-        let target = raster_info_from_py(target_info)?;
+        let target = read_raster_info(target_info, info_from_dict)?;
         let mut warnings = Vec::new();
         if source.array.width != target.width as usize
             || source.array.height != target.height as usize
@@ -811,41 +729,31 @@ mod py {
         for value in values {
             let id = value.round() as i64;
             *counts.entry(id).or_default() += 1;
-            if !class_labels.is_empty() && !class_labels.contains_key(&id) {
-                unknown = true;
-            }
+            apply_if!(!class_labels.is_empty() && !class_labels.contains_key(&id) => unknown = true)
         }
-        if unknown {
+        apply_if!(unknown =>
             warnings.push(RasterWarning::new(
                 "unknown_class",
                 "unknown_class: landcover contains values outside classes",
                 Some("classes"),
-            ));
-        }
+            )));
         let mut info = target;
         info.dtype_per_band = vec![source.array.dtype().name().to_string()];
         let dict = PyDict::new_bound(py);
-        dict.set_item(
-            "array",
-            super::super::raster_array_to_py(py, &source.array)?,
-        )?;
-        dict.set_item("info", super::super::raster_info_to_py_dict(py, &info)?)?;
-        dict.set_item("class_counts", counts)?;
-        dict.set_item(
-            "class_table",
-            class_table_py(py, &class_labels, &dict.get_item("class_counts")?)?,
-        )?;
-        dict.set_item(
-            "operation",
-            operation_py(
-                py,
-                "prepare_landcover_raster",
-                1,
-                1,
-                !warnings.is_empty(),
-                warnings.clone(),
-            )?,
-        )?;
+        set_dict_fields!(dict; items
+            "array" => super::super::raster_array_to_py(py, &source.array)?,
+            "info" => super::super::raster_info_to_py_dict(py, &info)?,
+            "class_counts" => counts,
+            "class_table" => class_table_py(py, &class_labels, &dict.get_item("class_counts")?)?,
+            "operation" => operation_py(
+                    py,
+                    "prepare_landcover_raster",
+                    1,
+                    1,
+                    !warnings.is_empty(),
+                    warnings.clone(),
+                )?,
+        );
         dict.set_item("warnings", warnings_to_py(py, &warnings)?)?;
         Ok(dict.into_py(py))
     }
@@ -859,14 +767,10 @@ mod py {
     ) -> PyResult<PyObject> {
         let mut source = raster_source_from_py(source, false)?;
         let mut values = raster_to_f64(&source.array);
-        if values.iter().any(|value| *value < 0.0) {
-            return Err(GisError::InvalidArgument(
-                "invalid_argument: population values must be non-negative".to_string(),
-            )
-            .into());
-        }
+        reject_if!(values.iter().any(|value| *value < 0.0) =>
+            GisError::invalid_argument("population values must be non-negative").into());
         if let Some(target) = target_info {
-            let target = raster_info_from_py(target)?;
+            let target = read_raster_info(target, info_from_dict)?;
             if source.array.width != target.width as usize
                 || source.array.height != target.height as usize
             {
@@ -913,20 +817,19 @@ mod py {
         let mut info = source.info;
         info.dtype_per_band = vec!["float32".to_string(); array.bands];
         let dict = PyDict::new_bound(py);
-        dict.set_item("array", super::super::raster_array_to_py(py, &array)?)?;
-        dict.set_item("info", super::super::raster_info_to_py_dict(py, &info)?)?;
-        dict.set_item("normalization", method)?;
-        dict.set_item(
-            "operation",
-            operation_py(
-                py,
-                "prepare_population_raster",
-                1,
-                1,
-                target_info.is_some(),
-                Vec::new(),
-            )?,
-        )?;
+        set_dict_fields!(dict; items
+            "array" => super::super::raster_array_to_py(py, &array)?,
+            "info" => super::super::raster_info_to_py_dict(py, &info)?,
+            "normalization" => method,
+            "operation" => operation_py(
+                    py,
+                    "prepare_population_raster",
+                    1,
+                    1,
+                    target_info.is_some(),
+                    Vec::new(),
+                )?,
+        );
         dict.set_item("warnings", warnings_to_py(py, &info.warnings)?)?;
         Ok(dict.into_py(py))
     }
@@ -947,11 +850,10 @@ mod py {
         let cache = cache.map(py_to_json).transpose()?;
         let query =
             query_osm_features_value(aoi, &tags, cache.as_ref(), endpoint.as_deref(), timeout)?;
-        let osm_json = query.get("osm_json").ok_or_else(|| {
-            GisError::InvalidArgument(
-                "malformed_payload: query_osm_features returned no osm_json".to_string(),
-            )
-        })?;
+        let osm_json = query.get("osm_json").or_message(
+            GisError::InvalidArgument,
+            "malformed_payload: query_osm_features returned no osm_json",
+        )?;
         let parsed = parse_osm_features_value(osm_json, None)?;
         let features = parsed
             .get("features")
@@ -966,44 +868,32 @@ mod py {
         });
         let context = filter_features(&features, |props| props.contains_key("landuse"));
         let layers = PyDict::new_bound(py);
-        layers.set_item("roads", layer_summary(py, &feature_collection(roads))?.1)?;
-        layers.set_item(
-            "buildings",
-            layer_summary(py, &feature_collection(buildings.clone()))?.1,
-        )?;
-        layers.set_item("water", layer_summary(py, &feature_collection(water))?.1)?;
-        layers.set_item(
-            "context",
-            layer_summary(py, &feature_collection(context))?.1,
-        )?;
+        set_dict_fields!(layers; items
+            "roads" => layer_summary(py, &feature_collection(roads))?.1,
+            "buildings" => layer_summary(py, &feature_collection(buildings.clone()))?.1,
+            "water" => layer_summary(py, &feature_collection(water))?.1,
+            "context" => layer_summary(py, &feature_collection(context))?.1,
+        );
         let building_collection = feature_collection(buildings);
         let building_heights = heights_value(py, &building_collection)?;
         let dict = PyDict::new_bound(py);
-        dict.set_item("layers", layers)?;
-        dict.set_item("building_heights", building_heights)?;
-        dict.set_item("osm", json_to_py(py, &parsed)?)?;
-        dict.set_item(
-            "remote",
-            json_to_py(py, query.get("remote").unwrap_or(&Value::Null))?,
-        )?;
-        dict.set_item(
-            "operation",
-            operation_py(
-                py,
-                "prepare_osm_scene",
-                features.len(),
-                features.len(),
-                false,
-                Vec::new(),
-            )?,
-        )?;
-        dict.set_item(
-            "warnings",
-            json_to_py(
-                py,
-                parsed.get("warnings").unwrap_or(&Value::Array(Vec::new())),
-            )?,
-        )?;
+        set_dict_fields!(dict; layers, building_heights);
+        set_dict_fields!(dict; items
+            "osm" => json_to_py(py, &parsed)?,
+            "remote" => json_to_py(py, query.get("remote").unwrap_or(&Value::Null))?,
+            "operation" => operation_py(
+                    py,
+                    "prepare_osm_scene",
+                    features.len(),
+                    features.len(),
+                    false,
+                    Vec::new(),
+                )?,
+            "warnings" => json_to_py(
+                    py,
+                    parsed.get("warnings").unwrap_or(&Value::Array(Vec::new())),
+                )?,
+        );
         Ok(dict.into_py(py))
     }
 
@@ -1021,48 +911,32 @@ mod py {
             }
         } else {
             let value = py_to_json(bounds_or_geometry)?;
-            bounds_for_features(&crate::gis::vector::normalize_features(&value)?).ok_or_else(
-                || GisError::InvalidBounds("invalid_bounds: geometry has no bounds".to_string()),
-            )?
+            bounds_for_features(&crate::gis::vector::normalize_features(&value)?)
+                .ok_or_else(|| GisError::invalid_bounds("geometry has no bounds"))?
         };
-        if bounds.top > 84.0 || bounds.bottom < -80.0 {
-            return Err(GisError::InvalidBounds(
-                "invalid_bounds: UTM is not valid for polar bounds".to_string(),
-            )
-            .into());
-        }
+        reject_if!(bounds.top > 84.0 || bounds.bottom < -80.0 =>
+            GisError::invalid_bounds("UTM is not valid for polar bounds").into());
         let antimeridian = bounds.left > bounds.right;
-        if !antimeridian && (bounds.left >= bounds.right || bounds.bottom >= bounds.top) {
-            return Err(GisError::InvalidBounds(
-                "invalid_bounds: bounds must be ordered as (left, bottom, right, top)".to_string(),
-            )
-            .into());
-        }
+        reject_if!(!antimeridian && (bounds.left >= bounds.right || bounds.bottom >= bounds.top) =>
+            GisError::invalid_bounds("bounds must be ordered as (left, bottom, right, top)",).into());
         let lon_center = if antimeridian {
             let right = bounds.right + 360.0;
             let mut center = (bounds.left + right) / 2.0;
-            if center > 180.0 {
-                center -= 360.0;
-            }
+            apply_if!(center > 180.0 => center -= 360.0);
             center
         } else {
             (bounds.left + bounds.right) / 2.0
         };
         let lat_center = (bounds.bottom + bounds.top) / 2.0;
         let zone = (((lon_center + 180.0) / 6.0).floor() as i64 + 1).clamp(1, 60);
-        let epsg = if lat_center >= 0.0 {
-            32600 + zone
-        } else {
-            32700 + zone
-        };
+        let epsg = select_value!(lat_center >= 0.0 => 32600 + zone; otherwise 32700 + zone);
         let dict = PyDict::new_bound(py);
-        dict.set_item("epsg", epsg)?;
-        dict.set_item("crs", format!("EPSG:{epsg}"))?;
-        dict.set_item("zone", zone)?;
-        dict.set_item(
-            "hemisphere",
-            if lat_center >= 0.0 { "north" } else { "south" },
-        )?;
+        set_dict_fields!(dict; items
+            "epsg" => epsg,
+            "crs" => format!("EPSG:{epsg}"),
+            "zone" => zone,
+            "hemisphere" => if lat_center >= 0.0 { "north" } else { "south" },
+        );
         dict.set_item("center", (lon_center, lat_center))?;
         dict.set_item("confidence", if antimeridian { "low" } else { "high" })?;
         dict.set_item("antimeridian", antimeridian)?;
@@ -1074,11 +948,8 @@ mod py {
         let path = if let Ok(path) = value.extract::<String>() {
             Some(path)
         } else if let Ok(info) = value.extract::<PyRef<'_, RasterInfo>>() {
-            if info.path.is_empty() {
-                return Err(GisError::InvalidArgument(
-                    "invalid_argument: RasterInfo source must include a path".to_string(),
-                ).into());
-            }
+            reject_if!(info.path.is_empty() =>
+                GisError::invalid_argument("RasterInfo source must include a path").into());
             Some(info.path.clone())
         } else {
             None
@@ -1094,21 +965,11 @@ mod py {
         }
         if let Ok(dict) = value.downcast::<PyDict>() {
             let Some(array_value) = dict.get_item("array")? else {
-                return Err(GisError::InvalidArgument(
-                    "invalid_argument: source dict must include array".to_string(),
-                )
-                .into());
+                return Err(GisError::invalid_argument("source dict must include array").into());
             };
             let array = super::super::extract_raster_array(&array_value)?;
-            let info = if let Some(info_value) = dict.get_item("info")? {
-                raster_info_from_py(&info_value)?
-            } else {
-                synthetic_info(&array)
-            };
-            let height_system = dict
-                .get_item("height_system")?
-                .map(|value| value.extract::<String>())
-                .transpose()?
+            let info = array_info(dict, &array, info_from_dict)?;
+            let height_system = supplied_field(dict, "height_system")?
                 .unwrap_or_else(|| "unspecified".to_string());
             let explicit_mask = if with_mask {
                 dict.get_item("mask")?.filter(|value| !value.is_none())
@@ -1116,9 +977,8 @@ mod py {
             } else {
                 None
             };
-            if let Some(mask) = &explicit_mask {
-                super::super::validate_mask_len(mask.len(), &array)?;
-            }
+            apply_if!(let Some(mask) = &explicit_mask =>
+                super::super::validate_mask_len(mask.len(), &array)?);
             return Ok(RasterSource {
                 array,
                 info,
@@ -1127,7 +987,7 @@ mod py {
             });
         }
         let array = super::super::extract_raster_array(value)?;
-        let info = synthetic_info(&array);
+        let info = array.in_memory_info();
         Ok(RasterSource {
             array,
             info,
@@ -1136,107 +996,35 @@ mod py {
         })
     }
 
-    fn raster_info_from_py(value: &Bound<'_, PyAny>) -> PyResult<RasterInfo> {
-        if let Ok(info) = value.extract::<PyRef<'_, RasterInfo>>() {
-            return Ok(info.clone());
-        }
-        let dict = value.downcast::<PyDict>().map_err(|_| {
-            GisError::InvalidArgument(
-                "invalid_argument: raster info must be RasterInfo or dict".to_string(),
-            )
-        })?;
-        let width = required_u32(dict, "width")?;
-        let height = required_u32(dict, "height")?;
-        let band_count = optional_extract::<u16>(dict.get_item("band_count")?)?.unwrap_or(1);
+    fn info_from_dict(dict: &Bound<'_, PyDict>, width: u32, height: u32) -> PyResult<RasterInfo> {
+        let band_count = optional_field(dict, "band_count")?.unwrap_or(1);
         let mut info = RasterInfo::new(
-            optional_extract::<String>(dict.get_item("path")?)?
+            optional_field::<String>(dict, "path")?
                 .unwrap_or_default()
                 .into(),
             width,
             height,
             band_count,
         );
-        info.driver = optional_extract::<String>(dict.get_item("driver")?)?
-            .unwrap_or_else(|| "memory".to_string());
+        info.driver = optional_field(dict, "driver")?.unwrap_or_else(|| "memory".to_string());
         info.registration = crate::gis::types::PixelRegistration::from_py_dict(dict)?;
-        info.dtype_per_band = dict
-            .get_item("dtype_per_band")?
-            .map(|value| value.extract::<Vec<String>>())
-            .transpose()?
-            .unwrap_or_else(|| vec!["float32".to_string(); band_count as usize]);
-        info.crs_wkt = optional_extract::<String>(dict.get_item("crs_wkt")?)?;
-        info.crs_authority = dict
-            .get_item("crs_authority")?
-            .map(|value| {
-                if value.is_none() {
-                    Ok(None)
-                } else {
-                    value.extract::<HashMap<String, String>>().map(Some)
-                }
-            })
-            .transpose()?
-            .flatten();
-        info.transform =
-            optional_extract::<(f64, f64, f64, f64, f64, f64)>(dict.get_item("transform")?)?;
-        info.bounds = optional_extract::<(f64, f64, f64, f64)>(dict.get_item("bounds")?)?;
-        info.resolution = optional_extract::<(f64, f64)>(dict.get_item("resolution")?)?;
-        info.nodata_per_band = dict
-            .get_item("nodata_per_band")?
-            .map(|value| value.extract::<Vec<Option<f64>>>())
-            .transpose()?
-            .unwrap_or_else(|| vec![None; band_count as usize]);
+        info.dtype_per_band = band_dtypes(dict, band_count, "float32")?;
+        info.crs_wkt = optional_field(dict, "crs_wkt")?;
+        info.crs_authority = optional_field(dict, "crs_authority")?;
+        info.transform = optional_field(dict, "transform")?;
+        info.bounds = optional_field(dict, "bounds")?;
+        info.resolution = optional_field(dict, "resolution")?;
+        info.nodata_per_band = band_nodata(dict, band_count)?;
         info.is_georeferenced =
             info.transform.is_some() && (info.crs_wkt.is_some() || info.crs_authority.is_some());
         // MENSURA M-03: read a supported vertical-datum tag when present; reject
         // an unrecognized one; otherwise retain "unspecified". Never inferred.
-        if let Some(hs) = optional_extract::<String>(dict.get_item("height_system")?)? {
-            if !crate::gis::types::is_valid_height_system(&hs) {
-                return Err(GisError::InvalidArgument(format!(
-                    "invalid_argument: unsupported height_system {hs:?}"
-                ))
-                .into());
-            }
+        if let Some(hs) = optional_field::<String>(dict, "height_system")? {
+            reject_if!(!crate::gis::types::is_valid_height_system(&hs) =>
+                GisError::invalid_argument(format_args!("unsupported height_system {hs:?}")).into());
             info.height_system = hs;
         }
         Ok(info)
-    }
-
-    fn synthetic_info(array: &RasterArray) -> RasterInfo {
-        let mut info = RasterInfo::new(
-            "".into(),
-            array.width as u32,
-            array.height as u32,
-            array.bands as u16,
-        );
-        info.driver = "memory".to_string();
-        info.dtype_per_band = vec![array.dtype().name().to_string(); array.bands];
-        info.nodata_per_band = vec![None; array.bands];
-        info
-    }
-
-    fn required_u32(dict: &Bound<'_, PyDict>, key: &'static str) -> PyResult<u32> {
-        dict.get_item(key)?
-            .ok_or_else(|| {
-                GisError::InvalidArgument(format!("invalid_argument: raster info missing {key}"))
-            })?
-            .extract()
-            .map_err(Into::into)
-    }
-
-    fn optional_extract<T>(value: Option<Bound<'_, PyAny>>) -> PyResult<Option<T>>
-    where
-        T: for<'py> FromPyObject<'py>,
-    {
-        value
-            .map(|value| {
-                if value.is_none() {
-                    Ok(None)
-                } else {
-                    value.extract::<T>().map(Some)
-                }
-            })
-            .transpose()
-            .map(Option::flatten)
     }
 
     /// Preserve the requested output marker only if it remains distinct after conversion.
@@ -1256,9 +1044,7 @@ mod py {
                     *marker = Some(f64::NAN);
                 } else {
                     for (sample, &ok) in samples.iter_mut().zip(covered) {
-                        if !ok {
-                            *sample = fill;
-                        }
+                        apply_if!(!ok => *sample = fill)
                     }
                 }
             }
@@ -1360,20 +1146,11 @@ mod py {
                 .and_then(|ext| ext.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ext == "gpkg" {
-                return Err(GisError::BackendUnavailable(
-                    "backend_unavailable: gdal-vector feature required for GPKG".to_string(),
-                )
-                .into());
-            }
+            reject_if!(ext == "gpkg" =>
+                GisError::backend_unavailable("gdal-vector feature required for GPKG").into());
             let result = read_vector(
                 path,
-                VectorReadOptions {
-                    layer: None,
-                    columns: None,
-                    bbox: None,
-                    limit: None,
-                },
+                record_fields!(VectorReadOptions; (value None; layer, columns, bbox, limit)),
             )?;
             let mut map = BTreeMap::new();
             map.insert(
@@ -1392,15 +1169,9 @@ mod py {
             return Ok(map);
         }
         let object = value.as_object().ok_or_else(|| {
-            GisError::InvalidArgument(
-                "invalid_argument: context vectors must be a path, GeoJSON, or dict of layers"
-                    .to_string(),
-            )
+            GisError::invalid_argument("context vectors must be a path, GeoJSON, or dict of layers")
         })?;
-        Ok(object
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect())
+        Ok(crate::util::map_collect(object.iter(), |(key, value)| (key.clone(), value.clone())))
     }
 
     fn input_geojson_or_cityjson(source: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -1411,12 +1182,8 @@ mod py {
                 .and_then(|ext| ext.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ext == "gpkg" {
-                return Err(GisError::BackendUnavailable(
-                    "backend_unavailable: gdal-vector feature required for GPKG".to_string(),
-                )
-                .into());
-            }
+            reject_if!(ext == "gpkg" =>
+                GisError::backend_unavailable("gdal-vector feature required for GPKG").into());
             let text = std::fs::read_to_string(path_buf)?;
             return serde_json::from_str(&text).map_err(|err| {
                 GisError::InvalidArgument(format!("malformed_payload: invalid vector JSON: {err}"))
@@ -1430,14 +1197,13 @@ mod py {
         let features = crate::gis::vector::normalize_features(value)?;
         let bounds = bounds_for_features(&features);
         let dict = PyDict::new_bound(py);
-        dict.set_item("type", "FeatureCollection")?;
-        dict.set_item("features", json_to_py(py, &Value::Array(features.clone()))?)?;
-        dict.set_item("feature_count", features.len())?;
-        dict.set_item("bounds", bounds.map(RasterBounds::tuple))?;
-        dict.set_item(
-            "crs",
-            json_to_py(py, &json!({"name": "EPSG", "code": "4326"}))?,
-        )?;
+        set_dict_fields!(dict; items
+            "type" => "FeatureCollection",
+            "features" => json_to_py(py, &Value::Array(features.clone()))?,
+            "feature_count" => features.len(),
+            "bounds" => bounds.map(RasterBounds::tuple),
+            "crs" => json_to_py(py, &json!({"name": "EPSG", "code": "4326"}))?,
+        );
         Ok((features.len(), dict.into_py(py)))
     }
 
@@ -1445,55 +1211,39 @@ mod py {
         let vertices = value
             .get("vertices")
             .and_then(Value::as_array)
-            .ok_or_else(|| {
-                GisError::InvalidArgument(
-                    "unsupported_layout: CityJSON missing vertices".to_string(),
-                )
-            })?;
+            .or_message(GisError::InvalidArgument, "unsupported_layout: CityJSON missing vertices")?;
         let objects = value
             .get("CityObjects")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                GisError::InvalidArgument(
-                    "unsupported_layout: CityJSON missing CityObjects".to_string(),
-                )
-            })?;
+            .and_then(Value::as_object).or_message(
+            GisError::InvalidArgument,
+            "unsupported_layout: CityJSON missing CityObjects",
+        )?;
         let mut features = Vec::new();
         for (id, object) in objects {
             let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind != "Building" && kind != "BuildingPart" {
-                continue;
-            }
+            continue_if!(kind != "Building" && kind != "BuildingPart");
             let boundaries = object
                 .get("geometry")
                 .and_then(Value::as_array)
                 .and_then(|items| items.first())
-                .and_then(|geom| geom.get("boundaries"))
-                .ok_or_else(|| {
-                    GisError::InvalidArgument(
-                        "unsupported_layout: CityJSON building geometry missing boundaries"
-                            .to_string(),
-                    )
-                })?;
-            let ring_indices = first_index_ring(boundaries).ok_or_else(|| {
-                GisError::InvalidArgument(
-                    "unsupported_layout: CityJSON footprint ring was not found".to_string(),
-                )
-            })?;
+                .and_then(|geom| geom.get("boundaries")).or_message(
+                GisError::InvalidArgument,
+                "unsupported_layout: CityJSON building geometry missing boundaries",
+            )?;
+            let ring_indices = first_index_ring(boundaries).or_message(
+                GisError::InvalidArgument,
+                "unsupported_layout: CityJSON footprint ring was not found",
+            )?;
             let mut ring = Vec::new();
             for idx in ring_indices {
-                let Some(vertex) = vertices.get(idx).and_then(Value::as_array) else {
-                    continue;
-                };
+                let_or!(Some(vertex) = vertices.get(idx).and_then(Value::as_array) => continue);
                 ring.push(json!([
                     vertex.first().and_then(Value::as_f64).unwrap_or(0.0),
                     vertex.get(1).and_then(Value::as_f64).unwrap_or(0.0)
                 ]));
             }
             if ring.first() != ring.last() {
-                if let Some(first) = ring.first().cloned() {
-                    ring.push(first);
-                }
+                apply_if!(let Some(first) = ring.first().cloned() => ring.push(first))
             }
             let mut props = object
                 .get("attributes")
@@ -1512,18 +1262,10 @@ mod py {
 
     fn first_index_ring(value: &Value) -> Option<Vec<usize>> {
         if let Some(array) = value.as_array() {
-            if array.iter().all(|item| item.as_u64().is_some()) {
-                return Some(
-                    array
-                        .iter()
-                        .filter_map(|item| item.as_u64().map(|v| v as usize))
-                        .collect(),
-                );
-            }
+            return_if!(array.iter().all(|item| item.as_u64().is_some()) =>
+                Some(array.iter().filter_map(|item| item.as_u64().map(|v| v as usize)).collect()));
             for item in array {
-                if let Some(ring) = first_index_ring(item) {
-                    return Some(ring);
-                }
+                apply_if!(let Some(ring) = first_index_ring(item) => return Some(ring))
             }
         }
         None
@@ -1547,20 +1289,11 @@ mod py {
             height_m: 10.0,
             level_height_m: 3.0,
         };
-        if let Some(defaults) = defaults {
-            if !defaults.is_none() {
-                let dict = defaults.downcast::<PyDict>().map_err(|_| {
-                    GisError::InvalidArgument(
-                        "invalid_argument: defaults must be a dict".to_string(),
-                    )
-                })?;
-                if let Some(value) = dict.get_item("height_m")? {
-                    out.height_m = value.extract()?;
-                }
-                if let Some(value) = dict.get_item("level_height_m")? {
-                    out.level_height_m = value.extract()?;
-                }
-            }
+        if let Some(value) = defaults.filter(|v| !v.is_none()) {
+            let dict = value.downcast::<PyDict>()
+                .map_err(|_| GisError::invalid_argument("defaults must be a dict"))?;
+            out.height_m = supplied_field(dict, "height_m")?.unwrap_or(out.height_m);
+            out.level_height_m = supplied_field(dict, "level_height_m")?.unwrap_or(out.level_height_m);
         }
         Ok(out)
     }
@@ -1572,17 +1305,13 @@ mod py {
         for key in ["height", "building:height", "render_height", "roof:height"] {
             if let Some(value) = props.get(key) {
                 let height = parse_height(value)?;
-                if height > 0.0 {
-                    return Ok((height, key.to_string(), false));
-                }
+                return_if!(height > 0.0 => Ok((height, key.to_string(), false)));
                 return Err("invalid_height: height must be positive".to_string());
             }
         }
         for key in ["building:levels", "levels", "building:part:levels"] {
             if let Some(value) = props.get(key).and_then(numberish) {
-                if value > 0.0 {
-                    return Ok((value * defaults.level_height_m, key.to_string(), false));
-                }
+                return_if!(value > 0.0 => Ok((value * defaults.level_height_m, key.to_string(), false)));
                 return Err("invalid_height: levels must be positive".to_string());
             }
         }
@@ -1590,18 +1319,12 @@ mod py {
     }
 
     fn parse_height(value: &Value) -> Result<f64, String> {
-        if let Some(value) = numberish(value) {
-            return Ok(value);
-        }
-        let text = value
-            .as_str()
-            .ok_or_else(|| "invalid_height: height must be numeric".to_string())?
+        apply_if!(let Some(value) = numberish(value) => return Ok(value));
+        let text = value.as_str().or_string_error("invalid_height: height must be numeric")?
             .trim()
             .to_ascii_lowercase();
         let mut parts = text.split_whitespace();
-        let number = parts
-            .next()
-            .ok_or_else(|| "invalid_height: height must include a value".to_string())?
+        let number = parts.next().or_string_error("invalid_height: height must include a value")?
             .parse::<f64>()
             .map_err(|_| "invalid_height: height value is invalid".to_string())?;
         let unit = parts.next().unwrap_or("m");
@@ -1634,93 +1357,9 @@ mod py {
             .unwrap_or(0)
     }
 
-    fn bounds_for_features(features: &[Value]) -> Option<RasterBounds> {
-        let mut bounds: Option<RasterBounds> = None;
-        for feature in features {
-            visit_coords(feature.get("geometry")?, &mut |x, y| {
-                bounds = Some(match bounds {
-                    Some(mut b) => {
-                        b.left = b.left.min(x);
-                        b.right = b.right.max(x);
-                        b.bottom = b.bottom.min(y);
-                        b.top = b.top.max(y);
-                        b
-                    }
-                    None => RasterBounds {
-                        left: x,
-                        bottom: y,
-                        right: x,
-                        top: y,
-                    },
-                });
-            });
-        }
-        bounds
-    }
-
-    fn visit_coords(geometry: &Value, f: &mut impl FnMut(f64, f64)) {
-        match geometry.get("type").and_then(Value::as_str) {
-            Some("Point") => visit_coord(geometry.get("coordinates"), f),
-            Some("LineString") => visit_coord_array(geometry.get("coordinates"), f),
-            Some("Polygon") => {
-                if let Some(rings) = geometry.get("coordinates").and_then(Value::as_array) {
-                    for ring in rings {
-                        visit_coord_array(Some(ring), f);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_coord_array(value: Option<&Value>, f: &mut impl FnMut(f64, f64)) {
-        if let Some(coords) = value.and_then(Value::as_array) {
-            for coord in coords {
-                visit_coord(Some(coord), f);
-            }
-        }
-    }
-
-    fn visit_coord(value: Option<&Value>, f: &mut impl FnMut(f64, f64)) {
-        let Some(coord) = value.and_then(Value::as_array) else {
-            return;
-        };
-        if let (Some(x), Some(y)) = (
-            coord.first().and_then(Value::as_f64),
-            coord.get(1).and_then(Value::as_f64),
-        ) {
-            f(x, y);
-        }
-    }
-
     fn optional_string_list(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<String>>> {
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        if value.is_none() {
-            return Ok(None);
-        }
-        if let Ok(text) = value.extract::<String>() {
-            return Ok(Some(vec![text]));
-        }
-        if let Ok(list) = value.downcast::<PyList>() {
-            return list
-                .iter()
-                .map(|item| item.extract::<String>())
-                .collect::<PyResult<Vec<_>>>()
-                .map(Some);
-        }
-        if let Ok(tuple) = value.downcast::<PyTuple>() {
-            return tuple
-                .iter()
-                .map(|item| item.extract::<String>())
-                .collect::<PyResult<Vec<_>>>()
-                .map(Some);
-        }
-        Err(GisError::InvalidArgument(
-            "invalid_argument: value must be a string or sequence of strings".to_string(),
-        )
-        .into())
+        let_or!(Some(value) = value.filter(|v| !v.is_none()) => return Ok(None));
+        string_or_sequence(value, "value").map(Some)
     }
 
     fn operation_py(
@@ -1734,8 +1373,7 @@ mod py {
         let dict = PyDict::new_bound(py);
         dict.set_item("name", name)?;
         dict.set_item("source_kind", "memory")?;
-        dict.set_item("input_count", input_count)?;
-        dict.set_item("output_count", output_count)?;
+        set_dict_fields!(dict; input_count, output_count);
         dict.set_item("input_crs", py.None())?;
         dict.set_item("output_crs", py.None())?;
         dict.set_item("target_grid", py.None())?;
@@ -1745,25 +1383,18 @@ mod py {
     }
 
     fn class_labels(classes: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<i64, String>> {
-        let Some(classes) = classes else {
-            return Ok(BTreeMap::new());
-        };
-        if classes.is_none() {
-            return Ok(BTreeMap::new());
-        }
-        let dict = classes.downcast::<PyDict>().map_err(|_| {
-            GisError::InvalidArgument("invalid_argument: classes must be a dict".to_string())
-        })?;
+        let_or!(Some(classes) = classes.filter(|v| !v.is_none()) => return Ok(BTreeMap::new()));
+        let dict = classes
+            .downcast::<PyDict>()
+            .map_err(|_| GisError::invalid_argument("classes must be a dict"))?;
         let mut out = BTreeMap::new();
         for (key, value) in dict.iter() {
             let id = if let Ok(id) = key.extract::<i64>() {
                 id
             } else {
-                key.extract::<String>()?.parse().map_err(|_| {
-                    GisError::InvalidArgument(
-                        "invalid_argument: class ids must be integers".to_string(),
-                    )
-                })?
+                key.extract::<String>()?
+                    .parse()
+                    .map_err(|_| GisError::invalid_argument("class ids must be integers"))?
             };
             out.insert(id, value.extract::<String>()?);
         }
@@ -1775,15 +1406,13 @@ mod py {
         labels: &BTreeMap<i64, String>,
         _counts: &Option<Bound<'_, PyAny>>,
     ) -> PyResult<PyObject> {
-        let items = labels
-            .iter()
-            .map(|(class_id, label)| {
+        let items =
+            crate::util::map_collect::<_, _, PyResult<Vec<_>>>(labels.iter(), |(class_id, label)| {
                 let dict = PyDict::new_bound(py);
                 dict.set_item("class_id", *class_id)?;
                 dict.set_item("label", label)?;
                 Ok(dict.into_py(py))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+            })?;
         Ok(PyList::new_bound(py, items).into_py(py))
     }
 

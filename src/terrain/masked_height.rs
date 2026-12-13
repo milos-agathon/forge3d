@@ -1,9 +1,7 @@
 //! RG32F uploads carry a finite height and a missing flag. On dense R32F
 //! textures the GPU supplies zero for G, which also means valid.
 pub(crate) fn masked_texels(data: &[f32]) -> Option<Vec<[f32; 2]>> {
-    if data.iter().all(|h| h.is_finite()) {
-        return None;
-    }
+    return_if!(data.iter().all(|h| h.is_finite()) => None);
     let floor = data
         .iter()
         .copied()
@@ -11,15 +9,9 @@ pub(crate) fn masked_texels(data: &[f32]) -> Option<Vec<[f32; 2]>> {
         .reduce(f32::min)
         .unwrap_or(0.0);
     Some(
-        data.iter()
-            .map(|&h| {
-                if h.is_finite() {
-                    [h, 0.5]
-                } else {
-                    [floor, 1.0]
-                }
-            })
-            .collect(),
+        crate::util::map_collect(data.iter(), |&h| {
+            select_value!(h.is_finite() => [h, 0.5]; otherwise [floor, 1.0])
+        }),
     )
 }
 
@@ -41,10 +33,7 @@ pub(crate) fn reduce_level(
                 for col in x * width / nw..(x + 1) * width / nw {
                     let [value, absent] = data[(row * width + col) as usize];
                     total += 1;
-                    if absent <= 0.5 {
-                        sum += f64::from(value);
-                        count += 1;
-                    }
+                    apply_if!(all absent <= 0.5; sum += f64::from(value), count += 1);
                 }
             }
             next.push(if 2 * count >= total {
@@ -55,6 +44,12 @@ pub(crate) fn reduce_level(
         }
     }
     next
+}
+
+/// Read the four corners of an in-bounds grid cell in row-major order.
+pub(crate) fn cell_corners<T: Copy>(data: &[T], width: usize, x: usize, y: usize) -> [T; 4] {
+    let i = y * width + x;
+    [data[i], data[i + 1], data[i + width], data[i + width + 1]]
 }
 
 /// Bilinear reconstruction with the same minimum covered weight as a COG page.
@@ -73,10 +68,7 @@ pub(crate) fn bilinear(h: [f32; 4], tx: f32, ty: f32) -> f32 {
     let mut sum = 0.0;
     let mut weight = 0.0;
     for (v, w) in h.into_iter().zip(weights) {
-        if v.is_finite() {
-            sum += f64::from(v) * f64::from(w);
-            weight += f64::from(w);
-        }
+        apply_if!(all v.is_finite(); sum += f64::from(v) * f64::from(w), weight += f64::from(w));
     }
     if weight >= 0.5 {
         (sum / weight) as f32
@@ -123,14 +115,11 @@ impl MaskedPyramid {
             .unwrap_or(0.0);
         let mut levels = Vec::new();
         loop {
-            let values = packed
-                .iter()
-                .map(|&[h, flag]| if flag > 0.5 { f32::NAN } else { h })
-                .collect();
+            let values = crate::util::map_collect(packed.iter(), |&[h, flag]| {
+                if flag > 0.5 { f32::NAN } else { h }
+            });
             levels.push((dims, values));
-            if dims == (1, 1) {
-                break;
-            }
+            break_if!(dims == (1, 1));
             packed = reduce_level(&packed, dims.0, dims.1, floor);
             dims = ((dims.0 / 2).max(1), (dims.1 / 2).max(1));
         }
@@ -139,11 +128,8 @@ impl MaskedPyramid {
 
     pub(crate) fn morph(&self, uv: [f32; 2], morph: [f32; 2]) -> f32 {
         let ring = morph[1];
-        let (fine, coarse) = if ring < 0.0 {
-            ((-ring - 1.0) as usize, (-ring) as usize)
-        } else {
-            (0, ring as usize + 1)
-        };
+        let (fine, coarse) = select_value!(ring < 0.0 =>
+            ((-ring - 1.0) as usize, (-ring) as usize); otherwise (0, ring as usize + 1));
         let sample = |level: usize| {
             let (dims, data) = &self.levels[level.min(self.levels.len() - 1)];
             sample_height_bilinear(data, *dims, uv)

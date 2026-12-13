@@ -31,22 +31,16 @@ pub(crate) fn validate_material_residency_budget(
     family_mask: u32,
     maximum_bytes: u64,
 ) -> Result<u64, String> {
-    if !residency_budget_mb.is_finite() || residency_budget_mb <= 0.0 {
-        return Err("terrain VT residency budget must be a positive finite value".to_string());
-    }
+    reject_if!(!residency_budget_mb.is_finite() || residency_budget_mb <= 0.0 =>
+        "terrain VT residency budget must be a positive finite value".to_string());
     let budget_bytes = (f64::from(residency_budget_mb) * 1024.0 * 1024.0).floor() as u64;
-    if budget_bytes > maximum_bytes {
-        return Err(format!(
-            "terrain VT residency budget {budget_bytes} bytes exceeds the 512 MiB memory limit"
-        ));
-    }
+    reject_if!(budget_bytes > maximum_bytes =>
+        format!("terrain VT residency budget {budget_bytes} bytes exceeds the 512 MiB memory limit"));
     let enabled_families = u64::from(family_mask.count_ones().max(1));
     let minimum_bytes = logical_resident_slot_bytes(slot_size) * enabled_families;
-    if budget_bytes < minimum_bytes {
-        return Err(format!(
-            "terrain VT residency budget must hold at least one logical tile per enabled family ({minimum_bytes} bytes required)"
-        ));
-    }
+    reject_if!(budget_bytes < minimum_bytes => format!(
+        "terrain VT residency budget must hold at least one logical tile per enabled family ({minimum_bytes} bytes required)"
+    ));
     Ok(budget_bytes)
 }
 
@@ -57,19 +51,16 @@ pub(crate) fn validate_material_atlas_capacity(
     slot_size: u32,
     family_mask: u32,
 ) -> Result<u32, String> {
-    if slot_size == 0 || atlas_size < slot_size || !atlas_size.is_multiple_of(slot_size) {
-        return Err(format!(
+    reject_if!(slot_size == 0 || atlas_size < slot_size || !atlas_size.is_multiple_of(slot_size) =>
+        format!(
             "terrain VT atlas_size {atlas_size} must be divisible by non-zero slot_size {slot_size}"
         ));
-    }
     let slots_axis = atlas_size / slot_size;
     let slots_total = slots_axis.saturating_mul(slots_axis);
     let enabled_families = family_mask.count_ones().max(1);
-    if slots_total < enabled_families {
-        return Err(format!(
-            "terrain VT atlas must provide at least one physical slot per enabled family ({enabled_families} required, {slots_total} available)"
-        ));
-    }
+    reject_if!(slots_total < enabled_families => format!(
+        "terrain VT atlas must provide at least one physical slot per enabled family ({enabled_families} required, {slots_total} available)"
+    ));
     Ok(slots_total)
 }
 
@@ -77,18 +68,14 @@ pub(crate) fn validate_material_atlas_capacity(
 /// boundary because mutable/custom Python settings can bypass dataclass
 /// construction-time validation.
 pub(crate) fn validate_material_family_names(families: &[&str]) -> Result<(), String> {
-    if families.is_empty() {
-        return Err("enabled terrain VT requires at least one family".to_string());
-    }
+    reject_if!(families.is_empty() => "enabled terrain VT requires at least one family".to_string());
     let mut seen = Vec::new();
     for family in families {
-        if !matches!(*family, "albedo" | "normal" | "mask") {
-            return Err(format!(
+        reject_if! {
+            !matches!(*family, "albedo" | "normal" | "mask") => format!(
                 "terrain VT requested unsupported family '{family}'; supported families are albedo, normal, mask"
-            ));
-        }
-        if seen.contains(family) {
-            return Err(format!("terrain VT requested duplicate family '{family}'"));
+            ),
+            seen.contains(family) => format!("terrain VT requested duplicate family '{family}'"),
         }
         seen.push(*family);
     }
@@ -114,9 +101,7 @@ pub(crate) fn fair_family_budget_admit<T>(
     loop {
         let mut inspected = false;
         for &slot in &family_order {
-            let Some((request, cost)) = queues[slot].pop_front() else {
-                continue;
-            };
+            let_or!(Some((request, cost)) = queues[slot].pop_front() => continue);
             inspected = true;
             if cost == 0 || spent.saturating_add(cost) <= budget_bytes {
                 spent = spent.saturating_add(cost);
@@ -168,9 +153,7 @@ impl FamilyResidencyTracker {
         let per_family = total_budget_bytes / enabled;
         let mut families = [FamilyResidency::default(); VT_FAMILY_COUNT];
         for (slot, family) in families.iter_mut().enumerate() {
-            if family_mask & (1u32 << slot) != 0 {
-                family.budget_bytes = per_family;
-            }
+            apply_if!(family_mask & (1u32 << slot) != 0 => family.budget_bytes = per_family)
         }
         Self {
             tile_bytes: tile_bytes.max(1),
@@ -196,10 +179,7 @@ impl FamilyResidencyTracker {
     /// Record a newly resident tile (most recently used).
     pub fn on_insert(&mut self, key: TileKey) {
         let slot = Self::slot_of(&key);
-        if self.lru[slot].iter().any(|entry| *entry == key) {
-            self.note_access(key);
-            return;
-        }
+        exit_if!(self.lru[slot].iter().any(|entry| *entry == key) => self.note_access(key); return);
         self.lru[slot].push_back(key);
         self.families[slot].resident_tiles += 1;
         self.families[slot].resident_bytes += self.tile_bytes;
@@ -238,11 +218,10 @@ impl FamilyResidencyTracker {
     /// cache cannot bypass per-family accounting with an unrelated global LRU
     /// eviction.
     pub fn eviction_victim_for_insert(&self, family_slot: u32) -> Option<TileKey> {
-        if self.needs_eviction(family_slot) {
-            return self.lru_tile(family_slot);
-        }
-        if self.total_resident_bytes().saturating_add(self.tile_bytes) <= self.total_budget_bytes {
-            return None;
+        return_if! {
+            self.needs_eviction(family_slot) => self.lru_tile(family_slot),
+            self.total_resident_bytes().saturating_add(self.tile_bytes) <= self.total_budget_bytes =>
+                None,
         }
         self.families
             .iter()

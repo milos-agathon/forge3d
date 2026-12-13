@@ -1,4 +1,4 @@
-use crate::terrain::probes::baker::ProbeBaker;
+use crate::terrain::probes::baker::{reconstruct_height, ProbeBaker};
 #[cfg(test)]
 use crate::terrain::probes::types::ProbeGridDesc;
 use crate::terrain::probes::types::{ProbeError, ProbeIrradianceSet, ProbePlacement, SHL2};
@@ -16,9 +16,7 @@ pub struct HeightfieldAnalyticalBaker {
 impl HeightfieldAnalyticalBaker {
     fn sample_height(&self, world_x: f32, world_y: f32) -> Option<f32> {
         let (w, h) = self.height_dims;
-        if w == 0 || h == 0 || self.heightfield.is_empty() {
-            return None;
-        }
+        return_if!(w == 0 || h == 0 || self.heightfield.is_empty() => None);
         if w == 1 || h == 1 {
             let value = self.heightfield[0];
             return value.is_finite().then_some(value);
@@ -39,27 +37,7 @@ impl HeightfieldAnalyticalBaker {
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
 
-        let samples = [
-            ((1.0 - tx) * (1.0 - ty), self.sample_texel(x0, y0)),
-            (tx * (1.0 - ty), self.sample_texel(x1, y0)),
-            ((1.0 - tx) * ty, self.sample_texel(x0, y1)),
-            (tx * ty, self.sample_texel(x1, y1)),
-        ];
-
-        let mut sum = 0.0;
-        let mut weight = 0.0;
-        for (wgt, sample) in samples {
-            if let Some(value) = sample {
-                sum += value * wgt;
-                weight += wgt;
-            }
-        }
-        (weight >= 0.5).then(|| sum / weight)
-    }
-
-    fn sample_texel(&self, x: u32, y: u32) -> Option<f32> {
-        let value = self.heightfield[(y * self.height_dims.0 + x) as usize];
-        value.is_finite().then_some(value)
+        reconstruct_height(&self.heightfield, w, [x0, x1], [y0, y1], [tx, ty])
     }
 
     fn hemisphere_directions(count: u32) -> Vec<[f32; 3]> {
@@ -96,15 +74,9 @@ impl HeightfieldAnalyticalBaker {
         let step_size = self.max_trace_distance.max(1e-3) / step_count as f32;
         for step in 1..=step_count {
             let t = step as f32 * step_size;
-            let sample_pos = [
-                origin[0] + direction[0] * t,
-                origin[1] + direction[1] * t,
-                origin[2] + direction[2] * t,
-            ];
+            let sample_pos = [0, 1, 2].map(|i| origin[i] + direction[i] * t);
             if let Some(height) = self.sample_height(sample_pos[0], sample_pos[1]) {
-                if height > sample_pos[2] {
-                    return true;
-                }
+                return_if!(height > sample_pos[2] => true);
             }
         }
         false
@@ -117,9 +89,7 @@ impl HeightfieldAnalyticalBaker {
 
         for direction in directions {
             let cos_theta = direction[2].max(0.0);
-            if cos_theta <= 0.0 || self.ray_occluded(origin, *direction) {
-                continue;
-            }
+            continue_if!(cos_theta <= 0.0 || self.ray_occluded(origin, *direction));
             let basis = Self::sh_basis(*direction);
             for (basis_index, basis_value) in basis.into_iter().enumerate() {
                 let weight = basis_value * cos_theta * solid_angle * self.sky_intensity;
@@ -136,11 +106,10 @@ impl HeightfieldAnalyticalBaker {
 impl ProbeBaker for HeightfieldAnalyticalBaker {
     fn bake(&self, placement: &ProbePlacement) -> Result<ProbeIrradianceSet, ProbeError> {
         let directions = Self::hemisphere_directions(self.ray_count.max(1));
-        let probes = placement
-            .positions_ws
-            .iter()
-            .map(|position| self.bake_probe(*position, &directions))
-            .collect();
+        let probes = crate::util::map_collect(
+            placement.positions_ws.iter(),
+            |position| self.bake_probe(*position, &directions),
+        );
         Ok(ProbeIrradianceSet { probes })
     }
 }
@@ -166,19 +135,40 @@ mod tests {
         }
     }
 
+    fn test_baker(
+        heightfield: Vec<f32>,
+        dimension: u32,
+        sky_color: [f32; 3],
+        ray_count: u32,
+    ) -> HeightfieldAnalyticalBaker {
+        HeightfieldAnalyticalBaker {
+            heightfield,
+            height_dims: (dimension, dimension),
+            terrain_span: [100.0, 100.0],
+            sky_color,
+            sky_intensity: 1.0,
+            ray_count,
+            max_trace_distance: 50.0,
+        }
+    }
+
+    fn corner_placement() -> ProbePlacement {
+        ProbePlacement::new(
+            test_grid([2, 2]),
+            vec![
+                [-50.0, -50.0, 5.0],
+                [50.0, -50.0, 5.0],
+                [-50.0, 50.0, 5.0],
+                [50.0, 50.0, 5.0],
+            ],
+        )
+    }
+
     #[test]
     fn test_probe_bake_deterministic() {
         let dim = 64u32;
         let grid = test_grid([4, 4]);
-        let baker = HeightfieldAnalyticalBaker {
-            heightfield: flat_heightfield(dim),
-            height_dims: (dim, dim),
-            terrain_span: [100.0, 100.0],
-            sky_color: [0.6, 0.75, 1.0],
-            sky_intensity: 1.0,
-            ray_count: 64,
-            max_trace_distance: 50.0,
-        };
+        let baker = test_baker(flat_heightfield(dim), dim, [0.6, 0.75, 1.0], 64);
         let positions: Vec<[f32; 3]> = (0..16)
             .map(|i| {
                 let col = (i % 4) as f32;
@@ -212,23 +202,8 @@ mod tests {
     #[test]
     fn test_flat_terrain_unoccluded() {
         let dim = 32u32;
-        let grid = test_grid([2, 2]);
-        let baker = HeightfieldAnalyticalBaker {
-            heightfield: flat_heightfield(dim),
-            height_dims: (dim, dim),
-            terrain_span: [100.0, 100.0],
-            sky_color: [1.0, 1.0, 1.0],
-            sky_intensity: 1.0,
-            ray_count: 64,
-            max_trace_distance: 50.0,
-        };
-        let positions = vec![
-            [-50.0, -50.0, 5.0],
-            [50.0, -50.0, 5.0],
-            [-50.0, 50.0, 5.0],
-            [50.0, 50.0, 5.0],
-        ];
-        let placement = ProbePlacement::new(grid, positions);
+        let baker = test_baker(flat_heightfield(dim), dim, [1.0; 3], 64);
+        let placement = corner_placement();
         let result = baker.bake(&placement).unwrap();
 
         for (probe_idx, probe) in result.probes.iter().enumerate() {
@@ -247,24 +222,8 @@ mod tests {
         hf[0] = f32::NAN;
         hf[1] = f32::INFINITY;
         hf[2] = f32::NEG_INFINITY;
-
-        let grid = test_grid([2, 2]);
-        let baker = HeightfieldAnalyticalBaker {
-            heightfield: hf,
-            height_dims: (dim, dim),
-            terrain_span: [100.0, 100.0],
-            sky_color: [1.0, 1.0, 1.0],
-            sky_intensity: 1.0,
-            ray_count: 32,
-            max_trace_distance: 50.0,
-        };
-        let positions = vec![
-            [-50.0, -50.0, 5.0],
-            [50.0, -50.0, 5.0],
-            [-50.0, 50.0, 5.0],
-            [50.0, 50.0, 5.0],
-        ];
-        let placement = ProbePlacement::new(grid, positions);
+        let baker = test_baker(hf, dim, [1.0; 3], 32);
+        let placement = corner_placement();
         let result = baker.bake(&placement).unwrap();
 
         for (probe_idx, probe) in result.probes.iter().enumerate() {

@@ -3,10 +3,9 @@
 // Provides compute-based irradiance/specular integration with disk caching
 // RELEVANT FILES: src/ibl_wrapper.rs, src/shaders/ibl_equirect.wgsl, src/shaders/ibl_prefilter.wgsl, src/shaders/ibl_brdf.wgsl, src/shaders/lighting.wgsl, src/terrain_renderer.rs
 
+use crate::core::error::string_context;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::{io::{BufReader, BufWriter, Read, Write}, path::{Path, PathBuf}, time::SystemTime};
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
@@ -17,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
 
-const CUBE_FACE_COUNT: u32 = 6;
+use crate::core::gpu_types::descriptor::CUBE_FACE_COUNT;
 const CACHE_MAGIC: &[u8; 8] = b"IBLCACHE";
 const CACHE_VERSION: u32 = 1;
 const COPY_ALIGNMENT: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
@@ -38,63 +37,52 @@ fn resize_hdr_data(
 
     let mut dst_data = Vec::with_capacity(dst_w * dst_h * channels);
 
-    for y in 0..dst_h {
-        for x in 0..dst_w {
-            // Map destination pixel to source coordinates
-            let src_x = (x * src_w) / dst_w;
-            let src_y = (y * src_h) / dst_h;
-            let src_idx = (src_y * src_w + src_x) * channels;
+    for (y, x) in crate::util::grid_indices(0..dst_h, 0..dst_w) {
+        // Map destination pixel to source coordinates
+        let src_x = (x * src_w) / dst_w;
+        let src_y = (y * src_h) / dst_h;
+        let src_idx = (src_y * src_w + src_x) * channels;
 
-            // Copy pixel channels
-            for c in 0..channels {
-                dst_data.push(src_data[src_idx + c]);
-            }
-        }
+        // Copy pixel channels
+        push_each! { dst_data, for c in 0..channels => src_data[src_idx + c] }
     }
 
     dst_data
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IBLQuality {
     Low,
+    #[default]
     Medium,
     High,
     Ultra,
 }
 
-impl Default for IBLQuality {
-    fn default() -> Self {
-        Self::Medium
+#[cfg(feature = "extension-module")]
+impl IBLQuality {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        [Self::Low, Self::Medium, Self::High, Self::Ultra]
+            .into_iter()
+            .find(|quality| quality.name() == name)
     }
 }
 
 impl IBLQuality {
-    pub fn irradiance_size(self) -> u32 {
-        match self {
-            Self::Low => 64,
-            Self::Medium => 128,
-            Self::High => 256,
-            Self::Ultra => 256,
-        }
-    }
-
-    pub fn specular_size(self) -> u32 {
-        match self {
-            Self::Low => 128,
-            Self::Medium => 256,
-            Self::High => 512,
-            Self::Ultra => 1024,
-        }
-    }
-
-    pub fn specular_mip_levels(self) -> u32 {
-        match self {
-            Self::Low => 5,
-            Self::Medium => 6,
-            Self::High => 7,
-            Self::Ultra => 8,
-        }
+    enum_properties! {
+        [Low, Medium, High, Ultra];
+        pub fn irradiance_size(self) -> u32 = [64, 128, 256, 256];
+        pub fn specular_size(self) -> u32 = [128, 256, 512, 1024];
+        pub fn specular_mip_levels(self) -> u32 = [5, 6, 7, 8];
     }
 
     pub fn brdf_size(self) -> u32 {
@@ -174,9 +162,7 @@ fn align_to(value: usize, alignment: usize) -> usize {
 fn pad_image_rows(data: &[u8], width: u32, height: u32, bytes_per_pixel: usize) -> (Vec<u8>, u32) {
     let tight_bpr = bytes_per_pixel * width as usize;
     let padded_bpr = align_to(tight_bpr, COPY_ALIGNMENT);
-    if padded_bpr == tight_bpr {
-        return (data.to_vec(), tight_bpr as u32);
-    }
+    return_if!(padded_bpr == tight_bpr => (data.to_vec(), tight_bpr as u32));
 
     let mut padded = vec![0u8; padded_bpr * height as usize];
     for row in 0..height as usize {
@@ -191,9 +177,7 @@ fn pad_image_rows(data: &[u8], width: u32, height: u32, bytes_per_pixel: usize) 
 fn strip_image_padding(padded: &[u8], width: u32, height: u32, bytes_per_pixel: usize) -> Vec<u8> {
     let tight_bpr = bytes_per_pixel * width as usize;
     let padded_bpr = align_to(tight_bpr, COPY_ALIGNMENT);
-    if padded_bpr == tight_bpr {
-        return padded.to_vec();
-    }
+    return_if!(padded_bpr == tight_bpr => padded.to_vec());
 
     let mut tight = vec![0u8; tight_bpr * height as usize];
     for row in 0..height as usize {
@@ -255,24 +239,17 @@ mod runtime;
 
 fn read_blob(reader: &mut BufReader<File>) -> Result<Vec<u8>, String> {
     let mut len_bytes = [0u8; 8];
-    reader
-        .read_exact(&mut len_bytes)
-        .map_err(|e| format!("Failed to read blob length: {e}"))?;
+    reader.read_exact(&mut len_bytes).map_err(string_context("Failed to read blob length"))?;
     let len = u64::from_le_bytes(len_bytes) as usize;
     let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| format!("Failed to read blob: {e}"))?;
+    reader.read_exact(&mut buf).map_err(string_context("Failed to read blob"))?;
     Ok(buf)
 }
 
 fn write_blob(writer: &mut BufWriter<File>, data: &[u8]) -> Result<(), String> {
-    writer
-        .write_all(&(data.len() as u64).to_le_bytes())
-        .map_err(|e| format!("Failed to write blob length: {e}"))?;
-    writer
-        .write_all(data)
-        .map_err(|e| format!("Failed to write blob: {e}"))?;
+    writer.write_all(&(data.len() as u64).to_le_bytes())
+        .map_err(string_context("Failed to write blob length"))?;
+    writer.write_all(data).map_err(string_context("Failed to write blob"))?;
     Ok(())
 }
 

@@ -2,73 +2,25 @@ use super::*;
 
 impl WaterSurfaceRenderer {
     pub(super) fn update_uniforms(&mut self) {
-        self.uniforms.surface_params = [
-            self.params.size,
-            self.params.height,
-            if self.enabled && self.params.mode != WaterSurfaceMode::Disabled {
-                1.0
-            } else {
-                0.0
-            },
-            self.params.alpha,
-        ];
-        self.uniforms.color_params = [
-            self.params.base_color.x,
-            self.params.base_color.y,
-            self.params.base_color.z,
-            self.params.hue_shift,
-        ];
-        self.uniforms.wave_params[0] = self.params.wave_amplitude;
-        self.uniforms.wave_params[1] = self.params.wave_frequency;
-        self.uniforms.wave_params[2] = self.params.wave_speed;
-        self.uniforms.tint_params = [
-            self.params.tint_color.x,
-            self.params.tint_color.y,
-            self.params.tint_color.z,
-            self.params.tint_strength,
-        ];
-        self.uniforms.lighting_params = [
-            self.params.reflection_strength,
-            self.params.refraction_strength,
-            self.params.fresnel_power,
-            self.params.roughness,
-        ];
-        self.uniforms.animation_params = [
-            self.params.ripple_scale,
-            self.params.ripple_speed,
-            self.params.flow_direction.x,
-            self.params.flow_direction.y,
-        ];
-        self.uniforms.foam_params = [
-            self.params.foam_width_px,
-            if self.params.foam_enabled {
-                self.params.foam_intensity
-            } else {
-                0.0
-            },
-            self.params.foam_noise_scale,
-            self.uniforms.foam_params[3],
-        ];
+        let enabled = flag_value!(float self.enabled && self.params.mode != WaterSurfaceMode::Disabled);
+        let foam = select_value!(self.params.foam_enabled => self.params.foam_intensity; otherwise 0.0);
+        let mut next = WaterSurfaceUniforms::from_params(&self.params, enabled, foam);
+
+        // These slots belong to the camera, animation and debug controls.
+        next.view_proj = self.uniforms.view_proj;
+        next.wave_params[3] = self.uniforms.wave_params[3];
+        next.foam_params[3] = self.uniforms.foam_params[3];
+        next.debug_params = self.uniforms.debug_params;
+        self.uniforms = next;
         self.uniforms.debug_params[0] = self.params.debug_mode as f32;
-        self.uniforms.world_transform =
-            Mat4::from_translation(Vec3::new(0.0, self.params.height, 0.0)).to_cols_array_2d();
     }
 
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     pub fn get_params(&self) -> (f32, f32, f32, f32) {
-        (
-            self.params.height,
-            self.params.alpha,
-            self.params.hue_shift,
-            self.params.tint_strength,
-        )
+        field_values!(tuple self.params; height, alpha, hue_shift, tint_strength)
     }
 
     pub fn create_ocean_water() -> WaterSurfaceParams {

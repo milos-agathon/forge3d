@@ -9,63 +9,54 @@ pub enum GroundPlaneMode {
     CheckerBoard, // Checkerboard pattern (future extension)
 }
 
-/// Ground plane configuration parameters
-#[derive(Debug, Clone)]
-pub struct GroundPlaneParams {
-    pub mode: GroundPlaneMode,
-    pub size: f32,   // Size of the ground plane
-    pub height: f32, // Y position of the ground plane
-    pub z_bias: f32, // Z-bias to prevent z-fighting
+settings_with_defaults! {
+    /// Ground plane configuration parameters
+    #[derive(Debug, Clone)]
+    pub struct GroundPlaneParams {
+        pub mode: GroundPlaneMode = GroundPlaneMode::Grid,
+        // Size of the ground plane
+        pub size: f32 = 1000.0, // Large ground plane
+        // Y position of the ground plane
+        pub height: f32 = 0.0, // At ground level
+        // Z-bias to prevent z-fighting
+        pub z_bias: f32 = 0.0001, // Small bias to prevent z-fighting
 
-    // Grid parameters
-    pub major_spacing: f32, // Spacing between major grid lines
-    pub minor_spacing: f32, // Spacing between minor grid lines
-    pub major_width: f32,   // Width of major grid lines
-    pub minor_width: f32,   // Width of minor grid lines
+        // Grid parameters
 
-    // Colors
-    pub albedo: Vec3,           // Base ground color (RGB)
-    pub alpha: f32,             // Base ground alpha
-    pub major_grid_color: Vec3, // Major grid line color
-    pub major_grid_alpha: f32,  // Major grid line alpha
-    pub minor_grid_color: Vec3, // Minor grid line color
-    pub minor_grid_alpha: f32,  // Minor grid line alpha
+        // Grid settings - metric-style grid
+        // Spacing between major grid lines
+        pub major_spacing: f32 = 10.0, // 10 unit major grid
+        // Spacing between minor grid lines
+        pub minor_spacing: f32 = 1.0, // 1 unit minor grid
+        // Width of major grid lines
+        pub major_width: f32 = 2.0, // Moderate major line width
+        // Width of minor grid lines
+        pub minor_width: f32 = 1.0, // Thin minor lines
 
-    // Fading
-    pub fade_distance: f32, // Distance at which ground plane starts fading
-    pub fade_power: f32,    // Power curve for ground plane fading
-    pub grid_fade_distance: f32, // Distance at which grid lines start fading
-    pub grid_fade_power: f32, // Power curve for grid line fading
-}
+        // Colors
 
-impl Default for GroundPlaneParams {
-    fn default() -> Self {
-        Self {
-            mode: GroundPlaneMode::Grid,
-            size: 1000.0,   // Large ground plane
-            height: 0.0,    // At ground level
-            z_bias: 0.0001, // Small bias to prevent z-fighting
+        // Colors - neutral grid
+        // Base ground color (RGB)
+        pub albedo: Vec3 = Vec3::new(0.2, 0.2, 0.2), // Dark gray ground
+        pub alpha: f32 = 0.8,             // Base ground alpha
+        // Major grid line color
+        pub major_grid_color: Vec3 = Vec3::new(0.6, 0.6, 0.6), // Light gray major lines
+        pub major_grid_alpha: f32 = 0.8,  // Major grid line alpha
+        // Minor grid line color
+        pub minor_grid_color: Vec3 = Vec3::new(0.4, 0.4, 0.4), // Medium gray minor lines
+        pub minor_grid_alpha: f32 = 0.4,  // Minor grid line alpha
 
-            // Grid settings - metric-style grid
-            major_spacing: 10.0, // 10 unit major grid
-            minor_spacing: 1.0,  // 1 unit minor grid
-            major_width: 2.0,    // Moderate major line width
-            minor_width: 1.0,    // Thin minor lines
+        // Fading
 
-            // Colors - neutral grid
-            albedo: Vec3::new(0.2, 0.2, 0.2), // Dark gray ground
-            alpha: 0.8,
-            major_grid_color: Vec3::new(0.6, 0.6, 0.6), // Light gray major lines
-            major_grid_alpha: 0.8,
-            minor_grid_color: Vec3::new(0.4, 0.4, 0.4), // Medium gray minor lines
-            minor_grid_alpha: 0.4,
-
-            // Fading to prevent grid noise at distance
-            fade_distance: 500.0,      // Start fading ground at 500 units
-            fade_power: 2.0,           // Quadratic falloff
-            grid_fade_distance: 200.0, // Fade grid lines earlier
-            grid_fade_power: 1.5,      // Slightly less aggressive fade
-        }
+        // Fading to prevent grid noise at distance
+        // Distance at which ground plane starts fading
+        pub fade_distance: f32 = 500.0, // Start fading ground at 500 units
+        // Power curve for ground plane fading
+        pub fade_power: f32 = 2.0, // Quadratic falloff
+        // Distance at which grid lines start fading
+        pub grid_fade_distance: f32 = 200.0, // Fade grid lines earlier
+        // Power curve for grid line fading
+        pub grid_fade_power: f32 = 1.5, // Slightly less aggressive fade
     }
 }
 
@@ -122,105 +113,33 @@ pub struct GroundPlaneUniforms {
 
 impl Default for GroundPlaneUniforms {
     fn default() -> Self {
-        let params = GroundPlaneParams::default();
-        let mut uniforms = Self {
-            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-            world_transform: Mat4::IDENTITY.to_cols_array_2d(),
-            plane_params: [params.size, params.height, 1.0, params.z_bias], // grid enabled
-            grid_params: [
-                params.major_spacing,
-                params.minor_spacing,
-                params.major_width,
-                params.minor_width,
-            ],
-            color_params: [
-                params.albedo.x,
-                params.albedo.y,
-                params.albedo.z,
-                params.alpha,
-            ],
-            grid_color_params: [
-                params.major_grid_color.x,
-                params.major_grid_color.y,
-                params.major_grid_color.z,
-                params.major_grid_alpha,
-            ],
-            minor_grid_color_params: [
-                params.minor_grid_color.x,
-                params.minor_grid_color.y,
-                params.minor_grid_color.z,
-                params.minor_grid_alpha,
-            ],
-            fade_params: [
-                params.fade_distance,
-                params.fade_power,
-                params.grid_fade_distance,
-                params.grid_fade_power,
-            ],
-        };
-
-        // Set world transform to position the ground plane
-        uniforms.world_transform =
-            Mat4::from_translation(Vec3::new(0.0, params.height, 0.0)).to_cols_array_2d();
-
-        uniforms
+        // Set world transform to position the ground plane, with the grid enabled.
+        Self::from_params(&GroundPlaneParams::default(), Mat4::IDENTITY.to_cols_array_2d(), 1.0)
     }
 }
 
 impl GroundPlaneUniforms {
     pub fn update_from_params(&mut self, params: &GroundPlaneParams) {
-        // Update plane parameters
-        self.plane_params = [
-            params.size,
-            params.height,
-            if params.mode == GroundPlaneMode::Grid {
-                1.0
-            } else {
-                0.0
-            }, // grid_enabled
-            params.z_bias,
-        ];
+        let grid_enabled = flag_value!(float params.mode == GroundPlaneMode::Grid);
+        *self = Self::from_params(params, self.view_proj, grid_enabled);
+    }
 
-        // Update grid parameters
-        self.grid_params = [
-            params.major_spacing,
-            params.minor_spacing,
-            params.major_width,
-            params.minor_width,
-        ];
-
-        // Update color parameters
-        self.color_params = [
-            params.albedo.x,
-            params.albedo.y,
-            params.albedo.z,
-            params.alpha,
-        ];
-
-        self.grid_color_params = [
-            params.major_grid_color.x,
-            params.major_grid_color.y,
-            params.major_grid_color.z,
-            params.major_grid_alpha,
-        ];
-
-        self.minor_grid_color_params = [
-            params.minor_grid_color.x,
-            params.minor_grid_color.y,
-            params.minor_grid_color.z,
-            params.minor_grid_alpha,
-        ];
-
-        // Update fade parameters
-        self.fade_params = [
-            params.fade_distance,
-            params.fade_power,
-            params.grid_fade_distance,
-            params.grid_fade_power,
-        ];
-
+    fn from_params(p: &GroundPlaneParams, view_proj: [[f32; 4]; 4], grid_enabled: f32) -> Self {
         // Update world transform
-        self.world_transform =
-            Mat4::from_translation(Vec3::new(0.0, params.height, 0.0)).to_cols_array_2d();
+        let world = Mat4::from_translation(Vec3::new(0.0, p.height, 0.0));
+        Self {
+            view_proj,
+            world_transform: world.to_cols_array_2d(),
+            // Update plane parameters
+            plane_params: [p.size, p.height, grid_enabled, p.z_bias],
+            // Update grid parameters
+            grid_params: [p.major_spacing, p.minor_spacing, p.major_width, p.minor_width],
+            // Update color parameters
+            color_params: p.albedo.extend(p.alpha).to_array(),
+            grid_color_params: p.major_grid_color.extend(p.major_grid_alpha).to_array(),
+            minor_grid_color_params: p.minor_grid_color.extend(p.minor_grid_alpha).to_array(),
+            // Update fade parameters
+            fade_params: [p.fade_distance, p.fade_power, p.grid_fade_distance, p.grid_fade_power],
+        }
     }
 }

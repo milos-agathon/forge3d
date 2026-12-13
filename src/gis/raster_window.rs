@@ -3,19 +3,17 @@
 //! range reader transfer just the bytes for the requested window instead of
 //! downloading the whole object.
 
+use crate::core::error::OrError as _;
 use std::path::PathBuf;
 
-use tiff::decoder::{ChunkType, Decoder, DecodingResult};
-use tiff::tags::Tag;
+use tiff::{decoder::{ChunkType, Decoder, DecodingResult}, tags::Tag};
 
-use crate::gis::affine::PixelWindow;
-use crate::gis::error::{GisError, GisResult};
+use crate::gis::{affine::PixelWindow, error::{GisError, GisResult}, raster_write::RasterArray};
 use crate::gis::raster_info::{
-    raster_info_from_decoder, read_result_info, validate_read_window, RasterReadResult,
+    raster_info_from_decoder, raster_read_result, validate_read_window, RasterReadResult,
 };
-use crate::gis::raster_values::{copy_window, deinterleave, f64_to_raster_data};
-use crate::gis::raster_write::{RasterArray, RasterData};
-use crate::gis::types::{RasterDType, RasterInfo};
+use crate::gis::{raster_read::{decoded_array, decoded_samples}, types::{RasterDType, RasterInfo}};
+use crate::gis::raster_values::{copy_window, f64_to_raster_data};
 
 /// Windowed read that decodes ONLY the strips or tiles overlapping `window`.
 /// Supports chunky-planar (interleaved) striped AND tiled TIFFs across every
@@ -41,11 +39,9 @@ pub(crate) fn read_window_from_decoder<R: std::io::Read + std::io::Seek>(
     let planar = decoder
         .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)?
         .unwrap_or(1);
-    if planar != 1 {
-        return Err(GisError::BackendUnavailable(
-            "unsupported_layout: windowed range read supports chunky-planar TIFFs only".to_string(),
-        ));
-    }
+    reject_if!(planar != 1 => GisError::BackendUnavailable(
+        "unsupported_layout: windowed range read supports chunky-planar TIFFs only".to_string(),
+    ));
 
     // The tiff decoder's per-chunk `read_chunk` only decodes photometric/sample
     // combinations its `colortype()` accepts: grayscale (1 band), RGB/RGBA (3/4
@@ -66,31 +62,14 @@ pub(crate) fn read_window_from_decoder<R: std::io::Read + std::io::Seek>(
         ChunkType::Tile => read_tiled_window_array(decoder, &info, window)?,
     };
 
-    let selected_bands: Vec<u16> = (1..=info.band_count).collect();
-    let window_transform = if info.transform.is_some() {
-        Some(crate::gis::affine::window_transform(&info, window)?)
-    } else {
-        None
-    };
-    let result_info = read_result_info(
+    let bands = (1..=info.band_count).collect();
+    raster_read_result(
         &info,
-        &array,
-        &selected_bands,
-        Some(window),
-        window_transform,
-        info.nodata_per_band.clone(),
-    );
-    let warnings = result_info.warnings.clone();
-    Ok(RasterReadResult {
         array,
-        info: result_info,
-        bands: selected_bands,
-        window: Some(window),
-        window_transform,
-        mask: None,
-        nodata_per_band: info.nodata_per_band.clone(),
-        warnings,
-    })
+        bands,
+        Some(window),
+        info.nodata_per_band.clone(),
+    )
 }
 
 /// Decode the strips overlapping `window` and crop it out. Reads only the
@@ -104,11 +83,8 @@ fn read_striped_window_array<R: std::io::Read + std::io::Seek>(
     let width = info.width as usize;
     let (_chunk_w, rows_per_strip) = decoder.chunk_dimensions();
     let rows_per_strip = rows_per_strip as usize;
-    if rows_per_strip == 0 {
-        return Err(GisError::InvalidRaster(
-            "invalid_raster: TIFF reports zero rows per strip".to_string(),
-        ));
-    }
+    reject_if!(rows_per_strip == 0 =>
+        GisError::raster_message("invalid_raster: TIFF reports zero rows per strip"));
 
     let row_start = window.row_off as usize;
     let row_end = row_start + window.height as usize; // exclusive
@@ -152,11 +128,8 @@ fn read_tiled_window_array<R: std::io::Read + std::io::Seek>(
     let height = info.height as usize;
     let (tile_w, tile_h) = decoder.chunk_dimensions();
     let (tile_w, tile_h) = (tile_w as usize, tile_h as usize);
-    if tile_w == 0 || tile_h == 0 {
-        return Err(GisError::InvalidRaster(
-            "invalid_raster: TIFF reports zero tile size".to_string(),
-        ));
-    }
+    reject_if!(tile_w == 0 || tile_h == 0 =>
+        GisError::raster_message("invalid_raster: TIFF reports zero tile size"));
     let tiles_across = (width - 1) / tile_w + 1;
 
     // Window bounds in pixels (validated in-range by the caller).
@@ -188,44 +161,38 @@ fn read_tiled_window_array<R: std::io::Read + std::io::Seek>(
     // every dtype this backend supports.
     let mut partial = vec![0.0f64; bands * covered_h * covered_w];
     let mut dtype: Option<RasterDType> = None;
-    for tile_row in tile_row0..=tile_row1 {
-        for tile_col in tile_col0..=tile_col1 {
-            let chunk_index = (tile_row * tiles_across + tile_col) as u32;
-            let (valid_w, valid_h) = decoder.chunk_data_dimensions(chunk_index);
-            let (valid_w, valid_h) = (valid_w as usize, valid_h as usize);
-            let chunk = decoder.read_chunk(chunk_index).map_err(|err| {
-                GisError::InvalidRaster(format!("invalid_raster: tile {chunk_index}: {err}"))
-            })?;
-            let (chunk_dtype, values) = chunk_to_f64(chunk)?;
-            match dtype {
-                None => dtype = Some(chunk_dtype),
-                Some(existing) if existing != chunk_dtype => {
-                    return Err(GisError::InvalidRaster(
-                        "invalid_raster: tiles report mixed dtypes".to_string(),
-                    ));
-                }
-                Some(_) => {}
+    for (tile_row, tile_col) in crate::util::grid_indices(tile_row0..=tile_row1, tile_col0..=tile_col1) {
+        let chunk_index = (tile_row * tiles_across + tile_col) as u32;
+        let (valid_w, valid_h) = decoder.chunk_data_dimensions(chunk_index);
+        let (valid_w, valid_h) = (valid_w as usize, valid_h as usize);
+        let chunk = decoder.read_chunk(chunk_index).map_err(|err| {
+            GisError::InvalidRaster(format!("invalid_raster: tile {chunk_index}: {err}"))
+        })?;
+        let (chunk_dtype, values) = chunk_to_f64(chunk)?;
+        match dtype {
+            None => dtype = Some(chunk_dtype),
+            Some(existing) if existing != chunk_dtype => {
+                return Err(GisError::raster_message("invalid_raster: tiles report mixed dtypes"));
             }
-            // Tile pixels are chunky-interleaved: (row, col, band) lives at
-            // (row * valid_w + col) * bands + band.
-            let dst_col0 = tile_col * tile_w - covered_col0;
-            let dst_row0 = tile_row * tile_h - covered_row0;
-            for band in 0..bands {
-                for r in 0..valid_h {
-                    for c in 0..valid_w {
-                        let src = (r * valid_w + c) * bands + band;
-                        let dst = band * covered_w * covered_h
-                            + (dst_row0 + r) * covered_w
-                            + (dst_col0 + c);
-                        partial[dst] = values[src];
-                    }
+            Some(_) => {}
+        }
+        // Tile pixels are chunky-interleaved: (row, col, band) lives at
+        // (row * valid_w + col) * bands + band.
+        let dst_col0 = tile_col * tile_w - covered_col0;
+        let dst_row0 = tile_row * tile_h - covered_row0;
+        for band in 0..bands {
+            for r in 0..valid_h {
+                for c in 0..valid_w {
+                    let src = (r * valid_w + c) * bands + band;
+                    let dst = band * covered_w * covered_h
+                        + (dst_row0 + r) * covered_w
+                        + (dst_col0 + c);
+                    partial[dst] = values[src];
                 }
             }
         }
     }
-    let dtype = dtype.ok_or_else(|| {
-        GisError::InvalidRaster("invalid_raster: no tiles read for window".to_string())
-    })?;
+    let dtype = dtype.or_message(GisError::InvalidRaster, "invalid_raster: no tiles read for window")?;
     let partial = f64_to_raster_data(dtype, partial, bands, covered_h, covered_w)?;
     let local_window = PixelWindow {
         col_off: window.col_off - covered_col0 as i64,
@@ -262,38 +229,11 @@ fn chunk_decodable_layout<R: std::io::Read + std::io::Seek>(
 /// Convert a decoded chunk (strip or tile) into interleaved f64 samples plus its
 /// dtype, rejecting any variant outside this backend's supported set.
 fn chunk_to_f64(chunk: DecodingResult) -> GisResult<(RasterDType, Vec<f64>)> {
-    Ok(match chunk {
-        DecodingResult::U8(v) => (
-            RasterDType::UInt8,
-            v.into_iter().map(|x| x as f64).collect(),
-        ),
-        DecodingResult::U16(v) => (
-            RasterDType::UInt16,
-            v.into_iter().map(|x| x as f64).collect(),
-        ),
-        DecodingResult::I16(v) => (
-            RasterDType::Int16,
-            v.into_iter().map(|x| x as f64).collect(),
-        ),
-        DecodingResult::U32(v) => (
-            RasterDType::UInt32,
-            v.into_iter().map(|x| x as f64).collect(),
-        ),
-        DecodingResult::I32(v) => (
-            RasterDType::Int32,
-            v.into_iter().map(|x| x as f64).collect(),
-        ),
-        DecodingResult::F32(v) => (
-            RasterDType::Float32,
-            v.into_iter().map(|x| x as f64).collect(),
-        ),
-        DecodingResult::F64(v) => (RasterDType::Float64, v),
-        _ => {
-            return Err(GisError::UnsupportedDType(
-                "unsupported_dtype: unsupported TIFF dtype for windowed read".to_string(),
-            ))
-        }
-    })
+    decoded_samples(chunk).ok_or_else(unsupported_samples)
+}
+
+fn unsupported_samples() -> GisError {
+    GisError::unsupported_dtype("unsupported TIFF dtype for windowed read")
 }
 
 /// Concatenate same-dtype strip chunks (chunky/interleaved) into a band-first
@@ -306,37 +246,8 @@ fn strips_to_array(
 ) -> GisResult<RasterArray> {
     let shape = [bands, rows, width];
     let mut iter = chunks.into_iter();
-    let first = iter
-        .next()
-        .ok_or_else(|| GisError::InvalidRaster("invalid_raster: no strips read".to_string()))?;
-    macro_rules! collect {
-        ($variant:ident, $data:expr) => {{
-            let mut all = $data;
-            for chunk in iter {
-                match chunk {
-                    DecodingResult::$variant(v) => all.extend(v),
-                    _ => {
-                        return Err(GisError::InvalidRaster(
-                            "invalid_raster: strips report mixed dtypes".to_string(),
-                        ))
-                    }
-                }
-            }
-            RasterArray::new(RasterData::$variant(deinterleave(all, bands)), &shape)
-        }};
-    }
-    match first {
-        DecodingResult::U8(data) => collect!(U8, data),
-        DecodingResult::U16(data) => collect!(U16, data),
-        DecodingResult::I16(data) => collect!(I16, data),
-        DecodingResult::U32(data) => collect!(U32, data),
-        DecodingResult::I32(data) => collect!(I32, data),
-        DecodingResult::F32(data) => collect!(F32, data),
-        DecodingResult::F64(data) => collect!(F64, data),
-        _ => Err(GisError::UnsupportedDType(
-            "unsupported_dtype: unsupported TIFF dtype for windowed read".to_string(),
-        )),
-    }
+    let first = iter.next().or_message(GisError::InvalidRaster, "invalid_raster: no strips read")?;
+    decoded_array(first, iter, shape, unsupported_samples)
 }
 
 #[cfg(test)]

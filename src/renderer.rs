@@ -11,18 +11,11 @@ use pyo3::prelude::*;
 /// Minimum height separation to prevent division by zero in normalization.
 const MIN_HEIGHT_EPSILON: f32 = 1e-5;
 
-/// Terrain metadata holding the height normalization range.
-pub struct TerrainMeta {
-    pub h_min: f32,
-    pub h_max: f32,
-}
-
-impl Default for TerrainMeta {
-    fn default() -> Self {
-        Self {
-            h_min: 0.0,
-            h_max: 1.0,
-        }
+settings_with_defaults! {
+    /// Terrain metadata holding the height normalization range.
+    pub struct TerrainMeta {
+        pub h_min: f32 = 0.0,
+        pub h_max: f32 = 1.0,
     }
 }
 
@@ -39,11 +32,10 @@ impl TerrainMeta {
     /// Override the height normalization range used for color & lighting.
     /// Raises `ValueError` if `min >= max`.
     pub fn set_height_range(&mut self, min: f32, max: f32) -> PyResult<()> {
-        if !min.is_finite() || !max.is_finite() {
-            return Err(PyValueError::new_err("min/max must be finite floats"));
-        }
-        if min >= max {
-            return Err(PyValueError::new_err("min must be < max"));
+        reject_if! {
+            !min.is_finite() || !max.is_finite() =>
+                PyValueError::new_err("min/max must be finite floats"),
+            min >= max => PyValueError::new_err("min must be < max"),
         }
         self.h_min = min;
         self.h_max = max;

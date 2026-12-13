@@ -2,36 +2,23 @@
 use crate::camera::Anchor;
 use crate::labels::LabelData;
 use crate::picking::{Ray, RichPickResult};
-use crate::viewer::viewer_types::FrameCamera;
-use crate::viewer::Viewer;
-use glam::DVec3;
+use crate::viewer::{viewer_types::FrameCamera, Viewer};
+use glam::{DVec3, Vec3};
 use std::collections::HashMap;
 
-fn ray_triangle_distance(
-    origin: glam::Vec3,
-    direction: glam::Vec3,
-    a: glam::Vec3,
-    b: glam::Vec3,
-    c: glam::Vec3,
-) -> Option<f32> {
+fn ray_triangle_distance(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
     let edge1 = b - a;
     let edge2 = c - a;
     let p = direction.cross(edge2);
     let determinant = edge1.dot(p);
-    if determinant.abs() <= 1.0e-8 {
-        return None;
-    }
+    return_if!(determinant.abs() <= 1.0e-8 => None);
     let inverse = determinant.recip();
     let offset = origin - a;
     let u = offset.dot(p) * inverse;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
+    return_if!(!(0.0..=1.0).contains(&u) => None);
     let q = offset.cross(edge1);
     let v = direction.dot(q) * inverse;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
+    return_if!(v < 0.0 || u + v > 1.0 => None);
     let distance = edge2.dot(q) * inverse;
     (distance >= 0.0).then_some(distance)
 }
@@ -44,28 +31,19 @@ impl Viewer {
     ) -> Option<crate::picking::RichPickResult> {
         let origin = glam::Vec3::from(ray.origin);
         let direction = glam::Vec3::from(ray.direction).normalize_or_zero();
-        if direction == glam::Vec3::ZERO {
-            return None;
-        }
+        return_if!(direction == glam::Vec3::ZERO => None);
         let model = self.anchored_object_model(frame);
         let mut best: Option<(f32, glam::Vec3)> = None;
         for triangle in self.object_source_indices.chunks_exact(3) {
-            let [Some(a), Some(b), Some(c)] = [
-                self.object_source_positions.get(triangle[0] as usize),
-                self.object_source_positions.get(triangle[1] as usize),
-                self.object_source_positions.get(triangle[2] as usize),
-            ] else {
+            let [Some(a), Some(b), Some(c)] =
+                [0, 1, 2].map(|i| self.object_source_positions.get(triangle[i] as usize)) else {
                 continue;
             };
             let a = model.transform_point3(glam::Vec3::from(*a));
             let b = model.transform_point3(glam::Vec3::from(*b));
             let c = model.transform_point3(glam::Vec3::from(*c));
-            let Some(distance) = ray_triangle_distance(origin, direction, a, b, c) else {
-                continue;
-            };
-            if best.is_some_and(|(current, _)| distance >= current) {
-                continue;
-            }
+            let_or!(Some(distance) = ray_triangle_distance(origin, direction, a, b, c) => continue);
+            continue_if!(best.is_some_and(|(current, _)| distance >= current));
             best = Some((distance, origin + direction * distance));
         }
         best.map(

@@ -2,7 +2,7 @@
 //!
 //! Provides CPU-based mipmap generation with box filtering and optional gamma correction.
 
-use super::error::{RenderError, RenderResult};
+use super::{color_composite::{linear_to_srgb, srgb_to_linear}, error::{RenderError, RenderResult}};
 
 /// Represents a single mipmap level
 #[derive(Debug, Clone)]
@@ -37,21 +37,14 @@ impl Level {
     }
 }
 
-/// Configuration for mipmap generation
-#[derive(Debug, Clone)]
-pub struct MipmapConfig {
-    /// Use gamma-aware downsampling (sRGB -> linear -> sRGB)
-    pub gamma_aware: bool,
-    /// Gamma value for correction (typically 2.2)
-    pub gamma: f32,
-}
-
-impl Default for MipmapConfig {
-    fn default() -> Self {
-        Self {
-            gamma_aware: false,
-            gamma: 2.2,
-        }
+settings_with_defaults! {
+    /// Configuration for mipmap generation
+    #[derive(Debug, Clone)]
+    pub struct MipmapConfig {
+        /// Use gamma-aware downsampling (sRGB -> linear -> sRGB)
+        pub gamma_aware: bool = false,
+        /// Gamma value for correction (typically 2.2)
+        pub gamma: f32 = 2.2,
     }
 }
 
@@ -70,22 +63,19 @@ pub fn build_mip_chain_rgba32f(
     height: u32,
     config: &MipmapConfig,
 ) -> RenderResult<Vec<Level>> {
-    if width == 0 || height == 0 {
-        return Err(RenderError::upload(
-            "width and height must be > 0".to_string(),
-        ));
-    }
+    reject_if!(
+        width == 0 || height == 0 => RenderError::upload("width and height must be > 0")
+    );
 
     let expected_len = (width * height * 4) as usize;
-    if data.len() != expected_len {
-        return Err(RenderError::upload(format!(
+    reject_if!(data.len() != expected_len =>
+        RenderError::upload(format!(
             "data length mismatch: expected {} ({}x{}x4), got {}",
             expected_len,
             width,
             height,
             data.len()
         )));
-    }
 
     let mut levels = Vec::new();
     let mut current_data = data.to_vec();
@@ -146,110 +136,84 @@ fn downsample_box_filter(
     let x_ratio = src_width as f32 / dst_width as f32;
     let y_ratio = src_height as f32 / dst_height as f32;
 
-    for dst_y in 0..dst_height {
-        for dst_x in 0..dst_width {
-            // Calculate source region
-            let src_x_start = (dst_x as f32 * x_ratio) as u32;
-            let src_y_start = (dst_y as f32 * y_ratio) as u32;
-            let src_x_end = ((dst_x + 1) as f32 * x_ratio).ceil() as u32;
-            let src_y_end = ((dst_y + 1) as f32 * y_ratio).ceil() as u32;
+    for (dst_y, dst_x) in crate::util::grid_indices(0..dst_height, 0..dst_width) {
+        // Calculate source region
+        let src_x_start = (dst_x as f32 * x_ratio) as u32;
+        let src_y_start = (dst_y as f32 * y_ratio) as u32;
+        let src_x_end = ((dst_x + 1) as f32 * x_ratio).ceil() as u32;
+        let src_y_end = ((dst_y + 1) as f32 * y_ratio).ceil() as u32;
 
-            let src_x_end = src_x_end.min(src_width);
-            let src_y_end = src_y_end.min(src_height);
+        let src_x_end = src_x_end.min(src_width);
+        let src_y_end = src_y_end.min(src_height);
 
-            // Accumulate samples in the box
-            let mut rgba_sum = [0.0f32; 4];
-            let mut sample_count = 0;
+        // Accumulate samples in the box
+        let mut rgba_sum = [0.0f32; 4];
+        let mut sample_count = 0;
 
-            for src_y in src_y_start..src_y_end {
-                for src_x in src_x_start..src_x_end {
-                    let src_idx = ((src_y * src_width + src_x) * 4) as usize;
+        for src_y in src_y_start..src_y_end {
+            for src_x in src_x_start..src_x_end {
+                let src_idx = ((src_y * src_width + src_x) * 4) as usize;
 
-                    if src_idx + 3 < src_data.len() {
-                        let mut rgba = [
-                            src_data[src_idx],
-                            src_data[src_idx + 1],
-                            src_data[src_idx + 2],
-                            src_data[src_idx + 3],
-                        ];
+                if src_idx + 3 < src_data.len() {
+                    let mut rgba = [
+                        src_data[src_idx],
+                        src_data[src_idx + 1],
+                        src_data[src_idx + 2],
+                        src_data[src_idx + 3],
+                    ];
 
-                        if !rgba.iter().all(|v| v.is_finite()) {
-                            continue;
+                    continue_if!(!rgba.iter().all(|v| v.is_finite()));
+                    // Apply gamma correction if enabled
+                    if config.gamma_aware {
+                        // Convert sRGB to linear for RGB channels (leave alpha linear)
+                        for i in 0..3 {
+                            rgba[i] = srgb_to_linear(rgba[i]);
                         }
-                        // Apply gamma correction if enabled
-                        if config.gamma_aware {
-                            // Convert sRGB to linear for RGB channels (leave alpha linear)
-                            for i in 0..3 {
-                                rgba[i] = srgb_to_linear(rgba[i]);
-                            }
-                        }
-
-                        rgba_sum[0] += rgba[0];
-                        rgba_sum[1] += rgba[1];
-                        rgba_sum[2] += rgba[2];
-                        rgba_sum[3] += rgba[3];
-                        sample_count += 1;
                     }
+
+                    rgba_sum[0] += rgba[0];
+                    rgba_sum[1] += rgba[1];
+                    rgba_sum[2] += rgba[2];
+                    rgba_sum[3] += rgba[3];
+                    sample_count += 1;
                 }
             }
-
-            // Average the samples
-            let child_count = (src_x_end - src_x_start) * (src_y_end - src_y_start);
-            if 2 * sample_count < child_count {
-                rgba_sum = [f32::NAN; 4];
-            } else if sample_count > 0 {
-                let inv_count = 1.0 / sample_count as f32;
-                rgba_sum[0] *= inv_count;
-                rgba_sum[1] *= inv_count;
-                rgba_sum[2] *= inv_count;
-                rgba_sum[3] *= inv_count;
-
-                // Apply inverse gamma correction if enabled
-                if config.gamma_aware {
-                    // Convert linear back to sRGB for RGB channels
-                    for i in 0..3 {
-                        rgba_sum[i] = linear_to_srgb(rgba_sum[i]);
-                    }
-                }
-            }
-
-            // Store the result
-            let dst_idx = ((dst_y * dst_width + dst_x) * 4) as usize;
-            dst_data[dst_idx] = rgba_sum[0];
-            dst_data[dst_idx + 1] = rgba_sum[1];
-            dst_data[dst_idx + 2] = rgba_sum[2];
-            dst_data[dst_idx + 3] = rgba_sum[3];
         }
+
+        // Average the samples
+        let child_count = (src_x_end - src_x_start) * (src_y_end - src_y_start);
+        if 2 * sample_count < child_count {
+            rgba_sum = [f32::NAN; 4];
+        } else if sample_count > 0 {
+            let inv_count = 1.0 / sample_count as f32;
+            rgba_sum[0] *= inv_count;
+            rgba_sum[1] *= inv_count;
+            rgba_sum[2] *= inv_count;
+            rgba_sum[3] *= inv_count;
+
+            // Apply inverse gamma correction if enabled
+            if config.gamma_aware {
+                // Convert linear back to sRGB for RGB channels
+                for i in 0..3 {
+                    rgba_sum[i] = linear_to_srgb(rgba_sum[i]);
+                }
+            }
+        }
+
+        // Store the result
+        let dst_idx = ((dst_y * dst_width + dst_x) * 4) as usize;
+        dst_data[dst_idx] = rgba_sum[0];
+        dst_data[dst_idx + 1] = rgba_sum[1];
+        dst_data[dst_idx + 2] = rgba_sum[2];
+        dst_data[dst_idx + 3] = rgba_sum[3];
     }
 
     Ok(dst_data)
 }
 
-/// Convert sRGB to linear space
-#[inline]
-fn srgb_to_linear(srgb: f32) -> f32 {
-    if srgb <= 0.04045 {
-        srgb / 12.92
-    } else {
-        ((srgb + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// Convert linear to sRGB space
-#[inline]
-fn linear_to_srgb(linear: f32) -> f32 {
-    if linear <= 0.0031308 {
-        12.92 * linear
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    }
-}
-
 /// Calculate the number of mip levels for given dimensions
 pub fn calculate_mip_levels(width: u32, height: u32) -> u32 {
-    if width == 0 || height == 0 {
-        return 0;
-    }
+    return_if!(width == 0 || height == 0 => 0);
     let max_dim = width.max(height);
     u32::BITS - max_dim.leading_zeros()
 }

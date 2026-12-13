@@ -6,61 +6,42 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _fields
 from pathlib import Path
+from typing import Callable as _Callable
 from typing import Any, Mapping, MutableMapping, Sequence, Union, Optional, Tuple, Dict, List
 
 ConfigSource = Union["RendererConfig", Mapping[str, Any], str, Path, None]
 
-_LIGHT_TYPES: Dict[str, str] = {
-    "directional": "directional",
-    "dir": "directional",
-    "sun": "directional",
-    "point": "point",
-    "pointlight": "point",
-    "spot": "spot",
-    "spotlight": "spot",
-    "arearect": "area-rect",
-    "rect": "area-rect",
-    "rectlight": "area-rect",
-    "areadisk": "area-disk",
-    "disk": "area-disk",
-    "disklight": "area-disk",
-    "areasphere": "area-sphere",
-    "sphere": "area-sphere",
-    "spherelight": "area-sphere",
-    "environment": "environment",
-    "env": "environment",
-    "hdri": "environment",
-}
+def _choice_aliases(groups: Mapping[str, tuple[str, ...]]) -> Dict[str, str]:
+    return {alias: name for name, aliases in groups.items() for alias in aliases}
 
-_BRDF_MODELS: Dict[str, str] = {
-    "lambert": "lambert",
-    "phong": "phong",
-    "blinnphong": "blinn-phong",
-    "blinn-phong": "blinn-phong",
-    "orennayar": "oren-nayar",
-    "oren-nayar": "oren-nayar",
-    "cooktorranceggx": "cooktorrance-ggx",
-    "cooktorrance-ggx": "cooktorrance-ggx",
-    "ggx": "cooktorrance-ggx",
-    "cooktorrancebeckmann": "cooktorrance-beckmann",
-    "cooktorrance-beckmann": "cooktorrance-beckmann",
-    "beckmann": "cooktorrance-beckmann",
-    "disneyprincipled": "disney-principled",
-    "disney-principled": "disney-principled",
-    "disney": "disney-principled",
-    "ashikhminshirley": "ashikhmin-shirley",
-    "ashikhmin-shirley": "ashikhmin-shirley",
-    "ward": "ward",
-    "toon": "toon",
-    "minnaert": "minnaert",
-    "subsurface": "subsurface",
-    "sss": "subsurface",
-    "hair": "hair",
-    "kajiyakay": "hair",
-    "kajiya-kay": "hair",
-}
+
+_LIGHT_TYPES: Dict[str, str] = _choice_aliases({
+    "directional": ("directional", "dir", "sun"),
+    "point": ("point", "pointlight"),
+    "spot": ("spot", "spotlight"),
+    "area-rect": ("arearect", "rect", "rectlight"),
+    "area-disk": ("areadisk", "disk", "disklight"),
+    "area-sphere": ("areasphere", "sphere", "spherelight"),
+    "environment": ("environment", "env", "hdri"),
+})
+
+_BRDF_MODELS: Dict[str, str] = _choice_aliases({
+    "lambert": ("lambert",),
+    "phong": ("phong",),
+    "blinn-phong": ("blinnphong", "blinn-phong"),
+    "oren-nayar": ("orennayar", "oren-nayar"),
+    "cooktorrance-ggx": ("cooktorranceggx", "cooktorrance-ggx", "ggx"),
+    "cooktorrance-beckmann": ("cooktorrancebeckmann", "cooktorrance-beckmann", "beckmann"),
+    "disney-principled": ("disneyprincipled", "disney-principled", "disney"),
+    "ashikhmin-shirley": ("ashikhminshirley", "ashikhmin-shirley"),
+    "ward": ("ward",),
+    "toon": ("toon",),
+    "minnaert": ("minnaert",),
+    "subsurface": ("subsurface", "sss"),
+    "hair": ("hair", "kajiyakay", "kajiya-kay"),
+})
 
 # Supported shadow techniques for terrain rendering
 # P0.2/M3: VSM/EVSM/MSM now fully supported with moment-based shadow maps
@@ -95,37 +76,28 @@ def _plain_mapping(value: Any, name: str) -> Dict[str, Any]:
         raise TypeError(f"{name} must be a mapping")
     return copy.deepcopy(dict(value))
 
-_GI_MODES: Dict[str, str] = {
-    "none": "none",
-    "ibl": "ibl",
-    "irradianceprobes": "irradiance-probes",
-    "irradiance-probes": "irradiance-probes",
-    "probes": "irradiance-probes",
-    "ddgi": "ddgi",
-    "voxelconetracing": "voxel-cone-tracing",
-    "voxel-cone-tracing": "voxel-cone-tracing",
-    "vct": "voxel-cone-tracing",
-    "ssao": "ssao",
-    "gtao": "gtao",
-    "ssgi": "ssgi",
-    "ssr": "ssr",
-}
+_GI_MODES: Dict[str, str] = _choice_aliases({
+    "none": ("none",),
+    "ibl": ("ibl",),
+    "irradiance-probes": ("irradianceprobes", "irradiance-probes", "probes"),
+    "ddgi": ("ddgi",),
+    "voxel-cone-tracing": ("voxelconetracing", "voxel-cone-tracing", "vct"),
+    "ssao": ("ssao",),
+    "gtao": ("gtao",),
+    "ssgi": ("ssgi",),
+    "ssr": ("ssr",),
+})
 
-_SKY_MODELS: Dict[str, str] = {
-    "hosekwilkie": "hosek-wilkie",
-    "hosek-wilkie": "hosek-wilkie",
-    "preetham": "preetham",
-    "hdri": "hdri",
-    "environment": "hdri",
-    "envmap": "hdri",
-}
+_SKY_MODELS: Dict[str, str] = _choice_aliases({
+    "hosek-wilkie": ("hosekwilkie", "hosek-wilkie"),
+    "preetham": ("preetham",),
+    "hdri": ("hdri", "environment", "envmap"),
+})
 
-_PHASE_FUNCTIONS: Dict[str, str] = {
-    "isotropic": "isotropic",
-    "henyeygreenstein": "henyey-greenstein",
-    "henyey-greenstein": "henyey-greenstein",
-    "hg": "henyey-greenstein",
-}
+_PHASE_FUNCTIONS: Dict[str, str] = _choice_aliases({
+    "isotropic": ("isotropic",),
+    "henyey-greenstein": ("henyeygreenstein", "henyey-greenstein", "hg"),
+})
 
 
 def _normalize_key(value: Any) -> str:
@@ -160,15 +132,26 @@ def _to_float2(value: Any, label: str) -> Tuple[float, float]:
 
 
 def _maybe_float3(value: Any) -> Optional[Tuple[float, float, float]]:
-    if value is None:
-        return None
-    return _to_float3(value, "vector")
+    return None if value is None else _to_float3(value, "vector")
 
 
 def _maybe_float2(value: Any) -> Optional[Tuple[float, float]]:
-    if value is None:
-        return None
-    return _to_float2(value, "vector")
+    return None if value is None else _to_float2(value, "vector")
+
+
+def _apply_options(target: Any, data: Mapping[str, Any], **converters: _Callable[[Any], Any]) -> None:
+    for name, convert in converters.items():
+        if name in data:
+            setattr(target, name, convert(data[name]))
+
+
+def _settings_dict(settings: Any, schema: type, *, list_fields: tuple[str, ...] = ()) -> dict:
+    """Serialize the base configuration fields in their declared order."""
+    result = {}
+    for setting in _fields(schema):
+        value = getattr(settings, setting.name)
+        result[setting.name] = list(value) if setting.name in list_fields else value
+    return result
 
 
 @dataclass
@@ -216,14 +199,10 @@ class LightConfig:
         base = copy.deepcopy(default) if default is not None else cls()
         if "type" in data:
             base.type = _normalize_choice(data["type"], _LIGHT_TYPES, "light type")
-        if "intensity" in data:
-            base.intensity = float(data["intensity"])
-        if "color" in data:
-            base.color = _to_float3(data["color"], "color")
-        if "direction" in data:
-            base.direction = _maybe_float3(data["direction"])
-        if "position" in data:
-            base.position = _maybe_float3(data["position"])
+        _apply_options(
+            base, data, intensity=float, color=lambda value: _to_float3(value, "color"),
+            direction=_maybe_float3, position=_maybe_float3,
+        )
         if "cone_angle" in data:
             base.cone_angle = None if data["cone_angle"] is None else float(data["cone_angle"])
         if "area_extent" in data:
@@ -278,30 +257,21 @@ class ShadingParams:
     clearcoat: float = 0.0
     
     def to_dict(self) -> dict:
-        return {
-            "brdf": self.brdf,
-            "normal_maps": self.normal_maps,
-            "metallic": self.metallic,
-            "roughness": self.roughness,
-            "sheen": self.sheen,
-            "clearcoat": self.clearcoat,
-        }
+        return _settings_dict(self, ShadingParams)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], default: Optional["ShadingParams"] = None) -> "ShadingParams":
         base = copy.deepcopy(default) if default is not None else cls()
         if "brdf" in data:
             base.brdf = _normalize_choice(data["brdf"], _BRDF_MODELS, "BRDF model")
-        if "normal_maps" in data:
-            base.normal_maps = bool(data["normal_maps"])
-        if "metallic" in data:
-            base.metallic = float(data["metallic"])
-        if "roughness" in data:
-            base.roughness = float(data["roughness"])
-        if "sheen" in data:
-            base.sheen = float(data["sheen"])
-        if "clearcoat" in data:
-            base.clearcoat = float(data["clearcoat"])
+        _apply_options(
+            base, data,
+            normal_maps=bool,
+            metallic=float,
+            roughness=float,
+            sheen=float,
+            clearcoat=float,
+        )
         return base
 
 @dataclass
@@ -323,23 +293,7 @@ class VolumetricParams:
     preset: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {
-            "density": self.density,
-            "phase": self.phase,
-            "anisotropy": self.anisotropy,
-            "mode": self.mode,
-            "max_steps": self.max_steps,
-            "height_falloff": self.height_falloff,
-            "start_distance": self.start_distance,
-            "max_distance": self.max_distance,
-            "absorption": self.absorption,
-            "scattering_color": list(self.scattering_color),
-            "ambient_color": list(self.ambient_color),
-            "temporal_alpha": self.temporal_alpha,
-            "use_shadows": self.use_shadows,
-            "jitter_strength": self.jitter_strength,
-            "preset": self.preset,
-        }
+        return _settings_dict(self, VolumetricParams, list_fields=("scattering_color", "ambient_color"))
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], default: Optional["VolumetricParams"] = None) -> "VolumetricParams":
@@ -358,26 +312,18 @@ class VolumetricParams:
                 base.mode = "raymarch"
             elif m in {"froxels", "fx", "1"}:
                 base.mode = "froxels"
-        if "max_steps" in data:
-            base.max_steps = int(data["max_steps"])
-        if "height_falloff" in data:
-            base.height_falloff = float(data["height_falloff"])
-        if "start_distance" in data:
-            base.start_distance = float(data["start_distance"])
-        if "max_distance" in data:
-            base.max_distance = float(data["max_distance"])
-        if "absorption" in data:
-            base.absorption = float(data["absorption"])
-        if "scattering_color" in data:
-            base.scattering_color = _to_float3(data["scattering_color"], "scattering_color")
-        if "ambient_color" in data:
-            base.ambient_color = _to_float3(data["ambient_color"], "ambient_color")
-        if "temporal_alpha" in data:
-            base.temporal_alpha = float(data["temporal_alpha"])
-        if "use_shadows" in data:
-            base.use_shadows = bool(data["use_shadows"])
-        if "jitter_strength" in data:
-            base.jitter_strength = float(data["jitter_strength"])
+        _apply_options(
+            base, data,
+            max_steps=int,
+            height_falloff=float,
+            start_distance=float,
+            max_distance=float,
+            absorption=float,
+        )
+        for color in ("scattering_color", "ambient_color"):
+            if color in data:
+                setattr(base, color, _to_float3(data[color], color))
+        _apply_options(base, data, temporal_alpha=float, use_shadows=bool, jitter_strength=float)
         return base
 
 @dataclass
@@ -429,17 +375,7 @@ class ShadowParams:
     moment_bias: float = 5e-4
 
     def to_dict(self) -> dict:
-        return {
-            "enabled": self.enabled,
-            "technique": self.technique,
-            "map_size": self.map_size,
-            "cascades": self.cascades,
-            "contact_hardening": self.contact_hardening,
-            "pcss_blocker_radius": self.pcss_blocker_radius,
-            "pcss_filter_radius": self.pcss_filter_radius,
-            "light_size": self.light_size,
-            "moment_bias": self.moment_bias,
-        }
+        return _settings_dict(self, ShadowParams)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], default: Optional["ShadowParams"] = None) -> "ShadowParams":
@@ -451,20 +387,16 @@ class ShadowParams:
             # P0: 'none' technique means shadows disabled
             if base.technique == "none":
                 base.enabled = False
-        if "map_size" in data:
-            base.map_size = int(data["map_size"])
-        if "cascades" in data:
-            base.cascades = int(data["cascades"])
-        if "contact_hardening" in data:
-            base.contact_hardening = bool(data["contact_hardening"])
-        if "pcss_blocker_radius" in data:
-            base.pcss_blocker_radius = float(data["pcss_blocker_radius"])
-        if "pcss_filter_radius" in data:
-            base.pcss_filter_radius = float(data["pcss_filter_radius"])
-        if "light_size" in data:
-            base.light_size = float(data["light_size"])
-        if "moment_bias" in data:
-            base.moment_bias = float(data["moment_bias"])
+        _apply_options(
+            base, data,
+            map_size=int,
+            cascades=int,
+            contact_hardening=bool,
+            pcss_blocker_radius=float,
+            pcss_filter_radius=float,
+            light_size=float,
+            moment_bias=float,
+        )
         return base
 
     def requires_moments(self) -> bool:
@@ -484,10 +416,7 @@ class GiParams:
     ambient_occlusion_strength: float = 0.0
 
     def to_dict(self) -> dict:
-        return {
-            "modes": list(self.modes),
-            "ambient_occlusion_strength": self.ambient_occlusion_strength,
-        }
+        return _settings_dict(self, GiParams, list_fields=("modes",))
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], default: Optional["GiParams"] = None) -> "GiParams":
@@ -523,18 +452,12 @@ class RendererConfig:
 
     def to_dict(self) -> dict:
         data = {
-            "lighting": self.lighting.to_dict(),
-            "shading": self.shading.to_dict(),
-            "shadows": self.shadows.to_dict(),
-            "gi": self.gi.to_dict(),
-            "atmosphere": self.atmosphere.to_dict(),
+            name: getattr(self, name).to_dict()
+            for name in ("lighting", "shading", "shadows", "gi", "atmosphere")
         }
-        if self.camera:
-            data["camera"] = copy.deepcopy(self.camera)
-        if self.sun:
-            data["sun"] = copy.deepcopy(self.sun)
-        if self.ibl:
-            data["ibl"] = copy.deepcopy(self.ibl)
+        for name in ("camera", "sun", "ibl"):
+            if getattr(self, name):
+                data[name] = copy.deepcopy(getattr(self, name))
         if self.exaggeration is not None:
             data["exaggeration"] = float(self.exaggeration)
         if self.brdf_override is not None:
@@ -605,37 +528,24 @@ class RendererConfig:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], default: Optional["RendererConfig"] = None) -> "RendererConfig":
         base = copy.deepcopy(default) if default is not None else cls()
-        if "lighting" in data:
-            if isinstance(data["lighting"], Mapping):
-                base.lighting = LightingParams.from_mapping(data["lighting"], base.lighting)
-            else:
-                raise TypeError("lighting must be a mapping")
-        if "shading" in data:
-            if isinstance(data["shading"], Mapping):
-                base.shading = ShadingParams.from_mapping(data["shading"], base.shading)
-            else:
-                raise TypeError("shading must be a mapping")
-        if "shadows" in data:
-            if isinstance(data["shadows"], Mapping):
-                base.shadows = ShadowParams.from_mapping(data["shadows"], base.shadows)
-            else:
-                raise TypeError("shadows must be a mapping")
-        if "gi" in data:
-            if isinstance(data["gi"], Mapping):
-                base.gi = GiParams.from_mapping(data["gi"], base.gi)
-            else:
-                base.gi = GiParams.from_mapping({"modes": data["gi"]}, base.gi)
-        if "atmosphere" in data:
-            if isinstance(data["atmosphere"], Mapping):
-                base.atmosphere = AtmosphereParams.from_mapping(data["atmosphere"], base.atmosphere)
-            else:
-                raise TypeError("atmosphere must be a mapping")
-        if "camera" in data:
-            base.camera = _plain_mapping(data["camera"], "camera")
-        if "sun" in data:
-            base.sun = _plain_mapping(data["sun"], "sun")
-        if "ibl" in data:
-            base.ibl = _plain_mapping(data["ibl"], "ibl")
+        for name, section in (
+            ("lighting", LightingParams),
+            ("shading", ShadingParams),
+            ("shadows", ShadowParams),
+            ("gi", GiParams),
+            ("atmosphere", AtmosphereParams),
+        ):
+            if name in data:
+                if isinstance(data[name], Mapping):
+                    payload = data[name]
+                elif name == "gi":
+                    payload = {"modes": data[name]}
+                else:
+                    raise TypeError(f"{name} must be a mapping")
+                setattr(base, name, section.from_mapping(payload, getattr(base, name)))
+        for name in ("camera", "sun", "ibl"):
+            if name in data:
+                setattr(base, name, _plain_mapping(data[name], name))
         if "exaggeration" in data:
             value = data["exaggeration"]
             base.exaggeration = None if value is None else float(value)
@@ -653,66 +563,58 @@ def _load_from_path(path: Path) -> Mapping[str, Any]:
     raise ValueError(f"Unsupported renderer config file format: {path}")
 
 
-def _build_override_mapping(overrides: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    out: Dict[str, Dict[str, Any]] = {}
+_OVERRIDE_FIELDS = {
+    "light": ("lighting", "lights"),
+    "lights": ("lighting", "lights"),
+    "exposure": ("lighting", "exposure"),
+    "brdf": ("shading", "brdf"),
+    "shadows": ("shadows", "technique"),
+    "shadow_technique": ("shadows", "technique"),
+    "shadow_map_res": ("shadows", "map_size"),
+    "shadow_map_resolution": ("shadows", "map_size"),
+    "shadow_map_size": ("shadows", "map_size"),
+    "cascades": ("shadows", "cascades"),
+    "contact_hardening": ("shadows", "contact_hardening"),
+    "pcss_blocker_radius": ("shadows", "pcss_blocker_radius"),
+    "pcss_search_radius": ("shadows", "pcss_blocker_radius"),
+    "pcss_filter_radius": ("shadows", "pcss_filter_radius"),
+    "pcss_filter_size": ("shadows", "pcss_filter_radius"),
+    "pcss_light_size": ("shadows", "light_size"),
+    "light_size": ("shadows", "light_size"),
+    "shadow_light_size": ("shadows", "light_size"),
+    "moment_bias": ("shadows", "moment_bias"),
+    "shadow_moment_bias": ("shadows", "moment_bias"),
+    "gi": ("gi", "modes"),
+    "gi_modes": ("gi", "modes"),
+    "ambient_occlusion_strength": ("gi", "ambient_occlusion_strength"),
+    "sky": ("atmosphere", "sky"),
+    "hdr": ("atmosphere", "hdr_path"),
+    "hdr_path": ("atmosphere", "hdr_path"),
+}
+_MAPPING_OVERRIDES = {"atmosphere", "camera", "sun", "ibl"}
+_SCALAR_OVERRIDES = {"exaggeration", "brdf_override"}
+_RENDERER_KEYWORDS = _OVERRIDE_FIELDS.keys() | _MAPPING_OVERRIDES | _SCALAR_OVERRIDES | {"volumetric"}
+
+
+def _build_override_mapping(overrides: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
     for key, value in overrides.items():
-        if key in {"light", "lights"}:
-            out.setdefault("lighting", {})["lights"] = value
-        elif key == "exposure":
-            out.setdefault("lighting", {})["exposure"] = value
-        elif key == "brdf":
-            out.setdefault("shading", {})["brdf"] = value
-        elif key in {"shadows", "shadow_technique"}:
-            out.setdefault("shadows", {})["technique"] = value
-        elif key in {"shadow_map_res", "shadow_map_resolution", "shadow_map_size"}:
-            out.setdefault("shadows", {})["map_size"] = value
-        elif key == "cascades":
-            out.setdefault("shadows", {})["cascades"] = value
-        elif key in {"contact_hardening", "shadow_contact_hardening"}:
-            out.setdefault("shadows", {})["contact_hardening"] = value
-        elif key in {"pcss_blocker_radius", "pcss_search_radius"}:
-            out.setdefault("shadows", {})["pcss_blocker_radius"] = value
-        elif key in {"pcss_filter_radius", "pcss_filter_size"}:
-            out.setdefault("shadows", {})["pcss_filter_radius"] = value
-        elif key in {"pcss_light_size", "light_size", "shadow_light_size"}:
-            out.setdefault("shadows", {})["light_size"] = value
-        elif key in {"moment_bias", "shadow_moment_bias"}:
-            out.setdefault("shadows", {})["moment_bias"] = value
-        elif key in {"gi", "gi_modes"}:
-            out.setdefault("gi", {})["modes"] = value
-        elif key == "ambient_occlusion_strength":
-            out.setdefault("gi", {})["ambient_occlusion_strength"] = value
-        elif key == "sky":
-            out.setdefault("atmosphere", {})["sky"] = value
-        elif key in {"hdr", "hdr_path"}:
-            out.setdefault("atmosphere", {})["hdr_path"] = value
+        # This legacy alias is accepted by the config loader only.
+        if key == "shadow_contact_hardening":
+            key = "contact_hardening"
+        if key in _OVERRIDE_FIELDS:
+            section, field_name = _OVERRIDE_FIELDS[key]
+            out.setdefault(section, {})[field_name] = value
         elif key == "volumetric":
-            # CLI-style volumetric overrides come in two forms:
-            # - mapping: nested atmosphere.volumetric config (P6).
-            # - string: opaque spec parsed elsewhere (e.g., terrain_demo).
-            #
-            # Only the mapping form participates in AtmosphereParams.from_mapping;
-            # string forms are accepted but ignored here so they do not cause
-            # type errors during config validation.
+            # The terrain CLI parses its own string spec; config mappings merge here.
             if isinstance(value, Mapping):
                 out.setdefault("atmosphere", {})["volumetric"] = value
-        elif key == "atmosphere":
-            if isinstance(value, Mapping):
-                out.setdefault("atmosphere", {}).update(value)
-            else:
-                raise TypeError("atmosphere override must be a mapping")
-        elif key in {"camera", "sun", "ibl"}:
-            if isinstance(value, Mapping):
-                out.setdefault(key, {}).update(value)
-            else:
+        elif key in _MAPPING_OVERRIDES:
+            if not isinstance(value, Mapping):
                 raise TypeError(f"{key} override must be a mapping")
-        elif key == "exaggeration":
-            out["exaggeration"] = value
-        elif key == "brdf_override":
-            out["brdf_override"] = value
-        else:
-            # Unknown keys are handled by caller.
-            pass
+            out.setdefault(key, {}).update(value)
+        elif key in _SCALAR_OVERRIDES:
+            out[key] = value
     return out
 
 
@@ -739,43 +641,8 @@ def load_renderer_config(config: ConfigSource = None, overrides: Optional[Mappin
 def split_renderer_overrides(kwargs: MutableMapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     overrides: Dict[str, Any] = {}
     remaining: Dict[str, Any] = {}
-    recognized = {
-        "light",
-        "lights",
-        "exposure",
-        "brdf",
-        "shadows",
-        "shadow_technique",
-        "shadow_map_res",
-        "shadow_map_resolution",
-        "shadow_map_size",
-        "cascades",
-        "contact_hardening",
-        "pcss_blocker_radius",
-        "pcss_search_radius",
-        "pcss_filter_radius",
-        "pcss_filter_size",
-        "light_size",
-        "shadow_light_size",
-        "pcss_light_size",
-        "moment_bias",
-        "shadow_moment_bias",
-        "gi",
-        "gi_modes",
-        "ambient_occlusion_strength",
-        "sky",
-        "hdr",
-        "hdr_path",
-        "volumetric",
-        "atmosphere",
-        "camera",
-        "sun",
-        "ibl",
-        "exaggeration",
-        "brdf_override",
-    }
     for key, value in list(kwargs.items()):
-        if key in recognized:
+        if key in _RENDERER_KEYWORDS:
             overrides[key] = kwargs.pop(key)
         else:
             remaining[key] = value

@@ -3,13 +3,11 @@ use super::super::*;
 // P2.1: Point Cloud GPU rendering path – PyO3 bindings
 
 /// Python-visible point buffer with GPU interleaving support.
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "PointBuffer")]
 pub struct PyPointBuffer {
     inner: crate::pointcloud::PointBuffer,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyPointBuffer {
     /// Construct a PointBuffer from flat position and optional color arrays.
@@ -19,20 +17,16 @@ impl PyPointBuffer {
     #[new]
     #[pyo3(signature = (positions, colors = None))]
     fn new(positions: Vec<f64>, colors: Option<Vec<u8>>) -> PyResult<Self> {
-        if !positions.len().is_multiple_of(3) {
-            return Err(PyValueError::new_err(
-                "positions length must be a multiple of 3",
-            ));
-        }
+        reject_if!(!positions.len().is_multiple_of(3) =>
+            PyValueError::new_err("positions length must be a multiple of 3"));
         let point_count = positions.len() / 3;
         if let Some(ref c) = colors {
-            if c.len() != point_count * 3 {
-                return Err(PyValueError::new_err(format!(
+            reject_if!(c.len() != point_count * 3 =>
+                PyValueError::new_err(format!(
                     "colors length {} does not match point_count*3 = {}",
                     c.len(),
                     point_count * 3
                 )));
-            }
         }
         Ok(Self {
             inner: crate::pointcloud::PointBuffer {

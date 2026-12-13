@@ -7,8 +7,7 @@
 //! Reference CPU implementation and shared tessellation utilities.
 
 use glam::{vec2, Vec2, Vec3};
-use lyon_path::math::Point;
-use lyon_path::Path;
+use lyon_path::{math::Point, Path};
 use lyon_tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers};
 
 pub(crate) const EPSILON: f32 = 1e-6;
@@ -27,14 +26,10 @@ pub(crate) struct TessellatedPolygon {
 /// Compute tessellation data for a single polygon.
 pub(crate) fn tessellate_polygon(polygon: &[Vec2]) -> Option<TessellatedPolygon> {
     let mut ring = preprocess_ring(polygon);
-    if ring.len() < 3 {
-        return None;
-    }
+    return_if!(ring.len() < 3 => None);
 
     // Ensure counter-clockwise orientation for consistent outward normals.
-    if signed_area(&ring) < 0.0 {
-        ring.reverse();
-    }
+    apply_if!(signed_area(&ring) < 0.0 => ring.reverse());
 
     let mut geometry: VertexBuffers<Vec2, u32> = VertexBuffers::new();
     let mut tessellator = FillTessellator::new();
@@ -47,21 +42,18 @@ pub(crate) fn tessellate_polygon(polygon: &[Vec2]) -> Option<TessellatedPolygon>
     path_builder.close();
     let path = path_builder.build();
 
-    if tessellator
-        .tessellate_path(
-            &path,
-            &FillOptions::default(),
-            &mut BuffersBuilder::new(&mut geometry, |vertex: FillVertex| {
-                Vec2::new(vertex.position().x, vertex.position().y)
-            }),
-        )
-        .is_err()
-    {
-        return None;
-    }
+    return_if! {
+        tessellator
+            .tessellate_path(
+                &path,
+                &FillOptions::default(),
+                &mut BuffersBuilder::new(&mut geometry, |vertex: FillVertex| {
+                    Vec2::new(vertex.position().x, vertex.position().y)
+                }),
+            )
+            .is_err() => None,
 
-    if geometry.vertices.is_empty() || geometry.indices.is_empty() {
-        return None;
+        geometry.vertices.is_empty() || geometry.indices.is_empty() => None,
     }
 
     let (bbox_min, bbox_size) = compute_bounds(&ring);
@@ -108,55 +100,24 @@ fn build_prism(
     let mut indices = Vec::with_capacity(total_indices);
 
     let inv_scale = Vec2::new(
-        if tess.bbox_size.x.abs() > EPSILON {
-            1.0 / tess.bbox_size.x
-        } else {
-            0.0
-        },
-        if tess.bbox_size.y.abs() > EPSILON {
-            1.0 / tess.bbox_size.y
-        } else {
-            0.0
-        },
+        select_value!(tess.bbox_size.x.abs() > EPSILON => 1.0 / tess.bbox_size.x; otherwise 0.0),
+        select_value!(tess.bbox_size.y.abs() > EPSILON => 1.0 / tess.bbox_size.y; otherwise 0.0),
     );
 
-    // Bottom face vertices (Y=0 plane)
-    for vertex in &tess.base_vertices {
-        positions.push(Vec3::new(vertex.x, 0.0, vertex.y));
-        normals.push(Vec3::new(0.0, -1.0, 0.0));
-        uvs.push(Vec2::new(
-            if inv_scale.x != 0.0 {
-                (vertex.x - tess.bbox_min.x) * inv_scale.x
-            } else {
-                0.0
-            },
-            if inv_scale.y != 0.0 {
-                (vertex.y - tess.bbox_min.y) * inv_scale.y
-            } else {
-                0.0
-            },
-        ));
+    // Bottom (Y=0) and top (Y=height) faces share their planar UV mapping.
+    for (y, normal_y) in [(0.0, -1.0), (height, 1.0)] {
+        for vertex in &tess.base_vertices {
+            positions.push(Vec3::new(vertex.x, y, vertex.y));
+            normals.push(Vec3::new(0.0, normal_y, 0.0));
+            uvs.push(Vec2::new(
+                select_value!(inv_scale.x != 0.0 =>
+                    (vertex.x - tess.bbox_min.x) * inv_scale.x; otherwise 0.0),
+                select_value!(inv_scale.y != 0.0 =>
+                    (vertex.y - tess.bbox_min.y) * inv_scale.y; otherwise 0.0),
+            ));
+        }
     }
-
-    let top_vertex_offset = positions.len();
-
-    // Top face vertices (Y=height plane)
-    for vertex in &tess.base_vertices {
-        positions.push(Vec3::new(vertex.x, height, vertex.y));
-        normals.push(Vec3::new(0.0, 1.0, 0.0));
-        uvs.push(Vec2::new(
-            if inv_scale.x != 0.0 {
-                (vertex.x - tess.bbox_min.x) * inv_scale.x
-            } else {
-                0.0
-            },
-            if inv_scale.y != 0.0 {
-                (vertex.y - tess.bbox_min.y) * inv_scale.y
-            } else {
-                0.0
-            },
-        ));
-    }
+    let top_vertex_offset = base_vertex_count;
 
     let side_vertex_offset = positions.len();
 
@@ -179,22 +140,14 @@ fn build_prism(
     for (i, current) in tess.ring.iter().enumerate() {
         let next = tess.ring[(i + 1) % ring_vertex_count];
         let u_curr = tess.ring_u[i];
-        let mut u_next = if i + 1 == ring_vertex_count {
-            1.0
-        } else {
-            tess.ring_u[i + 1]
-        };
-        if u_next < u_curr {
-            u_next = 1.0;
-        }
+        let mut u_next = select_value!(i + 1 == ring_vertex_count =>
+            1.0; otherwise tess.ring_u[i + 1]);
+        apply_if!(u_next < u_curr => u_next = 1.0);
 
         let edge = next - *current;
         let edge_len = edge.length();
-        let normal_2d = if edge_len > EPSILON {
-            vec2(edge.y / edge_len, -edge.x / edge_len)
-        } else {
-            vec2(0.0, 0.0)
-        };
+        let normal_2d = select_value!(edge_len > EPSILON =>
+            vec2(edge.y / edge_len, -edge.x / edge_len); otherwise vec2(0.0, 0.0));
         let normal = Vec3::new(normal_2d.x, 0.0, normal_2d.y);
 
         let base_index = side_vertex_offset + side_vertices_written;
@@ -205,10 +158,7 @@ fn build_prism(
         positions.push(Vec3::new(current.x, height, current.y));
         positions.push(Vec3::new(next.x, height, next.y));
 
-        normals.push(normal);
-        normals.push(normal);
-        normals.push(normal);
-        normals.push(normal);
+        push_each!(normals; normal, normal, normal, normal);
 
         uvs.push(Vec2::new(u_curr, 0.0));
         uvs.push(Vec2::new(u_next, 0.0));
@@ -244,9 +194,7 @@ fn preprocess_ring(polygon: &[Vec2]) -> Vec<Vec2> {
 
     if ring.len() >= 2 {
         let close_distance = (ring[0] - *ring.last().unwrap()).length_squared();
-        if close_distance < EPSILON * EPSILON {
-            ring.pop();
-        }
+        apply_if!(close_distance < EPSILON * EPSILON => ring.pop())
     }
 
     ring
@@ -284,17 +232,12 @@ fn compute_ring_uvs(ring: &[Vec2]) -> Vec<f32> {
     let mut cumulative = 0.0;
     let mut u_values = Vec::with_capacity(ring.len());
     for &len in &lengths {
-        if total > EPSILON {
-            u_values.push((cumulative / total).clamp(0.0, 1.0));
-        } else {
-            u_values.push(0.0);
-        }
+        apply_if!(total > EPSILON =>
+            u_values.push((cumulative / total).clamp(0.0, 1.0)); otherwise u_values.push(0.0));
         cumulative += len;
     }
 
-    if let Some(last) = u_values.last_mut() {
-        *last = 1.0;
-    }
+    apply_if!(let Some(last) = u_values.last_mut() => *last = 1.0);
 
     u_values
 }

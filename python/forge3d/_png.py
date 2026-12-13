@@ -5,6 +5,8 @@ import zlib
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
+
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _ADAM7_PASSES = (
     (0, 0, 8, 8),
@@ -92,9 +94,7 @@ def _paeth(left: int, up: int, up_left: int) -> int:
     pc = abs(p - up_left)
     if pa <= pb and pa <= pc:
         return left
-    if pb <= pc:
-        return up
-    return up_left
+    return up if pb <= pc else up_left
 
 
 def _unfilter_rows(
@@ -111,14 +111,12 @@ def _unfilter_rows(
     prev = bytearray(row_size)
 
     for _ in range(height):
-        if pos >= len(raw):
-            raise ValueError("PNG scanline data is truncated")
+        _reject_if(pos >= len(raw), "PNG scanline data is truncated")
         filter_type = raw[pos]
         pos += 1
         row = bytearray(raw[pos : pos + row_size])
         pos += row_size
-        if len(row) != row_size:
-            raise ValueError("PNG scanline data is truncated")
+        _reject_if(len(row) != row_size, "PNG scanline data is truncated")
 
         if filter_type == 1:
             for i in range(row_size):
@@ -142,8 +140,7 @@ def _unfilter_rows(
         rows.append(bytes(row))
         prev = row
 
-    if pos != len(raw):
-        raise ValueError("PNG scanline data has trailing bytes")
+    _reject_if(pos != len(raw), "PNG scanline data has trailing bytes")
     return rows
 
 
@@ -213,11 +210,9 @@ def _decode_row_to_rgba(
         return rgba
 
     if color_type == 3:
-        if palette_rgba is None:
-            raise ValueError("Indexed PNG is missing a PLTE chunk")
+        _reject_if(palette_rgba is None, "Indexed PNG is missing a PLTE chunk")
         indices = _unpack_samples(row, width, bit_depth).astype(np.uint16)
-        if np.any(indices >= palette_rgba.shape[0]):
-            raise ValueError("PNG palette index is out of range")
+        _reject_if(np.any(indices >= palette_rgba.shape[0]), "PNG palette index is out of range")
         return palette_rgba[indices]
 
     if color_type == 4:
@@ -260,8 +255,7 @@ def _decode_row_rgba16(row: bytes, width: int, color_type: int, trns: bytes | No
 
 
 def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: bool = False) -> np.ndarray:
-    if data[:8] != _PNG_SIGNATURE:
-        raise ValueError("Not a PNG file")
+    _reject_if(data[:8] != _PNG_SIGNATURE, "Not a PNG file")
 
     width = height = bit_depth = color_type = interlace = None
     palette_rgba = None
@@ -270,11 +264,9 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
     pos = 8
 
     while pos < len(data):
-        if pos + 12 > len(data):
-            raise ValueError("PNG chunk header is truncated")
+        _reject_if(pos + 12 > len(data), "PNG chunk header is truncated")
         length = struct.unpack(">I", data[pos : pos + 4])[0]
-        if pos + 12 + length > len(data):
-            raise ValueError("PNG chunk data is truncated")
+        _reject_if(pos + 12 + length > len(data), "PNG chunk data is truncated")
         chunk_type = data[pos + 4 : pos + 8]
         chunk_data = data[pos + 8 : pos + 8 + length]
         crc = struct.unpack(">I", data[pos + 8 + length : pos + 12 + length])[0]
@@ -294,8 +286,7 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
                 raise ValueError(f"Unsupported PNG interlace method: {interlace}")
         elif chunk_type == b"PLTE":
             palette = np.frombuffer(chunk_data, dtype=np.uint8)
-            if palette.size % 3 != 0:
-                raise ValueError("Invalid PNG palette length")
+            _reject_if(palette.size % 3 != 0, "Invalid PNG palette length")
             palette_rgba = np.empty((palette.size // 3, 4), dtype=np.uint8)
             palette_rgba[:, :3] = palette.reshape(-1, 3)
             palette_rgba[:, 3] = 255
@@ -350,8 +341,7 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
             )
         output[y0:height:dy, x0:width:dx] = decoded
 
-    if offset != len(raw):
-        raise ValueError("PNG image data has trailing bytes")
+    _reject_if(offset != len(raw), "PNG image data has trailing bytes")
     return output
 
 

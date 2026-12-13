@@ -10,11 +10,9 @@ pub fn downscale_rgba8_bilinear(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    if dst_w == 0 || dst_h == 0 {
-        return Vec::new();
-    }
-    if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
+    return_if! {
+        dst_w == 0 || dst_h == 0 => Vec::new(),
+        src_w == dst_w && src_h == dst_h => src.to_vec(),
     }
     let s_w = src_w as usize;
     let d_w = dst_w as usize;
@@ -52,32 +50,27 @@ pub fn downscale_rgba8_bilinear(
     out
 }
 
+fn rgba8_luminances(buf: &[u8], width: usize, height: usize) -> impl Iterator<Item = f64> + '_ {
+    (0..height).flat_map(move |y| {
+        (0..width).map(move |x| {
+            let idx = (y * width + x) * 4;
+            0.2126 * f64::from(buf[idx])
+                + 0.7152 * f64::from(buf[idx + 1])
+                + 0.0722 * f64::from(buf[idx + 2])
+        })
+    })
+}
+
 /// Compute standard deviation of luminance from RGBA8 buffer
 pub fn luma_std_rgba8(buf: &[u8], w: u32, h: u32) -> f32 {
-    let w_us = w as usize;
-    let h_us = h as usize;
-    if w_us == 0 || h_us == 0 {
-        return 0.0;
-    }
+    return_if!(w == 0 || h == 0 => 0.0);
     let mut sum = 0.0f64;
     let mut sum2 = 0.0f64;
-    let mut count = 0u64;
-    for y in 0..h_us {
-        for x in 0..w_us {
-            let idx = (y * w_us + x) * 4;
-            let r = buf[idx] as f64;
-            let g = buf[idx + 1] as f64;
-            let b = buf[idx + 2] as f64;
-            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            sum += l;
-            sum2 += l * l;
-            count += 1;
-        }
+    for value in rgba8_luminances(buf, w as usize, h as usize) {
+        sum += value;
+        sum2 += value * value;
     }
-    if count == 0 {
-        return 0.0;
-    }
-    let n = count as f64;
+    let n = (u64::from(w) * u64::from(h)) as f64;
     let mean = sum / n;
     let var = (sum2 / n) - mean * mean;
     var.max(0.0).sqrt() as f32 / 255.0
@@ -87,22 +80,18 @@ pub fn luma_std_rgba8(buf: &[u8], w: u32, h: u32) -> f32 {
 pub fn add_debug_noise_rgba8(buf: &mut [u8], w: u32, h: u32, seed: u32) {
     let w_us = w as usize;
     let h_us = h as usize;
-    if w_us == 0 || h_us == 0 {
-        return;
-    }
-    for y in 0..h_us {
-        for x in 0..w_us {
-            let idx = (y * w_us + x) * 4;
-            let mut s =
-                seed ^ (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663);
-            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-            let jitter = ((s >> 24) as i8) as i32;
-            let amp = 12i32;
-            let delta = (jitter % (amp * 2 + 1)) - amp;
-            for c in 0..3 {
-                let v = buf[idx + c] as i32 + delta;
-                buf[idx + c] = v.clamp(0, 255) as u8;
-            }
+    return_if!(w_us == 0 || h_us == 0);
+    for (y, x) in crate::util::grid_indices(0..h_us, 0..w_us) {
+        let idx = (y * w_us + x) * 4;
+        let mut s =
+            seed ^ (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663);
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let jitter = ((s >> 24) as i8) as i32;
+        let amp = 12i32;
+        let delta = (jitter % (amp * 2 + 1)) - amp;
+        for c in 0..3 {
+            let v = buf[idx + c] as i32 + delta;
+            buf[idx + c] = v.clamp(0, 255) as u8;
         }
     }
 }
@@ -112,35 +101,16 @@ pub fn flatten_rgba8_to_mean_luma(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     let w_us = w as usize;
     let h_us = h as usize;
     let mut out = vec![0u8; w_us * h_us * 4];
-    if w_us == 0 || h_us == 0 {
-        return out;
-    }
-    let mut sum = 0.0f64;
-    let mut count = 0u64;
-    for y in 0..h_us {
-        for x in 0..w_us {
-            let idx = (y * w_us + x) * 4;
-            let r = src[idx] as f64;
-            let g = src[idx + 1] as f64;
-            let b = src[idx + 2] as f64;
-            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            sum += l;
-            count += 1;
-        }
-    }
-    let mean = if count > 0 {
-        (sum / count as f64).round().clamp(0.0, 255.0) as u8
-    } else {
-        0u8
-    };
-    for y in 0..h_us {
-        for x in 0..w_us {
-            let idx = (y * w_us + x) * 4;
-            out[idx] = mean;
-            out[idx + 1] = mean;
-            out[idx + 2] = mean;
-            out[idx + 3] = src[idx + 3];
-        }
+    return_if!(w_us == 0 || h_us == 0 => out);
+    let sum: f64 = rgba8_luminances(src, w_us, h_us).sum();
+    let count = u64::from(w) * u64::from(h);
+    let mean = (sum / count as f64).round().clamp(0.0, 255.0) as u8;
+    for (y, x) in crate::util::grid_indices(0..h_us, 0..w_us) {
+        let idx = (y * w_us + x) * 4;
+        out[idx] = mean;
+        out[idx + 1] = mean;
+        out[idx + 2] = mean;
+        out[idx + 3] = src[idx + 3];
     }
     out
 }

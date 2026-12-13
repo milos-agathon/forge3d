@@ -34,31 +34,21 @@ pub use vertex::ClipmapVertex;
 
 use glam::Vec2;
 
-/// Configuration for clipmap terrain generation.
-#[derive(Debug, Clone)]
-pub struct ClipmapConfig {
-    /// Number of LOD rings around the center (typically 4-6).
-    pub ring_count: u32,
-    /// Grid resolution per ring side (e.g., 64 = 64x64 cells per ring strip).
-    pub ring_resolution: u32,
-    /// Center block resolution (typically same as ring_resolution).
-    pub center_resolution: u32,
-    /// Depth of skirt vertices to hide seams between LOD levels.
-    pub skirt_depth: f32,
-    /// Distance range for geo-morphing blend [0.0-1.0].
-    /// 0.3 means morphing starts at 70% of ring boundary.
-    pub morph_range: f32,
-}
-
-impl Default for ClipmapConfig {
-    fn default() -> Self {
-        Self {
-            ring_count: 4,
-            ring_resolution: 64,
-            center_resolution: 64,
-            skirt_depth: 10.0,
-            morph_range: 0.3,
-        }
+settings_with_defaults! {
+    /// Configuration for clipmap terrain generation.
+    #[derive(Debug, Clone)]
+    pub struct ClipmapConfig {
+        /// Number of LOD rings around the center (typically 4-6).
+        pub ring_count: u32 = 4,
+        /// Grid resolution per ring side (e.g., 64 = 64x64 cells per ring strip).
+        pub ring_resolution: u32 = 64,
+        /// Center block resolution (typically same as ring_resolution).
+        pub center_resolution: u32 = 64,
+        /// Depth of skirt vertices to hide seams between LOD levels.
+        pub skirt_depth: f32 = 10.0,
+        /// Distance range for geo-morphing blend [0.0-1.0].
+        /// 0.3 means morphing starts at 70% of ring boundary.
+        pub morph_range: f32 = 0.3,
     }
 }
 

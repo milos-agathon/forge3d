@@ -1,5 +1,7 @@
+use crate::core::gpu_types::{RenderPassExt as _, color_attachment as gpu_color_attachment};
+use crate::core::gpu_types::labeled_encoder;
 use super::RenderAvailability;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::resource_tracker::{tracked_texture_2d, TrackedTexture};
 use crate::viewer::Viewer;
 
 impl Viewer {
@@ -10,6 +12,7 @@ impl Viewer {
         _snapshot_dimensions: Option<(u32, u32)>,
         availability: RenderAvailability,
     ) -> wgpu::CommandEncoder {
+        use crate::core::gpu_types::color_attachment;
         let RenderAvailability {
             have_gi,
             have_pipe,
@@ -37,50 +40,32 @@ impl Viewer {
                 } else {
                     (config.width, config.height)
                 };
-                let tex = match tracked_create_texture(
-                    device,
-                    &wgpu::TextureDescriptor {
-                        label: Some("viewer.fallback.snapshot"),
-                        size: wgpu::Extent3d {
-                            width: snap_w,
-                            height: snap_h,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: config.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    },
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
+                let tex = value_or!(
+                    tracked_texture_2d(
+                        device,
+                        "viewer.fallback.snapshot",
+                        snap_w,
+                        snap_h,
+                        config.format,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    ), t, e => {
                         eprintln!("[viewer] failed to allocate fallback snapshot texture: {e}");
                         return None;
-                    }
-                };
+                    },
+                );
                 let snap_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer.fallback.pass.snapshot"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &snap_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.05,
-                                g: 0.0,
-                                b: 0.15,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let mut pass = encoder.color_pass(
+                    "viewer.fallback.pass.snapshot",
+                    &[Some(gpu_color_attachment(
+                        &snap_view,
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.05,
+                            g: 0.0,
+                            b: 0.15,
+                            a: 1.0,
+                        }),
+                    ))],
+                );
                 pass.set_pipeline(pipeline);
                 pass.draw(0..3, 0..1);
                 drop(pass);
@@ -90,25 +75,18 @@ impl Viewer {
             };
 
             // Always render to swapchain view too
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viewer.fallback.pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.color_pass(
+                "viewer.fallback.pass",
+                &[Some(gpu_color_attachment(
                     view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.0,
-                            b: 0.15,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+                    wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.0,
+                        b: 0.15,
+                        a: 1.0,
+                    }),
+                ))],
+            );
             pass.set_pipeline(pipeline);
             pass.draw(0..3, 0..1);
             drop(pass);
@@ -168,10 +146,7 @@ impl Viewer {
                             tv.render_with_motion_blur(self.config.format, snap_w, snap_h, frame);
                         // Create a new encoder for any remaining work
                         encoder =
-                            self.device
-                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                    label: Some("viewer.render.post_motion_blur"),
-                                });
+                            labeled_encoder(&self.device, "viewer.render.post_motion_blur");
                         if let Some(tex) = motion_blur_tex {
                             if snapshot_sky_ready {
                                 if let Some(depth_view) = tv.snapshot_depth_view() {
@@ -213,7 +188,7 @@ impl Viewer {
             }
 
             if terrain_rendered {
-                if self.geom_bind_group.is_none() {
+                if self.geometry.geom_bind_group.is_none() {
                     self.ensure_geometry_bind_group_fallback();
                 }
                 if let Some(depth_view) = tv.screen_depth_view() {
@@ -261,9 +236,7 @@ impl Viewer {
                 .is_some_and(crate::terrain::TerrainScene::has_viewer_terrain);
             if has_viewer_terrain {
                 let sky_prefilled = self.sky_enabled;
-                if sky_prefilled {
-                    self.present_sky_output(&mut encoder, view, None);
-                }
+                apply_if!(sky_prefilled => self.present_sky_output(&mut encoder, view, None));
                 if let Some(mut scene) = self.terrain_scene.take() {
                     // Render terrain to swapchain view at normal resolution
                     terrain_rendered = scene.render_viewer_terrain(
@@ -277,23 +250,14 @@ impl Viewer {
 
                     // If snapshot requested, also render to offscreen texture at snapshot dimensions
                     if let Some((snap_w, snap_h)) = _snapshot_dimensions {
-                        match tracked_create_texture(
+                        match tracked_texture_2d(
                             &self.device,
-                            &wgpu::TextureDescriptor {
-                                label: Some("viewer.terrain.snapshot"),
-                                size: wgpu::Extent3d {
-                                    width: snap_w,
-                                    height: snap_h,
-                                    depth_or_array_layers: 1,
-                                },
-                                mip_level_count: 1,
-                                sample_count: 1,
-                                dimension: wgpu::TextureDimension::D2,
-                                format: self.config.format,
-                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                                    | wgpu::TextureUsages::COPY_SRC,
-                                view_formats: &[],
-                            },
+                            "viewer.terrain.snapshot",
+                            snap_w,
+                            snap_h,
+                            self.config.format,
+                            wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::COPY_SRC,
                         ) {
                             Ok(snap_tex) => {
                                 let snap_view =
@@ -340,21 +304,6 @@ impl Viewer {
             }
         }
 
-        #[cfg(any())] // Dead code - kept for reference
-        if !(have_gi && have_pipe && have_cam && have_vb && have_z && have_bgl) {
-            if let Some(tex) = render_fallback(
-                &mut encoder,
-                &view,
-                &self.fallback_pipeline,
-                &self.device,
-                &self.config,
-                &self.snapshot_request,
-                &self.view_config,
-            ) {
-                self.pending_snapshot_tex = Some(tex);
-            }
-        }
-
         // P5: Render point cloud (after terrain, before labels)
         if self.point_cloud_active() {
             let frame = self.current_frame_camera();
@@ -365,29 +314,22 @@ impl Viewer {
             if let Some(ref pc) = self.point_cloud {
                 // Simple render pass - clear to dark background for point cloud
                 {
-                    let mut pc_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("viewer.pointcloud.pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: if terrain_rendered {
-                                    wgpu::LoadOp::Load
-                                } else {
-                                    wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: 0.1,
-                                        g: 0.1,
-                                        b: 0.15,
-                                        a: 1.0,
-                                    })
-                                },
-                                store: wgpu::StoreOp::Store,
+                    let mut pc_pass = encoder.color_pass(
+                        "viewer.pointcloud.pass",
+                        &[Some(gpu_color_attachment(
+                            &view,
+                            if terrain_rendered {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.1,
+                                    g: 0.1,
+                                    b: 0.15,
+                                    a: 1.0,
+                                })
                             },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
+                        ))],
+                    );
 
                     pc.render(
                         &mut pc_pass,
@@ -404,20 +346,10 @@ impl Viewer {
                     let snap_h = snap_tex.height() as f32;
                     let snap_view_proj = frame.view_projection(snap_w as u32, snap_h as u32);
 
-                    let mut pc_snap_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("viewer.pointcloud.pass.snapshot"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &snap_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
+                    let mut pc_snap_pass = encoder.color_pass(
+                        "viewer.pointcloud.pass.snapshot",
+                        &[Some(color_attachment(&snap_view, wgpu::LoadOp::Load))],
+                    );
 
                     pc.render(
                         &mut pc_snap_pass,
@@ -438,40 +370,20 @@ impl Viewer {
 
             // Render labels to swapchain view for interactive display
             {
-                let mut label_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer.labels.pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let mut label_pass = encoder.color_pass(
+                    "viewer.labels.pass",
+                    &[Some(color_attachment(&view, wgpu::LoadOp::Load))],
+                );
                 self.hud.render(&mut label_pass);
             }
 
             // Render labels to snapshot texture if one exists
             if let Some(ref snap_tex) = self.pending_snapshot_tex {
                 let snap_view = snap_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let mut label_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer.labels.pass.snapshot"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &snap_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let mut label_pass = encoder.color_pass(
+                    "viewer.labels.pass.snapshot",
+                    &[Some(color_attachment(&snap_view, wgpu::LoadOp::Load))],
+                );
                 self.hud.render(&mut label_pass);
             }
         }

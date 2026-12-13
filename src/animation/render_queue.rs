@@ -25,33 +25,22 @@ impl RenderProgress {
     }
 }
 
-/// Configuration for offline animation rendering
-#[derive(Debug, Clone)]
-pub struct RenderConfig {
-    /// Output directory for frames
-    pub output_dir: PathBuf,
-    /// Frames per second
-    pub fps: u32,
-    /// Output width in pixels
-    pub width: u32,
-    /// Output height in pixels
-    pub height: u32,
-    /// Frame filename prefix (default: "frame")
-    pub filename_prefix: String,
-    /// Number of digits in frame number (default: 4, e.g., frame_0001.png)
-    pub frame_digits: usize,
-}
-
-impl Default for RenderConfig {
-    fn default() -> Self {
-        Self {
-            output_dir: PathBuf::from("./frames"),
-            fps: 30,
-            width: 1920,
-            height: 1080,
-            filename_prefix: "frame".to_string(),
-            frame_digits: 4,
-        }
+settings_with_defaults! {
+    /// Configuration for offline animation rendering
+    #[derive(Debug, Clone)]
+    pub struct RenderConfig {
+        /// Output directory for frames
+        pub output_dir: PathBuf = PathBuf::from("./frames"),
+        /// Frames per second
+        pub fps: u32 = 30,
+        /// Output width in pixels
+        pub width: u32 = 1920,
+        /// Output height in pixels
+        pub height: u32 = 1080,
+        /// Frame filename prefix (default: "frame")
+        pub filename_prefix: String = "frame".to_string(),
+        /// Number of digits in frame number (default: 4, e.g., frame_0001.png)
+        pub frame_digits: usize = 4,
     }
 }
 
@@ -115,25 +104,22 @@ impl RenderResult {
     }
 }
 
-/// Offline render queue for animation frame export
-pub struct OfflineRenderQueue {
-    animation: CameraAnimation,
-    config: RenderConfig,
+crate::core::record_with_constructor! {
+    /// Offline render queue for animation frame export
+    pub struct OfflineRenderQueue {
+        animation: CameraAnimation,
+        config: RenderConfig,
+    }
+    pub fn new(fields);
 }
 
 impl OfflineRenderQueue {
-    pub fn new(animation: CameraAnimation, config: RenderConfig) -> Self {
-        Self { animation, config }
-    }
+    field_getters! {
+        /// Get animation reference
+        pub fn animation(&self) -> &CameraAnimation = &animation;
 
-    /// Get animation reference
-    pub fn animation(&self) -> &CameraAnimation {
-        &self.animation
-    }
-
-    /// Get config reference
-    pub fn config(&self) -> &RenderConfig {
-        &self.config
+        /// Get config reference
+        pub fn config(&self) -> &RenderConfig = &config;
     }
 
     /// Calculate time for given frame number

@@ -11,9 +11,7 @@ use glam::{Mat4, Vec3};
 /// - `phi_deg`: Azimuth angle in degrees (rotation around Y axis).
 /// - `theta_deg`: Polar angle in degrees (elevation from vertical).
 pub fn orbit_camera(target: Vec3, radius: f32, phi_deg: f32, theta_deg: f32) -> Vec3 {
-    if !radius.is_finite() || radius <= 0.0 {
-        return target;
-    }
+    return_if!(!radius.is_finite() || radius <= 0.0 => target);
 
     let phi_rad = phi_deg.to_radians();
     let theta_rad = theta_deg.to_radians();

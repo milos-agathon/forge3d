@@ -8,9 +8,7 @@ pub struct BrdfTileOverrides {
 
 pub(super) fn normalize_light_dir(dir: [f32; 3]) -> Option<[f32; 3]> {
     let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-    if len_sq <= 1e-8 {
-        return None;
-    }
+    return_if!(len_sq <= 1e-8 => None);
     let inv_len = len_sq.sqrt().recip();
     Some([dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len])
 }

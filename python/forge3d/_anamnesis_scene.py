@@ -235,13 +235,7 @@ def _cache_bypass_reason(scene):
     if _mapscene_vt_config(recipe) is not None:
         return "material_virtual_textures"
     water = _mapscene_water_settings(recipe)
-    if water is not None and water.mask_path is not None:
-        return "scene_water_mask"
-    return None
-
-
-def _eligible(scene):
-    return _cache_bypass_reason(scene) is None
+    return "scene_water_mask" if water is not None and water.mask_path is not None else None
 
 
 def _has_accepted_labels(plans, layer_id=None):

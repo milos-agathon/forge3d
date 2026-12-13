@@ -2,8 +2,7 @@
 
 use super::types::{ImageImportConfig, ImageSourceFormat};
 use crate::core::error::{RenderError, RenderResult};
-use std::fs::File;
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 /// Decode an image file to RGBA8 data.
 pub fn decode_image_file(
@@ -19,10 +18,7 @@ pub fn decode_image_file(
     match extension.as_str() {
         "png" => decode_png_file(path, config),
         "jpg" | "jpeg" => decode_jpeg_file(path, config),
-        _ => Err(RenderError::io(format!(
-            "Unsupported image format: {}",
-            extension
-        ))),
+        _ => Err(RenderError::io(format!("Unsupported image format: {extension}"))),
     }
 }
 
@@ -43,11 +39,8 @@ fn decode_file(
         _ => ImageSourceFormat::PngRgba,
     };
     let (width, height) = (image.width(), image.height());
-    if width > config.max_dimension || height > config.max_dimension {
-        return Err(RenderError::Upload(
-            "Image exceeds configured maximum dimensions".into(),
-        ));
-    }
+    reject_if!(width > config.max_dimension || height > config.max_dimension =>
+        RenderError::upload("Image exceeds configured maximum dimensions"));
     let mut rgba = image.into_rgba8().into_raw();
     if config.premultiply_alpha {
         for pixel in rgba.chunks_exact_mut(4) {

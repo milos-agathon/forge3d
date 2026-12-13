@@ -4,6 +4,7 @@
 // - Handles input events (mouse, keyboard)
 // - Renders frames at 60 FPS
 // - Orbit and FPS camera modes
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _};
 pub mod camera_controller;
 mod cmd;
 mod event_loop;
@@ -72,8 +73,7 @@ impl Viewer {
     /// This allows tests or higher-level systems to provide a
     /// light-space transform without changing the default identity.
     pub fn set_fog_shadow_matrix(&mut self, mat: [[f32; 4]; 4]) {
-        self.queue
-            .write_buffer(&self.fog_shadow_matrix, 0, bytemuck::bytes_of(&mat));
+        self.queue.write_value(&self.fog_resources.fog_shadow_matrix, &mat);
     }
 
     /// P1.3: Enable or disable Temporal Anti-Aliasing
@@ -85,9 +85,7 @@ impl Viewer {
             .map(|tv| tv.has_terrain())
             .unwrap_or(false);
         if terrain_active {
-            if let Some(ref mut tv) = self.terrain_viewer {
-                tv.set_taa_enabled(enabled);
-            }
+            apply_if!(let Some(ref mut tv) = self.terrain_viewer => tv.set_taa_enabled(enabled));
             // Don't enable main viewer's jitter when terrain is active
             return;
         }
@@ -110,9 +108,7 @@ impl Viewer {
         }
 
         // Enable/disable TAA and jitter together
-        if let Some(ref mut taa) = self.taa_renderer {
-            taa.set_enabled(enabled);
-        }
+        apply_if!(let Some(ref mut taa) = self.taa_renderer => taa.set_enabled(enabled));
 
         // P1.2: Enable jitter when TAA is enabled (only for main viewer, not terrain)
         self.taa_jitter.enabled = enabled;
@@ -165,64 +161,28 @@ impl Viewer {
     }
 
     fn ensure_geom_bind_group(&mut self) -> anyhow::Result<()> {
-        if self.geom_bind_group.is_some() {
-            return Ok(());
-        }
-        let cam_buf = match self.geom_camera_buffer.as_ref() {
-            Some(buf) => buf,
-            None => return Ok(()),
-        };
-        let sampler = self.albedo_sampler.get_or_insert_with(|| {
+        return_if!(self.geometry.geom_bind_group.is_some() => Ok(()));
+        let cam_buf = value_or!(self.geometry.geom_camera_buffer.as_ref(), buf => return Ok(()));
+        let sampler = self.geometry.albedo_sampler.get_or_insert_with(|| {
             self.device
                 .create_sampler(&wgpu::SamplerDescriptor::default())
         });
-        if self.albedo_texture.is_none() {
-            let t = crate::core::resource_tracker::tracked_create_texture(
-                &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("viewer.geom.albedo.empty"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
+        if self.geometry.albedo_texture.is_none() {
+            let t = self.device.tracked_sampled_upload(
+                "viewer.geom.albedo.empty", [1, 1], wgpu::TextureFormat::Rgba8UnormSrgb,
             )?;
-            self.albedo_texture = Some(t);
+            self.geometry.albedo_texture = Some(t);
         }
-        let tex = match self.albedo_texture.as_ref() {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+        let tex = value_or!(self.geometry.albedo_texture.as_ref(), t => return Ok(()));
         let view = self
-            .albedo_view
-            .get_or_insert_with(|| tex.create_view(&wgpu::TextureViewDescriptor::default()));
-        if let Some(ref layout) = self.geom_bind_group_layout {
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer.gbuf.geom.bg.runtime"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: cam_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
-            });
-            self.geom_bind_group = Some(bg);
+            .geometry.albedo_view
+            .get_or_insert_with(|| tex.default_view());
+        if let Some(ref layout) = self.geometry.geom_bind_group_layout {
+            let bg = self.device.bind_buffer_texture(
+                "viewer.gbuf.geom.bg.runtime", layout,
+                &cam_buf, view, sampler,
+            );
+            self.geometry.geom_bind_group = Some(bg);
         }
         Ok(())
     }

@@ -4,71 +4,31 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// Screen-space effect technique enumeration (P5)
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenSpaceEffect {
-    None = 0,
-    SSAO = 1,
-    GTAO = 2,
-    SSGI = 3,
-    SSR = 4,
-}
-
-impl ScreenSpaceEffect {
-    pub fn as_u32(self) -> u32 {
-        self as u32
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            ScreenSpaceEffect::None => "none",
-            ScreenSpaceEffect::SSAO => "ssao",
-            ScreenSpaceEffect::GTAO => "gtao",
-            ScreenSpaceEffect::SSGI => "ssgi",
-            ScreenSpaceEffect::SSR => "ssr",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_lowercase().as_str() {
-            "none" => Some(ScreenSpaceEffect::None),
-            "ssao" => Some(ScreenSpaceEffect::SSAO),
-            "gtao" => Some(ScreenSpaceEffect::GTAO),
-            "ssgi" => Some(ScreenSpaceEffect::SSGI),
-            "ssr" => Some(ScreenSpaceEffect::SSR),
-            _ => None,
-        }
+named_lighting_mode! {
+    /// Screen-space effect technique enumeration (P5)
+    pub enum ScreenSpaceEffect {
+        None = 0 => "none",
+        SSAO = 1 => "ssao",
+        GTAO = 2 => "gtao",
+        SSGI = 3 => "ssgi",
+        SSR = 4 => "ssr",
     }
 }
 
-/// SSAO/GTAO settings (P5)
-/// Size: 32 bytes (2 vec4s)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct SSAOSettings {
-    pub radius: f32,
-    pub intensity: f32,
-    pub bias: f32,
-    pub sample_count: u32,
-    pub spiral_turns: f32,
-    pub technique: u32,
-    pub blur_radius: u32,
-    pub temporal_alpha: f32,
-}
-
-impl Default for SSAOSettings {
-    fn default() -> Self {
-        Self {
-            radius: 0.5,
-            intensity: 1.0,
-            bias: 0.025,
-            sample_count: 16,
-            spiral_turns: 7.0,
-            technique: 0,
-            blur_radius: 2,
-            temporal_alpha: 0.0,
-        }
+settings_with_defaults! {
+    /// SSAO/GTAO settings (P5)
+    /// Size: 32 bytes (2 vec4s)
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct SSAOSettings {
+        pub radius: f32 = 0.5,
+        pub intensity: f32 = 1.0,
+        pub bias: f32 = 0.025,
+        pub sample_count: u32 = 16,
+        pub spiral_turns: f32 = 7.0,
+        pub technique: u32 = 0,
+        pub blur_radius: u32 = 2,
+        pub temporal_alpha: f32 = 0.0,
     }
 }
 
@@ -92,49 +52,30 @@ impl SSAOSettings {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.radius <= 0.0 || self.radius > 100.0 {
-            return Err("radius must be in (0, 100]");
-        }
-        if self.intensity < 0.0 || self.intensity > 5.0 {
-            return Err("intensity must be in [0, 5]");
-        }
-        if self.sample_count == 0 || self.sample_count > 64 {
-            return Err("sample_count must be in [1, 64]");
-        }
-        if self.technique > 1 {
-            return Err("technique must be 0 (SSAO) or 1 (GTAO)");
+        reject_if! {
+            self.radius <= 0.0 || self.radius > 100.0 => "radius must be in (0, 100]",
+            self.intensity < 0.0 || self.intensity > 5.0 => "intensity must be in [0, 5]",
+            self.sample_count == 0 || self.sample_count > 64 => "sample_count must be in [1, 64]",
+            self.technique > 1 => "technique must be 0 (SSAO) or 1 (GTAO)",
         }
         Ok(())
     }
 }
 
-/// SSGI settings (P5)
-/// Size: 32 bytes (2 vec4s)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct SSGISettings {
-    pub ray_steps: u32,
-    pub ray_radius: f32,
-    pub ray_thickness: f32,
-    pub intensity: f32,
-    pub temporal_alpha: f32,
-    pub use_half_res: u32,
-    pub ibl_fallback: f32,
-    pub _pad: f32,
-}
-
-impl Default for SSGISettings {
-    fn default() -> Self {
-        Self {
-            ray_steps: 24,
-            ray_radius: 5.0,
-            ray_thickness: 0.5,
-            intensity: 1.0,
-            temporal_alpha: 0.0,
-            use_half_res: 1,
-            ibl_fallback: 0.3,
-            _pad: 0.0,
-        }
+settings_with_defaults! {
+    /// SSGI settings (P5)
+    /// Size: 32 bytes (2 vec4s)
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct SSGISettings {
+        pub ray_steps: u32 = 24,
+        pub ray_radius: f32 = 5.0,
+        pub ray_thickness: f32 = 0.5,
+        pub intensity: f32 = 1.0,
+        pub temporal_alpha: f32 = 0.0,
+        pub use_half_res: u32 = 1,
+        pub ibl_fallback: f32 = 0.3,
+        pub _pad: f32 = 0.0,
     }
 }
 
@@ -148,46 +89,29 @@ impl SSGISettings {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.ray_steps == 0 || self.ray_steps > 128 {
-            return Err("ray_steps must be in [1, 128]");
-        }
-        if self.ray_radius <= 0.0 || self.ray_radius > 1000.0 {
-            return Err("ray_radius must be in (0, 1000]");
-        }
-        if self.intensity < 0.0 || self.intensity > 10.0 {
-            return Err("intensity must be in [0, 10]");
+        reject_if! {
+            self.ray_steps == 0 || self.ray_steps > 128 => "ray_steps must be in [1, 128]",
+            self.ray_radius <= 0.0 || self.ray_radius > 1000.0 => "ray_radius must be in (0, 1000]",
+            self.intensity < 0.0 || self.intensity > 10.0 => "intensity must be in [0, 10]",
         }
         Ok(())
     }
 }
 
-/// SSR settings (P5)
-/// Size: 32 bytes (2 vec4s)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct SSRSettings {
-    pub max_steps: u32,
-    pub max_distance: f32,
-    pub thickness: f32,
-    pub stride: f32,
-    pub intensity: f32,
-    pub roughness_fade: f32,
-    pub edge_fade: f32,
-    pub temporal_alpha: f32,
-}
-
-impl Default for SSRSettings {
-    fn default() -> Self {
-        Self {
-            max_steps: 48,
-            max_distance: 50.0,
-            thickness: 0.5,
-            stride: 1.0,
-            intensity: 1.0,
-            roughness_fade: 0.8,
-            edge_fade: 0.1,
-            temporal_alpha: 0.0,
-        }
+settings_with_defaults! {
+    /// SSR settings (P5)
+    /// Size: 32 bytes (2 vec4s)
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct SSRSettings {
+        pub max_steps: u32 = 48,
+        pub max_distance: f32 = 50.0,
+        pub thickness: f32 = 0.5,
+        pub stride: f32 = 1.0,
+        pub intensity: f32 = 1.0,
+        pub roughness_fade: f32 = 0.8,
+        pub edge_fade: f32 = 0.1,
+        pub temporal_alpha: f32 = 0.0,
     }
 }
 
@@ -201,35 +125,22 @@ impl SSRSettings {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.max_steps == 0 || self.max_steps > 256 {
-            return Err("max_steps must be in [1, 256]");
-        }
-        if self.max_distance <= 0.0 || self.max_distance > 1000.0 {
-            return Err("max_distance must be in (0, 1000]");
-        }
-        if self.intensity < 0.0 || self.intensity > 10.0 {
-            return Err("intensity must be in [0, 10]");
+        reject_if! {
+            self.max_steps == 0 || self.max_steps > 256 => "max_steps must be in [1, 256]",
+            self.max_distance <= 0.0 || self.max_distance > 1000.0 =>
+                "max_distance must be in (0, 1000]",
+            self.intensity < 0.0 || self.intensity > 10.0 => "intensity must be in [0, 10]",
         }
         Ok(())
     }
 }
 
 /// Combined screen-space settings (P5)
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScreenSpaceSettings {
     pub ssao: Option<SSAOSettings>,
     pub ssgi: Option<SSGISettings>,
     pub ssr: Option<SSRSettings>,
-}
-
-impl Default for ScreenSpaceSettings {
-    fn default() -> Self {
-        Self {
-            ssao: None,
-            ssgi: None,
-            ssr: None,
-        }
-    }
 }
 
 impl ScreenSpaceSettings {

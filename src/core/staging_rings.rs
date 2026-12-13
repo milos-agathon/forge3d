@@ -4,9 +4,7 @@
 //! automatic wrap-around and fence-based synchronization to prevent buffer reuse
 //! before completion.
 
-use crate::core::error::RenderResult;
-use crate::core::fence_tracker::FenceTracker;
-use crate::core::memory_tracker::global_tracker;
+use crate::core::{error::RenderResult, fence_tracker::FenceTracker, memory_tracker::global_tracker};
 use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
 use std::sync::{Arc, Mutex};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, Queue, Texture};
@@ -179,9 +177,7 @@ impl StagingRing {
         }
 
         // No space available
-        if let Ok(mut stats) = self.stats.lock() {
-            stats.buffer_stalls += 1;
-        }
+        apply_if!(let Ok(mut stats) = self.stats.lock() => stats.buffer_stalls += 1);
         self.publish_stats();
         None
     }
@@ -198,56 +194,19 @@ impl StagingRing {
         height: u32,
         bytes_per_pixel: u32,
     ) -> bool {
-        if width == 0 || height == 0 || bytes_per_pixel == 0 {
-            return false;
-        }
-        let bytes_per_row = width.saturating_mul(bytes_per_pixel);
-        let expected_len = bytes_per_row as usize * height as usize;
-        if data.len() != expected_len {
-            return false;
-        }
-
-        let padded_bytes_per_row = align_to(bytes_per_row, COPY_BYTES_PER_ROW_ALIGNMENT);
-        let upload_size = padded_bytes_per_row as u64 * height as u64;
-        let Some((buffer, offset)) = self.allocate(upload_size) else {
-            return false;
-        };
-
-        if padded_bytes_per_row == bytes_per_row {
-            queue.write_buffer(buffer, offset, data);
-        } else {
-            let mut padded = vec![0u8; upload_size as usize];
-            for row in 0..height as usize {
-                let src_start = row * bytes_per_row as usize;
-                let dst_start = row * padded_bytes_per_row as usize;
-                padded[dst_start..dst_start + bytes_per_row as usize]
-                    .copy_from_slice(&data[src_start..src_start + bytes_per_row as usize]);
-            }
-            queue.write_buffer(buffer, offset, &padded);
-        }
-
-        encoder.copy_buffer_to_texture(
-            wgpu::ImageCopyBuffer {
-                buffer,
-                layout: wgpu::ImageDataLayout {
-                    offset,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::ImageCopyTexture {
-                texture,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        true
+        // A texel occupies one 1×1 block in an uncompressed upload.
+        self.upload_compressed_texture_region(
+            encoder,
+            queue,
+            texture,
+            origin,
+            data,
+            width,
+            height,
+            1,
+            1,
+            bytes_per_pixel,
+        )
     }
 
     /// Upload a block-compressed texture region without expanding it in host
@@ -267,38 +226,35 @@ impl StagingRing {
         block_height: u32,
         bytes_per_block: u32,
     ) -> bool {
-        if width == 0
-            || height == 0
-            || block_width == 0
-            || block_height == 0
-            || bytes_per_block == 0
-            || !width.is_multiple_of(block_width)
-            || !height.is_multiple_of(block_height)
-            || !origin.x.is_multiple_of(block_width)
-            || !origin.y.is_multiple_of(block_height)
-        {
-            return false;
+        use crate::core::gpu_types::extent_2d;
+        return_if! {
+            width == 0
+                || height == 0
+                || block_width == 0
+                || block_height == 0
+                || bytes_per_block == 0
+                || !width.is_multiple_of(block_width)
+                || !height.is_multiple_of(block_height)
+                || !origin.x.is_multiple_of(block_width)
+                || !origin.y.is_multiple_of(block_height) => false,
         }
         let block_rows = height / block_height;
         let bytes_per_row = (width / block_width).saturating_mul(bytes_per_block);
-        if data.len() != bytes_per_row as usize * block_rows as usize {
-            return false;
-        }
+        return_if!(data.len() != bytes_per_row as usize * block_rows as usize => false);
         let padded_bytes_per_row = align_to(bytes_per_row, COPY_BYTES_PER_ROW_ALIGNMENT);
         let upload_size = padded_bytes_per_row as u64 * block_rows as u64;
-        let Some((buffer, offset)) = self.allocate(upload_size) else {
-            return false;
-        };
+        let_or!(Some((buffer, offset)) = self.allocate(upload_size) => return false);
         if padded_bytes_per_row == bytes_per_row {
             queue.write_buffer(buffer, offset, data);
         } else {
             let mut padded = vec![0u8; upload_size as usize];
-            for row in 0..block_rows as usize {
-                let src_start = row * bytes_per_row as usize;
-                let dst_start = row * padded_bytes_per_row as usize;
-                padded[dst_start..dst_start + bytes_per_row as usize]
-                    .copy_from_slice(&data[src_start..src_start + bytes_per_row as usize]);
-            }
+            crate::core::texture_layout::copy_texel_rows(
+                &mut padded,
+                data,
+                bytes_per_row as usize,
+                padded_bytes_per_row as usize,
+                block_rows as usize,
+            );
             queue.write_buffer(buffer, offset, &padded);
         }
         encoder.copy_buffer_to_texture(
@@ -313,16 +269,10 @@ impl StagingRing {
                 },
             },
             wgpu::ImageCopyTexture {
-                texture,
-                mip_level: 0,
                 origin,
-                aspect: wgpu::TextureAspect::All,
+                ..texture.as_image_copy()
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            extent_2d(width, height),
         );
         true
     }
@@ -357,9 +307,8 @@ impl StagingRing {
                 self.current_index = next_index;
 
                 // Update stats
-                if let Ok(mut stats) = self.stats.lock() {
-                    stats.current_ring_index = next_index;
-                }
+                apply_if!(let Ok(mut stats) = self.stats.lock() =>
+                    stats.current_ring_index = next_index);
                 self.publish_stats();
 
                 return true;
@@ -369,9 +318,7 @@ impl StagingRing {
             self.current_index = next_index;
 
             // If we've tried all buffers, no space available
-            if self.current_index == start_index {
-                return false;
-            }
+            return_if!(self.current_index == start_index => false);
         }
     }
 
@@ -382,17 +329,14 @@ impl StagingRing {
 
     /// Update bytes in flight (called when transfers complete)
     pub fn update_bytes_in_flight(&self, completed_bytes: u64) {
-        if let Ok(mut stats) = self.stats.lock() {
-            stats.bytes_in_flight = stats.bytes_in_flight.saturating_sub(completed_bytes);
-        }
+        apply_if!(let Ok(mut stats) = self.stats.lock() =>
+            stats.bytes_in_flight = stats.bytes_in_flight.saturating_sub(completed_bytes));
         self.publish_stats();
     }
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
-    if alignment == 0 {
-        return value;
-    }
+    return_if!(alignment == 0 => value);
     value.div_ceil(alignment) * alignment
 }
 
@@ -405,27 +349,7 @@ impl Drop for StagingRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wgpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions};
-
-    async fn create_test_device() -> Option<(Arc<Device>, Arc<Queue>)> {
-        let instance = Instance::new(wgpu::InstanceDescriptor {
-            backends: Backends::all(),
-            dx12_shader_compiler: Default::default(),
-            flags: crate::core::gpu::instance_flags(Backends::all()),
-            gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
-        });
-
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions::default())
-            .await?;
-
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor::default(), None)
-            .await
-            .ok()?;
-
-        Some((Arc::new(device), Arc::new(queue)))
-    }
+    use crate::core::gpu::staging_test_device as create_test_device;
 
     #[tokio::test]
     async fn test_staging_ring_creation() {

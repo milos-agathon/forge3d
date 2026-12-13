@@ -5,11 +5,9 @@
 use super::{curves, MeshBuffers};
 
 /// Default miter limit for sharp corner clamping.
-#[cfg(feature = "extension-module")]
 const DEFAULT_MITER_LIMIT: f32 = 4.0;
 
 /// Default join style for polyline corners.
-#[cfg(feature = "extension-module")]
 const DEFAULT_JOIN_STYLE: &str = "miter";
 
 /// Generate a thick 3D polyline as a ribbon with constant world-space width.
@@ -26,9 +24,7 @@ pub fn generate_thick_polyline(
     join_style: &str,
     miter_limit: f32,
 ) -> MeshBuffers {
-    if path.len() < 2 || !width_world.is_finite() || width_world <= 0.0 {
-        return MeshBuffers::new();
-    }
+    return_if!(path.len() < 2 || !width_world.is_finite() || width_world <= 0.0 => MeshBuffers::new());
     let mut mesh = curves::generate_ribbon(
         path,
         width_world,
@@ -45,13 +41,10 @@ pub fn generate_thick_polyline(
     mesh
 }
 
-#[cfg(feature = "extension-module")]
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
-#[cfg(feature = "extension-module")]
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 /// Python binding for thick polyline generation.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub fn geometry_generate_thick_polyline_py(
     py: Python<'_>,
@@ -61,18 +54,14 @@ pub fn geometry_generate_thick_polyline_py(
     join_style: Option<&str>,
     miter_limit: Option<f32>,
 ) -> PyResult<PyObject> {
-    if path.shape()[1] != 3 {
-        return Err(PyValueError::new_err("path must have shape (N, 3)"));
-    }
-    if !width_world.is_finite() || width_world <= 0.0 {
-        return Err(PyValueError::new_err("width_world must be positive finite"));
+    reject_if! {
+        path.shape()[1] != 3 => PyValueError::new_err("path must have shape (N, 3)"),
+        !width_world.is_finite() || width_world <= 0.0 =>
+            PyValueError::new_err("width_world must be positive finite"),
     }
 
-    let pts: Vec<[f32; 3]> = path
-        .as_array()
-        .outer_iter()
-        .map(|row| [row[0], row[1], row[2]])
-        .collect();
+    let pts: Vec<[f32; 3]> =
+        crate::util::map_collect(path.as_array().outer_iter(), |row| [row[0], row[1], row[2]]);
 
     let style = join_style.unwrap_or(DEFAULT_JOIN_STYLE);
     let limit = miter_limit.unwrap_or(DEFAULT_MITER_LIMIT);

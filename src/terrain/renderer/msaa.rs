@@ -1,16 +1,12 @@
 use super::*;
+use wgpu::{Adapter, TextureFormat};
 
-pub(super) fn gather_supported_sample_counts(
-    adapter: &wgpu::Adapter,
-    format: wgpu::TextureFormat,
-) -> Vec<u32> {
+pub(super) fn gather_supported_sample_counts(adapter: &Adapter, format: TextureFormat) -> Vec<u32> {
     let features = adapter.get_texture_format_features(format);
     let mut counts = vec![1u32];
 
     let mut push_if_supported = |flag: TextureFormatFeatureFlags, value: u32| {
-        if features.flags.contains(flag) {
-            counts.push(value);
-        }
+        apply_if!(features.flags.contains(flag) => counts.push(value));
     };
 
     push_if_supported(TextureFormatFeatureFlags::MULTISAMPLE_X2, 2);
@@ -19,25 +15,18 @@ pub(super) fn gather_supported_sample_counts(
     push_if_supported(TextureFormatFeatureFlags::MULTISAMPLE_X16, 16);
     counts.sort_unstable();
     counts.dedup();
-    if !counts.contains(&1) {
-        counts.insert(0, 1);
-    }
+    apply_if!(!counts.contains(&1) => counts.insert(0, 1));
     counts
 }
 
 pub(super) fn choose_effective_msaa(requested: u32, allowed: &[u32]) -> u32 {
-    if allowed.is_empty() {
-        return 1;
+    return_if! {
+        allowed.is_empty() => 1,
+        allowed.contains(&requested) => requested,
+        allowed.contains(&4) => 4,
     }
-    if allowed.contains(&requested) {
-        return requested;
-    }
-    if allowed.contains(&4) {
-        return 4;
-    }
-    if let Some(best) = allowed.iter().copied().filter(|value| *value > 1).max() {
-        return best;
-    }
+    apply_if!(let Some(best) = allowed.iter().copied().filter(|value| *value > 1).max() =>
+        return best);
     1
 }
 
@@ -45,6 +34,7 @@ pub(super) fn select_effective_msaa(
     requested: u32,
     color_format: wgpu::TextureFormat,
     adapter: &wgpu::Adapter,
+    log_target: &str,
 ) -> u32 {
     let supported = if matches!(
         color_format,
@@ -55,7 +45,17 @@ pub(super) fn select_effective_msaa(
         gather_supported_sample_counts(adapter, color_format)
     };
 
-    choose_effective_msaa(requested, &supported)
+    let effective = choose_effective_msaa(requested, &supported);
+    if effective != requested {
+        log::warn!(
+            target: log_target,
+            "MSAA: requested {} not supported for {:?}; using {}",
+            requested,
+            color_format,
+            effective
+        );
+    }
+    effective
 }
 
 pub(super) struct MsaaInvariants {
@@ -112,8 +112,7 @@ pub(super) fn assert_msaa_invariants(
         if let Some(resolve_sc) = inv.resolve_sample_count {
             if resolve_sc != 1 {
                 let msg = format!(
-                    "MSAA invariant violated: resolve_target sample_count={} != 1",
-                    resolve_sc
+                    "MSAA invariant violated: resolve_target sample_count={resolve_sc} != 1"
                 );
                 debug_assert!(false, "{}", msg);
                 return Err(anyhow!(msg));

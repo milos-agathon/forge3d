@@ -43,9 +43,7 @@ pub fn generate_leader_vertices(leaders: &[LeaderLine]) -> Vec<f32> {
         let dy = leader.end[1] - leader.start[1];
         let len = (dx * dx + dy * dy).sqrt();
 
-        if len < 0.001 {
-            continue;
-        }
+        continue_if!(len < 0.001);
 
         // Perpendicular direction for line width
         let px = -dy / len * leader.width * 0.5;
@@ -95,10 +93,9 @@ pub fn compute_elbow_leader(
     let dy = label_pos[1] - anchor[1];
 
     // Determine which side of the label to connect to
-    let connect_x = if dx >= 0.0 {
-        label_pos[0] - label_width * 0.5 - 4.0
-    } else {
-        label_pos[0] + label_width * 0.5 + 4.0
+    let connect_x = select_value! {
+        dx >= 0.0 => label_pos[0] - label_width * 0.5 - 4.0;
+        otherwise label_pos[0] + label_width * 0.5 + 4.0,
     };
 
     let connect_y = label_pos[1];

@@ -59,11 +59,8 @@ impl AlbersEqualArea {
     }
 
     pub fn forward(&self, lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-        if lat_deg.abs() > 90.0 || !lon_deg.is_finite() {
-            return Err(ProjError::Domain(format!(
-                "albers input out of range: lon={lon_deg}, lat={lat_deg}"
-            )));
-        }
+        reject_if!(lat_deg.abs() > 90.0 || !lon_deg.is_finite() =>
+            ProjError::Domain(format!("albers input out of range: lon={lon_deg}, lat={lat_deg}")));
         let k = self.constants();
         let q = q_of(lat_deg.to_radians(), self.ellipsoid.e());
         let rho = self.ellipsoid.a * (k.c - k.n * q).sqrt() / k.n;
@@ -80,11 +77,7 @@ impl AlbersEqualArea {
         let de = easting - self.easting_f;
         let dn = k.rho0 - (northing - self.northing_f);
         // For a south-oriented cone (n < 0) both atan2 arguments flip sign.
-        let theta = if k.n >= 0.0 {
-            de.atan2(dn)
-        } else {
-            (-de).atan2(-dn)
-        };
+        let theta = select_value!(k.n >= 0.0 => de.atan2(dn); otherwise (-de).atan2(-dn));
         let rho = de.hypot(dn);
         let q = (k.c - (rho * k.n / self.ellipsoid.a).powi(2)) / k.n;
         // Newton-invert α(φ) = q; α is monotone with a well-behaved derivative.

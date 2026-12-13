@@ -22,16 +22,13 @@ pub(crate) fn preflight_laz_bounds(path: &str) -> Result<PointCloudPathPreflight
     let reader =
         Reader::from_path(path).map_err(|e| format!("Failed to open LAS/LAZ file: {e}"))?;
     let header = reader.header();
-    if header.number_of_points() == 0 {
-        return Err("point cloud contains no points".to_string());
-    }
+    reject_if!(header.number_of_points() == 0 => "point cloud contains no points".to_string());
     let bounds = header.bounds();
     // LAS is X/Y horizontal and Z-up; viewer world is X/Z horizontal and Y-up.
     let min = glam::DVec3::new(bounds.min.x, bounds.min.z, bounds.min.y);
     let max = glam::DVec3::new(bounds.max.x, bounds.max.z, bounds.max.y);
-    if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
-        return Err("point-cloud header contains invalid bounds".to_string());
-    }
+    reject_if!(!min.is_finite() || !max.is_finite() || !min.cmple(max).all() =>
+        "point-cloud header contains invalid bounds".to_string());
     let center = (min + max) * 0.5;
     let extent_render =
         crate::camera::Anchor::offset_to_render(crate::geo::units::SceneOffset::scene(max - min))
@@ -66,11 +63,7 @@ pub(super) fn load_laz_points(path: &str, max_points: usize) -> Result<LoadResul
     let min_z = bounds.min.z;
     let max_z = bounds.max.z;
     let z_range = max_z - min_z;
-    let stride = if total_points > max_points {
-        total_points / max_points
-    } else {
-        1
-    };
+    let stride = select_value!(total_points > max_points => total_points / max_points; otherwise 1);
 
     let n_read = (total_points / stride).min(max_points);
     eprintln!("[pointcloud] Loading {} points (stride {})", n_read, stride);
@@ -81,12 +74,8 @@ pub(super) fn load_laz_points(path: &str, max_points: usize) -> Result<LoadResul
     let mut intensity_max: u16 = 0;
 
     for (i, point_result) in reader.points().enumerate() {
-        if stride > 1 && i % stride != 0 {
-            continue;
-        }
-        if points.len() >= max_points {
-            break;
-        }
+        continue_if!(stride > 1 && i % stride != 0);
+        break_if!(points.len() >= max_points);
 
         let point = point_result.map_err(|e| format!("Error reading point: {}", e))?;
         let elevation_norm = if z_range > 0.0 {
@@ -124,10 +113,7 @@ pub(super) fn load_laz_points(path: &str, max_points: usize) -> Result<LoadResul
 
     println!("[pointcloud] Loaded {} points total", points.len());
     println!("[pointcloud] Has RGB: {}", has_rgb);
-    println!(
-        "[pointcloud] Intensity range: {} - {}",
-        intensity_min, intensity_max
-    );
+    println!("[pointcloud] Intensity range: {intensity_min} - {intensity_max}");
 
     if let Some(p) = points.first() {
         println!(

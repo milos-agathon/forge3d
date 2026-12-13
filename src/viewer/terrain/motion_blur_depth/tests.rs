@@ -1,4 +1,5 @@
 use super::MotionBlurDepthAccumulator;
+use crate::core::gpu_types::{binding, draw_fullscreen, DeviceSetup as _, RenderPassExt as _};
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
 use std::sync::Arc;
 
@@ -81,20 +82,14 @@ fn encode_depth_sample(
     target: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
 ) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("motion_blur.depth_union.test.sample"),
-        color_attachments: &[],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: target,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(1.0),
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
+    let mut pass = encoder.render_pass(
+        "motion_blur.depth_union.test.sample",
+        &[],
+        Some(crate::core::gpu_types::depth_attachment(
+            target,
+            wgpu::LoadOp::Clear(1.0),
+        )),
+    );
     pass.set_pipeline(pipeline);
     pass.draw(0..3, 0..1);
 }
@@ -106,45 +101,28 @@ fn encode_present(
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
 ) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("motion_blur.depth_union.test.present"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: output,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: depth,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
+    let mut pass = encoder.render_pass(
+        "motion_blur.depth_union.test.present",
+        &[Some(crate::core::gpu_types::color_attachment(
+            output,
+            wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+        ))],
+        Some(crate::core::gpu_types::depth_attachment(
+            depth,
+            wgpu::LoadOp::Load,
+        )),
+    );
+    draw_fullscreen(&mut pass, pipeline, bind_group);
 }
 
 #[test]
 fn union_blocks_sky_where_either_motion_sample_has_geometry() {
     let instance = wgpu::Instance::default();
-    let Some(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-    else {
-        eprintln!("No GPU adapter available, skipping motion depth union test");
-        return;
-    };
-    let Ok((device, queue)) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-    else {
-        eprintln!("Could not request GPU device, skipping motion depth union test");
+    let Some((_adapter, device, queue)) = crate::core::gpu::default_test_device(
+        &instance,
+        Some("No GPU adapter available, skipping motion depth union test"),
+        Some("Could not request GPU device, skipping motion depth union test"),
+    ) else {
         return;
     };
     let device = Arc::new(device);
@@ -170,77 +148,51 @@ fn union_blocks_sky_where_either_motion_sample_has_geometry() {
     )
     .expect("sky presenter resources");
     let present_layout = sky.sky_present_depth_pipeline.get_bind_group_layout(0);
-    let present_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("motion_blur.depth_union.test.present_bg"),
-        layout: &present_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&sky.sky_output_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sky.sky_present_sampler),
-            },
+    let present_bg = device.bind_group(
+        "motion_blur.depth_union.test.present_bg",
+        &present_layout,
+        &[
+            binding::texture(0, &sky.sky.view),
+            binding::sampler(1, &sky.sky_present_sampler),
         ],
-    });
+    );
     let output = tracked_create_texture(
         &device,
-        &wgpu::TextureDescriptor {
-            label: Some("motion_blur.depth_union.test.output"),
-            size: wgpu::Extent3d {
-                width: 2,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+        &crate::core::gpu_types::texture_2d_descriptor(
+            "motion_blur.depth_union.test.output",
+            2,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        ),
     )
     .expect("tracked output");
     let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
 
     let accumulator = MotionBlurDepthAccumulator::new(device.clone());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("motion_blur.depth_union.test.encoder"),
-    });
+    let mut encoder =
+        crate::core::gpu_types::labeled_encoder(&device, "motion_blur.depth_union.test.encoder");
     encode_depth_sample(&mut encoder, &left_view, &left_pipeline);
     encode_depth_sample(&mut encoder, &right_view, &right_pipeline);
     {
-        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("motion_blur.depth_union.test.clear"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &union_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let _clear = encoder.render_pass(
+            "motion_blur.depth_union.test.clear",
+            &[],
+            Some(crate::core::gpu_types::depth_attachment(
+                &union_view,
+                wgpu::LoadOp::Clear(1.0),
+            )),
+        );
     }
     {
-        let _red = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("motion_blur.depth_union.test.red_sky"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &sky.sky_output_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::RED),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let _red = encoder.render_pass(
+            "motion_blur.depth_union.test.red_sky",
+            &[Some(crate::core::gpu_types::color_attachment(
+                &sky.sky.view,
+                wgpu::LoadOp::Clear(wgpu::Color::RED),
+            ))],
+            None,
+        );
     }
     accumulator.encode(&mut encoder, &left_view, &union_view);
     accumulator.encode(&mut encoder, &right_view, &union_view);

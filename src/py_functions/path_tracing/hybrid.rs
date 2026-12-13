@@ -31,9 +31,7 @@ pub(crate) fn hybrid_render(
         }
     }
 
-    if width == 0 || height == 0 {
-        return Err(PyValueError::new_err("image dimensions must be positive"));
-    }
+    reject_if!(width == 0 || height == 0 => PyValueError::new_err("image dimensions must be positive"));
 
     let sdf_scene = if let Some(scene_obj) = scene {
         let extracted: PyRef<'_, PySdfScene> = scene_obj.extract()?;
@@ -47,29 +45,21 @@ pub(crate) fn hybrid_render(
         let camera_dict = camera_obj.downcast::<PyDict>().ok();
         let update_vec3 = |key: &str, out: &mut Vec3| -> PyResult<()> {
             if let Some(dict) = camera_dict.as_ref() {
-                if let Some(value) = dict.get_item(key)? {
-                    *out = py_any_to_vec3(&value)?;
-                    return Ok(());
-                }
+                exit_if!(let Some(value) = dict.get_item(key)? =>
+                    *out = py_any_to_vec3(&value)?; return Ok(()))
             }
 
-            if let Ok(value) = camera_obj.getattr(key) {
-                *out = py_any_to_vec3(&value)?;
-            }
+            apply_if!(let Ok(value) = camera_obj.getattr(key) => *out = py_any_to_vec3(&value)?);
             Ok(())
         };
 
         let update_f32 = |key: &str, out: &mut f32| -> PyResult<()> {
             if let Some(dict) = camera_dict.as_ref() {
-                if let Some(value) = dict.get_item(key)? {
-                    *out = value.extract()?;
-                    return Ok(());
-                }
+                exit_if!(let Some(value) = dict.get_item(key)? =>
+                    *out = value.extract()?; return Ok(()))
             }
 
-            if let Ok(value) = camera_obj.getattr(key) {
-                *out = value.extract()?;
-            }
+            apply_if!(let Ok(value) = camera_obj.getattr(key) => *out = value.extract()?);
             Ok(())
         };
 
@@ -80,26 +70,16 @@ pub(crate) fn hybrid_render(
     }
 
     let mut forward = (cam.target - cam.origin).normalize_or_zero();
-    if forward.length_squared() == 0.0 {
-        forward = Vec3::new(0.0, 0.0, -1.0);
-    }
+    apply_if!(forward.length_squared() == 0.0 => forward = Vec3::new(0.0, 0.0, -1.0));
 
     let up_hint = cam.up.normalize_or_zero();
-    let up_hint = if up_hint.length_squared() == 0.0 {
-        Vec3::Y
-    } else {
-        up_hint
-    };
+    let up_hint = select_value!(up_hint.length_squared() == 0.0 => Vec3::Y; otherwise up_hint);
 
     let mut right = forward.cross(up_hint).normalize_or_zero();
-    if right.length_squared() == 0.0 {
-        right = Vec3::X;
-    }
+    apply_if!(right.length_squared() == 0.0 => right = Vec3::X);
 
     let mut up = right.cross(forward).normalize_or_zero();
-    if up.length_squared() == 0.0 {
-        up = Vec3::Y;
-    }
+    apply_if!(up.length_squared() == 0.0 => up = Vec3::Y);
 
     let hybrid_scene = crate::sdf::HybridScene::sdf_only(sdf_scene);
     let w = width as usize;
@@ -119,9 +99,7 @@ pub(crate) fn hybrid_render(
 
             let mut dir = right * (ndc_x * half_w) + up * (ndc_y * half_h) + forward;
             dir = dir.normalize_or_zero();
-            if dir.length_squared() == 0.0 {
-                dir = -forward;
-            }
+            apply_if!(dir.length_squared() == 0.0 => dir = -forward);
 
             let ray = HybridRay {
                 origin: cam.origin,

@@ -224,9 +224,7 @@ def parse_crs_from_wkt(wkt: str) -> Optional[str]:
         try:
             crs = pyproj.CRS.from_wkt(wkt)
             epsg = crs.to_epsg()
-            if epsg:
-                return f"EPSG:{epsg}"
-            return wkt
+            return f"EPSG:{epsg}" if epsg else wkt
         except Exception:
             return None
 
@@ -331,9 +329,7 @@ def get_crs_from_geopandas(path: str, layer: Optional[str] = None) -> Optional[s
         if gdf.crs is None:
             return None
         epsg = gdf.crs.to_epsg()
-        if epsg:
-            return f"EPSG:{epsg}"
-        return gdf.crs.to_wkt()
+        return f"EPSG:{epsg}" if epsg else gdf.crs.to_wkt()
     except Exception:
         return None
 

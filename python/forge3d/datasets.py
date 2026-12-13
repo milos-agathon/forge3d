@@ -126,9 +126,7 @@ def _dataset_base_url(base_url: Optional[str]) -> str:
     if base_url:
         return base_url.rstrip("/") + "/"
     env_url = os.environ.get("FORGE3D_DATASETS_BASE_URL")
-    if env_url:
-        return env_url.rstrip("/") + "/"
-    return _DEFAULT_DATASET_BASE_URL
+    return env_url.rstrip("/") + "/" if env_url else _DEFAULT_DATASET_BASE_URL
 
 
 def _local_dataset_path(meta: _RemoteDataset) -> Optional[Path]:

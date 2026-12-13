@@ -31,33 +31,32 @@
 // RELEVANT FILES: src/shaders/pt_inverse_*.wgsl, params.rs, grads.rs,
 //                 pipeline.rs, src/py_functions/inverse.rs
 
+use crate::core::{error::OrError as _, gpu_types::{DeviceSetup as _, QueueUpload as _}};
 mod geometry_cert;
 pub mod grads;
 pub mod params;
 pub mod pipeline;
 
+use crate::core::gpu_types::labeled_encoder;
 pub use params::{
     validate_solve_desc, AdamState, InverseParams, InverseParamsGpu, InverseSolveDesc,
     InverseSolveOutput, RestirUniforms, ALBEDO_MAX, ALBEDO_MIN, GRAD_SCALAR_SLOTS, SCORE_CLAMP,
     SUN_INTENSITY_MAX, SUN_INTENSITY_MIN, TURBIDITY_MAX, TURBIDITY_MIN,
 };
 
-use crate::core::error::RenderError;
-use crate::core::memory_tracker::global_tracker;
+use crate::core::{error::RenderError, memory_tracker::global_tracker};
 use crate::core::resource_tracker::{
+    tracked_uniform_buffer, tracked_create_buffer_from_bytes, tracked_create_buffer_init,
+    tracked_create_unmapped_buffer, tracked_empty_uniform_buffer, tracked_host_allocation,
+    tracked_texture_2d, ResourceHandle, StorageBufferUsage, TrackedBuffer, TrackedTexture,
     abort_ledger_capture, begin_ledger_capture, finish_ledger_capture, AllocationOwner,
 };
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture,
-    tracked_host_allocation, ResourceHandle, TrackedBuffer, TrackedTexture,
-};
-use crate::path_tracing::compute_types::{Sphere, Uniforms};
+use crate::path_tracing::{compute_types::{Sphere, Uniforms}, restir::Reservoir};
 use crate::path_tracing::hybrid_compute::terrain_heightfield::{
     EarthCurvatureUniforms, TerrainPtScene,
 };
 use crate::path_tracing::hybrid_compute::{HybridUniforms, LightingUniforms, TraversalMode};
 use crate::path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight};
-use crate::path_tracing::restir::Reservoir;
 #[cfg(test)]
 use geometry_cert::Camera;
 use geometry_cert::{
@@ -205,9 +204,7 @@ impl EdgeDrawRng {
         let threshold = n.wrapping_neg() % n;
         loop {
             let x = self.next();
-            if x >= threshold {
-                return x % n;
-            }
+            return_if!(x >= threshold => x % n);
         }
     }
 
@@ -237,16 +234,14 @@ fn select_edge_draw(
     frames: u32,
     terrain_origin_spacing: [f32; 4],
 ) -> Result<EdgeDraw, RenderError> {
-    if reps == 0
-        || frames == 0
-        || desc.width == 0
-        || desc.height == 0
-        || desc.dem_width < 2
-        || desc.dem_height < 2
-    {
-        return Err(RenderError::Render(
-            "inverse edge draw has an empty discrete domain".into(),
-        ));
+    reject_if! {
+        reps == 0
+            || frames == 0
+            || desc.width == 0
+            || desc.height == 0
+            || desc.dem_width < 2
+            || desc.dem_height < 2 =>
+                RenderError::render("inverse edge draw has an empty discrete domain"),
     }
     let mut seed = u64::from(desc.seed) ^ 0xd1ff_e1e0_3ea5_7a11;
     for value in params.sun_dir {
@@ -254,20 +249,13 @@ fn select_edge_draw(
     }
     let mut rng = EdgeDrawRng(seed);
     let pixels = u64::from(desc.width) * u64::from(desc.height);
-    if pixels == 0 || pixels > u64::from(u32::MAX) {
-        return Err(RenderError::Render(
-            "inverse event pixel index exceeds shader u32 range".into(),
-        ));
-    }
+    reject_if!(pixels == 0 || pixels > u64::from(u32::MAX) =>
+        RenderError::render("inverse event pixel index exceeds shader u32 range"));
     let pixel = rng.index(pixels) as u32;
     let selected_rep = rng.index(u64::from(reps)) as u32;
     let frame = rng.index(u64::from(frames)) as u32;
     let sample = rng.index(u64::from(desc.spp.max(1))) as u32;
-    let chart = if rng.index(2) == 0 {
-        Chart::DependentX
-    } else {
-        Chart::DependentZ
-    };
+    let chart = select_value!(rng.index(2) == 0 => Chart::DependentX; otherwise Chart::DependentZ);
     let (free0, span) = match chart {
         Chart::DependentX => (
             f64::from(terrain_origin_spacing[1]),
@@ -409,21 +397,15 @@ fn edge_record_bytes<T>(
     records: &[T],
     record_of: impl Fn(&T) -> geometry_cert::InvEdgeEvent,
 ) -> Result<(Vec<u8>, ResourceHandle), RenderError> {
-    let byte_count = records
-        .len()
-        .checked_mul(64)
-        .ok_or_else(|| RenderError::Render("inverse event byte size overflow".into()))?;
+    let byte_count = records.len().checked_mul(64)
+        .or_render_error("inverse event byte size overflow")?;
     let reservation = tracked_host_allocation(byte_count as u64, "inverse-event-upload-bytes")?;
     let mut bytes = Vec::with_capacity(byte_count);
     for event in records {
         let record = record_of(event);
-        for value in record.ids {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
+        extend_slices!(bytes, for value in record.ids => &value.to_le_bytes());
         for row in [record.receiver, record.normal, record.grad_weight] {
-            for value in row {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
+            extend_slices!(bytes, for value in row => &value.to_le_bytes());
         }
     }
     Ok((bytes, reservation))
@@ -446,52 +428,27 @@ fn create_edge_chunk<T>(
     event_range: std::ops::Range<usize>,
     probe: bool,
 ) -> Result<EdgeChunk, RenderError> {
+    use crate::core::gpu_types::binding;
     let (bytes, bytes_reservation) = edge_record_bytes(records, record_of)?;
-    let events_buf = tracked_create_buffer_init(
+    let events_buf = StorageBufferUsage::NO_COPY.initialize(
         device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some(if probe {
-                "inv-certified-edge-probe-event"
-            } else {
-                "inv-certified-edge-events"
-            }),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-        },
+        select_value!(probe =>
+            "inv-certified-edge-probe-event"; otherwise "inv-certified-edge-events"),
+        &bytes,
     )?;
     drop(bytes);
     drop(bytes_reservation);
-    let count = u32::try_from(records.len())
-        .map_err(|_| RenderError::Render("inverse event chunk count exceeds u32".into()))?;
-    let audit_bytes = u64::from(count)
-        .checked_mul(EDGE_AUDIT_STRIDE)
-        .ok_or_else(|| RenderError::Render("inverse edge audit size overflow".into()))?;
-    let audit = tracked_create_buffer(
+    let count = u32::try_from(records.len()).or_render_error("inverse event chunk count exceeds u32")?;
+    let audit_bytes = u64::from(count).checked_mul(EDGE_AUDIT_STRIDE)
+        .or_render_error("inverse edge audit size overflow")?;
+    let audit = StorageBufferUsage::COPY_SRC_DST.allocate(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some(if probe {
-                "inv-certified-edge-probe-audit"
-            } else {
-                "inv-certified-edge-audit"
-            }),
-            size: audit_bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
+        select_value!(probe =>
+            "inv-certified-edge-probe-audit"; otherwise "inv-certified-edge-audit"),
+        audit_bytes,
     )?;
-    let edge_sum = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("inv-certified-edge-sum"),
-            size: EDGE_SUM_BYTES,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
+    let edge_sum = StorageBufferUsage::COPY_SRC_DST
+        .allocate(device, "inv-certified-edge-sum", EDGE_SUM_BYTES)?;
     let mut gpu_params = InverseParamsGpu::new(
         desc.sun_color,
         params.sun_intensity,
@@ -514,17 +471,11 @@ fn create_edge_chunk<T>(
     let replay_sample_weight = gpu_params.fl[3];
     let jump_numerator = gpu_params.fl[2];
     let jump_denominator = gpu_params.rsv0[0];
-    let params_buf = tracked_create_buffer_init(
+    let params_buf = tracked_uniform_buffer(
         device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some(if probe {
-                "inv-certified-edge-probe-params"
-            } else {
-                "inv-certified-edge-params"
-            }),
-            contents: bytemuck::bytes_of(&gpu_params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        },
+        select_value!(probe =>
+            "inv-certified-edge-probe-params"; otherwise "inv-certified-edge-params"),
+        bytemuck::bytes_of(&gpu_params),
     )?;
     let height_view = scene
         .terrain
@@ -541,112 +492,42 @@ fn create_edge_chunk<T>(
         .terrain
         .albedo_texture
         .create_view(&Default::default());
-    let g2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(if probe {
-            "inv-g2-certified-edge-probe"
-        } else {
-            "inv-g2-certified-edge"
-        }),
-        layout: &pipes.inv_g2_edge,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&height_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&minmax_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: scene.terrain_ubo.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&env_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: scene.earth_curvature_ubo.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 11,
-                resource: bufs.v4_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 12,
-                resource: bufs.u32_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 13,
-                resource: events_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 14,
-                resource: audit.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 15,
-                resource: edge_sum.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 16,
-                resource: wgpu::BindingResource::TextureView(&albedo_view),
-            },
+    let g2 = device.bind_group(
+        select_value!(probe => "inv-g2-certified-edge-probe"; otherwise "inv-g2-certified-edge"),
+        &pipes.inv_g2_edge,
+        &[
+            binding::texture(1, &height_view),
+            binding::texture(2, &minmax_view),
+            binding::resource(3, scene.terrain_ubo.as_entire_binding()),
+            binding::texture(6, &env_view),
+            binding::resource(10, scene.earth_curvature_ubo.as_entire_binding()),
+            binding::resource(11, bufs.v4_buf.as_entire_binding()),
+            binding::resource(12, bufs.u32_buf.as_entire_binding()),
+            binding::resource(13, events_buf.as_entire_binding()),
+            binding::resource(14, audit.as_entire_binding()),
+            binding::resource(15, edge_sum.as_entire_binding()),
+            binding::texture(16, &albedo_view),
         ],
-    });
+    );
     let slots = scene.frames.max(1).min(desc.tile_size.max(1));
     let mut g0_tiles = Vec::new();
     let mut end = slots;
     while end < scene.frames {
         let ubo = &scene.frame_ubos[(end - 1) as usize];
-        g0_tiles.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(if probe {
-                "inv-g0-certified-edge-probe"
-            } else {
-                "inv-g0-certified-edge"
-            }),
-            layout: &pipes.inv_g0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene.lighting_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params_buf.as_entire_binding(),
-                },
-            ],
-        }));
+        g0_tiles.push(device.bind_group(
+            select_value!(probe =>
+                "inv-g0-certified-edge-probe"; otherwise "inv-g0-certified-edge"),
+            &pipes.inv_g0,
+            &binding::buffers([(0, ubo), (1, &scene.lighting_ubo), (2, &params_buf)]),
+        ));
         end += slots;
     }
     let ubo = &scene.frame_ubos[(scene.frames - 1) as usize];
-    g0_tiles.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(if probe {
-            "inv-g0-certified-edge-probe"
-        } else {
-            "inv-g0-certified-edge"
-        }),
-        layout: &pipes.inv_g0,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubo.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: scene.lighting_ubo.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params_buf.as_entire_binding(),
-            },
-        ],
-    }));
+    g0_tiles.push(device.bind_group(
+        select_value!(probe => "inv-g0-certified-edge-probe"; otherwise "inv-g0-certified-edge"),
+        &pipes.inv_g0,
+        &binding::buffers([(0, ubo), (1, &scene.lighting_ubo), (2, &params_buf)]),
+    ));
     Ok(EdgeChunk {
         _events: events_buf,
         _params: params_buf,
@@ -706,11 +587,8 @@ fn read_edge_provenance(
     let audit = decode_gpu_audit_bytes(&raw).map_err(|e| {
         RenderError::Render(format!("inverse edge provenance decode rejected: {e:?}"))
     })?;
-    if audit.len() != 1 {
-        return Err(RenderError::Render(
-            "inverse edge provenance replay did not write exactly one audit".into(),
-        ));
-    }
+    reject_if!(audit.len() != 1 =>
+        RenderError::render("inverse edge provenance replay did not write exactly one audit"));
     gpu_edge_provenance(&audit[0])
         .map_err(|e| RenderError::Render(format!("inverse edge provenance replay rejected: {e:?}")))
 }
@@ -723,6 +601,7 @@ impl InverseSceneGpu {
         pipes: &InversePipelines,
         bufs: &InverseBuffers,
     ) -> Result<Self, RenderError> {
+        use crate::core::gpu_types::{binding, descriptor};
         // The albedo map is the optimized parameter — construct the shared
         // scene WITH the map so the flag is raised and the DEM-sized
         // RGBA32F texture is the live binding at group 2 binding 16.
@@ -743,14 +622,7 @@ impl InverseSceneGpu {
             desc.init.turbidity,
         )?;
         let terrain_uniforms = terrain.uniforms(desc.spp, 32);
-        let terrain_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("inv-terrain-ubo"),
-                contents: bytemuck::bytes_of(&terrain_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let terrain_ubo = device.tracked_updatable_uniform("inv-terrain-ubo", &terrain_uniforms)?;
 
         let earth_curvature = EarthCurvatureUniforms::new(
             crate::geo::refraction::EarthModel::Flat,
@@ -758,14 +630,7 @@ impl InverseSceneGpu {
             [0.0, 0.0],
             0.0,
         )?;
-        let earth_curvature_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("inv-earth-curvature-ubo"),
-                contents: bytemuck::bytes_of(&earth_curvature),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let earth_curvature_ubo = device.tracked_uniform("inv-earth-curvature-ubo", &earth_curvature)?;
 
         // One base-uniform buffer per frame: frame_index and aov_flags are
         // baked so the whole eval is a single submit (the standalone ReSTIR
@@ -786,50 +651,20 @@ impl InverseSceneGpu {
             )?);
         }
 
-        let lighting = LightingUniforms {
-            light_dir: desc.init.sun_dir,
-            lighting_type: 1,
-            light_color: [
-                desc.init.sun_intensity * desc.sun_color[0],
-                desc.init.sun_intensity * desc.sun_color[1],
-                desc.init.sun_intensity * desc.sun_color[2],
-            ],
-            shadows_enabled: 1,
-            ambient_color: [0.0; 3],
-            shadow_intensity: 1.0,
-            hdri_intensity: desc.env_intensity,
-            hdri_rotation: 0.0,
-            specular_power: 32.0,
-            _pad: [0; 5],
-        };
-        let lighting_ubo = tracked_create_buffer(
+        let lighting = LightingUniforms::directional(
+            desc.init.sun_dir,
+            [0, 1, 2].map(|i| desc.init.sun_intensity * desc.sun_color[i]),
+            desc.env_intensity,
+        );
+        let lighting_ubo = tracked_empty_uniform_buffer::<LightingUniforms>(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-lighting-ubo"),
-                size: std::mem::size_of::<LightingUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "inv-lighting-ubo",
         )?;
         queue.write_buffer(&lighting_ubo, 0, bytemuck::bytes_of(&lighting));
 
-        let hybrid = HybridUniforms {
-            sdf_primitive_count: 0,
-            sdf_node_count: 0,
-            mesh_vertex_count: 0,
-            mesh_index_count: 0,
-            mesh_bvh_node_count: 0,
-            traversal_mode: TraversalMode::TerrainOnly as u32,
-            _pad: [0; 2],
-        };
-        let hybrid_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("inv-hybrid-ubo"),
-                contents: bytemuck::bytes_of(&hybrid),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let hybrid = HybridUniforms::empty(TraversalMode::TerrainOnly);
+        let hybrid_ubo =
+            tracked_uniform_buffer(device, "inv-hybrid-ubo", bytemuck::bytes_of(&hybrid))?;
 
         let inv_params = InverseParamsGpu::new(
             desc.sun_color,
@@ -843,53 +678,15 @@ impl InverseSceneGpu {
             desc.edge_term,
             desc.score_correction,
         );
-        let inv_params_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("inv-params-ubo"),
-                contents: bytemuck::bytes_of(&inv_params),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let inv_params_ubo = device.tracked_updatable_uniform("inv-params-ubo", &inv_params)?;
 
         // Scene + mesh dummies: one full element of the largest represented
         // WGSL type (traversal_mode = TerrainOnly never reads them).
-        let scene_buf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-scene-dummy"),
-                size: std::mem::size_of::<Sphere>() as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
-        let mesh_v = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-mesh-v-dummy"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
-        let mesh_i = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-mesh-i-dummy"),
-                size: 12,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
-        let mesh_bvh = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-mesh-bvh-dummy"),
-                size: 48,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
+        let scene_buf = StorageBufferUsage::NO_COPY
+            .allocate(device, "inv-scene-dummy", std::mem::size_of::<Sphere>() as u64)?;
+        let mesh_v = StorageBufferUsage::NO_COPY.allocate(device, "inv-mesh-v-dummy", 16)?;
+        let mesh_i = StorageBufferUsage::NO_COPY.allocate(device, "inv-mesh-i-dummy", 12)?;
+        let mesh_bvh = StorageBufferUsage::NO_COPY.allocate(device, "inv-mesh-bvh-dummy", 48)?;
 
         let px_count = bufs.px_count;
         let px = px_count as usize;
@@ -897,15 +694,7 @@ impl InverseSceneGpu {
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
         let mk = |label: &str, size: u64| -> Result<TrackedBuffer, RenderError> {
-            tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: size.max(4),
-                    usage: storage_rw,
-                    mapped_at_creation: false,
-                },
-            )
+            tracked_create_unmapped_buffer(device, label, size.max(4), storage_rw)
         };
         let accum = mk("inv-accum", px_count * 16)?;
         let welford = mk(
@@ -915,13 +704,11 @@ impl InverseSceneGpu {
         let reservoir_bytes = px_count * std::mem::size_of::<Reservoir>() as u64;
         let res_curr = mk("inv-res-curr", reservoir_bytes)?;
         let res_out = mk("inv-res-out", reservoir_bytes)?;
-        let res_prev = tracked_create_buffer_init(
+        let res_prev = tracked_create_buffer_from_bytes(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("inv-res-prev"),
-                contents: bytemuck::cast_slice(&vec![Reservoir::default(); px]),
-                usage: storage_rw,
-            },
+            "inv-res-prev",
+            bytemuck::cast_slice(&vec![Reservoir::default(); px]),
+            storage_rw,
         )?;
         let gb_nr = mk("inv-gb-nr", px_count * 16)?;
         let gb_pos = mk("inv-gb-pos", px_count * 16)?;
@@ -929,34 +716,17 @@ impl InverseSceneGpu {
         // ReSTIR spatial-pass light tables — one directional entry following
         // the forward convention (negated direction, intensity floored).
         let sun_light = GpuDirectionalLight::new(
-            [
-                -desc.init.sun_dir[0],
-                -desc.init.sun_dir[1],
-                -desc.init.sun_dir[2],
-            ],
+            [0, 1, 2].map(|i| -desc.init.sun_dir[i]),
             desc.init.sun_intensity.max(1e-6),
             desc.sun_color,
             1.0,
         );
-        let dir_lights = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("inv-dir-lights"),
-                size: std::mem::size_of::<GpuDirectionalLight>() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let dir_lights = StorageBufferUsage::COPY_DST
+            .allocate(device, "inv-dir-lights", std::mem::size_of::<GpuDirectionalLight>() as u64)?;
         queue.write_buffer(&dir_lights, 0, bytemuck::bytes_of(&sun_light));
         let area_light = <GpuAreaLight as bytemuck::Zeroable>::zeroed();
-        let area_lights = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("inv-area-lights"),
-                contents: bytemuck::bytes_of(&area_light),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
+        let area_lights = StorageBufferUsage::NO_COPY
+            .initialize(device, "inv-area-lights", bytemuck::bytes_of(&area_light))?;
 
         // ---- output + AOV targets (same formats the forward binds) ----
         let (w, h) = (desc.width, desc.height);
@@ -965,26 +735,8 @@ impl InverseSceneGpu {
                      sampled: bool|
          -> Result<TrackedTexture, RenderError> {
             let mut usage = wgpu::TextureUsages::STORAGE_BINDING;
-            if sampled {
-                usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-            }
-            tracked_create_texture(
-                device,
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: usage | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                },
-            )
+            apply_if!(sampled => usage |= wgpu::TextureUsages::TEXTURE_BINDING);
+            tracked_texture_2d(device, label, w, h, format, usage | wgpu::TextureUsages::COPY_SRC)
         };
         let out_tex = mktex("inv-out", wgpu::TextureFormat::Rgba16Float, false)?;
         // AOV order in the forward output layout: albedo, normal, depth,
@@ -1001,331 +753,101 @@ impl InverseSceneGpu {
         ];
 
         // ---- bind groups ----
-        let height_view = terrain
-            .pyramid
-            .height_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let minmax_view = terrain
-            .pyramid
-            .minmax_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let env_view = terrain
-            .env_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let albedo_view = terrain
-            .albedo_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let target_view = bufs
-            .target_tex
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let aov_views: Vec<wgpu::TextureView> = aov_tex
-            .iter()
-            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
-            .collect();
-        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let height_view = terrain.pyramid.height_texture.default_view();
+        let minmax_view = terrain.pyramid.minmax_texture.default_view();
+        let env_view = terrain.env_texture.default_view();
+        let albedo_view = terrain.albedo_texture.default_view();
+        let target_view = bufs.target_tex.default_view();
+        let aov_views: Vec<wgpu::TextureView> =
+            crate::util::map_collect(aov_tex.iter(), |t| t.default_view());
+        let out_view = out_tex.default_view();
 
         let mut g0_frames = Vec::with_capacity(frames as usize);
         let mut restir_g0_frames = Vec::with_capacity(frames as usize);
         for ubo in &frame_ubos {
-            g0_frames.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inv-g0"),
-                layout: &pipes.inv_g0,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ubo.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: lighting_ubo.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: inv_params_ubo.as_entire_binding(),
-                    },
-                ],
-            }));
-            restir_g0_frames.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inv-restir-g0"),
-                layout: &pipes.restir_g0,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubo.as_entire_binding(),
-                }],
-            }));
+            g0_frames.push(device.bind_buffers(
+                "inv-g0", &pipes.inv_g0,
+                [(0, ubo), (1, &lighting_ubo), (2, &inv_params_ubo)],
+            ));
+            restir_g0_frames.push(device.bind_buffers("inv-restir-g0", &pipes.restir_g0, [(0, ubo)]));
         }
 
-        let g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g1"),
-            layout: &pipes.inv_g1,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: scene_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: hybrid_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: mesh_v.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: mesh_i.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: mesh_bvh.as_entire_binding(),
-                },
+        let g1 = device.bind_buffers("inv-g1", &pipes.inv_g1, [
+            (0, &scene_buf),
+            (1, &hybrid_ubo),
+            (2, &mesh_v),
+            (3, &mesh_i),
+            (4, &mesh_bvh),
+        ]);
+        let g2 = binding::group!(device, "inv-g2", &pipes.inv_g2;
+            buffer 0 => accum,
+            texture 1 => &height_view,
+            texture 2 => &minmax_view,
+            buffer 3 => terrain_ubo,
+            buffer 4 => welford,
+            buffer 5 => res_curr,
+            texture 6 => &env_view,
+            buffer 7 => res_prev,
+            buffer 10 => earth_curvature_ubo,
+            buffer 11 => bufs.v4_buf,
+            buffer 12 => bufs.u32_buf,
+            texture 16 => &albedo_view,
+        );
+        let score_bind_group = |label, incoming: &wgpu::Buffer, outgoing: &wgpu::Buffer| {
+            device.bind_buffers(label, &pipes.inv_g2_score_spatial, [
+                (3, &terrain_ubo),
+                (5, incoming),
+                (7, outgoing),
+                (9, &gb_pos),
+                (12, &bufs.u32_buf),
+            ])
+        };
+        let g2_score_candidate = score_bind_group("inv-g2-score-candidate", &res_curr, &res_out);
+        let g2_score_spatial = score_bind_group("inv-g2-score-spatial", &res_out, &res_prev);
+        repeat_calls! { bind [method device => bind_group];
+            g3 => (
+                "inv-g3",
+                &pipes.inv_g3,
+                &[
+                    binding::texture(0, &out_view),
+                    binding::texture(1, &aov_views[0]),
+                    binding::texture(2, &aov_views[1]),
+                    binding::texture(3, &aov_views[2]),
+                    binding::texture(4, &aov_views[3]),
+                    binding::texture(5, &aov_views[4]),
+                    binding::texture(6, &aov_views[5]),
+                    binding::texture(7, &aov_views[6]),
+                    binding::texture(8, &target_view),
+                ],
+            ),
+            g3_edge => ("inv-g3-edge", &pipes.inv_g3_edge, &[binding::texture(8, &target_view)]),
+        };
+        let g2_gbuffer = binding::group!(device, "inv-g2-gbuffer", &pipes.inv_g2_gbuffer;
+            texture 1 => &height_view,
+            texture 2 => &minmax_view,
+            buffer 3 => terrain_ubo,
+            buffer 8 => gb_nr,
+            buffer 9 => gb_pos,
+            buffer 10 => earth_curvature_ubo,
+        );
+        let restir_temporal_g2 = device.bind_buffers(
+            "inv-restir-temporal-g2", &pipes.restir_temporal_g2,
+            [(0, &res_prev), (1, &res_curr), (2, &res_out)],
+        );
+        let restir_spatial_g1 = device.bind_buffers(
+            "inv-restir-spatial-g1", &pipes.restir_spatial_g1,
+            [
+                (4, &area_lights),
+                (5, &dir_lights),
+                (10, &gb_nr),
+                (11, &gb_pos),
             ],
-        });
-        let g2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g2"),
-            layout: &pipes.inv_g2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: accum.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&height_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&minmax_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: welford.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: res_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&env_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: res_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: earth_curvature_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: bufs.v4_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: bufs.u32_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: wgpu::BindingResource::TextureView(&albedo_view),
-                },
-            ],
-        });
-        let g2_score_candidate = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g2-score-candidate"),
-            layout: &pipes.inv_g2_score_spatial,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: res_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: res_out.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: gb_pos.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: bufs.u32_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let g2_score_spatial = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g2-score-spatial"),
-            layout: &pipes.inv_g2_score_spatial,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: res_out.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: res_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: gb_pos.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: bufs.u32_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let g3 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g3"),
-            layout: &pipes.inv_g3,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&out_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[1]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[2]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[3]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[4]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[5]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&aov_views[6]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&target_view),
-                },
-            ],
-        });
-        let g3_edge = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g3-edge"),
-            layout: &pipes.inv_g3_edge,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(&target_view),
-            }],
-        });
-        let g2_gbuffer = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-g2-gbuffer"),
-            layout: &pipes.inv_g2_gbuffer,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&height_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&minmax_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: gb_nr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: gb_pos.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: earth_curvature_ubo.as_entire_binding(),
-                },
-            ],
-        });
-        let restir_temporal_g2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-restir-temporal-g2"),
-            layout: &pipes.restir_temporal_g2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: res_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: res_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: res_out.as_entire_binding(),
-                },
-            ],
-        });
-        let restir_spatial_g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-restir-spatial-g1"),
-            layout: &pipes.restir_spatial_g1,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: area_lights.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: dir_lights.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: gb_nr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: gb_pos.as_entire_binding(),
-                },
-            ],
-        });
-        let restir_spatial_g2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-restir-spatial-g2"),
-            layout: &pipes.restir_spatial_g2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: res_out.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: res_prev.as_entire_binding(),
-                },
-            ],
-        });
-        let restir_empty_g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inv-restir-empty-g1"),
-            layout: &pipes.restir_empty,
-            entries: &[],
-        });
+        );
+        let restir_spatial_g2 = device.bind_buffers(
+            "inv-restir-spatial-g2", &pipes.restir_spatial_g2,
+            [(0, &res_out), (1, &res_prev)],
+        );
+        let restir_empty_g1 = device.bind_group("inv-restir-empty-g1", &pipes.restir_empty, &[]);
 
         let scene = Self {
             terrain,
@@ -1372,18 +894,12 @@ impl InverseSceneGpu {
         // solve — so the forward's one-shot entry runs once here.
         let wg_x = desc.width.div_ceil(8);
         let wg_y = desc.height.div_ceil(8);
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inv-gbuffer-enc"),
-        });
+        let mut enc = labeled_encoder(device, "inv-gbuffer-enc");
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-gbuffer"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("inv-gbuffer"));
             pass.set_pipeline(&pipes.terrain_gbuffer);
             pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2_gbuffer, &[]);
+            bind_groups!(pass; 1 => &scene.g1, 2 => &scene.g2_gbuffer);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         queue.submit([enc.finish()]);
@@ -1403,27 +919,10 @@ impl InverseSceneGpu {
         albedo: &[f32],
     ) {
         let mut rgba = Vec::with_capacity(albedo.len() / 3 * 4);
-        for c in albedo.chunks_exact(3) {
-            rgba.extend_from_slice(&[c[0], c[1], c[2], 1.0]);
-        }
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.terrain.albedo_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&rgba),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(desc.dem_width * 16),
-                rows_per_image: Some(desc.dem_height),
-            },
-            wgpu::Extent3d {
-                width: desc.dem_width,
-                height: desc.dem_height,
-                depth_or_array_layers: 1,
-            },
+        extend_slices!(rgba, for c in albedo.chunks_exact(3) => &[c[0], c[1], c[2], 1.0]);
+        queue.write_image_2d(
+            &self.terrain.albedo_texture, bytemuck::cast_slice(&rgba),
+            desc.dem_width * 16, desc.dem_width, desc.dem_height,
         );
 
         let mut tu = self.terrain.uniforms(desc.spp, 32);
@@ -1435,27 +934,12 @@ impl InverseSceneGpu {
             + params.sun_dir[2] * params.sun_dir[2])
             .sqrt()
             .max(1e-8);
-        let dir = [
-            params.sun_dir[0] / len,
-            params.sun_dir[1] / len,
-            params.sun_dir[2] / len,
-        ];
-        let lighting = LightingUniforms {
-            light_dir: dir,
-            lighting_type: 1,
-            light_color: [
-                params.sun_intensity * desc.sun_color[0],
-                params.sun_intensity * desc.sun_color[1],
-                params.sun_intensity * desc.sun_color[2],
-            ],
-            shadows_enabled: 1,
-            ambient_color: [0.0; 3],
-            shadow_intensity: 1.0,
-            hdri_intensity: desc.env_intensity,
-            hdri_rotation: 0.0,
-            specular_power: 32.0,
-            _pad: [0; 5],
-        };
+        let dir = [0, 1, 2].map(|i| params.sun_dir[i] / len);
+        let lighting = LightingUniforms::directional(
+            dir,
+            [0, 1, 2].map(|i| params.sun_intensity * desc.sun_color[i]),
+            desc.env_intensity,
+        );
         queue.write_buffer(&self.lighting_ubo, 0, bytemuck::bytes_of(&lighting));
 
         let sun_light = GpuDirectionalLight::new(
@@ -1524,9 +1008,8 @@ fn prepare_edge_chunks(
     ),
     RenderError,
 > {
-    let height_host_bytes = (desc.heights.len() as u64)
-        .checked_mul(8)
-        .ok_or_else(|| RenderError::Render("inverse DEM certificate size overflow".into()))?;
+    let height_host_bytes = (desc.heights.len() as u64).checked_mul(8)
+        .or_render_error("inverse DEM certificate size overflow")?;
     let _height_reservation =
         tracked_host_allocation(height_host_bytes, "inverse-edge-dem-certificate")?;
     let terrain = scene.terrain.uniforms(desc.spp, 32);
@@ -1546,14 +1029,13 @@ fn prepare_edge_chunks(
         heights: &heights,
     };
     let camera = provenance.camera;
-    if camera.width != desc.width
-        || camera.height != desc.height
-        || camera.pixel_x != draw.pixel % desc.width
-        || camera.pixel_y != draw.pixel / desc.width
-    {
-        return Err(RenderError::Render(
-            "inverse edge preflight camera provenance did not match the selected draw".into(),
-        ));
+    reject_if! {
+        camera.width != desc.width
+            || camera.height != desc.height
+            || camera.pixel_x != draw.pixel % desc.width
+            || camera.pixel_y != draw.pixel / desc.width => RenderError::render(
+                "inverse edge preflight camera provenance did not match the selected draw",
+            ),
     }
     let omega = provenance.sun_direction.map(f64::from);
     let slice = SceneSliceInput {
@@ -1566,11 +1048,9 @@ fn prepare_edge_chunks(
         tmax: 1e30,
         normal_offset: 1e-3,
     };
-    let events = certify_scene_slice(&slice).map_err(|e| {
-        RenderError::Render(format!(
-            "inverse shadow-boundary certificate rejected: {e:?}"
-        ))
-    })?;
+    let events = certify_scene_slice(&slice).map_err(format_error!(block e => RenderError::Render;
+        "inverse shadow-boundary certificate rejected: {e:?}"
+    ))?;
     let projected = project_gpu_events(
         &events,
         &slice.camera,
@@ -1583,24 +1063,18 @@ fn prepare_edge_chunks(
         },
     )
     .map_err(|e| RenderError::Render(format!("inverse event projection rejected: {e:?}")))?;
-    if projected.is_empty() {
-        return Ok((projected, Vec::new()));
-    }
+    return_if!(projected.is_empty() => Ok((projected, Vec::new())));
     let max_records = (u64::from(device.limits().max_storage_buffer_binding_size)
         / EDGE_EVENT_STRIDE)
         .min(u64::from(device.limits().max_storage_buffer_binding_size) / EDGE_AUDIT_STRIDE)
         .min(u64::from(u32::MAX)) as usize;
-    if max_records == 0 {
-        return Err(RenderError::Render(
-            "inverse event record exceeds adapter storage binding size".into(),
-        ));
-    }
+    reject_if!(max_records == 0 =>
+        RenderError::render("inverse event record exceeds adapter storage binding size"));
     let mut chunks = Vec::new();
     let mut event_start = 0usize;
     for projected_chunk in projected.chunks(max_records) {
-        let event_end = event_start
-            .checked_add(projected_chunk.len())
-            .ok_or_else(|| RenderError::Render("inverse event range overflow".into()))?;
+        let event_end = event_start.checked_add(projected_chunk.len())
+            .or_render_error("inverse event range overflow")?;
         chunks.push(create_edge_chunk(
             device,
             desc,
@@ -1739,19 +1213,22 @@ fn prepare_edge_chunks_for_test(
 ///
 /// Returns (mean-image loss, mean per-texel albedo gradient, mean scalar
 /// gradients) — gradient sums are divided by the seed count.
-#[allow(clippy::too_many_arguments)]
 fn eval_seed_set(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    desc: &InverseSolveDesc,
-    pipes: &InversePipelines,
-    scene: &InverseSceneGpu,
-    bufs: &InverseBuffers,
+    evaluation: InverseEvaluation<'_>,
     params: &InverseParams,
     albedo: &[f32],
     mode: EvalMode,
     seeds: &[u32],
 ) -> Result<(f32, Vec<f32>, Vec<f32>, Option<EdgeAuditEvidence>), RenderError> {
+    use crate::core::gpu_types::descriptor;
+    let InverseEvaluation {
+        device,
+        queue,
+        desc,
+        pipes,
+        scene,
+        bufs,
+    } = evaluation;
     let reps = seeds.len().max(1) as u32;
     let wg_x = desc.width.div_ceil(8);
     let wg_y = desc.height.div_ceil(8);
@@ -1800,6 +1277,18 @@ fn eval_seed_set(
         }
     };
 
+    let encode_main_pass = |enc: &mut wgpu::CommandEncoder,
+                            label: &str,
+                            pipeline: &wgpu::ComputePipeline,
+                            frame: u32,
+                            [x, y, z]: [u32; 3]| {
+        let mut pass = enc.begin_compute_pass(&descriptor::compute_pass(label));
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &scene.g0_frames[frame as usize], &[]);
+        bind_groups!(pass; 1 => &scene.g1, 2 => &scene.g2, 3 => &scene.g3);
+        pass.dispatch_workgroups(x, y, z);
+    };
+
     // One frame of the real forward chain; `snap` records the reservoir
     // state into whist and `publish` refreshes out_tex (skipped outside
     // Render — the loss consumes accum_hdr/mean, not the display texel).
@@ -1808,64 +1297,30 @@ fn eval_seed_set(
                        snap: bool,
                        publish: bool,
                        score_gradients: bool| {
+        encode_main_pass(enc, "inv-terrain", &pipes.terrain, f, [wg_x, wg_y, 1]);
+        apply_if!(snap => encode_main_pass(enc, "inv-wsnap", &pipes.wsnap, f, [px_x, px_y, 1]));
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-terrain"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.terrain);
-            pass.set_bind_group(0, &scene.g0_frames[f as usize], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
-        if snap {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-wsnap"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.wsnap);
-            pass.set_bind_group(0, &scene.g0_frames[f as usize], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(px_x, px_y, 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-restir-temporal"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("inv-restir-temporal"));
             pass.set_pipeline(&pipes.restir_temporal);
             pass.set_bind_group(0, &scene.restir_g0_frames[f as usize], &[]);
-            pass.set_bind_group(1, &scene.restir_empty_g1, &[]);
-            pass.set_bind_group(2, &scene.restir_temporal_g2, &[]);
+            bind_groups!(pass; 1 => &scene.restir_empty_g1, 2 => &scene.restir_temporal_g2);
             pass.dispatch_workgroups(px_x, px_y, 1);
         }
         if desc.spatial_reuse {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-restir-spatial"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("inv-restir-spatial"));
             pass.set_pipeline(&pipes.restir_spatial);
             pass.set_bind_group(0, &scene.restir_g0_frames[f as usize], &[]);
-            pass.set_bind_group(1, &scene.restir_spatial_g1, &[]);
-            pass.set_bind_group(2, &scene.restir_spatial_g2, &[]);
+            bind_groups!(pass; 1 => &scene.restir_spatial_g1, 2 => &scene.restir_spatial_g2);
             pass.dispatch_workgroups(px_x, px_y, 1);
             drop(pass);
             if score_gradients && desc.score_correction {
                 // Spectral spatial reuse redraws a channel once per eligible
                 // pixel. The resulting sample is in prev until the next frame.
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("inv-score-spatial"),
-                    timestamp_writes: None,
-                });
+                let mut pass =
+                    enc.begin_compute_pass(&descriptor::compute_pass("inv-score-spatial"));
                 pass.set_pipeline(&pipes.score_spatial);
                 pass.set_bind_group(0, &scene.g0_frames[f as usize], &[]);
-                pass.set_bind_group(1, &scene.g1, &[]);
-                pass.set_bind_group(2, &scene.g2_score_spatial, &[]);
-                pass.set_bind_group(3, &scene.g3, &[]);
+                bind_groups!(pass; 1 => &scene.g1, 2 => &scene.g2_score_spatial, 3 => &scene.g3);
                 pass.dispatch_workgroups(px_x, px_y, 1);
             }
         } else {
@@ -1874,49 +1329,23 @@ fn eval_seed_set(
         if score_gradients && desc.score_correction {
             // Both the fresh candidate and the temporal output remain live.
             // The score kernel omits candidates erased by spatial self-redraw.
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-score-candidate"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("inv-score-candidate"));
             pass.set_pipeline(&pipes.score_candidate);
             pass.set_bind_group(0, &scene.g0_frames[f as usize], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2_score_candidate, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
+            bind_groups!(pass; 1 => &scene.g1, 2 => &scene.g2_score_candidate, 3 => &scene.g3);
             pass.dispatch_workgroups(px_x, px_y, 1);
         }
-        if publish {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-terrain-publish"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.terrain_publish);
-            pass.set_bind_group(0, &scene.g0_frames[f as usize], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
+        apply_if!(publish =>
+            encode_main_pass(enc, "inv-terrain-publish", &pipes.terrain_publish, f, [wg_x, wg_y, 1]));
     };
     let pixel_clear = |enc: &mut wgpu::CommandEncoder, label: &'static str| {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(label),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipes.clear);
-        pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-        pass.set_bind_group(1, &scene.g1, &[]);
-        pass.set_bind_group(2, &scene.g2, &[]);
-        pass.set_bind_group(3, &scene.g3, &[]);
-        pass.dispatch_workgroups(px_x, px_y, 1);
+        encode_main_pass(enc, label, &pipes.clear, 0, [px_x, px_y, 1]);
     };
 
     if mode == EvalMode::Render {
         scene.upload_params(queue, desc, params, albedo);
         reseed(seeds.first().copied().unwrap_or(desc.seed));
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inv-render-enc"),
-        });
+        let mut enc = labeled_encoder(device, "inv-render-enc");
         pixel_clear(&mut enc, "inv-clear");
         for f in 0..scene.frames {
             frame_chain(&mut enc, f, false, true, false);
@@ -1929,21 +1358,14 @@ fn eval_seed_set(
     // whole replicate set.
     scene.upload_params(queue, desc, params, albedo);
     {
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inv-clear-grad-enc"),
-        });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-clear-grad"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.clear_grad);
-            pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(gclr_x, gclr_y, 1);
-        }
+        let mut enc = labeled_encoder(device, "inv-clear-grad-enc");
+        encode_main_pass(
+            &mut enc,
+            "inv-clear-grad",
+            &pipes.clear_grad,
+            0,
+            [gclr_x, gclr_y, 1],
+        );
         queue.submit([enc.finish()]);
     }
 
@@ -1951,45 +1373,25 @@ fn eval_seed_set(
     for (ord, &seed) in seeds.iter().enumerate() {
         scene.upload_inv_params(queue, desc, params, ord as u32, reps, true);
         reseed(seed);
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inv-fwd-enc"),
-        });
+        let mut enc = labeled_encoder(device, "inv-fwd-enc");
         pixel_clear(&mut enc, "inv-clear");
         for f in 0..scene.frames {
             frame_chain(&mut enc, f, false, false, false);
         }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-accum-mean"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.accum_mean);
-            pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(px_x, px_y, 1);
-        }
+        encode_main_pass(
+            &mut enc,
+            "inv-accum-mean",
+            &pipes.accum_mean,
+            0,
+            [px_x, px_y, 1],
+        );
         queue.submit([enc.finish()]);
     }
 
     // Phase B: one loss pass on the replicate-mean image.
     {
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inv-loss-enc"),
-        });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-loss"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.loss);
-            pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
+        let mut enc = labeled_encoder(device, "inv-loss-enc");
+        encode_main_pass(&mut enc, "inv-loss", &pipes.loss, 0, [wg_x, wg_y, 1]);
         queue.submit([enc.finish()]);
     }
 
@@ -2001,28 +1403,17 @@ fn eval_seed_set(
     // this token bit-for-bit.
     let edge_work = if let Some(draw) = edge_draw {
         let probe = prepare_edge_probe(device, desc, pipes, scene, bufs, params, reps, draw)?;
-        let selected_seed = seeds
-            .get(draw.selected_rep as usize)
-            .copied()
-            .ok_or_else(|| {
-                RenderError::Render("inverse edge selected replica is unavailable".into())
-            })?;
+        let selected_seed = seeds.get(draw.selected_rep as usize).copied()
+            .or_render_error("inverse edge selected replica is unavailable")?;
         reseed(selected_seed);
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inv-edge-provenance-enc"),
-        });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-edge-provenance-replay-clear"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipes.replay_clear);
-            pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &scene.g2, &[]);
-            pass.set_bind_group(3, &scene.g3, &[]);
-            pass.dispatch_workgroups(px_x, px_y, 1);
-        }
+        let mut enc = labeled_encoder(device, "inv-edge-provenance-enc");
+        encode_main_pass(
+            &mut enc,
+            "inv-edge-provenance-replay-clear",
+            &pipes.replay_clear,
+            0,
+            [px_x, px_y, 1],
+        );
         enc.clear_buffer(&probe._audit, 0, None);
         enc.clear_buffer(&probe._edge_sum, 0, None);
         let mut base = 0u32;
@@ -2032,15 +1423,10 @@ fn eval_seed_set(
             for frame in base..end {
                 frame_chain(&mut enc, frame, true, false, false);
             }
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("inv-edge-provenance"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("inv-edge-provenance"));
             pass.set_pipeline(&pipes.edge);
             pass.set_bind_group(0, &probe.g0_tiles[tile_index], &[]);
-            pass.set_bind_group(1, &scene.g1, &[]);
-            pass.set_bind_group(2, &probe.g2, &[]);
-            pass.set_bind_group(3, &scene.g3_edge, &[]);
+            bind_groups!(pass; 1 => &scene.g1, 2 => &probe.g2, 3 => &scene.g3_edge);
             let (ex, ey) = fold_1d(u64::from(probe.count));
             pass.dispatch_workgroups(ex, ey, 1);
             tile_index += 1;
@@ -2067,21 +1453,14 @@ fn eval_seed_set(
     if mode == EvalMode::Full {
         for (rep_ord, &seed) in seeds.iter().enumerate() {
             reseed(seed);
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("inv-adj-enc"),
-            });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("inv-replay-clear"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&pipes.replay_clear);
-                pass.set_bind_group(0, &scene.g0_frames[0], &[]);
-                pass.set_bind_group(1, &scene.g1, &[]);
-                pass.set_bind_group(2, &scene.g2, &[]);
-                pass.set_bind_group(3, &scene.g3, &[]);
-                pass.dispatch_workgroups(px_x, px_y, 1);
-            }
+            let mut enc = labeled_encoder(device, "inv-adj-enc");
+            encode_main_pass(
+                &mut enc,
+                "inv-replay-clear",
+                &pipes.replay_clear,
+                0,
+                [px_x, px_y, 1],
+            );
             if let Some(work) = &edge_work {
                 if rep_ord as u32 == work.selected_rep {
                     // Every event writes exactly once in its matching replay
@@ -2106,29 +1485,17 @@ fn eval_seed_set(
                     // live whist window [f_end - f_end%K, f_end] from
                     // uniforms.frame_index.
                     let f_end = end - 1;
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("inv-shade"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&pipes.shade);
-                    pass.set_bind_group(0, &scene.g0_frames[f_end as usize], &[]);
-                    pass.set_bind_group(1, &scene.g1, &[]);
-                    pass.set_bind_group(2, &scene.g2, &[]);
-                    pass.set_bind_group(3, &scene.g3, &[]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    encode_main_pass(&mut enc, "inv-shade", &pipes.shade, f_end, [wg_x, wg_y, 1]);
                 }
                 if let Some(work) = &edge_work {
                     if rep_ord as u32 == work.selected_rep {
                         for chunk in &work.chunks {
-                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                label: Some("inv-certified-edge"),
-                                timestamp_writes: None,
-                            });
+                            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass(
+                                "inv-certified-edge",
+                            ));
                             pass.set_pipeline(&pipes.edge);
                             pass.set_bind_group(0, &chunk.g0_tiles[tile_index], &[]);
-                            pass.set_bind_group(1, &scene.g1, &[]);
-                            pass.set_bind_group(2, &chunk.g2, &[]);
-                            pass.set_bind_group(3, &scene.g3_edge, &[]);
+                            bind_groups!(pass; 1 => &scene.g1, 2 => &chunk.g2, 3 => &scene.g3_edge);
                             let (ex, ey) = fold_1d(u64::from(chunk.count));
                             pass.dispatch_workgroups(ex, ey, 1);
                         }
@@ -2148,21 +1515,17 @@ fn eval_seed_set(
     let u32_bytes = 8 * 4 + px * 4 + bufs.texels * 16;
     let raw = read_buffer(device, queue, &bufs.u32_buf, 0, u32_bytes)?;
     let edge_rejection = u32::from_le_bytes(raw[28..32].try_into().unwrap());
-    if edge_rejection != 0 {
-        return Err(RenderError::Render(format!(
+    reject_if!(edge_rejection != 0 =>
+        RenderError::Render(format!(
             "inverse certified edge replay rejected GPU event (flags {edge_rejection:#x})"
         )));
-    }
     let (mut edge_audit_evidence, validated_edge_accumulator) = if let Some(work) = &edge_work {
         let terrain = scene.terrain.uniforms(desc.spp, 32);
         let mut evidence = EdgeAuditEvidence::default();
         let mut accumulator = ValidatedEdgeAccumulator::empty();
         for chunk in &work.chunks {
-            let audit_bytes = u64::from(chunk.count)
-                .checked_mul(EDGE_AUDIT_STRIDE)
-                .ok_or_else(|| {
-                    RenderError::Render("inverse edge audit readback size overflow".into())
-                })?;
+            let audit_bytes = u64::from(chunk.count).checked_mul(EDGE_AUDIT_STRIDE)
+                .or_render_error("inverse edge audit readback size overflow")?;
             let audit_raw = read_buffer(device, queue, &chunk._audit, 0, audit_bytes)?;
             let audits = decode_gpu_audit_bytes(&audit_raw).map_err(|e| {
                 RenderError::Render(format!("inverse edge GPU audit decode rejected: {e:?}"))
@@ -2179,12 +1542,8 @@ fn eval_seed_set(
                 )
             });
             let selected_seed =
-                seeds
-                    .get(work.selected_rep as usize)
-                    .copied()
-                    .ok_or_else(|| {
-                        RenderError::Render("inverse edge selected replica is unavailable".into())
-                    })?;
+                seeds.get(work.selected_rep as usize).copied()
+                    .or_render_error("inverse edge selected replica is unavailable")?;
             let source_ubo = frame_uniforms(desc, work.provenance.frame, selected_seed);
             let source_length = (params.sun_dir[0] * params.sun_dir[0]
                 + params.sun_dir[1] * params.sun_dir[1]
@@ -2192,11 +1551,7 @@ fn eval_seed_set(
                 .sqrt()
                 .max(1e-8);
             let source_light_direction = params.sun_dir.map(|value| value / source_length);
-            let source_light_color = [
-                params.sun_intensity * desc.sun_color[0],
-                params.sun_intensity * desc.sun_color[1],
-                params.sun_intensity * desc.sun_color[2],
-            ];
+            let source_light_color = [0, 1, 2].map(|i| params.sun_intensity * desc.sun_color[i]);
             let ctx = GpuAuditContext {
                 terrain_width: desc.dem_width as usize,
                 terrain_height: desc.dem_height as usize,
@@ -2253,11 +1608,9 @@ fn eval_seed_set(
                 bound.max_loss_interval_width,
                 bound.accumulation_rounding_bound,
             );
-            accumulator.push_chunk(&bound).map_err(|e| {
-                RenderError::Render(format!(
-                    "inverse edge host accumulation rejected validated chunk: {e:?}"
-                ))
-            })?;
+            accumulator.push_chunk(&bound).map_err(format_error!(block e => RenderError::Render;
+                "inverse edge host accumulation rejected validated chunk: {e:?}"
+            ))?;
             evidence.observe(bound);
         }
         evidence.observe_host_accumulator(&accumulator);
@@ -2266,26 +1619,22 @@ fn eval_seed_set(
         (None, ValidatedEdgeAccumulator::empty())
     };
     let mut scalars = decode_scalars(&raw[..(8 * 4)]);
-    if !scalars[6].is_finite() || scalars[6] != 0.0 {
-        return Err(RenderError::Render(format!(
+    reject_if!(!scalars[6].is_finite() || scalars[6] != 0.0 =>
+        RenderError::Render(format!(
             "inverse gradient rejected {} non-finite GPU contributions",
             scalars[6]
         )));
-    }
     if edge_work.is_some() {
         let smooth_sun = [scalars[0], scalars[1], scalars[2]];
         let (combined_sun, rounding_bound) =
             combine_smooth_and_validated_edge(smooth_sun, &validated_edge_accumulator).map_err(
-                |e| {
-                    RenderError::Render(format!(
-                        "inverse final scalar/validated-edge combination rejected: {e:?}"
-                    ))
-                },
+                format_error!(block e => RenderError::Render;
+                    "inverse final scalar/validated-edge combination rejected: {e:?}"
+                ),
             )?;
         scalars[..3].copy_from_slice(&combined_sun);
-        if let Some(evidence) = &mut edge_audit_evidence {
-            evidence.final_scalar_add_rounding_bound = rounding_bound;
-        }
+        apply_if!(let Some(evidence) = &mut edge_audit_evidence =>
+            evidence.final_scalar_add_rounding_bound = rounding_bound);
     }
     let loss_region = &raw[(8 * 4)..(8 * 4) + (px as usize) * 4];
     let mean_loss = loss_region
@@ -2295,28 +1644,22 @@ fn eval_seed_set(
         / px as f64;
     let dalbedo_region = &raw[(8 * 4) + (px as usize) * 4..];
     let inv_r = 1.0 / reps as f32;
-    let d_albedo: Vec<f32> = dalbedo_region
-        .chunks_exact(16)
-        .flat_map(|t| {
-            [
-                f32::from_le_bytes([t[0], t[1], t[2], t[3]]) * inv_r,
-                f32::from_le_bytes([t[4], t[5], t[6], t[7]]) * inv_r,
-                f32::from_le_bytes([t[8], t[9], t[10], t[11]]) * inv_r,
-            ]
-        })
-        .collect();
+    let d_albedo: Vec<f32> = crate::util::flat_map_collect(dalbedo_region.chunks_exact(16), |t| {
+        [
+            f32::from_le_bytes([t[0], t[1], t[2], t[3]]) * inv_r,
+            f32::from_le_bytes([t[4], t[5], t[6], t[7]]) * inv_r,
+            f32::from_le_bytes([t[8], t[9], t[10], t[11]]) * inv_r,
+        ]
+    });
     let scalars: Vec<f32> = if edge_work.is_some() {
         let (scaled_sun, rounding_bound) =
             scale_validated_sun_gradient([scalars[0], scalars[1], scalars[2]], reps).map_err(
-                |e| {
-                    RenderError::Render(format!(
-                        "inverse final validated-edge replicate scaling rejected: {e:?}"
-                    ))
-                },
+                format_error!(block e => RenderError::Render;
+                    "inverse final validated-edge replicate scaling rejected: {e:?}"
+                ),
             )?;
-        if let Some(evidence) = &mut edge_audit_evidence {
-            evidence.final_scalar_scale_rounding_bound = rounding_bound;
-        }
+        apply_if!(let Some(evidence) = &mut edge_audit_evidence =>
+            evidence.final_scalar_scale_rounding_bound = rounding_bound);
         let mut result = Vec::with_capacity(scalars.len());
         result.extend(scaled_sun);
         result.extend(scalars[3..].iter().map(|value| value * inv_r));
@@ -2328,62 +1671,84 @@ fn eval_seed_set(
 }
 
 /// Single-seed eval — convenience wrapper for tests and the Render path.
-#[allow(clippy::too_many_arguments)]
-fn eval_pass(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    desc: &InverseSolveDesc,
-    pipes: &InversePipelines,
-    scene: &InverseSceneGpu,
-    bufs: &InverseBuffers,
-    params: &InverseParams,
-    albedo: &[f32],
-    mode: EvalMode,
-    seed: u32,
-) -> Result<(f32, Vec<f32>, Vec<f32>), RenderError> {
-    let (loss, albedo_gradient, scalar_gradient, _) = eval_seed_set(
-        device,
-        queue,
-        desc,
-        pipes,
-        scene,
-        bufs,
-        params,
-        albedo,
-        mode,
-        &[seed],
-    )?;
-    Ok((loss, albedo_gradient, scalar_gradient))
+#[derive(Clone, Copy)]
+struct InverseEvaluation<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    desc: &'a InverseSolveDesc,
+    pipes: &'a InversePipelines,
+    scene: &'a InverseSceneGpu,
+    bufs: &'a InverseBuffers,
 }
 
-/// Test seam for the production edge-replay path.  It exposes only the
-/// post-validation witness summary, never a bypass around the certificate.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn eval_pass_with_edge_evidence(
+impl InverseEvaluation<'_> {
+    fn single(
+        self,
+        params: &InverseParams,
+        albedo: &[f32],
+        mode: EvalMode,
+        seed: u32,
+    ) -> Result<(f32, Vec<f32>, Vec<f32>), RenderError> {
+        let (loss, albedo_gradient, scalar_gradient, _) =
+            eval_seed_set(self, params, albedo, mode, &[seed])?;
+        Ok((loss, albedo_gradient, scalar_gradient))
+    }
+
+    /// Test seam for the production edge-replay path. It exposes only the
+    /// post-validation witness summary, never a bypass around the certificate.
+    #[cfg(test)]
+    fn with_edge_evidence(
+        self,
+        params: &InverseParams,
+        albedo: &[f32],
+        mode: EvalMode,
+        seed: u32,
+    ) -> Result<(f32, Vec<f32>, Vec<f32>, Option<EdgeAuditEvidence>), RenderError> {
+        eval_seed_set(self, params, albedo, mode, &[seed])
+    }
+
+    fn mean(
+        self,
+        params: &InverseParams,
+        albedo: &[f32],
+        mode: EvalMode,
+        replicates: u32,
+    ) -> Result<(f32, Vec<f32>, Vec<f32>), RenderError> {
+        let seeds: Vec<u32> = (0..replicates.max(1))
+            .map(|r| self.desc.seed.wrapping_add(r.wrapping_mul(0x9E37_79B9)))
+            .collect();
+        let (loss, albedo_gradient, scalar_gradient, _) =
+            eval_seed_set(self, params, albedo, mode, &seeds)?;
+        Ok((loss, albedo_gradient, scalar_gradient))
+    }
+
+    fn render_beauty(
+        self,
+        params: &InverseParams,
+        albedo: &[f32],
+    ) -> Result<(Vec<u8>, [f32; 3]), RenderError> {
+        self.single(params, albedo, EvalMode::Render, self.desc.seed)?;
+        read_beauty(self.device, self.queue, self.scene)
+    }
+}
+
+fn prepare_scene(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     desc: &InverseSolveDesc,
-    pipes: &InversePipelines,
-    scene: &InverseSceneGpu,
-    bufs: &InverseBuffers,
-    params: &InverseParams,
-    albedo: &[f32],
-    mode: EvalMode,
-    seed: u32,
-) -> Result<(f32, Vec<f32>, Vec<f32>, Option<EdgeAuditEvidence>), RenderError> {
-    eval_seed_set(
+) -> Result<(InversePipelines, InverseBuffers, InverseSceneGpu), RenderError> {
+    let pipes = InversePipelines::new(device)?;
+    let bufs = InverseBuffers::new(
         device,
         queue,
-        desc,
-        pipes,
-        scene,
-        bufs,
-        params,
-        albedo,
-        mode,
-        &[seed],
-    )
+        desc.width,
+        desc.height,
+        (desc.dem_width, desc.dem_height),
+        desc.frames.max(1).min(desc.tile_size.max(1)),
+        &desc.target_rgba,
+    )?;
+    let scene = InverseSceneGpu::new(device, queue, desc, &pipes, &bufs)?;
+    Ok((pipes, bufs, scene))
 }
 
 /// Readback the forward beauty (out_tex — Reinhard-space rgba16f, quantized
@@ -2487,11 +1852,7 @@ fn project_dir_grad(omega: [f32; 3], g: [f32; 3]) -> [f32; 3] {
         .max(1e-8);
     let u = [omega[0] / len, omega[1] / len, omega[2] / len];
     let dot = u[0] * g[0] + u[1] * g[1] + u[2] * g[2];
-    [
-        (g[0] - u[0] * dot) / len,
-        (g[1] - u[1] * dot) / len,
-        (g[2] - u[2] * dot) / len,
-    ]
+    [0, 1, 2].map(|i| (g[i] - u[i] * dot) / len)
 }
 
 /// Multi-replicate eval over well-separated deterministic stream seeds. The
@@ -2499,28 +1860,6 @@ fn project_dir_grad(omega: [f32; 3], g: [f32; 3]) -> [f32; 3] {
 /// is shaded against that shared mean. This is a repeatable finite sample
 /// of the expected finite-R loss, not an exact expectation. The seed set is
 /// fixed across iterations to keep the optimization landscape deterministic.
-#[allow(clippy::too_many_arguments)]
-fn eval_mean(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    desc: &InverseSolveDesc,
-    pipes: &InversePipelines,
-    scene: &InverseSceneGpu,
-    bufs: &InverseBuffers,
-    params: &InverseParams,
-    albedo: &[f32],
-    mode: EvalMode,
-    replicates: u32,
-) -> Result<(f32, Vec<f32>, Vec<f32>), RenderError> {
-    let seeds: Vec<u32> = (0..replicates.max(1))
-        .map(|r| desc.seed.wrapping_add(r.wrapping_mul(0x9E37_79B9)))
-        .collect();
-    let (loss, albedo_gradient, scalar_gradient, _) = eval_seed_set(
-        device, queue, desc, pipes, scene, bufs, params, albedo, mode, &seeds,
-    )?;
-    Ok((loss, albedo_gradient, scalar_gradient))
-}
-
 /// The DIFFERENTIA solver. Public entry used by `src/py_functions/inverse.rs`.
 pub fn solve(
     device: &wgpu::Device,
@@ -2549,26 +1888,21 @@ pub fn solve(
     begin_ledger_capture(&[allocation_owner.id()]);
     let _capture_guard = CaptureGuard;
 
-    let pipes = InversePipelines::new(device)?;
-    let bufs = InverseBuffers::new(
+    let (pipes, bufs, scene) = prepare_scene(device, queue, desc)?;
+    let evaluation = InverseEvaluation {
         device,
         queue,
-        desc.width,
-        desc.height,
-        (desc.dem_width, desc.dem_height),
-        desc.frames.max(1).min(desc.tile_size.max(1)),
-        &desc.target_rgba,
-    )?;
-    let scene = InverseSceneGpu::new(device, queue, desc, &pipes, &bufs)?;
+        desc,
+        pipes: &pipes,
+        scene: &scene,
+        bufs: &bufs,
+    };
 
     // --- mixed parameterization ---
     // Albedo and intensity live in log space (positivity + multiplicative
     // geometry); sun direction on the unit sphere; turbidity linear.
-    let mut log_alb: Vec<f32> = desc
-        .init_albedo
-        .iter()
-        .map(|v| v.clamp(ALBEDO_MIN, ALBEDO_MAX).ln())
-        .collect();
+    let mut log_alb: Vec<f32> =
+        crate::util::map_collect(desc.init_albedo.iter(), |v| v.clamp(ALBEDO_MIN, ALBEDO_MAX).ln());
     let init_log_alb: Vec<f32> = log_alb.clone();
     let mut sun_dir = {
         let mut p = desc.init;
@@ -2651,24 +1985,11 @@ pub fn solve(
 
     for it in 0..desc.iters {
         iters_run = it + 1;
-        let (loss, d_albedo, scalars) = eval_mean(
-            device,
-            queue,
-            desc,
-            &pipes,
-            &scene,
-            &bufs,
-            &params,
-            &albedo,
-            EvalMode::Full,
-            GRAD_REPLICATES,
-        )?;
+        let (loss, d_albedo, scalars) =
+            evaluation.mean(&params, &albedo, EvalMode::Full, GRAD_REPLICATES)?;
         loss_history.push(loss);
-        if !loss.is_finite() {
-            return Err(RenderError::Render(format!(
-                "inverse solve produced non-finite loss at iteration {it}"
-            )));
-        }
+        reject_if!(!loss.is_finite() =>
+            RenderError::Render(format!("inverse solve produced non-finite loss at iteration {it}")));
 
         // Improvement + checkpoint bookkeeping BEFORE the Adam step — the
         // loss was measured at the current (pre-update) parameters.
@@ -2695,11 +2016,8 @@ pub fn solve(
         // dL/d(log I) = I * dL/dI.
         let log_lo = ALBEDO_MIN.ln();
         let log_hi = ALBEDO_MAX.ln();
-        let g_logalb: Vec<f32> = d_albedo
-            .iter()
-            .zip(albedo.iter())
-            .map(|(g, a)| g * a)
-            .collect();
+        let g_logalb: Vec<f32> =
+            crate::util::map_collect(d_albedo.iter().zip(albedo.iter()), |(g, a)| g * a);
         if it < warmup_iters {
             // Stage A: optimize only the global per-channel offset; the
             // frozen pattern keeps the scalars honest while the offset
@@ -2811,22 +2129,9 @@ pub fn solve(
                     sun_intensity: cand.exp().clamp(1e-3, SUN_INTENSITY_MAX),
                     turbidity: tau,
                 };
-                let (l, _, _) = eval_mean(
-                    device,
-                    queue,
-                    desc,
-                    &pipes,
-                    &scene,
-                    &bufs,
-                    &p,
-                    &albedo,
-                    EvalMode::LossOnly,
-                    GRAD_REPLICATES,
-                )?;
-                if l.is_finite() && l < best_probe {
-                    best_probe = l;
-                    best_theta = cand;
-                }
+                let (l, _, _) =
+                    evaluation.mean(&p, &albedo, EvalMode::LossOnly, GRAD_REPLICATES)?;
+                apply_if!(all l.is_finite() && l < best_probe; best_probe = l, best_theta = cand);
             }
             theta_i = best_theta;
             params.sun_intensity = theta_i.exp().clamp(SUN_INTENSITY_MIN, SUN_INTENSITY_MAX);
@@ -2864,13 +2169,7 @@ pub fn solve(
                 .clamp(SUN_INTENSITY_MIN, SUN_INTENSITY_MAX),
             turbidity: (tau_avg * inv_n).clamp(TURBIDITY_MIN, TURBIDITY_MAX),
         };
-        let (avg_loss, _, _) = eval_mean(
-            device,
-            queue,
-            desc,
-            &pipes,
-            &scene,
-            &bufs,
+        let (avg_loss, _, _) = evaluation.mean(
             &avg_params,
             &avg_albedo,
             EvalMode::LossOnly,
@@ -2889,30 +2188,17 @@ pub fn solve(
     }
 
     // Recovered beauty: one primal render at the final parameters.
-    eval_pass(
-        device,
-        queue,
-        desc,
-        &pipes,
-        &scene,
-        &bufs,
-        &params,
-        &albedo,
-        EvalMode::Render,
-        desc.seed,
-    )?;
-    let (rgba, _mean) = read_beauty(device, queue, &scene)?;
+    let (rgba, _mean) = evaluation.render_beauty(&params, &albedo)?;
 
     // Solve-scoped peak host-visible bytes from the ledger capture: every
     // tracked allocation in this solve is owner-tagged. This includes
     // MAP_READ staging buffers and the certified-event CPU workspaces.
     let report = finish_ledger_capture();
     let peak = report.peak_host_visible_bytes;
-    if peak > INVERSE_HOST_BUDGET {
-        return Err(RenderError::Render(format!(
+    reject_if!(peak > INVERSE_HOST_BUDGET =>
+        RenderError::Render(format!(
             "inverse solve exceeded the {INVERSE_HOST_BUDGET}-byte host-visible budget (peak {peak})"
         )));
-    }
 
     Ok(InverseSolveOutput {
         albedo,
@@ -2937,30 +2223,16 @@ pub fn render_primal(
     albedo: &[f32],
 ) -> Result<(Vec<u8>, Vec<f32>), RenderError> {
     validate_solve_desc(desc)?;
-    let pipes = InversePipelines::new(device)?;
-    let bufs = InverseBuffers::new(
-        device,
-        queue,
-        desc.width,
-        desc.height,
-        (desc.dem_width, desc.dem_height),
-        desc.frames.max(1).min(desc.tile_size.max(1)),
-        &desc.target_rgba,
-    )?;
-    let scene = InverseSceneGpu::new(device, queue, desc, &pipes, &bufs)?;
-    eval_pass(
+    let (pipes, bufs, scene) = prepare_scene(device, queue, desc)?;
+    let evaluation = InverseEvaluation {
         device,
         queue,
         desc,
-        &pipes,
-        &scene,
-        &bufs,
-        params,
-        albedo,
-        EvalMode::Render,
-        desc.seed,
-    )?;
-    let (rgba, mean) = read_beauty(device, queue, &scene)?;
+        pipes: &pipes,
+        scene: &scene,
+        bufs: &bufs,
+    };
+    let (rgba, mean) = evaluation.render_beauty(params, albedo)?;
     Ok((rgba, mean.to_vec()))
 }
 
@@ -3037,39 +2309,45 @@ mod tests {
         scene: InverseSceneGpu,
     }
 
+    impl Fixture {
+        fn evaluation(&self) -> InverseEvaluation<'_> {
+            InverseEvaluation {
+                device: &self.device,
+                queue: &self.queue,
+                desc: &self.desc,
+                pipes: &self.pipes,
+                scene: &self.scene,
+                bufs: &self.bufs,
+            }
+        }
+    }
+
     /// Build a fixture and synthesize the target at `target_params` through
     /// the same forward chain the solve uses (the Rust-side FD tests measure
     /// the realized loss; the Python gate renders its target through the
     /// independent forward renderer instead).
     fn fixture(desc: &InverseSolveDesc, target_params: &InverseParams) -> Option<Fixture> {
         let (device, queue) = gpu()?;
-        let pipes = InversePipelines::new(&device).expect("pipelines");
-        let bufs = InverseBuffers::new(
-            &device,
-            &queue,
-            desc.width,
-            desc.height,
-            (desc.dem_width, desc.dem_height),
-            desc.frames.max(1).min(desc.tile_size.max(1)),
-            &desc.target_rgba,
-        )
-        .expect("bufs");
-        let scene = InverseSceneGpu::new(&device, &queue, desc, &pipes, &bufs).expect("scene");
+        let (pipes, bufs, scene) =
+            prepare_scene(&device, &queue, desc).expect("inverse test resources");
         // Synthesize the observed beauty at the perturbed parameters, then
         // upload it as the target texture.
-        eval_pass(
-            &device,
-            &queue,
+        let evaluation = InverseEvaluation {
+            device: &device,
+            queue: &queue,
             desc,
-            &pipes,
-            &scene,
-            &bufs,
-            target_params,
-            &desc.init_albedo,
-            EvalMode::Render,
-            desc.seed,
-        )
-        .expect("target render");
+            pipes: &pipes,
+            scene: &scene,
+            bufs: &bufs,
+        };
+        evaluation
+            .single(
+                target_params,
+                &desc.init_albedo,
+                EvalMode::Render,
+                desc.seed,
+            )
+            .expect("target render");
         let (rgba, _) = read_beauty(&device, &queue, &scene).expect("read beauty");
         bufs.upload_target(&queue, desc.width, desc.height, &rgba);
         Some(Fixture {
@@ -3136,24 +2414,22 @@ mod tests {
         audit: &geometry_cert::GpuAuditRecord,
     ) {
         let pixel = event.record.ids[0];
-        let lit = independent_gpu_loss_from_linear(
-            fx,
-            pixel,
-            [
-                audit.lit_linear[0],
-                audit.lit_linear[1],
-                audit.lit_linear[2],
-            ],
-        );
-        let shadow = independent_gpu_loss_from_linear(
-            fx,
-            pixel,
-            [
-                audit.shadow_linear[0],
-                audit.shadow_linear[1],
-                audit.shadow_linear[2],
-            ],
-        );
+        repeat_calls! { bind [function independent_gpu_loss_from_linear; before (fx, pixel)];
+            lit => (
+                [
+                    audit.lit_linear[0],
+                    audit.lit_linear[1],
+                    audit.lit_linear[2],
+                ],
+            ),
+            shadow => (
+                [
+                    audit.shadow_linear[0],
+                    audit.shadow_linear[1],
+                    audit.shadow_linear[2],
+                ],
+            ),
+        };
         assert_eq!(
             lit.to_bits(),
             audit.loss_jump[0].to_bits(),
@@ -3186,13 +2462,7 @@ mod tests {
         let Some(fx) = fixture(&desc, &target_params) else {
             return; // no GPU on this host
         };
-        let (_, d_alb, scalars) = eval_pass(
-            &fx.device,
-            &fx.queue,
-            &fx.desc,
-            &fx.pipes,
-            &fx.scene,
-            &fx.bufs,
+        let (_, d_alb, scalars) = fx.evaluation().single(
             &fx.desc.init,
             &fx.desc.init_albedo,
             EvalMode::Full,
@@ -3200,13 +2470,7 @@ mod tests {
         )
         .expect("analytic");
         let loss_of = |p: &InverseParams, alb: &[f32]| -> f32 {
-            eval_pass(
-                &fx.device,
-                &fx.queue,
-                &fx.desc,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
+            fx.evaluation().single(
                 p,
                 alb,
                 EvalMode::LossOnly,
@@ -3383,19 +2647,15 @@ mod tests {
                 "{name}: edge chunks {:?}",
                 probe.2.iter().map(|c| c.count).collect::<Vec<_>>()
             );
-            let (_, _, with_edge, edge_evidence) = eval_pass_with_edge_evidence(
-                &fx.device,
-                &fx.queue,
-                &fx.desc,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
-                &fx.desc.init,
-                &fx.desc.init_albedo,
-                EvalMode::Full,
-                fx.desc.seed,
-            )
-            .expect("certified edge evaluation");
+            let (_, _, with_edge, edge_evidence) = fx
+                .evaluation()
+                .with_edge_evidence(
+                    &fx.desc.init,
+                    &fx.desc.init_albedo,
+                    EvalMode::Full,
+                    fx.desc.seed,
+                )
+                .expect("certified edge evaluation");
             assert!(
                 with_edge[5] > 0.0,
                 "{name} event did not reach the GPU: {with_edge:?}"
@@ -3466,34 +2726,26 @@ mod tests {
                     let mut minus = oracle_desc.init;
                     plus.sun_dir[component] += step;
                     minus.sun_dir[component] -= step;
-                    let lp = eval_pass(
-                        &oracle_fx.device,
-                        &oracle_fx.queue,
-                        &oracle_fx.desc,
-                        &oracle_fx.pipes,
-                        &oracle_fx.scene,
-                        &oracle_fx.bufs,
-                        &plus,
-                        &oracle_fx.desc.init_albedo,
-                        EvalMode::LossOnly,
-                        oracle_fx.desc.seed,
-                    )
-                    .expect("one-sided plus")
-                    .0;
-                    let lm = eval_pass(
-                        &oracle_fx.device,
-                        &oracle_fx.queue,
-                        &oracle_fx.desc,
-                        &oracle_fx.pipes,
-                        &oracle_fx.scene,
-                        &oracle_fx.bufs,
-                        &minus,
-                        &oracle_fx.desc.init_albedo,
-                        EvalMode::LossOnly,
-                        oracle_fx.desc.seed,
-                    )
-                    .expect("one-sided minus")
-                    .0;
+                    let lp = oracle_fx
+                        .evaluation()
+                        .single(
+                            &plus,
+                            &oracle_fx.desc.init_albedo,
+                            EvalMode::LossOnly,
+                            oracle_fx.desc.seed,
+                        )
+                        .expect("one-sided plus")
+                        .0;
+                    let lm = oracle_fx
+                        .evaluation()
+                        .single(
+                            &minus,
+                            &oracle_fx.desc.init_albedo,
+                            EvalMode::LossOnly,
+                            oracle_fx.desc.seed,
+                        )
+                        .expect("one-sided minus")
+                        .0;
                     let jump = f64::from((lp - lm).abs());
                     assert!(jump.is_finite());
                     if requested_class {
@@ -3556,19 +2808,15 @@ mod tests {
             panic!("GPU required");
         };
         fx.bufs.upload_target(&fx.queue, 1, 1, &[0, 0, 0, 255]);
-        let (_, _, with_edge, evidence) = eval_pass_with_edge_evidence(
-            &fx.device,
-            &fx.queue,
-            &fx.desc,
-            &fx.pipes,
-            &fx.scene,
-            &fx.bufs,
-            &fx.desc.init,
-            &fx.desc.init_albedo,
-            EvalMode::Full,
-            fx.desc.seed,
-        )
-        .expect("mapped-environment certified edge evaluation");
+        let (_, _, with_edge, evidence) = fx
+            .evaluation()
+            .with_edge_evidence(
+                &fx.desc.init,
+                &fx.desc.init_albedo,
+                EvalMode::Full,
+                fx.desc.seed,
+            )
+            .expect("mapped-environment certified edge evaluation");
         assert!(
             with_edge[5] > 0.0,
             "mapped environment event did not reach GPU"
@@ -3647,19 +2895,15 @@ mod tests {
             }
             fx.bufs
                 .upload_target(&fx.queue, desc.width, desc.height, &black_target);
-            let (_, _, _with_edge, edge_evidence) = eval_pass_with_edge_evidence(
-                &fx.device,
-                &fx.queue,
-                &fx.desc,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
-                &fx.desc.init,
-                &fx.desc.init_albedo,
-                EvalMode::Full,
-                fx.desc.seed,
-            )
-            .expect("Gaussian full gradient");
+            let (_, _, _with_edge, edge_evidence) = fx
+                .evaluation()
+                .with_edge_evidence(
+                    &fx.desc.init,
+                    &fx.desc.init_albedo,
+                    EvalMode::Full,
+                    fx.desc.seed,
+                )
+                .expect("Gaussian full gradient");
             let edge_evidence = edge_evidence.expect("Gaussian edge witness");
             assert!(
                 edge_evidence.event_count > 0
@@ -3760,19 +3004,15 @@ mod tests {
                 numeric_projected.iter().any(|event| event.class == class),
                 "Gaussian {seed}: no-IBL certificate omitted {class:?}"
             );
-            let (_, _, _numeric_with_edge, numeric_evidence) = eval_pass_with_edge_evidence(
-                &numeric_fx.device,
-                &numeric_fx.queue,
-                &numeric_fx.desc,
-                &numeric_fx.pipes,
-                &numeric_fx.scene,
-                &numeric_fx.bufs,
-                &numeric_fx.desc.init,
-                &numeric_fx.desc.init_albedo,
-                EvalMode::Full,
-                numeric_fx.desc.seed,
-            )
-            .expect("Gaussian no-IBL full gradient");
+            let (_, _, _numeric_with_edge, numeric_evidence) = numeric_fx
+                .evaluation()
+                .with_edge_evidence(
+                    &numeric_fx.desc.init,
+                    &numeric_fx.desc.init_albedo,
+                    EvalMode::Full,
+                    numeric_fx.desc.seed,
+                )
+                .expect("Gaussian no-IBL full gradient");
             let numeric_evidence = numeric_evidence.expect("Gaussian no-IBL edge witness");
             assert_eq!(
                 numeric_evidence.event_count, numeric_evidence.accepted_camera_witness_count,
@@ -3801,34 +3041,26 @@ mod tests {
                     let mut minus = oracle_fx.desc.init;
                     plus.sun_dir[0] += step;
                     minus.sun_dir[0] -= step;
-                    let lp = eval_pass(
-                        &oracle_fx.device,
-                        &oracle_fx.queue,
-                        &oracle_fx.desc,
-                        &oracle_fx.pipes,
-                        &oracle_fx.scene,
-                        &oracle_fx.bufs,
-                        &plus,
-                        &oracle_fx.desc.init_albedo,
-                        EvalMode::LossOnly,
-                        oracle_fx.desc.seed,
-                    )
-                    .expect("Gaussian plus")
-                    .0;
-                    let lm = eval_pass(
-                        &oracle_fx.device,
-                        &oracle_fx.queue,
-                        &oracle_fx.desc,
-                        &oracle_fx.pipes,
-                        &oracle_fx.scene,
-                        &oracle_fx.bufs,
-                        &minus,
-                        &oracle_fx.desc.init_albedo,
-                        EvalMode::LossOnly,
-                        oracle_fx.desc.seed,
-                    )
-                    .expect("Gaussian minus")
-                    .0;
+                    let lp = oracle_fx
+                        .evaluation()
+                        .single(
+                            &plus,
+                            &oracle_fx.desc.init_albedo,
+                            EvalMode::LossOnly,
+                            oracle_fx.desc.seed,
+                        )
+                        .expect("Gaussian plus")
+                        .0;
+                    let lm = oracle_fx
+                        .evaluation()
+                        .single(
+                            &minus,
+                            &oracle_fx.desc.init_albedo,
+                            EvalMode::LossOnly,
+                            oracle_fx.desc.seed,
+                        )
+                        .expect("Gaussian minus")
+                        .0;
                     let jump = f64::from((lp - lm).abs());
                     assert!(
                         jump.is_finite() && jump > 0.0,
@@ -3910,28 +3142,22 @@ mod tests {
                 .find(|e| e.class == geometry_cert::EventClass::PerimeterX)
                 .expect("perimeter event with reservoir");
             assert_eq!(event.record.ids[1], 1, "second frame must be selected");
-            let (_, _, scalars) = eval_pass(
-                &fx.device,
-                &fx.queue,
-                &fx.desc,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
-                &fx.desc.init,
-                &fx.desc.init_albedo,
-                EvalMode::Full,
-                fx.desc.seed,
-            )
-            .expect("reservoir edge");
+            let (_, _, scalars) = fx
+                .evaluation()
+                .single(
+                    &fx.desc.init,
+                    &fx.desc.init_albedo,
+                    EvalMode::Full,
+                    fx.desc.seed,
+                )
+                .expect("reservoir edge");
             let mut no_edge = fx.desc.clone();
             no_edge.edge_term = false;
-            let (_, _, smooth) = eval_pass(
-                &fx.device,
-                &fx.queue,
-                &no_edge,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
+            let (_, _, smooth) = (InverseEvaluation {
+                desc: &no_edge,
+                ..fx.evaluation()
+            })
+            .single(
                 &fx.desc.init,
                 &fx.desc.init_albedo,
                 EvalMode::Full,
@@ -4189,18 +3415,11 @@ mod tests {
         let eval_scalars = |score: bool| -> Vec<f32> {
             let mut d = fx.desc.clone();
             d.score_correction = score;
-            eval_pass(
-                &fx.device,
-                &fx.queue,
-                &d,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
-                &fx.desc.init,
-                &fx.desc.init_albedo,
-                EvalMode::Full,
-                d.seed,
-            )
+            (InverseEvaluation {
+                desc: &d,
+                ..fx.evaluation()
+            })
+            .single(&fx.desc.init, &fx.desc.init_albedo, EvalMode::Full, d.seed)
             .expect("eval")
             .2
         };
@@ -4275,45 +3494,35 @@ mod tests {
                         pm.turbidity -= eps;
                     }
                 }
-                let lp = eval_pass(
-                    &fx_s.device,
-                    &fx_s.queue,
-                    &fx_s.desc,
-                    &fx_s.pipes,
-                    &fx_s.scene,
-                    &fx_s.bufs,
-                    &pp,
-                    &fx_s.desc.init_albedo,
-                    EvalMode::LossOnly,
-                    fx_s.desc.seed,
-                )
-                .expect("eval+")
-                .0;
-                let lm = eval_pass(
-                    &fx_s.device,
-                    &fx_s.queue,
-                    &fx_s.desc,
-                    &fx_s.pipes,
-                    &fx_s.scene,
-                    &fx_s.bufs,
-                    &pm,
-                    &fx_s.desc.init_albedo,
-                    EvalMode::LossOnly,
-                    fx_s.desc.seed,
-                )
-                .expect("eval-")
-                .0;
+                let lp = fx_s
+                    .evaluation()
+                    .single(
+                        &pp,
+                        &fx_s.desc.init_albedo,
+                        EvalMode::LossOnly,
+                        fx_s.desc.seed,
+                    )
+                    .expect("eval+")
+                    .0;
+                let lm = fx_s
+                    .evaluation()
+                    .single(
+                        &pm,
+                        &fx_s.desc.init_albedo,
+                        EvalMode::LossOnly,
+                        fx_s.desc.seed,
+                    )
+                    .expect("eval-")
+                    .0;
                 fd[k] += (lp - lm) / (2.0 * eps);
             }
             let mut ds = fx_s.desc.clone();
             ds.score_correction = true;
-            let sc = eval_pass(
-                &fx_s.device,
-                &fx_s.queue,
-                &ds,
-                &fx_s.pipes,
-                &fx_s.scene,
-                &fx_s.bufs,
+            let sc = (InverseEvaluation {
+                desc: &ds,
+                ..fx_s.evaluation()
+            })
+            .single(
                 &fx_s.desc.init,
                 &fx_s.desc.init_albedo,
                 EvalMode::Full,
@@ -4388,19 +3597,15 @@ mod tests {
             let mut d = desc.clone();
             d.tile_size = tile_size;
             let fx = fixture(&d, &target_params)?;
-            let (_l, a, s) = eval_pass(
-                &fx.device,
-                &fx.queue,
-                &fx.desc,
-                &fx.pipes,
-                &fx.scene,
-                &fx.bufs,
-                &fx.desc.init,
-                &fx.desc.init_albedo,
-                EvalMode::Full,
-                fx.desc.seed,
-            )
-            .expect("eval");
+            let (_l, a, s) = fx
+                .evaluation()
+                .single(
+                    &fx.desc.init,
+                    &fx.desc.init_albedo,
+                    EvalMode::Full,
+                    fx.desc.seed,
+                )
+                .expect("eval");
             Some((a, s))
         };
         // Untiled: K >= frames caches every frame's snapshot; tiled: K=8.

@@ -257,7 +257,7 @@ class MapPlate:
         """Render title text through the packaged native shaping pipeline."""
         if self._title is None:
             return None
-        from ._map_scene_render import _draw_text, _text_font_chain
+        from ._map_scene_render import _draw_plain_text, _text_font_chain
         from .text import shape
 
         font_size = self._title.font_size
@@ -275,13 +275,11 @@ class MapPlate:
             int(round(padding - float(font_size) - y0)),
         )
         layer = self._working_layer(image) if self.config.compositing_mode == "linear_light" else image
-        _draw_text(
+        _draw_plain_text(
             layer,
             self._title.text,
             anchor,
             color=self._title.color,
-            halo=(0, 0, 0, 0),
-            halo_width_px=0.0,
             font_size=float(font_size),
         )
         return layer

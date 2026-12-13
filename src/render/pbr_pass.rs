@@ -5,8 +5,7 @@
 
 #![cfg(all(feature = "enable-pbr", feature = "enable-tbn"))]
 
-use crate::core::error::RenderResult;
-use crate::core::material::{PbrLighting, PbrMaterial};
+use crate::core::{error::RenderResult, material::{PbrLighting, PbrMaterial}};
 use crate::pipeline::pbr::{create_pbr_sampler, PbrPipelineWithShadows, PbrSceneUniforms};
 use crate::render::params::{BrdfModel as CfgBrdfModel, RendererConfig};
 use wgpu::{Device, Queue, RenderPass, Sampler, TextureFormat};

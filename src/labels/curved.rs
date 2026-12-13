@@ -28,12 +28,8 @@ pub struct SampledPath {
 impl SampledPath {
     /// Create a sampled path from a polyline.
     pub fn from_polyline(vertices: &[Vec3]) -> Self {
-        if vertices.len() < 2 {
-            return Self {
-                points: Vec::new(),
-                total_length: 0.0,
-            };
-        }
+        return_if!(vertices.len() < 2 =>
+            Self { points: Vec::new(), total_length: 0.0 });
 
         let mut points = Vec::with_capacity(vertices.len());
         let mut total_dist = 0.0;
@@ -59,9 +55,7 @@ impl SampledPath {
                 distance: total_dist,
             });
 
-            if i < vertices.len() - 1 {
-                total_dist += (vertices[i + 1] - vertices[i]).length();
-            }
+            apply_if!(i < vertices.len() - 1 => total_dist += (vertices[i + 1] - vertices[i]).length());
         }
 
         Self {
@@ -72,9 +66,7 @@ impl SampledPath {
 
     /// Sample the path at a given arc-length distance.
     pub fn sample_at_distance(&self, distance: f32) -> Option<PathPoint> {
-        if self.points.is_empty() || distance < 0.0 || distance > self.total_length {
-            return None;
-        }
+        return_if!(self.points.is_empty() || distance < 0.0 || distance > self.total_length => None);
 
         // Find the segment containing this distance
         for i in 0..self.points.len() - 1 {
@@ -83,9 +75,7 @@ impl SampledPath {
 
             if distance >= p0.distance && distance <= p1.distance {
                 let segment_len = p1.distance - p0.distance;
-                if segment_len < 0.0001 {
-                    return Some(*p0);
-                }
+                return_if!(segment_len < 0.0001 => Some(*p0));
 
                 let t = (distance - p0.distance) / segment_len;
                 let position = p0.position.lerp(p1.position, t);
@@ -161,13 +151,8 @@ pub fn layout_curved_text(
     tracking: f32,
     center_on_path: bool,
 ) -> CurvedTextLayout {
-    if text.is_empty() || path.points.is_empty() || glyph_advances.is_empty() {
-        return CurvedTextLayout {
-            glyphs: Vec::new(),
-            total_width: 0.0,
-            success: false,
-        };
-    }
+    return_if!(text.is_empty() || path.points.is_empty() || glyph_advances.is_empty() =>
+        CurvedTextLayout { glyphs: Vec::new(), total_width: 0.0, success: false });
 
     // Calculate total text width with tracking
     let chars: Vec<char> = text.chars().collect();
@@ -175,27 +160,17 @@ pub fn layout_curved_text(
     for (i, _) in chars.iter().enumerate() {
         if i < glyph_advances.len() {
             total_width += glyph_advances[i] * font_size;
-            if i < chars.len() - 1 {
-                total_width += tracking * font_size;
-            }
+            apply_if!(i < chars.len() - 1 => total_width += tracking * font_size)
         }
     }
 
     // Check if path can fit the text
-    if !path.can_fit_text(total_width) {
-        return CurvedTextLayout {
-            glyphs: Vec::new(),
-            total_width,
-            success: false,
-        };
-    }
+    return_if!(!path.can_fit_text(total_width) =>
+        CurvedTextLayout { glyphs: Vec::new(), total_width, success: false });
 
     // Calculate starting offset (center text on path if requested)
-    let start_offset = if center_on_path {
-        (path.total_length - total_width) / 2.0
-    } else {
-        0.0
-    };
+    let start_offset = select_value!(center_on_path =>
+        (path.total_length - total_width) / 2.0; otherwise 0.0);
 
     layout_curved_text_at_offset(
         &chars,
@@ -251,9 +226,7 @@ pub(crate) fn layout_curved_text_at_offset(
         }
 
         current_offset += advance;
-        if i < chars.len() - 1 {
-            current_offset += tracking * font_size;
-        }
+        apply_if!(i < chars.len() - 1 => current_offset += tracking * font_size)
     }
 
     CurvedTextLayout {
@@ -281,9 +254,7 @@ pub(crate) fn layout_positioned_curved_glyphs(
     for &(origin, advance) in glyphs {
         if advance > 0.0 {
             let center = start_offset + (pen + spacing + advance * 0.5) * font_size;
-            let Some(point) = path.sample_at_distance(center) else {
-                return Vec::new();
-            };
+            let_or!(Some(point) = path.sample_at_distance(center) => return Vec::new());
             let rotation = point.tangent.z.atan2(point.tangent.x);
             let (sin, cos) = rotation.sin_cos();
             let baseline = (
@@ -292,9 +263,7 @@ pub(crate) fn layout_positioned_curved_glyphs(
             );
             base = Some((baseline, rotation, pen));
         }
-        let Some((baseline, rotation, base_pen)) = base else {
-            return Vec::new();
-        };
+        let_or!(Some((baseline, rotation, base_pen)) = base => return Vec::new());
         let (sin, cos) = rotation.sin_cos();
         let dx = (origin.0 - base_pen) * font_size;
         let dy = origin.1 * font_size;
@@ -304,9 +273,7 @@ pub(crate) fn layout_positioned_curved_glyphs(
             rotation,
         ));
         pen += advance;
-        if advance > 0.0 {
-            spacing += tracking;
-        }
+        apply_if!(advance > 0.0 => spacing += tracking)
     }
     output
 }
@@ -322,9 +289,7 @@ pub fn project_curved_glyphs(
 
     for glyph in &layout.glyphs {
         let clip = view_proj * glyph.world_pos.extend(1.0);
-        if clip.w <= 0.0 {
-            continue;
-        }
+        continue_if!(clip.w <= 0.0);
 
         let ndc = clip.truncate() / clip.w;
         let screen_x = (ndc.x * 0.5 + 0.5) * screen_width;
@@ -337,9 +302,7 @@ pub fn project_curved_glyphs(
         let tangent_end = glyph.world_pos + tangent_world * 10.0;
         let clip_end = view_proj * tangent_end.extend(1.0);
 
-        if clip_end.w <= 0.0 {
-            continue;
-        }
+        continue_if!(clip_end.w <= 0.0);
         let ndc_end = clip_end.truncate() / clip_end.w;
         let screen_end_x = (ndc_end.x * 0.5 + 0.5) * screen_width;
         let screen_end_y = (1.0 - (ndc_end.y * 0.5 + 0.5)) * screen_height;

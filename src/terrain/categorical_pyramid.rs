@@ -78,11 +78,7 @@ impl<'source, 'options, 'mip> CategoricalPyramid<'source, 'options, 'mip> {
     }
 
     pub(crate) fn scratch_indices(&self) -> usize {
-        if self.prepared.is_none() {
-            self.palette_len
-        } else {
-            0
-        }
+        select_value!(self.prepared.is_none() => self.palette_len; otherwise 0)
     }
 
     /// Iterate one level at a time so the resident uploader need not keep an
@@ -114,9 +110,7 @@ fn reduce_level(
     used: &mut Vec<u32>,
     priorities: Option<Priorities<'_>>,
 ) -> Vec<u32> {
-    if block == 1 {
-        return classes.iter().copied().collect();
-    }
+    return_if!(block == 1 => classes.iter().copied().collect());
     let (height, width) = classes.dim();
     let mut texels = Vec::with_capacity(width.div_ceil(block) * height.div_ceil(block));
     for y in (0..height).step_by(block) {
@@ -127,14 +121,10 @@ fn reduce_level(
             for row in y..(y + block).min(height) {
                 for col in x..(x + block).min(width) {
                     let id = classes[(row, col)];
-                    if id == 0 {
-                        continue;
-                    }
+                    continue_if!(id == 0);
                     valid += 1;
                     let count = &mut counts[id as usize];
-                    if *count == 0 {
-                        used.push(id);
-                    }
+                    apply_if!(*count == 0 => used.push(id));
                     *count += 1;
                     if *count > largest || (*count == largest && id < winner) {
                         winner = id;
@@ -143,12 +133,10 @@ fn reduce_level(
                 }
             }
             if let Some((order, minimum)) = priorities {
-                if let Some(&priority) = order.iter().find(|&&id| {
+                apply_if!(let Some(&priority) = order.iter().find(|&&id| {
                     let count = counts[id as usize];
                     count != 0 && count as f64 / valid as f64 >= minimum
-                }) {
-                    winner = priority;
-                }
+                }) => winner = priority);
             }
             texels.push(winner);
             for id in used.drain(..) {

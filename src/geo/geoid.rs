@@ -137,9 +137,7 @@ static MARS_AREOID_MODEL: Lazy<SphericalHarmonicSurface> = Lazy::new(|| {
 });
 
 fn tri_count(nmin: usize, nmax: usize) -> usize {
-    if nmin > nmax {
-        return 0;
-    }
+    return_if!(nmin > nmax => 0);
     (nmin..=nmax).map(|n| n + 1).sum()
 }
 

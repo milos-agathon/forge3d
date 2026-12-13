@@ -3,6 +3,8 @@
 //! Generates hollow ring meshes (donut shapes) for each LOD level,
 //! plus the solid center block at finest resolution.
 
+#[cfg(feature = "enable-globe")]
+use crate::core::error::OrError as _;
 use super::vertex::ClipmapVertex;
 use glam::Vec2;
 use std::collections::BTreeMap;
@@ -24,31 +26,27 @@ pub fn make_center_block(
     let mut vertices = Vec::with_capacity((n + 1) * (n + 1));
     let mut indices = Vec::with_capacity(n * n * 6);
 
-    for y in 0..=n {
-        for x in 0..=n {
-            let wx = center.x - half_extent + x as f32 * cell_size;
-            let wz = center.y - half_extent + y as f32 * cell_size;
-            let u = (wx + terrain_extent * 0.5) / terrain_extent;
-            let v = (wz + terrain_extent * 0.5) / terrain_extent;
-            vertices.push(ClipmapVertex::center(
-                wx,
-                wz,
-                u.clamp(0.0, 1.0),
-                v.clamp(0.0, 1.0),
-            ));
-        }
+    for (y, x) in crate::util::grid_indices(0..=n, 0..=n) {
+        let wx = center.x - half_extent + x as f32 * cell_size;
+        let wz = center.y - half_extent + y as f32 * cell_size;
+        let u = (wx + terrain_extent * 0.5) / terrain_extent;
+        let v = (wz + terrain_extent * 0.5) / terrain_extent;
+        vertices.push(ClipmapVertex::center(
+            wx,
+            wz,
+            u.clamp(0.0, 1.0),
+            v.clamp(0.0, 1.0),
+        ));
     }
 
     let stride = n + 1;
-    for y in 0..n {
-        for x in 0..n {
-            let i0 = (y * stride + x) as u32;
-            let i1 = i0 + 1;
-            let i2 = i0 + stride as u32;
-            let i3 = i2 + 1;
-            // CCW winding
-            indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
-        }
+    for (y, x) in crate::util::grid_indices(0..n, 0..n) {
+        let i0 = (y * stride + x) as u32;
+        let i1 = i0 + 1;
+        let i2 = i0 + stride as u32;
+        let i3 = i2 + 1;
+        // CCW winding
+        indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
     }
 
     (vertices, indices)
@@ -123,15 +121,12 @@ pub(crate) fn globe_ring_bounds(
     ring_resolution: u32,
 ) -> Result<(f32, f32), String> {
     let boundary = |level: u32| -> Result<f32, String> {
-        let scale = 1_u32
-            .checked_shl(level)
-            .ok_or_else(|| "globe ring boundary scale overflow".to_string())?;
+        let scale = 1_u32.checked_shl(level).or_string_error("globe ring boundary scale overflow")?;
         let units = center_resolution as f32 * 0.5
             + ring_resolution as f32 * scale.saturating_sub(1) as f32;
         let extent = base_cell_size * units;
-        if !extent.is_finite() || extent <= 0.0 {
-            return Err("globe ring boundary extent is invalid".to_string());
-        }
+        reject_if!(!extent.is_finite() || extent <= 0.0 =>
+            "globe ring boundary extent is invalid".to_string());
         Ok(extent)
     };
     Ok((boundary(ring_index)?, boundary(ring_index + 1)?))
@@ -157,22 +152,20 @@ fn make_ring_impl(
     // Never derive the lattice from `center - outer_extent`: that changes its
     // phase on every clipmap recenter. Instead retain every world-lattice line
     // inside the footprint and splice in the moving boundaries as needed.
-    let x_coords = anchored_coordinates(
-        center.x - outer_extent,
-        center.x + outer_extent,
-        center.x - inner_extent,
-        center.x + inner_extent,
-        cell_size,
-        preserve_boundaries,
-    );
-    let y_coords = anchored_coordinates(
-        center.y - outer_extent,
-        center.y + outer_extent,
-        center.y - inner_extent,
-        center.y + inner_extent,
-        cell_size,
-        preserve_boundaries,
-    );
+    repeat_calls! { bind [function anchored_coordinates; after (cell_size, preserve_boundaries)];
+        x_coords => (
+            center.x - outer_extent,
+            center.x + outer_extent,
+            center.x - inner_extent,
+            center.x + inner_extent,
+        ),
+        y_coords => (
+            center.y - outer_extent,
+            center.y + outer_extent,
+            center.y - inner_extent,
+            center.y + inner_extent,
+        ),
+    };
     let mut vertices = Vec::with_capacity(x_coords.len() * y_coords.len());
     let mut indices = Vec::new();
 
@@ -180,9 +173,7 @@ fn make_ring_impl(
     let morph_weight = |position: Vec2| {
         let radial = (position - center).abs().max_element();
         let t = ((radial - inner_extent) / ring_width).clamp(0.0, 1.0);
-        if morph_range <= f32::EPSILON {
-            return 0.0;
-        }
+        return_if!(morph_range <= f32::EPSILON => 0.0);
         let edge_t = ((t - (1.0 - morph_range)) / morph_range).clamp(0.0, 1.0);
         edge_t * edge_t * (3.0 - 2.0 * edge_t)
     };
@@ -217,10 +208,9 @@ fn make_ring_impl(
                 (x_coords[x] + x_coords[x + 1]) * 0.5,
                 (y_coords[y] + y_coords[y + 1]) * 0.5,
             );
-            if (midpoint.x - center.x).abs() < inner_extent
-                && (midpoint.y - center.y).abs() < inner_extent
-            {
-                continue;
+            continue_if! {
+                (midpoint.x - center.x).abs() < inner_extent
+                    && (midpoint.y - center.y).abs() < inner_extent,
             }
             let i0 = (y * stride + x) as u32;
             let i1 = i0 + 1;
@@ -256,12 +246,11 @@ fn anchored_coordinates(
     coordinates.extend(boundaries);
     for index in first..=last {
         let coordinate = index as f32 * spacing;
-        if preserve_boundaries
-            && boundaries
-                .iter()
-                .any(|boundary| (coordinate - boundary).abs() <= spacing.abs() * 1e-6)
-        {
-            continue;
+        continue_if! {
+            preserve_boundaries
+                && boundaries
+                    .iter()
+                    .any(|boundary| (coordinate - boundary).abs() <= spacing.abs() * 1e-6),
         }
         coordinates.push(coordinate);
     }
@@ -295,9 +284,7 @@ pub fn make_ring_skirts(
             (triangle[2], triangle[0]),
         ] {
             let key = (a.min(b), a.max(b));
-            if edges.remove(&key).is_none() {
-                edges.insert(key, (a, b));
-            }
+            apply_if!(edges.remove(&key).is_none() => edges.insert(key, (a, b)))
         }
     }
 
@@ -357,32 +344,21 @@ pub fn curvature_safe_skirt_depth(
     patch_chord: f32,
     altitude_allowance: f32,
 ) -> f32 {
-    let configured_depth = if configured_depth.is_finite() {
-        configured_depth.max(0.0)
-    } else {
-        0.0
-    };
-    if !curvature_radius.is_finite()
-        || !patch_chord.is_finite()
-        || curvature_radius <= 0.0
-        || patch_chord < 0.0
-    {
-        return configured_depth;
+    let configured_depth = select_value!(configured_depth.is_finite() =>
+        configured_depth.max(0.0); otherwise 0.0);
+    return_if! {
+        !curvature_radius.is_finite()
+            || !patch_chord.is_finite()
+            || curvature_radius <= 0.0
+            || patch_chord < 0.0 => configured_depth,
     }
     let radius = f64::from(curvature_radius);
     let half_chord = (f64::from(patch_chord) * 0.5).min(radius);
     let sagitta = radius - (radius * radius - half_chord * half_chord).max(0.0).sqrt();
-    let allowance = if altitude_allowance.is_finite() {
-        f64::from(altitude_allowance.max(0.0))
-    } else {
-        0.0
-    };
+    let allowance = select_value!(altitude_allowance.is_finite() =>
+        f64::from(altitude_allowance.max(0.0)); otherwise 0.0);
     let safe = (sagitta + allowance) as f32;
-    if safe.is_finite() {
-        configured_depth.max(safe)
-    } else {
-        configured_depth
-    }
+    select_value!(safe.is_finite() => configured_depth.max(safe); otherwise configured_depth)
 }
 
 #[cfg(test)]

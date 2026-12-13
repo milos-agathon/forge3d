@@ -1,3 +1,5 @@
+use crate::core::{gpu::read_mapped_vec, gpu_types::draw_fullscreen};
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, labeled_encoder};
 use super::jitter_model::{
     build_model, jitter_evidence, reduce_measurements, DdJitterReport, DEFAULT_FRAMES,
 };
@@ -5,7 +7,8 @@ use super::jitter_pipeline::create_pipelines;
 use super::gpu::selftest_on;
 use crate::core::error::{RenderError, RenderResult};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture,
+    tracked_create_buffer_from_bytes, tracked_readback_buffer, tracked_texture_2d,
+    tracked_uniform_buffer, StorageBufferUsage,
 };
 use sha2::{Digest, Sha256};
 
@@ -17,20 +20,13 @@ fn read_measurements(
     count: u32,
 ) -> RenderResult<Vec<[f32; 2]>> {
     let slice = buffer.slice(..count as u64 * 8);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
+    let receiver = crate::core::gpu::map_read_channel(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
     receiver
         .recv()
         .map_err(|error| RenderError::readback(format!("jitter callback failed: {error}")))?
         .map_err(|error| RenderError::readback(format!("jitter map failed: {error}")))?;
-    let mapped = slice.get_mapped_range();
-    let values = bytemuck::cast_slice::<u8, [f32; 2]>(&mapped).to_vec();
-    drop(mapped);
-    buffer.unmap();
-    Ok(values)
+    Ok(read_mapped_vec(buffer, &slice))
 }
 
 fn hash_render(
@@ -52,11 +48,9 @@ fn hash_render(
 }
 
 pub fn jitter_demo(frames: u32) -> RenderResult<DdJitterReport> {
-    if frames == 0 || frames > DEFAULT_FRAMES {
-        return Err(RenderError::render(
-            "DD jitter demo frames must be in 1..=1000",
-        ));
-    }
+    use crate::core::gpu_types::{descriptor, color_attachment, binding};
+    reject_if!(frames == 0 || frames > DEFAULT_FRAMES =>
+        RenderError::render("DD jitter demo frames must be in 1..=1000"));
     let context = crate::core::gpu::try_ctx_generation()?;
     let capability = selftest_on(&context)?;
     let device = &context.device;
@@ -65,160 +59,84 @@ pub fn jitter_demo(frames: u32) -> RenderResult<DdJitterReport> {
 
     let model = build_model(frames)?;
 
-    let positions = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("dupla.jitter.positions"),
-            contents: bytemuck::cast_slice(&model.points),
-            usage: wgpu::BufferUsages::STORAGE,
-        },
-    )?;
-    let camera_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("dupla.jitter.cameras"),
-            contents: bytemuck::cast_slice(&model.cameras),
-            usage: wgpu::BufferUsages::STORAGE,
-        },
-    )?;
-    let globals_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("dupla.jitter.globals"),
-            contents: bytemuck::bytes_of(&model.globals),
-            usage: wgpu::BufferUsages::UNIFORM,
-        },
-    )?;
+    repeat_calls! {
+        bind [function tracked_create_buffer_from_bytes;
+            before (device)
+            after (wgpu::BufferUsages::STORAGE)
+            then (?)
+        ];
+        positions => ("dupla.jitter.positions", bytemuck::cast_slice(&model.points)),
+        camera_buffer => ("dupla.jitter.cameras", bytemuck::cast_slice(&model.cameras)),
+    };
+    let globals_buffer =
+        tracked_uniform_buffer(device, "dupla.jitter.globals", bytemuck::bytes_of(&model.globals))?;
     let result_size = frames as u64 * 8;
-    let output = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("dupla.jitter.output"),
-            size: result_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
-    )?;
-    let readback = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("dupla.jitter.readback"),
-            size: result_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
-    )?;
-    if std::env::var_os("FORGE3D_DD_FORCE_JITTER_FAIL").is_some() {
-        return Err(RenderError::render("forced DD jitter failure"));
-    }
+    let output = StorageBufferUsage::COPY_SRC.allocate(device, "dupla.jitter.output", result_size)?;
+    let readback = tracked_readback_buffer(device, "dupla.jitter.readback", result_size)?;
+    reject_if!(std::env::var_os("FORGE3D_DD_FORCE_JITTER_FAIL").is_some() =>
+        RenderError::render("forced DD jitter failure"));
 
     let pipelines = create_pipelines(device, capability.two_prod_variant)?;
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("dupla.dd_jitter.bind_group"),
-        layout: &pipelines.bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: positions.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: camera_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: globals_buffer.as_entire_binding(),
-            },
-        ],
-    });
-    let target = tracked_create_texture(
+    let bind_group = device.bind_group(
+        "dupla.dd_jitter.bind_group",
+        &pipelines.bind_group_layout,
+        &binding::buffers([
+            (0, &positions),
+            (1, &camera_buffer),
+            (2, &output),
+            (3, &globals_buffer),
+        ]),
+    );
+    let target = tracked_texture_2d(
         device,
-        &wgpu::TextureDescriptor {
-            label: Some("dupla.dd_jitter.target"),
-            size: wgpu::Extent3d {
-                width: 64,
-                height: 64,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+        "dupla.dd_jitter.target",
+        64,
+        64,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     )?;
-    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = target.default_view();
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("dupla.dd_jitter.encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "dupla.dd_jitter.encoder");
     let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
     let timing_scope = timing.begin(&mut encoder, "dupla.dd_jitter");
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("dupla.dd_jitter.measure"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("dupla.dd_jitter.measure"));
         pass.set_pipeline(&pipelines.compute);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(frames.div_ceil(256), 1, 1);
     }
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, result_size);
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("dupla.dd_jitter.render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipelines.render);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        let mut pass = encoder.color_pass(
+            "dupla.dd_jitter.render_pass",
+            &[Some(color_attachment(
+                &view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ))],
+        );
+        draw_fullscreen(&mut pass, &pipelines.render, &bind_group);
     }
     timing.end(&mut encoder, timing_scope, 2);
 
     timing.submit(&queue, encoder);
     crate::core::gpu::wait_for_device_idle(&device);
     crate::core::shader_registry::record_shader_use(LABEL);
-    if !timing.record_into_certificate() {
-        crate::core::certificate::record_pass("dupla.dd_jitter", 0.0, 2);
-    }
+    apply_if!(!timing.record_into_certificate() =>
+        crate::core::certificate::record_pass("dupla.dd_jitter", 0.0, 2));
     let measured = read_measurements(device, &readback, frames)?;
     let dd_hash_a = hash_render(device, queue, &target, 64, 64)?;
-    let mut second = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("dupla.dd_jitter.second_render"),
-    });
+    let mut second = labeled_encoder(device, "dupla.dd_jitter.second_render");
     {
-        let mut pass = second.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("dupla.dd_jitter.second_render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipelines.render);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        let mut pass = second.color_pass(
+            "dupla.dd_jitter.second_render_pass",
+            &[Some(color_attachment(
+                &view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ))],
+        );
+        draw_fullscreen(&mut pass, &pipelines.render, &bind_group);
     }
     queue.submit(Some(second.finish()));
     crate::core::gpu::wait_for_device_idle(&device);

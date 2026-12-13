@@ -5,6 +5,8 @@ from collections.abc import Mapping
 import math
 import numpy as np
 
+from ._checks import reject_if as _reject_if
+
 
 def flat_ground_footprint_uv(recipe, heightmap=None, params=None):
     """Intersect viewport corner rays with the actual native flat terrain plane.
@@ -23,8 +25,7 @@ def flat_ground_footprint_uv(recipe, heightmap=None, params=None):
     size = (max(64, recipe.output.width), max(64, recipe.output.height))
     if params is None:
         params = ms._build_mapscene_terrain_params(recipe, heights, size)
-    if params is None:
-        raise ValueError("Native terrain camera projection is unavailable")
+    _reject_if(params is None, "Native terrain camera projection is unavailable")
     uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=float)
     samples = params.project_terrain_points([[u, v, float(heights.flat[0]), 0] for u, v in uv])
     if any(p is None for p in samples):
@@ -37,8 +38,7 @@ def flat_ground_footprint_uv(recipe, heightmap=None, params=None):
         homography = np.append(np.linalg.solve(equations, rhs), 1).reshape(3, 3)
         corners = np.array([[0, 0, 1], [size[0], 0, 1], [size[0], size[1], 1], [0, size[1], 1]])
         ground = corners @ np.linalg.inv(homography).T
-        if np.any(ground[:, 2] == 0):
-            raise ValueError("Perspective corner rays miss the ground at the horizon")
+        _reject_if(np.any(ground[:, 2] == 0), "Perspective corner rays miss the ground at the horizon")
         ground = ground[:, :2] / ground[:, 2:3]
     except np.linalg.LinAlgError as exc:
         raise ValueError("Flat perspective ground intersection is singular") from exc
@@ -61,8 +61,7 @@ class TerrainProjector:
     def __init__(self, recipe, *, layer_id='terrain', crs=None):
         from . import map_scene as ms
         from ._map_scene_common import _metadata_dict, _same_crs
-        if recipe.output is None:
-            raise ValueError('world projection requires an output viewport')
+        _reject_if(recipe.output is None, 'world projection requires an output viewport')
         self.recipe = recipe
         self._three_dimensional = ms._is_3d_camera_mode(ms._mapscene_effective_camera_mode(recipe))
         self.layer_id = str(layer_id)
@@ -70,8 +69,7 @@ class TerrainProjector:
         if crs is not None and not _same_crs(crs, target_crs):
             raise ValueError('world overlay CRS must match the compiled terrain CRS')
         self.heightmap = ms._load_native_heightmap(recipe.terrain)
-        if self.heightmap is None:
-            raise ValueError('world projection requires a terrain heightmap')
+        _reject_if(self.heightmap is None, 'world projection requires a terrain heightmap')
         self.heightmap, self.nodata_height_below = ms._mapscene_nodata_heightmap(self.heightmap)
         self.heightmap = np.asarray(self.heightmap, dtype=np.float32)
         size = (max(64,recipe.output.width),max(64,recipe.output.height))
@@ -153,11 +151,9 @@ class TerrainProjector:
             raise ValueError('points outside the terrain footprint require absolute elevation')
         height = self.height(uv) if inside else float(np.min(self.heightmap if self.nodata_height_below is None else self.heightmap[self.heightmap >= self.nodata_height_below]))
         offset = float(point[2]) - height if len(point) > 2 else 0.0
-        if not math.isfinite(offset):
-            raise ValueError('world overlay elevation must be finite')
+        _reject_if(not math.isfinite(offset), 'world overlay elevation must be finite')
         value = self.params.project_terrain_points([[uv[0], uv[1], height, offset]], shared_frame=self.shared_frame)[0]
-        if value is None:
-            raise ValueError('world overlay anchor is behind the terrain camera')
+        _reject_if(value is None, 'world overlay anchor is behind the terrain camera')
         if not 0.0 <= value[2] <= 1.0:
             raise ValueError('world overlay anchor is outside the terrain camera clip planes')
         # Native renders at least 64px; map back to the requested output viewport.
@@ -277,8 +273,7 @@ def project_vector_recipe(recipe, *, projector=None):
             layers.append(layer)
             continue
         try:
-            if not layer.features:
-                raise ValueError('world vector projection requires inline GeoJSON features')
+            _reject_if(not layer.features, 'world vector projection requires inline GeoJSON features')
             from ._map_scene_common import _same_crs
             if layer.crs is not None and not _same_crs(layer.crs, recipe.target_crs or recipe.terrain.crs):
                 raise ValueError('world overlay CRS must match the compiled terrain CRS')
@@ -522,6 +517,41 @@ def composite_protected_material(base, recipe, visibility, *, paint_mask=None):
     return base
 
 
+def _projected_polygon_mask(feature, kind, uv):
+    from ._map_scene_render import _ring_contains
+
+    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
+                else [feature['_terrain_rings_uv']])
+    visible = np.zeros(len(uv), dtype=bool)
+    for rings in polygons:
+        inside = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
+        for ring in rings[1:]:
+            inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
+        visible |= inside
+    return visible
+
+
+def _nearest_stroke_depth(paths, xx, yy, offsets=None):
+    """Choose the first nearest segment and interpolate its device depth at each pixel."""
+    distance = np.full(len(xx), np.inf)
+    stroke_depth = np.ones(len(xx))
+    px, py = xx + 0.5, yy + 0.5
+    for path in paths:
+        segments = zip(path, path[1:]) if len(path) > 1 else [(path[0], path[0])]
+        for a, b in segments:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length2 = dx*dx + dy*dy
+            t = np.clip(((px-a[0])*dx + (py-a[1])*dy) / length2, 0, 1) if length2 else np.zeros(len(xx))
+            d = (px-a[0]-t*dx)**2 + (py-a[1]-t*dy)**2
+            nearest = d < distance
+            distance[nearest] = d[nearest]
+            if offsets is not None:
+                offsets[0][nearest] = (px-a[0]-t*dx)[nearest]
+                offsets[1][nearest] = (py-a[1]-t*dy)[nearest]
+            stroke_depth[nearest] = a[2] + t[nearest] * (b[2] - a[2])
+    return distance, stroke_depth
+
+
 def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, paint_mask=None):
     """Depth-test both vector compositors before any changed pixel is retained.
 
@@ -529,7 +559,6 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
     frontmost terrain UV, so a hidden footprint cannot paint an occluding ridge.
     """
     from . import map_scene as ms
-    from ._map_scene_render import _ring_contains
     from ._native import get_native_module
     from ._rgba_composite import RgbaLayer, display_result, display_working_layer, to_linear_premultiplied
     layers = [layer for layer in projected_recipe.layers if isinstance(layer, ms.VectorOverlay)]
@@ -591,14 +620,7 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                     # it needs neither screen-space triangulation nor AA paint.
                     yy, xx = np.nonzero(terrain & np.isfinite(surface_uv).all(axis=-1))
                     uv = surface_uv[yy, xx]
-                    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
-                                else [feature['_terrain_rings_uv']])
-                    visible = np.zeros(len(xx), bool)
-                    for rings in polygons:
-                        inside = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
-                        for ring in rings[1:]:
-                            inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
-                        visible |= inside
+                    visible = _projected_polygon_mask(feature, kind, uv)
                     write_swatch(yy[visible], xx[visible], feature['properties']['forge3d:material']['rgba'])
                     composited = True
                     continue
@@ -625,7 +647,6 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                     yy, xx = np.nonzero(np.any(paint_pixels != base_pixels, axis=2))
                 if not len(xx):
                     continue
-                visible = np.zeros(len(xx), dtype=bool)
                 if kind in ('Polygon', 'MultiPolygon'):
                     if surface_uv is None:
                         registered_uv = registered_projector.params.unproject_terrain_depth(
@@ -633,32 +654,14 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                         )
                         surface_uv = registered_uv
                     uv = surface_uv[yy, xx]
-                    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
-                                else [feature['_terrain_rings_uv']])
-                    for rings in polygons:
-                        inside = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
-                        for ring in rings[1:]:
-                            inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
-                        visible |= inside
+                    visible = _projected_polygon_mask(feature, kind, uv)
                     paths = [ring for polygon in ms._render_geometry_polygon_rings(geometry) for ring in polygon]
                 else:
                     paths = [[coords]] if kind == 'Point' else [coords]
                 # For pixels on a stroke/cap/join choose the nearest projected
                 # segment's depth. Keeping NDC depth until here closes the old
                 # _pixel_to_ndc information loss for both drawing backends.
-                distance = np.full(len(xx), np.inf)
-                stroke_depth = np.ones(len(xx))
-                px, py = xx + 0.5, yy + 0.5
-                for path in paths:
-                    segments = zip(path, path[1:]) if len(path) > 1 else [(path[0], path[0])]
-                    for a, b in segments:
-                        dx, dy = b[0]-a[0], b[1]-a[1]
-                        length2 = dx*dx + dy*dy
-                        t = np.clip(((px-a[0])*dx+(py-a[1])*dy)/length2, 0, 1) if length2 else np.zeros(len(xx))
-                        d = (px-a[0]-t*dx)**2 + (py-a[1]-t*dy)**2
-                        nearest = d < distance
-                        distance[nearest] = d[nearest]
-                        stroke_depth[nearest] = a[2]+t[nearest]*(b[2]-a[2])
+                distance, stroke_depth = _nearest_stroke_depth(paths, xx, yy)
                 stroke_visible = stroke_depth <= np.nextafter(depth[yy, xx], np.float32(np.inf))
                 if kind in ('Polygon', 'MultiPolygon'):
                     # Fills are grounded by frontmost UV; outlines may extend

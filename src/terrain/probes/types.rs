@@ -27,17 +27,9 @@ impl ProbePlacement {
 }
 
 /// SH L2 coefficients: 9 basis functions x RGB.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct SHL2 {
     pub coeffs: [[f32; 3]; 9],
-}
-
-impl Default for SHL2 {
-    fn default() -> Self {
-        Self {
-            coeffs: [[0.0; 3]; 9],
-        }
-    }
 }
 
 /// One irradiance payload per resolved probe.

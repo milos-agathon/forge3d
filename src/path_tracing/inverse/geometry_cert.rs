@@ -4,9 +4,11 @@
 //! discrepancies from the actual f32 inputs reported by the GPU.
 
 use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle};
-use std::alloc::{alloc, Layout};
-use std::ops::{Deref, DerefMut};
-use std::ptr;
+use crate::util::{
+    outward_down_f32 as f32_next_down, outward_down_f64 as down, outward_up_f32 as f32_next_up,
+    outward_up_f64 as up,
+};
+use std::{alloc::{alloc, Layout}, ops::{Deref, DerefMut}, ptr};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Iv {
@@ -51,9 +53,7 @@ impl<T> TrackedVec<T> {
     }
 
     fn reserve(&mut self, needed: usize) -> Result<(), Uncertifiable> {
-        if needed <= self.values.capacity() {
-            return Ok(());
-        }
+        return_if!(needed <= self.values.capacity() => Ok(()));
         let doubled = self
             .values
             .capacity()
@@ -69,9 +69,7 @@ impl<T> TrackedVec<T> {
         // backing allocation. T is nonzero-sized for every use in this file;
         // zero-sized T already has Vec::capacity()==usize::MAX above.
         let ptr = unsafe { alloc(layout) } as *mut T;
-        if ptr.is_null() {
-            return Err(Uncertifiable::Memory);
-        }
+        reject_if!(ptr.is_null() => Uncertifiable::Memory);
         let len = self.values.len();
         // SAFETY: `ptr` is a fresh global-allocator block with exactly the
         // alignment and size for `target` T values; target>old capacity>=len.
@@ -116,35 +114,36 @@ impl<T> DerefMut for TrackedVec<T> {
     }
 }
 
+// Each basic IEEE-754 operation rounds to nearest. Moving its finite result
+// one representable f64 outward encloses the corresponding exact real value.
+// The module requires gradual underflow and no fast-math reassociation.
 impl Iv {
+    fn bounds(lo: f64, hi: f64) -> Self {
+        Self { lo, hi }
+    }
+
     fn p(x: f64) -> Self {
         Self { lo: x, hi: x }
     }
+    fn expanded(self, radius: f64) -> Self {
+        Self::bounds(down(self.lo - radius), up(self.hi + radius))
+    }
+
     fn finite(self) -> Result<Self, Uncertifiable> {
-        if self.lo.is_finite() && self.hi.is_finite() {
-            Ok(self)
-        } else {
-            Err(Uncertifiable::UnresolvedRoot)
-        }
+        result_if!(
+            self.lo.is_finite() && self.hi.is_finite() => self,
+            Uncertifiable::UnresolvedRoot,
+        )
     }
     fn add(self, b: Self) -> Result<Self, Uncertifiable> {
         // Zero is exactly representable.  Retaining an f64 outward-rounding
         // subnormal around two exact zero operands would manufacture an
         // impossible f32 sign ambiguity in a later WGSL operation.
-        if self.lo == 0.0 && self.hi == 0.0 && b.lo == 0.0 && b.hi == 0.0 {
-            return Ok(Self::p(0.0));
-        }
-        Self {
-            lo: down(self.lo + b.lo),
-            hi: up(self.hi + b.hi),
-        }
-        .finite()
+        return_if!(self.lo == 0.0 && self.hi == 0.0 && b.lo == 0.0 && b.hi == 0.0 => Ok(Self::p(0.0)));
+        Self::bounds(down(self.lo + b.lo), up(self.hi + b.hi)).finite()
     }
     fn neg(self) -> Self {
-        Self {
-            lo: -self.hi,
-            hi: -self.lo,
-        }
+        Self::bounds(-self.hi, -self.lo)
     }
     fn sub(self, b: Self) -> Result<Self, Uncertifiable> {
         self.add(b.neg())
@@ -152,18 +151,15 @@ impl Iv {
     fn mul(self, b: Self) -> Result<Self, Uncertifiable> {
         // As above, a point-zero operand has an exact zero product for every
         // value in the other interval; no f64 rounding enclosure is needed.
-        if (self.lo == 0.0 && self.hi == 0.0) || (b.lo == 0.0 && b.hi == 0.0) {
-            return Ok(Self::p(0.0));
-        }
+        return_if!((self.lo == 0.0 && self.hi == 0.0) || (b.lo == 0.0 && b.hi == 0.0) =>
+            Ok(Self::p(0.0)));
         let p = [
             self.lo * b.lo,
             self.lo * b.hi,
             self.hi * b.lo,
             self.hi * b.hi,
         ];
-        if p.iter().any(|v| !v.is_finite()) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(p.iter().any(|v| !v.is_finite()) => Uncertifiable::UnresolvedRoot);
         Self {
             lo: down(p.iter().copied().fold(f64::INFINITY, f64::min)),
             hi: up(p.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
@@ -171,81 +167,31 @@ impl Iv {
         .finite()
     }
     fn inv(self) -> Result<Self, Uncertifiable> {
-        if self.lo <= 0.0 && self.hi >= 0.0 {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        Self {
-            lo: down(1.0 / self.hi),
-            hi: up(1.0 / self.lo),
-        }
-        .finite()
+        reject_if!(self.lo <= 0.0 && self.hi >= 0.0 => Uncertifiable::UnresolvedRoot);
+        Self::bounds(down(1.0 / self.hi), up(1.0 / self.lo)).finite()
     }
     fn div(self, b: Self) -> Result<Self, Uncertifiable> {
         self.mul(b.inv()?)
     }
     fn sqrt(self) -> Result<Self, Uncertifiable> {
-        if self.lo <= 0.0 {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        Self {
-            lo: down(self.lo.sqrt()).max(0.0),
-            hi: up(self.hi.sqrt()),
-        }
-        .finite()
+        reject_if!(self.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
+        Self::bounds(down(self.lo.sqrt()).max(0.0), up(self.hi.sqrt())).finite()
     }
     fn sign(self) -> Option<i8> {
-        if self.lo > 0.0 {
-            Some(1)
-        } else if self.hi < 0.0 {
-            Some(-1)
-        } else {
-            None
-        }
+        select_value! { self.lo > 0.0 => Some(1), self.hi < 0.0 => Some(-1); otherwise None }
     }
     fn abs(self) -> Self {
-        if self.lo >= 0.0 {
-            self
-        } else if self.hi <= 0.0 {
-            self.neg()
-        } else {
-            Self {
+        select_value! {
+            self.lo >= 0.0 => self,
+            self.hi <= 0.0 => self.neg();
+            otherwise Self {
                 lo: 0.0,
                 hi: self.lo.abs().max(self.hi.abs()),
-            }
+            },
         }
     }
     fn interior_contains(self, b: Self) -> bool {
         self.lo < b.lo && b.hi < self.hi
-    }
-}
-
-// Each basic IEEE-754 operation rounds to nearest. Moving its finite result
-// one representable f64 outward encloses the corresponding exact real value.
-// The module requires gradual underflow and no fast-math reassociation.
-fn up(x: f64) -> f64 {
-    if x == f64::INFINITY {
-        x
-    } else if x == 0.0 {
-        f64::from_bits(1)
-    } else {
-        f64::from_bits(if x > 0.0 {
-            x.to_bits() + 1
-        } else {
-            x.to_bits() - 1
-        })
-    }
-}
-fn down(x: f64) -> f64 {
-    if x == f64::NEG_INFINITY {
-        x
-    } else if x == 0.0 {
-        -f64::from_bits(1)
-    } else {
-        f64::from_bits(if x > 0.0 {
-            x.to_bits() - 1
-        } else {
-            x.to_bits() + 1
-        })
     }
 }
 
@@ -363,35 +309,28 @@ impl Dem<'_> {
             .width
             .checked_mul(self.height)
             .ok_or(Uncertifiable::InvalidInput)?;
-        if self.width < 2
-            || self.height < 2
-            || n != self.heights.len()
-            || self.sx <= 0.0
-            || self.sz <= 0.0
-            || ![self.x0, self.z0, self.sx, self.sz]
-                .into_iter()
-                .all(f64::is_finite)
-            || !self.heights.iter().all(|v| v.is_finite())
-        {
-            return Err(Uncertifiable::InvalidInput);
+        reject_if! {
+            self.width < 2
+                || self.height < 2
+                || n != self.heights.len()
+                || self.sx <= 0.0
+                || self.sz <= 0.0
+                || ![self.x0, self.z0, self.sx, self.sz]
+                    .into_iter()
+                    .all(f64::is_finite)
+                || !self.heights.iter().all(|v| v.is_finite()) => Uncertifiable::InvalidInput,
         }
         Ok(())
     }
     fn cell(&self, cx: usize, cz: usize) -> Result<Cell, Uncertifiable> {
         let x0 = Iv::p(self.x0).add(Iv::p(self.sx).mul(Iv::p(cx as f64))?)?;
         let z0 = Iv::p(self.z0).add(Iv::p(self.sz).mul(Iv::p(cz as f64))?)?;
-        let i = cz * self.width + cx;
         Ok(Cell {
             x0,
             z0,
             sx: self.sx,
             sz: self.sz,
-            h: [
-                self.heights[i],
-                self.heights[i + 1],
-                self.heights[i + self.width],
-                self.heights[i + self.width + 1],
-            ],
+            h: crate::terrain::masked_height::cell_corners(self.heights, self.width, cx, cz),
         })
     }
     fn max_h(&self) -> f64 {
@@ -597,7 +536,7 @@ pub(crate) struct ProjectedEvent {
 /// in this record is accepted only after [`validate_gpu_audits`] proves the
 /// corresponding terrain branch from the actual reported f32 ray.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct GpuAuditRecord {
     pub camera_ray: [f32; 4],
     pub camera_hit: [f32; 4],
@@ -723,23 +662,12 @@ pub(crate) struct GpuAuditNumericalBound {
 /// host operands.  The separately checked `combined_edge_sum` follows the
 /// actual f32 host additions, and `host_add_rounding_bound` contains only
 /// their operation-derived rounding envelope.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ValidatedEdgeAccumulator {
     pub chunk_count: usize,
     pub combined_edge_sum: [f32; 3],
     pub combined_interval: [[f64; 2]; 3],
     pub host_add_rounding_bound: [f64; 3],
-}
-
-impl Default for ValidatedEdgeAccumulator {
-    fn default() -> Self {
-        Self {
-            chunk_count: 0,
-            combined_edge_sum: [0.0; 3],
-            combined_interval: [[0.0, 0.0]; 3],
-            host_add_rounding_bound: [0.0; 3],
-        }
-    }
 }
 
 impl ValidatedEdgeAccumulator {
@@ -758,27 +686,20 @@ impl ValidatedEdgeAccumulator {
         let mut next_interval = [[0.0_f64; 2]; 3];
         let mut next_rounding = [0.0_f64; 3];
         for k in 0..3 {
-            let batch = Iv {
-                lo: chunk.gradient_total_interval[k][0],
-                hi: chunk.gradient_total_interval[k][1],
-            };
-            let prior = Iv {
-                lo: self.combined_interval[k][0],
-                hi: self.combined_interval[k][1],
+            repeat_calls! { bind [record Iv; fields (lo, hi)];
+                batch => (chunk.gradient_total_interval[k][0], chunk.gradient_total_interval[k][1]),
+                prior => (self.combined_interval[k][0], self.combined_interval[k][1]),
             };
             let observed_batch = chunk.atomic_sum_observed[k];
-            if !batch.lo.is_finite()
-                || !batch.hi.is_finite()
-                || batch.lo > batch.hi
-                || !ordinary_f32(observed_batch)
-                || !iv_contains(batch, observed_batch)
-            {
-                return Err(Uncertifiable::UnresolvedRoot);
+            reject_if! {
+                !batch.lo.is_finite()
+                    || !batch.hi.is_finite()
+                    || batch.lo > batch.hi
+                    || !ordinary_f32(observed_batch)
+                    || !iv_contains(batch, observed_batch) => Uncertifiable::UnresolvedRoot,
             }
             let observed = self.combined_edge_sum[k] + observed_batch;
-            if !ordinary_f32(observed) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!ordinary_f32(observed) => Uncertifiable::UnresolvedRoot);
             // `prior` and `batch` contain an ideal-real upload range in
             // addition to actual f32 execution error.  They are proof sets,
             // not operands of the host `f32` addition below; using the
@@ -786,26 +707,20 @@ impl ValidatedEdgeAccumulator {
             // zero-weight range merely because its real endpoints are
             // subnormal.  The actual host operands are checked separately.
             let combined = prior.add(batch)?;
-            if !iv_contains(combined, observed) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!iv_contains(combined, observed) => Uncertifiable::UnresolvedRoot);
 
             // Bound only this host addition's f32 rounding from its actual
             // finite operands, then accumulate those nonnegative bounds
             // outward in host order.
             let exact = f64::from(self.combined_edge_sum[k]) + f64::from(observed_batch);
-            if !exact.is_finite() {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!exact.is_finite() => Uncertifiable::UnresolvedRoot);
             let rounded = wgsl_add(
                 Iv::p(f64::from(self.combined_edge_sum[k])),
                 Iv::p(f64::from(observed_batch)),
             )?;
             let add_error = (rounded.hi - exact).abs().max((exact - rounded.lo).abs());
             let rounding = up(self.host_add_rounding_bound[k] + up(add_error));
-            if !rounding.is_finite() {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!rounding.is_finite() => Uncertifiable::UnresolvedRoot);
             next_sum[k] = observed;
             next_interval[k] = [combined.lo, combined.hi];
             next_rounding[k] = rounding;
@@ -833,38 +748,24 @@ pub(crate) fn combine_smooth_and_validated_edge(
     let mut combined = [0.0_f32; 3];
     let mut rounding_bound = [0.0_f64; 3];
     for k in 0..3 {
-        let edge_interval = Iv {
-            lo: edge.combined_interval[k][0],
-            hi: edge.combined_interval[k][1],
-        };
-        if !ordinary_f32(smooth[k])
+        let edge_interval = Iv::bounds(edge.combined_interval[k][0], edge.combined_interval[k][1]);
+        reject_if!(!ordinary_f32(smooth[k])
             || !ordinary_f32(edge.combined_edge_sum[k])
             || !edge_interval.lo.is_finite()
             || !edge_interval.hi.is_finite()
             || edge_interval.lo > edge_interval.hi
-            || !iv_contains(edge_interval, edge.combined_edge_sum[k])
-        {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+            || !iv_contains(edge_interval, edge.combined_edge_sum[k]) => Uncertifiable::UnresolvedRoot);
         let result = smooth[k] + edge.combined_edge_sum[k];
-        if !ordinary_f32(result) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!ordinary_f32(result) => Uncertifiable::UnresolvedRoot);
         let exact = f64::from(smooth[k]) + f64::from(edge.combined_edge_sum[k]);
-        if !exact.is_finite() {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!exact.is_finite() => Uncertifiable::UnresolvedRoot);
         let enclosed = wgsl_add(
             Iv::p(f64::from(smooth[k])),
             Iv::p(f64::from(edge.combined_edge_sum[k])),
         )?;
-        if !iv_contains(enclosed, result) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!iv_contains(enclosed, result) => Uncertifiable::UnresolvedRoot);
         let error = (enclosed.hi - exact).abs().max((exact - enclosed.lo).abs());
-        if !error.is_finite() {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!error.is_finite() => Uncertifiable::UnresolvedRoot);
         combined[k] = result;
         rounding_bound[k] = up(error);
     }
@@ -884,39 +785,23 @@ pub(crate) fn scale_validated_sun_gradient(
         return Err(Uncertifiable::InvalidInput);
     }
     let divisor = reps as f32;
-    if !ordinary_f32(divisor) || divisor <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!ordinary_f32(divisor) || divisor <= 0.0 => Uncertifiable::UnresolvedRoot);
     let reciprocal = 1.0_f32 / divisor;
-    if !ordinary_f32(reciprocal) || reciprocal <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!ordinary_f32(reciprocal) || reciprocal <= 0.0 => Uncertifiable::UnresolvedRoot);
     let reciprocal_interval = wgsl_div(Iv::p(1.0), Iv::p(f64::from(divisor)))?;
-    if !iv_contains(reciprocal_interval, reciprocal) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!iv_contains(reciprocal_interval, reciprocal) => Uncertifiable::UnresolvedRoot);
     let mut scaled = [0.0_f32; 3];
     let mut rounding_bound = [0.0_f64; 3];
     for k in 0..3 {
-        if !ordinary_f32(combined[k]) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!ordinary_f32(combined[k]) => Uncertifiable::UnresolvedRoot);
         let result = combined[k] * reciprocal;
-        if !ordinary_f32(result) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!ordinary_f32(result) => Uncertifiable::UnresolvedRoot);
         let enclosed = wgsl_mul(Iv::p(f64::from(combined[k])), reciprocal_interval)?;
-        if !iv_contains(enclosed, result) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!iv_contains(enclosed, result) => Uncertifiable::UnresolvedRoot);
         let exact = f64::from(combined[k]) / f64::from(divisor);
-        if !exact.is_finite() {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!exact.is_finite() => Uncertifiable::UnresolvedRoot);
         let error = (enclosed.hi - exact).abs().max((exact - enclosed.lo).abs());
-        if !error.is_finite() {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!error.is_finite() => Uncertifiable::UnresolvedRoot);
         scaled[k] = result;
         rounding_bound[k] = up(error);
     }
@@ -928,58 +813,19 @@ pub(crate) fn scale_validated_sun_gradient(
 pub(crate) fn decode_gpu_audit_bytes(
     raw: &[u8],
 ) -> Result<TrackedVec<GpuAuditRecord>, Uncertifiable> {
-    const STRIDE: usize = 528;
-    if !raw.len().is_multiple_of(STRIDE) {
-        return Err(Uncertifiable::InvalidInput);
-    }
+    const STRIDE: usize = std::mem::size_of::<GpuAuditRecord>();
+    reject_if!(!raw.len().is_multiple_of(STRIDE) => Uncertifiable::InvalidInput);
     let mut out = TrackedVec::with_capacity(raw.len() / STRIDE, "inverse-edge-audit-decode")?;
     for chunk in raw.chunks_exact(STRIDE) {
-        let mut fields = [[0.0_f32; 4]; 33];
-        for (field, dst) in fields.iter_mut().enumerate() {
-            for (lane, value) in dst.iter_mut().enumerate() {
-                let start = (field * 4 + lane) * 4;
-                *value = f32::from_le_bytes(
-                    chunk[start..start + 4]
-                        .try_into()
-                        .map_err(|_| Uncertifiable::InvalidInput)?,
-                );
-            }
+        let mut record = GpuAuditRecord::default();
+        for (src, dst) in chunk
+            .chunks_exact(4)
+            .zip(bytemuck::bytes_of_mut(&mut record).chunks_exact_mut(4))
+        {
+            let word = u32::from_le_bytes(src.try_into().map_err(|_| Uncertifiable::InvalidInput)?);
+            dst.copy_from_slice(&word.to_ne_bytes());
         }
-        out.push(GpuAuditRecord {
-            camera_ray: fields[0],
-            camera_hit: fields[1],
-            ibl_ray: fields[2],
-            ibl_origin: fields[3],
-            lit_linear: fields[4],
-            shadow_linear: fields[5],
-            loss_jump: fields[6],
-            gradient: fields[7],
-            radiance_base: fields[8],
-            radiance_sun: fields[9],
-            radiance_ibl: fields[10],
-            target_raw: fields[11],
-            mean_linear: fields[12],
-            original_linear: fields[13],
-            camera_origin: fields[14],
-            camera_right: fields[15],
-            camera_up: fields[16],
-            camera_forward: fields[17],
-            camera_projection: fields[18],
-            camera_dimensions: fields[19].map(f32::to_bits),
-            sun_provenance: fields[20],
-            reservoir_provenance: fields[21],
-            source_seed: fields[22].map(f32::to_bits),
-            source_terrain: fields[23].map(f32::to_bits),
-            source_light_direction: fields[24],
-            source_lighting: fields[25],
-            source_environment: fields[26],
-            environment_lookup: fields[27].map(f32::to_bits),
-            surface_albedo: fields[28],
-            surface_weights: fields[29],
-            surface_texels: fields[30].map(f32::to_bits),
-            environment_effective: fields[31],
-            sampled_spectrum: fields[32],
-        })?;
+        out.push(record)?;
     }
     Ok(out)
 }
@@ -990,21 +836,11 @@ pub(crate) fn decode_gpu_audit_bytes(
 pub(crate) fn gpu_edge_provenance(
     audit: &GpuAuditRecord,
 ) -> Result<GpuEdgeProvenance, Uncertifiable> {
-    let float_rows = [
-        audit.camera_origin,
-        audit.camera_right,
-        audit.camera_up,
-        audit.camera_forward,
-        audit.camera_projection,
-        audit.sun_provenance,
-        audit.reservoir_provenance,
-        audit.source_light_direction,
-        audit.source_lighting,
-        audit.source_environment,
-    ];
-    if !float_rows.iter().flatten().copied().all(ordinary_f32) {
-        return Err(Uncertifiable::InvalidInput);
-    }
+    let float_rows = field_values!(audit;
+        camera_origin, camera_right, camera_up, camera_forward, camera_projection, sun_provenance,
+        reservoir_provenance, source_light_direction, source_lighting, source_environment,
+    );
+    reject_if!(!float_rows.iter().flatten().copied().all(ordinary_f32) => Uncertifiable::InvalidInput);
     let [width, height, pixel_x, pixel_y] = audit.camera_dimensions;
     let [jx, jy, half_h, half_w] = audit.camera_projection;
     let [wh_x, wh_y, env_u1, env_u2] = audit.reservoir_provenance;
@@ -1013,7 +849,7 @@ pub(crate) fn gpu_edge_provenance(
         bits if bits == 1.0_f32.to_bits() => true,
         _ => return Err(Uncertifiable::InvalidInput),
     };
-    if width == 0
+    reject_if!(width == 0
         || height == 0
         || pixel_x >= width
         || pixel_y >= height
@@ -1039,24 +875,16 @@ pub(crate) fn gpu_edge_provenance(
         || audit.source_lighting[3] < 0.0
         || audit.source_environment[0] < 0.0
         || audit.source_environment[2].to_bits() != 0.0_f32.to_bits()
-        || audit.source_environment[3].to_bits() != 0.0_f32.to_bits()
-    {
-        return Err(Uncertifiable::InvalidInput);
-    }
-    let sun_direction = [
-        audit.sun_provenance[0],
-        audit.sun_provenance[1],
-        audit.sun_provenance[2],
-    ];
-    if sun_direction.iter().all(|v| *v == 0.0) {
-        return Err(Uncertifiable::InvalidInput);
-    }
+        || audit.source_environment[3].to_bits() != 0.0_f32.to_bits() => Uncertifiable::InvalidInput);
+    let xyz = |[x, y, z, _]: [f32; 4]| [x, y, z];
+    let sun_direction = xyz(audit.sun_provenance);
+    reject_if!(sun_direction.iter().all(|v| *v == 0.0) => Uncertifiable::InvalidInput);
     Ok(GpuEdgeProvenance {
         camera: Camera {
-            origin: [0, 1, 2].map(|k| f64::from(audit.camera_origin[k])),
-            right: [0, 1, 2].map(|k| f64::from(audit.camera_right[k])),
-            up: [0, 1, 2].map(|k| f64::from(audit.camera_up[k])),
-            forward: [0, 1, 2].map(|k| f64::from(audit.camera_forward[k])),
+            origin: xyz(audit.camera_origin).map(f64::from),
+            right: xyz(audit.camera_right).map(f64::from),
+            up: xyz(audit.camera_up).map(f64::from),
+            forward: xyz(audit.camera_forward).map(f64::from),
             fov_y: f64::from(audit.camera_origin[3]),
             half_h: f64::from(half_h),
             half_w: f64::from(half_w),
@@ -1078,16 +906,8 @@ pub(crate) fn gpu_edge_provenance(
         terrain_flags: audit.source_terrain[2],
         env_width: audit.source_terrain[3],
         env_height: audit.source_environment[1],
-        light_direction: [
-            audit.source_light_direction[0],
-            audit.source_light_direction[1],
-            audit.source_light_direction[2],
-        ],
-        light_color: [
-            audit.source_lighting[0],
-            audit.source_lighting[1],
-            audit.source_lighting[2],
-        ],
+        light_direction: xyz(audit.source_light_direction),
+        light_color: xyz(audit.source_lighting),
         turbidity_excess: audit.source_lighting[3],
         env_intensity: audit.source_environment[0],
     })
@@ -1098,86 +918,48 @@ fn same_f32(a: f64, b: f32) -> bool {
 }
 
 fn audit_matches_provenance(audit: &GpuAuditRecord, expected: &GpuEdgeProvenance) -> bool {
+    use crate::util::with_w;
     let camera = &expected.camera;
-    camera
-        .origin
-        .iter()
-        .zip(audit.camera_origin)
-        .all(|(a, b)| same_f32(*a, b))
-        && same_f32(camera.fov_y, audit.camera_origin[3])
-        && camera
-            .right
-            .iter()
-            .zip(audit.camera_right)
-            .all(|(a, b)| same_f32(*a, b))
-        && same_f32(camera.aspect, audit.camera_right[3])
-        && camera
-            .up
-            .iter()
-            .zip(audit.camera_up)
-            .all(|(a, b)| same_f32(*a, b))
-        && same_f32(camera.camera_exposure, audit.camera_up[3])
-        && camera
-            .forward
-            .iter()
-            .zip(audit.camera_forward)
-            .all(|(a, b)| same_f32(*a, b))
-        && audit.camera_forward[3].to_bits() == 0.0_f32.to_bits()
-        && same_f32(camera.half_h, audit.camera_projection[2])
+    let camera_rows = [
+        (camera.origin, camera.fov_y, audit.camera_origin),
+        (camera.right, camera.aspect, audit.camera_right),
+        (camera.up, camera.camera_exposure, audit.camera_up),
+        (camera.forward, 0.0, audit.camera_forward),
+    ];
+    let exact_row = |recorded: [f32; 4], reference: [f32; 4]| {
+        recorded.map(f32::to_bits) == reference.map(f32::to_bits)
+    };
+    let [wh_x, wh_y] = expected.reservoir_wh;
+    let [u1, u2] = expected.ibl_random;
+    let [sx, sy] = expected.seed;
+    let [tw, th] = expected.terrain_dimensions;
+    camera_rows.into_iter().all(|(axis, w, recorded)| {
+        with_w(axis, w)
+            .into_iter()
+            .zip(recorded)
+            .all(|(a, b)| same_f32(a, b))
+    }) && same_f32(camera.half_h, audit.camera_projection[2])
         && same_f32(camera.half_w, audit.camera_projection[3])
         && audit.camera_dimensions == [camera.width, camera.height, camera.pixel_x, camera.pixel_y]
-        && expected
-            .sun_direction
-            .iter()
-            .zip(audit.sun_provenance)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        && audit.sun_provenance[3].to_bits()
-            == (if expected.reused_lighting {
-                1.0_f32
-            } else {
-                0.0_f32
-            })
-            .to_bits()
-        && expected
-            .reservoir_wh
-            .iter()
-            .zip(audit.reservoir_provenance[..2].iter().copied())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        && expected
-            .ibl_random
-            .iter()
-            .zip(audit.reservoir_provenance[2..].iter().copied())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        && audit.source_seed
-            == [
-                expected.seed[0],
-                expected.seed[1],
-                expected.frame,
-                expected.sample,
-            ]
-        && audit.source_terrain
-            == [
-                expected.terrain_dimensions[0],
-                expected.terrain_dimensions[1],
-                expected.terrain_flags,
-                expected.env_width,
-            ]
-        && expected
-            .light_direction
-            .iter()
-            .zip(audit.source_light_direction[..3].iter().copied())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        && audit.source_light_direction[3].to_bits() == 0.0_f32.to_bits()
-        && expected
-            .light_color
-            .iter()
-            .zip(audit.source_lighting[..3].iter().copied())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        && audit.source_lighting[3].to_bits() == expected.turbidity_excess.to_bits()
-        && audit.source_environment[0].to_bits() == expected.env_intensity.to_bits()
-        && audit.source_environment[1].to_bits() == expected.env_height.to_bits()
-        && audit.source_environment[2].to_bits() == 0.0_f32.to_bits()
-        && audit.source_environment[3].to_bits() == 0.0_f32.to_bits()
+        && exact_row(
+            audit.sun_provenance,
+            with_w(expected.sun_direction, f32::from(expected.reused_lighting)),
+        )
+        && exact_row(audit.reservoir_provenance, [wh_x, wh_y, u1, u2])
+        && audit.source_seed == [sx, sy, expected.frame, expected.sample]
+        && audit.source_terrain == [tw, th, expected.terrain_flags, expected.env_width]
+        && exact_row(
+            audit.source_light_direction,
+            with_w(expected.light_direction, 0.0),
+        )
+        && exact_row(
+            audit.source_lighting,
+            with_w(expected.light_color, expected.turbidity_excess),
+        )
+        && exact_row(
+            audit.source_environment,
+            [expected.env_intensity, expected.env_height, 0.0, 0.0],
+        )
 }
 
 fn project_f32(v: Iv) -> Result<(f32, f64), Uncertifiable> {
@@ -1186,13 +968,9 @@ fn project_f32(v: Iv) -> Result<(f32, f64), Uncertifiable> {
         return Err(Uncertifiable::Density);
     }
     let f = m as f32;
-    if !f.is_finite() {
-        return Err(Uncertifiable::Density);
-    }
+    reject_if!(!f.is_finite() => Uncertifiable::Density);
     let error = v.sub(Iv::p(f64::from(f)))?.abs().hi;
-    if !error.is_finite() {
-        return Err(Uncertifiable::Density);
-    }
+    reject_if!(!error.is_finite() => Uncertifiable::Density);
     Ok((f, error))
 }
 
@@ -1200,9 +978,7 @@ fn exact_f32_cell_index(index: usize) -> Result<f32, Uncertifiable> {
     let projected = index as f32;
     // Compare in a wider integer type so Rust's saturating float-to-usize
     // conversion cannot make usize::MAX look exactly representable.
-    if !projected.is_finite() || projected as u128 != index as u128 {
-        return Err(Uncertifiable::Density);
-    }
+    reject_if!(!projected.is_finite() || projected as u128 != index as u128 => Uncertifiable::Density);
     Ok(projected)
 }
 
@@ -1233,15 +1009,14 @@ pub(crate) fn project_gpu_events(
     camera: &Camera,
     draw: DiscreteDraw,
 ) -> Result<TrackedVec<ProjectedEvent>, Uncertifiable> {
-    if camera.width == 0
-        || camera.height == 0
-        || draw.replicate_count == 0
-        || draw.frame_count == 0
-        || draw.samples_per_frame == 0
-        || draw.frame >= draw.frame_count
-        || draw.sample >= draw.samples_per_frame
-    {
-        return Err(Uncertifiable::InvalidInput);
+    reject_if! {
+        camera.width == 0
+            || camera.height == 0
+            || draw.replicate_count == 0
+            || draw.frame_count == 0
+            || draw.samples_per_frame == 0
+            || draw.frame >= draw.frame_count
+            || draw.sample >= draw.samples_per_frame => Uncertifiable::InvalidInput,
     }
     let pixel_count = Iv::p(f64::from(camera.width)).mul(Iv::p(f64::from(camera.height)))?;
     let discrete_mass = pixel_count
@@ -1250,11 +1025,10 @@ pub(crate) fn project_gpu_events(
         .mul(Iv::p(f64::from(draw.samples_per_frame)))?;
     let mut out = TrackedVec::with_capacity(events.len(), "inverse-cert-projected-events")?;
     for event in events {
-        if event.camera != *camera {
-            return Err(Uncertifiable::InvalidInput);
-        }
-        if event.pixel[0] >= camera.width || event.pixel[1] >= camera.height {
-            return Err(Uncertifiable::InvalidInput);
+        reject_if! {
+            event.camera != *camera => Uncertifiable::InvalidInput,
+            event.pixel[0] >= camera.width || event.pixel[1] >= camera.height =>
+                Uncertifiable::InvalidInput,
         }
         let pixel = event.pixel[1]
             .checked_mul(camera.width)
@@ -1273,17 +1047,13 @@ pub(crate) fn project_gpu_events(
             (record.grad_weight[k], absolute_error[6 + k]) =
                 project_f32(event.signed_sun_weight[k].mul(discrete_mass)?)?;
         }
-        if !receiver_stays_in_cell(event, record.receiver) {
-            return Err(Uncertifiable::Density);
-        }
+        reject_if!(!receiver_stays_in_cell(event, record.receiver) => Uncertifiable::Density);
         record.receiver[3] = exact_f32_cell_index(event.receiver_cell.0)?;
         record.normal[3] = exact_f32_cell_index(event.receiver_cell.1)?;
         let n2 = record.normal[0] * record.normal[0]
             + record.normal[1] * record.normal[1]
             + record.normal[2] * record.normal[2];
-        if !n2.is_finite() || n2 == 0.0 {
-            return Err(Uncertifiable::Density);
-        }
+        reject_if!(!n2.is_finite() || n2 == 0.0 => Uncertifiable::Density);
         out.push(ProjectedEvent {
             record,
             absolute_error,
@@ -1310,45 +1080,12 @@ fn ordinary_f32(v: f32) -> bool {
     v == 0.0 || v.is_normal()
 }
 
-fn f32_next_up(v: f32) -> f32 {
-    if v == f32::INFINITY {
-        v
-    } else if v == 0.0 {
-        f32::from_bits(1)
-    } else {
-        f32::from_bits(if v > 0.0 {
-            v.to_bits() + 1
-        } else {
-            v.to_bits() - 1
-        })
-    }
-}
-
-fn f32_next_down(v: f32) -> f32 {
-    if v == f32::NEG_INFINITY {
-        v
-    } else if v == 0.0 {
-        -f32::from_bits(1)
-    } else {
-        f32::from_bits(if v > 0.0 {
-            v.to_bits() - 1
-        } else {
-            v.to_bits() + 1
-        })
-    }
-}
-
 /// One-representable-value neighborhood of `v`, derived entirely from its
 /// f32 bit pattern. WGSL requires correct rounding here but does not prescribe
 /// a rounding direction.
 fn f32_rounding_cell(v: f32) -> Result<Iv, Uncertifiable> {
-    if !ordinary_f32(v) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    Ok(Iv {
-        lo: f64::from(f32_next_down(v)),
-        hi: f64::from(f32_next_up(v)),
-    })
+    reject_if!(!ordinary_f32(v) => Uncertifiable::UnresolvedRoot);
+    Ok(Iv::bounds(f64::from(f32_next_down(v)), f64::from(f32_next_up(v))))
 }
 
 /// Enclose `a * b + c` when the shader keeps the multiply and add separate.
@@ -1358,48 +1095,30 @@ fn f32_rounding_cell(v: f32) -> Result<Iv, Uncertifiable> {
 /// basic-operation outcomes without turning cancellation near zero into an
 /// f64 interval ambiguity.
 fn f32_separate_mad_cell(a: f32, b: f32, c: f32) -> Result<Iv, Uncertifiable> {
-    if !ordinary_f32(a) || !ordinary_f32(b) || !ordinary_f32(c) {
-        return Err(Uncertifiable::Camera);
-    }
+    reject_if!(!ordinary_f32(a) || !ordinary_f32(b) || !ordinary_f32(c) => Uncertifiable::Camera);
     let product = a * b;
-    if !ordinary_f32(product) {
-        return Err(Uncertifiable::Camera);
-    }
-    let products = if product == 0.0 {
-        [product; 3]
-    } else {
-        [f32_next_down(product), product, f32_next_up(product)]
-    };
-    let mut result = Iv {
-        lo: f64::INFINITY,
-        hi: f64::NEG_INFINITY,
-    };
+    reject_if!(!ordinary_f32(product) => Uncertifiable::Camera);
+    let products = select_value!(product == 0.0 =>
+        [product; 3]; otherwise [f32_next_down(product), product, f32_next_up(product)]);
+    let mut result = Iv::bounds(f64::INFINITY, f64::NEG_INFINITY);
     for product in products {
-        if !ordinary_f32(product) {
-            return Err(Uncertifiable::Camera);
-        }
+        reject_if!(!ordinary_f32(product) => Uncertifiable::Camera);
         let sum = product + c;
         let cell = f32_rounding_cell(sum).map_err(|_| Uncertifiable::Camera)?;
         result = iv_hull(result, cell);
     }
-    if result.lo.is_finite() && result.hi.is_finite() && result.lo <= result.hi {
-        Ok(result)
-    } else {
-        Err(Uncertifiable::Camera)
-    }
+    result_if!(
+        result.lo.is_finite() && result.hi.is_finite() && result.lo <= result.hi => result,
+        Uncertifiable::Camera,
+    )
 }
 
 fn iv_hull(a: Iv, b: Iv) -> Iv {
-    Iv {
-        lo: a.lo.min(b.lo),
-        hi: a.hi.max(b.hi),
-    }
+    Iv::bounds(a.lo.min(b.lo), a.hi.max(b.hi))
 }
 
 fn audit_context_valid(ctx: &GpuAuditContext<'_>, _count: usize) -> bool {
-    let Some(texels) = ctx.terrain_width.checked_mul(ctx.terrain_height) else {
-        return false;
-    };
+    let_or!(Some(texels) = ctx.terrain_width.checked_mul(ctx.terrain_height) => return false);
     ctx.terrain_width >= 2
         && ctx.terrain_height >= 2
         && texels == ctx.heights.len()
@@ -1483,13 +1202,7 @@ fn audit_cell_heights(
     cx: usize,
     cz: usize,
 ) -> Result<[Iv; 4], Uncertifiable> {
-    let i = cz * ctx.terrain_width + cx;
-    let raw = [
-        ctx.heights[i],
-        ctx.heights[i + 1],
-        ctx.heights[i + ctx.terrain_width],
-        ctx.heights[i + ctx.terrain_width + 1],
-    ];
+    let raw = crate::terrain::masked_height::cell_corners(ctx.heights, ctx.terrain_width, cx, cz);
     let mut out = [Iv::p(0.0); 4];
     for k in 0..4 {
         out[k] = wgsl_mul(
@@ -1543,15 +1256,11 @@ fn ray_cell_span(
         let o = f64::from(origin[axis]);
         let d = f64::from(direction[axis]);
         if d == 0.0 {
-            if o < b0 || o > b1 {
-                return None;
-            }
+            return_if!(o < b0 || o > b1 => None);
         } else {
             let mut a = (b0 - o) / d;
             let mut b = (b1 - o) / d;
-            if a > b {
-                std::mem::swap(&mut a, &mut b);
-            }
+            apply_if!(a > b => std::mem::swap(&mut a, &mut b));
             enter = enter.max(a);
             exit = exit.min(b);
         }
@@ -1571,23 +1280,15 @@ fn classify_cell_segment(
     let d0 = audit_cell_gap(ctx, origin, direction, cell.0, cell.1, Iv::p(lo))?;
     let dm = audit_cell_gap(ctx, origin, direction, cell.0, cell.1, Iv::p(mid))?;
     let d1 = audit_cell_gap(ctx, origin, direction, cell.0, cell.1, Iv::p(hi))?;
-    if d0.hi < 0.0 || dm.hi < 0.0 || d1.hi < 0.0 {
-        return Ok(AuditRayBranch::Occluded);
-    }
+    return_if!(d0.hi < 0.0 || dm.hi < 0.0 || d1.hi < 0.0 => Ok(AuditRayBranch::Occluded));
     // Bernstein control intervals enclose the exact quadratic over [lo,hi].
     let b1 = Iv::p(2.0).mul(dm)?.sub(Iv::p(0.5).mul(d0.add(d1)?)?)?;
-    if d0.lo > 0.0 && b1.lo > 0.0 && d1.lo > 0.0 {
-        return Ok(AuditRayBranch::Clear);
-    }
+    return_if!(d0.lo > 0.0 && b1.lo > 0.0 && d1.lo > 0.0 => Ok(AuditRayBranch::Clear));
     // Refine only when arithmetic evidence demands it.  The stop condition is
     // f64 representability, not an invented iteration or tolerance limit.
-    if mid == lo || mid == hi {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(mid == lo || mid == hi => Uncertifiable::UnresolvedRoot);
     let left = classify_cell_segment(ctx, origin, direction, cell, lo, mid)?;
-    if left == AuditRayBranch::Occluded {
-        return Ok(left);
-    }
+    return_if!(left == AuditRayBranch::Occluded => Ok(left));
     classify_cell_segment(ctx, origin, direction, cell, mid, hi)
 }
 
@@ -1602,19 +1303,14 @@ fn classify_audit_ray(
     let mut result = AuditRayBranch::Clear;
     for cz in 0..ctx.terrain_height - 1 {
         for cx in 0..ctx.terrain_width - 1 {
-            if skip_cell == Some((cx, cz)) {
-                continue;
+            continue_if!(skip_cell == Some((cx, cz)));
+            let_or! {
+                Some((a, b)) = ray_cell_span(audit_cell_bounds(ctx, cx, cz), origin, direction, lo, hi) =>
+                    continue,
             }
-            let Some((a, b)) =
-                ray_cell_span(audit_cell_bounds(ctx, cx, cz), origin, direction, lo, hi)
-            else {
-                continue;
-            };
             if a < b {
                 let branch = classify_cell_segment(ctx, origin, direction, (cx, cz), a, b)?;
-                if branch == AuditRayBranch::Occluded {
-                    return Ok(branch);
-                }
+                return_if!(branch == AuditRayBranch::Occluded => Ok(branch));
                 result = branch;
             }
         }
@@ -1627,27 +1323,16 @@ fn validate_camera_first_hit(
     event: &ProjectedEvent,
     audit: &GpuAuditRecord,
 ) -> Result<(), Uncertifiable> {
-    if audit.camera_ray[3].to_bits() != 1.0_f32.to_bits() {
-        return Err(Uncertifiable::Camera);
-    }
-    let direction = [
-        audit.camera_ray[0],
-        audit.camera_ray[1],
-        audit.camera_ray[2],
-    ];
-    let hit = [
-        audit.camera_hit[0],
-        audit.camera_hit[1],
-        audit.camera_hit[2],
-    ];
+    reject_if!(audit.camera_ray[3].to_bits() != 1.0_f32.to_bits() => Uncertifiable::Camera);
+    let direction = [0, 1, 2].map(|i| audit.camera_ray[i]);
+    let hit = [0, 1, 2].map(|i| audit.camera_hit[i]);
     let hit_t = audit.camera_hit[3];
-    if !direction.into_iter().all(ordinary_f32)
-        || !hit.into_iter().all(ordinary_f32)
-        || !ordinary_f32(hit_t)
-        || hit_t <= ctx.ray_tmin
-        || hit_t >= ctx.ray_tmax
-    {
-        return Err(Uncertifiable::Camera);
+    reject_if! {
+        !direction.into_iter().all(ordinary_f32)
+            || !hit.into_iter().all(ordinary_f32)
+            || !ordinary_f32(hit_t)
+            || hit_t <= ctx.ray_tmin
+            || hit_t >= ctx.ray_tmax => Uncertifiable::Camera,
     }
     // Bind the replay uniforms to the camera used by the ideal-real support
     // proof. Signed zero is safely interchangeable for the subtraction; all
@@ -1659,12 +1344,9 @@ fn validate_camera_first_hit(
         let safely_equal =
             projected.to_bits() == uploaded.to_bits() || (projected == 0.0 && uploaded == 0.0);
         let upload_cell = f32_rounding_cell(uploaded)?;
-        if !safely_equal
+        reject_if!(!safely_equal
             || event.camera.origin[k] < upload_cell.lo
-            || event.camera.origin[k] > upload_cell.hi
-        {
-            return Err(Uncertifiable::Camera);
-        }
+            || event.camera.origin[k] > upload_cell.hi => Uncertifiable::Camera);
     }
     // Bind the uploaded receiver back to the certified ideal root box. The
     // stored upload error must contain the complete ideal interval, and the
@@ -1673,19 +1355,13 @@ fn validate_camera_first_hit(
     for k in 0..3 {
         let uploaded = f64::from(event.record.receiver[k]);
         let error = event.absolute_error[k];
-        let permitted = Iv {
-            lo: down(uploaded - error),
-            hi: up(uploaded + error),
-        };
+        let permitted = Iv::p(uploaded).expanded(error);
         let ideal = event.receiver_xyz[k];
         let upload_cell = f32_rounding_cell(event.record.receiver[k])?;
-        if ideal.lo < permitted.lo
+        reject_if!(ideal.lo < permitted.lo
             || ideal.hi > permitted.hi
             || ideal.hi < upload_cell.lo
-            || ideal.lo > upload_cell.hi
-        {
-            return Err(Uncertifiable::Camera);
-        }
+            || ideal.lo > upload_cell.hi => Uncertifiable::Camera);
     }
     // `validate_inverse_camera_mapping` runs before this guard and replays
     // `inv_cam_ray` from the captured jitter, projection, basis, and f32
@@ -1693,23 +1369,20 @@ fn validate_camera_first_hit(
     // the inverse mapping deliberately accepts the actual f32 pixel ray,
     // which can differ from that ideal geometric direction near nadir.
     let (cx, cz) = event.receiver_cell;
-    if cx >= ctx.terrain_width - 1 || cz >= ctx.terrain_height - 1 {
-        return Err(Uncertifiable::Camera);
-    }
+    reject_if!(cx >= ctx.terrain_width - 1 || cz >= ctx.terrain_height - 1 => Uncertifiable::Camera);
     let [x0, x1, z0, z1] = audit_cell_bounds(ctx, cx, cz);
     let hx = f64::from(hit[0]);
     let hz = f64::from(hit[2]);
     let [ix0, ix1, iz0, iz1] = event.receiver_cell_world;
-    if !(hx > x0
-        && hx < x1
-        && hz > z0
-        && hz < z1
-        && hx > ix0.hi
-        && hx < ix1.lo
-        && hz > iz0.hi
-        && hz < iz1.lo)
-    {
-        return Err(Uncertifiable::Camera);
+    reject_if! {
+        !(hx > x0
+            && hx < x1
+            && hz > z0
+            && hz < z1
+            && hx > ix0.hi
+            && hx < ix1.lo
+            && hz > iz0.hi
+            && hz < iz1.lo) => Uncertifiable::Camera,
     }
     // The reported hit point must be a possible result of the shader's f32
     // origin + direction*t evaluation. WGSL may contract this expression, so
@@ -1724,9 +1397,7 @@ fn validate_camera_first_hit(
         let separate = f32_separate_mad_cell(direction[k], hit_t, origin_f32)?;
         let fused = f32_rounding_cell(direction[k].mul_add(hit_t, origin_f32))?;
         let possible = iv_hull(separate, fused);
-        if !iv_contains(possible, hit[k]) {
-            return Err(Uncertifiable::Camera);
-        }
+        reject_if!(!iv_contains(possible, hit[k]) => Uncertifiable::Camera);
     }
     // `terrain_leaf_intersect` chooses an f32 quadratic root and then forms
     // the reported point. That point is not reprojected onto the bilinear
@@ -1769,17 +1440,12 @@ fn validate_camera_first_hit(
     }
     let camera_origin = ctx.provenance.camera.origin.map(|v| v as f32);
     let entry_gap = audit_cell_gap(ctx, camera_origin, direction, cx, cz, Iv::p(span.0))?;
-    if entry_gap.lo <= 0.0 {
-        return Err(Uncertifiable::FirstHit);
-    }
+    reject_if!(entry_gap.lo <= 0.0 => Uncertifiable::FirstHit);
     // Prove a strictly descending crossing throughout the accepted part of
     // this bilinear cell. This excludes a hidden earlier root in the cell.
     let bounds = audit_cell_bounds(ctx, cx, cz);
     let h = audit_cell_heights(ctx, cx, cz)?;
-    let t = Iv {
-        lo: span.0,
-        hi: span.1,
-    };
+    let t = Iv::bounds(span.0, span.1);
     let x = Iv::p(ctx.provenance.camera.origin[0]).add(Iv::p(f64::from(direction[0])).mul(t)?)?;
     let z = Iv::p(ctx.provenance.camera.origin[2]).add(Iv::p(f64::from(direction[2])).mul(t)?)?;
     let u = x
@@ -1798,32 +1464,16 @@ fn validate_camera_first_hit(
         .add(b.mul(dv)?)?
         .add(c.mul(du.mul(v)?.add(dv.mul(u)?)?)?)?;
     let slope = Iv::p(f64::from(direction[1])).sub(dh)?;
-    if slope.hi >= 0.0 {
-        return Err(Uncertifiable::FirstHit);
-    }
-    let root_lower_gap = audit_cell_gap(
-        ctx,
-        camera_origin,
-        direction,
-        cx,
-        cz,
-        Iv::p(f64::from(root_lower)),
-    )?;
-    let root_upper_gap = audit_cell_gap(
-        ctx,
-        camera_origin,
-        direction,
-        cx,
-        cz,
-        Iv::p(f64::from(root_upper)),
-    )?;
+    reject_if!(slope.hi >= 0.0 => Uncertifiable::FirstHit);
+    repeat_calls! { bind [function audit_cell_gap; then (?)];
+        root_lower_gap => (ctx, camera_origin, direction, cx, cz, Iv::p(f64::from(root_lower))),
+        root_upper_gap => (ctx, camera_origin, direction, cx, cz, Iv::p(f64::from(root_upper))),
+    };
     // A positive entry gap, a strictly negative slope over the entire cell,
     // and opposite signs at the exact-adjacent f32 bracket prove one and only
     // one physical crossing in this receiver cell. The preceding-cell proof
     // above then makes it the actual camera first hit.
-    if root_lower_gap.lo <= 0.0 || root_upper_gap.hi >= 0.0 {
-        return Err(Uncertifiable::FirstHit);
-    }
+    reject_if!(root_lower_gap.lo <= 0.0 || root_upper_gap.hi >= 0.0 => Uncertifiable::FirstHit);
     // The actual camera hit is only a guard: shader radiance and normal-offset
     // IBL are evaluated from the separately certified uploaded receiver below.
     // f32 inverse-camera reconstruction need not return to that exact point,
@@ -1831,26 +1481,18 @@ fn validate_camera_first_hit(
     // cross-cell result could take a different camera support branch and is
     // rejected; a same-cell displacement is recorded by the inverse-mapping
     // audit and cannot alter this guard-only branch.
-    let rp = [
-        f32_rounding_cell(event.record.receiver[0])?,
-        f32_rounding_cell(event.record.receiver[1])?,
-        f32_rounding_cell(event.record.receiver[2])?,
-    ];
-    let root_time = Iv {
-        lo: f64::from(root_lower),
-        hi: f64::from(root_upper),
-    };
+    let rp = try_components(|k| f32_rounding_cell(event.record.receiver[k]))?;
+    let root_time = Iv::bounds(f64::from(root_lower), f64::from(root_upper));
     let root_position = [0, 1, 2].map(|k| {
         Iv::p(ctx.provenance.camera.origin[k]).add(Iv::p(f64::from(direction[k])).mul(root_time)?)
     });
     let root_position = [root_position[0]?, root_position[1]?, root_position[2]?];
     let [ix0, ix1, iz0, iz1] = event.receiver_cell_world;
-    if root_position[0].lo <= ix0.hi
-        || root_position[0].hi >= ix1.lo
-        || root_position[2].lo <= iz0.hi
-        || root_position[2].hi >= iz1.lo
-    {
-        return Err(Uncertifiable::FirstHit);
+    reject_if! {
+        root_position[0].lo <= ix0.hi
+            || root_position[0].hi >= ix1.lo
+            || root_position[2].lo <= iz0.hi
+            || root_position[2].hi >= iz1.lo => Uncertifiable::FirstHit,
     }
     let ru = rp[0]
         .sub(Iv::p(bounds[0]))?
@@ -1863,18 +1505,13 @@ fn validate_camera_first_hit(
         .add(b.mul(rv)?)?
         .add(c.mul(ru)?.mul(rv)?)?;
     let receiver_residual = rp[1].sub(rh)?;
-    if receiver_residual.lo > 0.0 || receiver_residual.hi < 0.0 {
-        return Err(Uncertifiable::FirstHit);
-    }
+    reject_if!(receiver_residual.lo > 0.0 || receiver_residual.hi < 0.0 => Uncertifiable::FirstHit);
     Ok(())
 }
 
 fn srgb_f64(c: f64) -> f64 {
-    if c <= 0.0031308 {
-        12.92 * c
-    } else {
-        1.055 * c.max(1e-8).powf(1.0 / 2.4) - 0.055
-    }
+    select_value!(c <= 0.0031308 =>
+        12.92 * c; otherwise 1.055 * c.max(1e-8).powf(1.0 / 2.4) - 0.055)
 }
 
 fn pixel_loss_f64(
@@ -1891,29 +1528,20 @@ fn pixel_loss_f64(
     }
     let ld = 0.2126 * diff[0] + 0.7152 * diff[1] + 0.0722 * diff[2];
     let value = diff.iter().map(|v| v * v).sum::<f64>() / 3.0 + f64::from(struct_weight) * ld * ld;
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(Uncertifiable::UnresolvedRoot)
-    }
+    result_if!(value.is_finite() => value, Uncertifiable::UnresolvedRoot)
 }
 
 fn outward_abs_difference(a: f64, b: f64) -> Result<f64, Uncertifiable> {
     let value = (a - b).abs();
-    if value.is_finite() {
-        Ok(up(value))
-    } else {
-        Err(Uncertifiable::UnresolvedRoot)
-    }
+    result_if!(value.is_finite() => up(value), Uncertifiable::UnresolvedRoot)
 }
 
 /// A conservative bound on the difference between any values admitted by two
 /// finite intervals. This records f32 input movement without pretending that
 /// it is a rounding bound on the separately uploaded edge weight.
 fn outward_interval_difference(a: Iv, b: Iv) -> Result<f64, Uncertifiable> {
-    if !a.lo.is_finite() || !a.hi.is_finite() || !b.lo.is_finite() || !b.hi.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!a.lo.is_finite() || !a.hi.is_finite() || !b.lo.is_finite() || !b.hi.is_finite() =>
+        Uncertifiable::UnresolvedRoot);
     let difference = [
         (a.lo - b.lo).abs(),
         (a.lo - b.hi).abs(),
@@ -1922,11 +1550,7 @@ fn outward_interval_difference(a: Iv, b: Iv) -> Result<f64, Uncertifiable> {
     ]
     .into_iter()
     .fold(0.0_f64, f64::max);
-    if difference.is_finite() {
-        Ok(up(difference))
-    } else {
-        Err(Uncertifiable::UnresolvedRoot)
-    }
+    result_if!(difference.is_finite() => up(difference), Uncertifiable::UnresolvedRoot)
 }
 
 fn iv_contains(iv: Iv, value: f32) -> bool {
@@ -1935,22 +1559,24 @@ fn iv_contains(iv: Iv, value: f32) -> bool {
 }
 
 fn f32_ulp(v: f32) -> Result<f64, Uncertifiable> {
-    if !ordinary_f32(v) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!ordinary_f32(v) => Uncertifiable::UnresolvedRoot);
     let center = f64::from(v);
     Ok((center - f64::from(f32_next_down(v)))
         .abs()
         .max((f64::from(f32_next_up(v)) - center).abs()))
 }
 
+fn max_endpoint_ulp(lo: f32, hi: f32) -> Result<f64, Uncertifiable> {
+    reject_if!(!ordinary_f32(lo) || !ordinary_f32(hi) => Uncertifiable::UnresolvedRoot);
+    Ok(f32_ulp(lo)?.max(f32_ulp(hi)?))
+}
+
 /// Enclose a correctly-rounded f32 result when WGSL leaves the rounding
 /// direction unspecified. The adjacent representable value on each side is
 /// included; subnormal/non-finite endpoints reject the audit.
 fn wgsl_correct_result(exact: Iv) -> Result<Iv, Uncertifiable> {
-    if !exact.lo.is_finite() || !exact.hi.is_finite() || exact.lo > exact.hi {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!exact.lo.is_finite() || !exact.hi.is_finite() || exact.lo > exact.hi =>
+        Uncertifiable::UnresolvedRoot);
     // A singleton real result that is itself an ordinary f32 is exact under
     // every permitted rounding direction. Preserve that fact rather than
     // widening an identity such as `x * 1.0` into adjacent values, which can
@@ -1964,12 +1590,8 @@ fn wgsl_correct_result(exact: Iv) -> Result<Iv, Uncertifiable> {
     }
     let lo = exact.lo as f32;
     let hi = exact.hi as f32;
-    if !lo.is_finite() || !hi.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    if exact.lo == 0.0 && exact.hi == 0.0 {
-        return Ok(Iv::p(0.0));
-    }
+    reject_if!(!lo.is_finite() || !hi.is_finite() => Uncertifiable::UnresolvedRoot);
+    return_if!(exact.lo == 0.0 && exact.hi == 0.0 => Ok(Iv::p(0.0)));
     let min_normal = f64::from(f32::MIN_POSITIVE);
     // Intermediate source expressions may legitimately cancel through zero
     // (the Frisvad basis has exactly that shape for an upright normal).  A
@@ -1981,27 +1603,18 @@ fn wgsl_correct_result(exact: Iv) -> Result<Iv, Uncertifiable> {
     let upper = f64::from(f32_next_up(hi));
     let result = Iv {
         lo: if lower != 0.0 && lower.abs() < min_normal {
-            if lower < 0.0 {
-                -min_normal
-            } else {
-                0.0
-            }
+            select_value!(lower < 0.0 => -min_normal; otherwise 0.0)
         } else {
             lower
         },
         hi: if upper != 0.0 && upper.abs() < min_normal {
-            if upper > 0.0 {
-                min_normal
-            } else {
-                0.0
-            }
+            select_value!(upper > 0.0 => min_normal; otherwise 0.0)
         } else {
             upper
         },
     };
-    if result.lo > result.hi || !result.lo.is_finite() || !result.hi.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(result.lo > result.hi || !result.lo.is_finite() || !result.hi.is_finite() =>
+        Uncertifiable::UnresolvedRoot);
     Ok(result)
 }
 
@@ -2009,30 +1622,21 @@ fn wgsl_add(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
     // Every finite f32 pair has an exactly representable f64 sum (including
     // cancellation), so a point-pair needs no host outward-rounding halo
     // before the WGSL rounding enclosure is applied.
-    let exact = if a.lo == a.hi && b.lo == b.hi {
-        Iv::p(a.lo + b.lo)
-    } else {
-        a.add(b)?
-    };
+    let exact = select_value!(a.lo == a.hi && b.lo == b.hi =>
+        Iv::p(a.lo + b.lo); otherwise a.add(b)?);
     wgsl_correct_result(exact)
 }
 fn wgsl_sub(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
-    let exact = if a.lo == a.hi && b.lo == b.hi {
-        Iv::p(a.lo - b.lo)
-    } else {
-        a.sub(b)?
-    };
+    let exact = select_value!(a.lo == a.hi && b.lo == b.hi =>
+        Iv::p(a.lo - b.lo); otherwise a.sub(b)?);
     wgsl_correct_result(exact)
 }
 fn wgsl_mul(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
     // A binary32 product has at most 48 significand bits, all of which fit
     // in binary64; preserve the exact point product before modelling its
     // subsequent f32 rounding.
-    let exact = if a.lo == a.hi && b.lo == b.hi {
-        Iv::p(a.lo * b.lo)
-    } else {
-        a.mul(b)?
-    };
+    let exact = select_value!(a.lo == a.hi && b.lo == b.hi =>
+        Iv::p(a.lo * b.lo); otherwise a.mul(b)?);
     wgsl_correct_result(exact)
 }
 fn wgsl_div(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
@@ -2044,9 +1648,8 @@ fn wgsl_div(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
     let max_divisor = 2.0_f64.powi(126);
     let negative_domain = b.hi <= -min_divisor && b.lo >= -max_divisor;
     let positive_domain = b.lo >= min_divisor && b.hi <= max_divisor;
-    if !(b.lo.is_finite() && b.hi.is_finite() && (negative_domain || positive_domain)) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!(b.lo.is_finite() && b.hi.is_finite() && (negative_domain || positive_domain)) =>
+        Uncertifiable::UnresolvedRoot);
     let rounded = wgsl_correct_result(a.div(b)?)?;
     // IEEE-754 division of an exact zero numerator by a finite nonzero
     // denominator is exactly signed zero.  The interval represents real
@@ -2058,10 +1661,7 @@ fn wgsl_div(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
     let lo = rounded.lo as f32;
     let hi = rounded.hi as f32;
     let radius = 2.5 * f32_ulp(lo)?.max(f32_ulp(hi)?);
-    Ok(Iv {
-        lo: down(rounded.lo - radius),
-        hi: up(rounded.hi + radius),
-    })
+    Ok(rounded.expanded(radius))
 }
 
 /// Enclose WGSL inverseSqrt.  The correctly-rounded neighborhood accounts
@@ -2070,24 +1670,17 @@ fn wgsl_div(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
 /// endpoint scale.  This intentionally over-encloses a half-ULP overlap; it
 /// never assumes a host transcendental result is the device result.
 fn wgsl_inverse_sqrt(x: Iv) -> Result<Iv, Uncertifiable> {
-    if x.lo <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(x.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
     let exact = Iv::p(1.0).div(x.sqrt()?)?;
     let rounded = wgsl_correct_result(exact)?;
     let lo = rounded.lo as f32;
     let hi = rounded.hi as f32;
-    if !ordinary_f32(lo) || !ordinary_f32(hi) || lo <= 0.0 || hi <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!ordinary_f32(lo) || !ordinary_f32(hi) || lo <= 0.0 || hi <= 0.0 =>
+        Uncertifiable::UnresolvedRoot);
     let radius = 2.0 * f32_ulp(lo)?.max(f32_ulp(hi)?);
-    let result = Iv {
-        lo: down(rounded.lo - radius),
-        hi: up(rounded.hi + radius),
-    };
-    if result.lo <= 0.0 || !result.lo.is_finite() || !result.hi.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    let result = rounded.expanded(radius);
+    reject_if!(result.lo <= 0.0 || !result.lo.is_finite() || !result.hi.is_finite() =>
+        Uncertifiable::UnresolvedRoot);
     Ok(result)
 }
 
@@ -2099,23 +1692,15 @@ fn wgsl_sqrt(x: Iv) -> Result<Iv, Uncertifiable> {
 }
 
 fn wgsl_min(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
-    if !a.lo.is_finite() || !a.hi.is_finite() || !b.lo.is_finite() || !b.hi.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    Ok(Iv {
-        lo: a.lo.min(b.lo),
-        hi: a.hi.min(b.hi),
-    })
+    reject_if!(!a.lo.is_finite() || !a.hi.is_finite() || !b.lo.is_finite() || !b.hi.is_finite() =>
+        Uncertifiable::UnresolvedRoot);
+    Ok(Iv::bounds(a.lo.min(b.lo), a.hi.min(b.hi)))
 }
 
 fn wgsl_max(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
-    if !a.lo.is_finite() || !a.hi.is_finite() || !b.lo.is_finite() || !b.hi.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    Ok(Iv {
-        lo: a.lo.max(b.lo),
-        hi: a.hi.max(b.hi),
-    })
+    reject_if!(!a.lo.is_finite() || !a.hi.is_finite() || !b.lo.is_finite() || !b.hi.is_finite() =>
+        Uncertifiable::UnresolvedRoot);
+    Ok(Iv::bounds(a.lo.max(b.lo), a.hi.max(b.hi)))
 }
 
 /// The WGSL `mix` definition is `x * (1 - a) + y * a`.  Arithmetic may be
@@ -2134,51 +1719,8 @@ fn wgsl_mix(x: Iv, y: Iv, a: Iv) -> Result<Iv, Uncertifiable> {
 /// empirical iteration cap: termination requires the proven alternating
 /// remainder to be no wider than accumulated outward f64 rounding.
 fn atan_small_interval(x: f64) -> Result<Iv, Uncertifiable> {
-    if !x.is_finite() || !(0.0..=0.2).contains(&x) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    if x == 0.0 {
-        return Ok(Iv::p(0.0));
-    }
-    let x2 = Iv::p(x).mul(Iv::p(x))?;
-    let mut degree = 1_u64;
-    let mut term = Iv::p(x);
-    let mut sum = term;
-    let mut subtract = true;
-    loop {
-        let next_degree = degree.checked_add(2).ok_or(Uncertifiable::UnresolvedRoot)?;
-        let next = term
-            .mul(x2)?
-            .mul(Iv::p(degree as f64))?
-            .div(Iv::p(next_degree as f64))?;
-        let candidate = if subtract {
-            sum.sub(next)?
-        } else {
-            sum.add(next)?
-        };
-        let omitted_degree = next_degree
-            .checked_add(2)
-            .ok_or(Uncertifiable::UnresolvedRoot)?;
-        let omitted = next
-            .mul(x2)?
-            .mul(Iv::p(next_degree as f64))?
-            .div(Iv::p(omitted_degree as f64))?;
-        let tail = omitted.abs().hi;
-        let width = up(candidate.hi - candidate.lo);
-        if tail <= width {
-            return Ok(Iv {
-                lo: down(candidate.lo - tail),
-                hi: up(candidate.hi + tail),
-            });
-        }
-        if next == term || candidate == sum {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        degree = next_degree;
-        term = next;
-        sum = candidate;
-        subtract = !subtract;
-    }
+    reject_if!(!x.is_finite() || !(0.0..=0.2).contains(&x) => Uncertifiable::UnresolvedRoot);
+    atan_series_interval(x)
 }
 
 /// A rigorous PI enclosure from Machin's formula.  The WGSL constant is
@@ -2196,9 +1738,7 @@ fn pi_interval() -> Result<Iv, Uncertifiable> {
 /// documented WGSL sin/cos accuracy domain used by `inv_edge_cosine_dir`.
 fn trig_point_interval(x: f64, cosine: bool) -> Result<Iv, Uncertifiable> {
     let pi = pi_interval()?;
-    if !x.is_finite() || x < -pi.lo || x > pi.hi {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!x.is_finite() || x < -pi.lo || x > pi.hi => Uncertifiable::UnresolvedRoot);
     let magnitude = x.abs();
     let x2 = Iv::p(magnitude).mul(Iv::p(magnitude))?;
     let mut degree = if cosine { 0_u64 } else { 1_u64 };
@@ -2211,30 +1751,17 @@ fn trig_point_interval(x: f64, cosine: bool) -> Result<Iv, Uncertifiable> {
         let d2 = degree.checked_add(2).ok_or(Uncertifiable::UnresolvedRoot)?;
         let next = term.mul(x2)?.div(Iv::p(d1 as f64).mul(Iv::p(d2 as f64))?)?;
         decreasing |= next.hi <= term.lo;
-        let candidate = if subtract {
-            sum.sub(next)?
-        } else {
-            sum.add(next)?
-        };
+        let candidate = select_value!(subtract => sum.sub(next)?; otherwise sum.add(next)?);
         let d3 = d2.checked_add(1).ok_or(Uncertifiable::UnresolvedRoot)?;
         let d4 = d2.checked_add(2).ok_or(Uncertifiable::UnresolvedRoot)?;
         let omitted = next.mul(x2)?.div(Iv::p(d3 as f64).mul(Iv::p(d4 as f64))?)?;
         let tail = omitted.abs().hi;
         let width = up(candidate.hi - candidate.lo);
         if decreasing && tail <= width {
-            let result = Iv {
-                lo: down(candidate.lo - tail),
-                hi: up(candidate.hi + tail),
-            };
-            return Ok(if cosine || x >= 0.0 {
-                result
-            } else {
-                result.neg()
-            });
+            let result = candidate.expanded(tail);
+            return Ok(select_value!(cosine || x >= 0.0 => result; otherwise result.neg()));
         }
-        if next == term || candidate == sum {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(next == term || candidate == sum => Uncertifiable::UnresolvedRoot);
         degree = d2;
         term = next;
         sum = candidate;
@@ -2243,9 +1770,7 @@ fn trig_point_interval(x: f64, cosine: bool) -> Result<Iv, Uncertifiable> {
 }
 
 fn trig_interval(x: Iv, cosine: bool) -> Result<Iv, Uncertifiable> {
-    if !x.lo.is_finite() || !x.hi.is_finite() || x.lo > x.hi {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!x.lo.is_finite() || !x.hi.is_finite() || x.lo > x.hi => Uncertifiable::UnresolvedRoot);
     let endpoints = iv_hull(
         trig_point_interval(x.lo, cosine)?,
         trig_point_interval(x.hi, cosine)?,
@@ -2254,20 +1779,14 @@ fn trig_interval(x: Iv, cosine: bool) -> Result<Iv, Uncertifiable> {
     // valid even if the tiny operation interval happens to straddle an
     // extremum, without using host libm as a mathematical oracle.
     let radius = up(x.hi - x.lo);
-    Ok(Iv {
-        lo: down(endpoints.lo - radius),
-        hi: up(endpoints.hi + radius),
-    })
+    Ok(endpoints.expanded(radius))
 }
 
 /// WGSL §15.7 gives sin/cos absolute error <= 2^-11 for [-pi, pi].
 fn wgsl_trig(x: Iv, cosine: bool) -> Result<Iv, Uncertifiable> {
     let raw = trig_interval(x, cosine)?;
     let error = 0.000_488_281_25_f64; // exactly 2^-11
-    Ok(Iv {
-        lo: down(raw.lo - error),
-        hi: up(raw.hi + error),
-    })
+    Ok(raw.expanded(error))
 }
 
 fn wgsl_sin(x: Iv) -> Result<Iv, Uncertifiable> {
@@ -2283,12 +1802,8 @@ fn wgsl_cos(x: Iv) -> Result<Iv, Uncertifiable> {
 /// remainder.  This is used by the equirectangular environment-map proof,
 /// not by host libm.
 fn atan_series_interval(x: f64) -> Result<Iv, Uncertifiable> {
-    if !x.is_finite() || !(0.0..=(2.0 / 3.0)).contains(&x) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    if x == 0.0 {
-        return Ok(Iv::p(0.0));
-    }
+    reject_if!(!x.is_finite() || !(0.0..=(2.0 / 3.0)).contains(&x) => Uncertifiable::UnresolvedRoot);
+    return_if!(x == 0.0 => Ok(Iv::p(0.0)));
     let x2 = Iv::p(x).mul(Iv::p(x))?;
     let mut degree = 1_u64;
     let mut term = Iv::p(x);
@@ -2300,11 +1815,7 @@ fn atan_series_interval(x: f64) -> Result<Iv, Uncertifiable> {
             .mul(x2)?
             .mul(Iv::p(degree as f64))?
             .div(Iv::p(next_degree as f64))?;
-        let candidate = if subtract {
-            sum.sub(next)?
-        } else {
-            sum.add(next)?
-        };
+        let candidate = select_value!(subtract => sum.sub(next)?; otherwise sum.add(next)?);
         let omitted_degree = next_degree
             .checked_add(2)
             .ok_or(Uncertifiable::UnresolvedRoot)?;
@@ -2314,15 +1825,8 @@ fn atan_series_interval(x: f64) -> Result<Iv, Uncertifiable> {
             .div(Iv::p(omitted_degree as f64))?;
         let tail = omitted.abs().hi;
         let width = up(candidate.hi - candidate.lo);
-        if tail <= width {
-            return Ok(Iv {
-                lo: down(candidate.lo - tail),
-                hi: up(candidate.hi + tail),
-            });
-        }
-        if next == term || candidate == sum {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        return_if!(tail <= width => Ok(candidate.expanded(tail)));
+        reject_if!(next == term || candidate == sum => Uncertifiable::UnresolvedRoot);
         degree = next_degree;
         term = next;
         sum = candidate;
@@ -2331,9 +1835,7 @@ fn atan_series_interval(x: f64) -> Result<Iv, Uncertifiable> {
 }
 
 fn atan_point_interval(x: f64) -> Result<Iv, Uncertifiable> {
-    if !x.is_finite() || x.abs() > 1.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!x.is_finite() || x.abs() > 1.0 => Uncertifiable::UnresolvedRoot);
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let magnitude = x.abs();
     let positive = if magnitude <= 0.2 {
@@ -2349,15 +1851,11 @@ fn atan_point_interval(x: f64) -> Result<Iv, Uncertifiable> {
 }
 
 fn atan_interval(x: Iv) -> Result<Iv, Uncertifiable> {
-    if !x.lo.is_finite() || !x.hi.is_finite() || x.lo < -1.0 || x.hi > 1.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!x.lo.is_finite() || !x.hi.is_finite() || x.lo < -1.0 || x.hi > 1.0 =>
+        Uncertifiable::UnresolvedRoot);
     let endpoints = iv_hull(atan_point_interval(x.lo)?, atan_point_interval(x.hi)?);
     let radius = up(x.hi - x.lo);
-    Ok(Iv {
-        lo: down(endpoints.lo - radius),
-        hi: up(endpoints.hi + radius),
-    })
+    Ok(endpoints.expanded(radius))
 }
 
 /// Mathematical atan2 enclosure with explicit quadrant and ratio separation.
@@ -2371,21 +1869,11 @@ fn rigorous_atan2(y: Iv, x: Iv) -> Result<Iv, Uncertifiable> {
     let pi = pi_interval()?;
     if ay.hi <= ax.lo {
         let base = atan_interval(y.div(x)?)?;
-        if sx > 0 {
-            Ok(base)
-        } else if sy > 0 {
-            pi.add(base)
-        } else {
-            pi.neg().add(base)
-        }
+        select_value! { sx > 0 => Ok(base), sy > 0 => pi.add(base); otherwise pi.neg().add(base) }
     } else if ay.lo > ax.hi {
         let base = atan_interval(x.div(y)?)?;
         let half_pi = pi.div(Iv::p(2.0))?;
-        if sy > 0 {
-            half_pi.sub(base)
-        } else {
-            half_pi.neg().sub(base)
-        }
+        select_value!(sy > 0 => half_pi.sub(base); otherwise half_pi.neg().sub(base))
     } else {
         Err(Uncertifiable::UnresolvedRoot)
     }
@@ -2395,58 +1883,51 @@ fn wgsl_atan2(y: Iv, x: Iv) -> Result<Iv, Uncertifiable> {
     // WGSL specifies the 4096-ULP atan2 bound only for a normal finite y and
     // an x magnitude in its normal range.  Enforce that domain explicitly.
     let min_normal = f64::from(f32::MIN_POSITIVE);
-    if y.lo.abs().min(y.hi.abs()) < min_normal
-        || x.lo.abs().min(x.hi.abs()) < min_normal
-        || x.abs().hi > f64::from(f32::MAX)
-    {
-        return Err(Uncertifiable::UnresolvedRoot);
+    reject_if! {
+        y.lo.abs().min(y.hi.abs()) < min_normal
+            || x.lo.abs().min(x.hi.abs()) < min_normal
+            || x.abs().hi > f64::from(f32::MAX) => Uncertifiable::UnresolvedRoot,
     }
     let raw = rigorous_atan2(y, x)?;
     let lo = raw.lo as f32;
     let hi = raw.hi as f32;
-    if !ordinary_f32(lo) || !ordinary_f32(hi) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    let error = 4096.0 * f32_ulp(lo)?.max(f32_ulp(hi)?);
-    Ok(Iv {
-        lo: down(raw.lo - error),
-        hi: up(raw.hi + error),
-    })
+    let error = 4096.0 * max_endpoint_ulp(lo, hi)?;
+    Ok(raw.expanded(error))
 }
 
 fn wgsl_acos(x: Iv) -> Result<Iv, Uncertifiable> {
     let clamped = wgsl_clamp(x, -1.0, 1.0)?;
     let one_minus_square = Iv::p(1.0).sub(clamped.mul(clamped)?)?;
-    if one_minus_square.lo <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(one_minus_square.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
     let raw = rigorous_atan2(one_minus_square.sqrt()?, clamped)?;
     let lo = raw.lo as f32;
     let hi = raw.hi as f32;
-    if !ordinary_f32(lo) || !ordinary_f32(hi) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
     // WGSL §15.7 gives acos a 6.77e-5 absolute allowance or the inherited
     // atan2/sqrt path allowance, whichever is larger.
-    let inherited = 4096.0 * f32_ulp(lo)?.max(f32_ulp(hi)?);
+    let inherited = 4096.0 * max_endpoint_ulp(lo, hi)?;
     let error = 6.77e-5_f64.max(inherited);
-    Ok(Iv {
-        lo: down(raw.lo - error),
-        hi: up(raw.hi + error),
-    })
+    Ok(raw.expanded(error))
+}
+
+/// Evaluate components from x to z, stopping at the first uncertain result.
+fn try_components<T>(
+    component: impl Fn(usize) -> Result<T, Uncertifiable>,
+) -> Result<[T; 3], Uncertifiable> {
+    Ok([component(0)?, component(1)?, component(2)?])
+}
+
+/// Cover both association orders allowed for a three-term sum.
+fn wgsl_sum3([x, y, z]: [Iv; 3]) -> Result<Iv, Uncertifiable> {
+    let left = wgsl_add(wgsl_add(x, y)?, z)?;
+    let right = wgsl_add(x, wgsl_add(y, z)?)?;
+    Ok(iv_hull(left, right))
 }
 
 fn wgsl_dot3(a: [Iv; 3], b: [Iv; 3]) -> Result<Iv, Uncertifiable> {
-    let p = [
-        wgsl_mul(a[0], b[0])?,
-        wgsl_mul(a[1], b[1])?,
-        wgsl_mul(a[2], b[2])?,
-    ];
-    let left = wgsl_add(wgsl_add(p[0], p[1])?, p[2])?;
-    let right = wgsl_add(p[0], wgsl_add(p[1], p[2])?)?;
+    let sum = wgsl_sum3(try_components(|k| wgsl_mul(a[k], b[k]))?)?;
     let contracted =
         wgsl_correct_result(a[0].mul(b[0])?.add(a[1].mul(b[1])?)?.add(a[2].mul(b[2])?)?)?;
-    Ok(iv_hull(iv_hull(left, right), contracted))
+    Ok(iv_hull(sum, contracted))
 }
 
 fn wgsl_cross3(a: [Iv; 3], b: [Iv; 3]) -> Result<[Iv; 3], Uncertifiable> {
@@ -2459,27 +1940,61 @@ fn wgsl_cross3(a: [Iv; 3], b: [Iv; 3]) -> Result<[Iv; 3], Uncertifiable> {
 
 fn wgsl_normalize3(v: [Iv; 3]) -> Result<[Iv; 3], Uncertifiable> {
     let dot = wgsl_dot3(v, v)?;
-    if dot.lo <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(dot.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
     let inverse_length = wgsl_inverse_sqrt(dot)?;
     let length = wgsl_div(Iv::p(1.0), inverse_length)?;
-    if length.lo <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    Ok([
-        wgsl_div(v[0], length)?,
-        wgsl_div(v[1], length)?,
-        wgsl_div(v[2], length)?,
-    ])
+    reject_if!(length.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
+    try_components(|k| wgsl_div(v[k], length))
 }
 
 fn exact_u32_f32(v: u32) -> Result<Iv, Uncertifiable> {
     let f = v as f32;
-    if f as u32 != v {
-        return Err(Uncertifiable::Camera);
-    }
+    reject_if!(f as u32 != v => Uncertifiable::Camera);
     Ok(Iv::p(f64::from(f)))
+}
+
+/// Transform a camera or cosine sample into the world basis. Compute all
+/// three enclosed coordinates before normalizing, in the shader's sum order.
+fn wgsl_world_direction(
+    local: [Iv; 3],
+    x: [Iv; 3],
+    y: [Iv; 3],
+    z: [Iv; 3],
+) -> Result<[Iv; 3], Uncertifiable> {
+    let world = [0, 1, 2].map(|k| {
+        wgsl_add(
+            wgsl_add(wgsl_mul(local[0], x[k])?, wgsl_mul(local[1], y[k])?)?,
+            wgsl_mul(local[2], z[k])?,
+        )
+    });
+    wgsl_normalize3([world[0]?, world[1]?, world[2]?])
+}
+
+fn projected_jitter(offset: Iv, size: Iv, pixel: Iv) -> Result<Iv, Uncertifiable> {
+    let scaled = wgsl_mul(wgsl_mul(offset, Iv::p(0.5))?, size)?;
+    wgsl_sub(scaled, wgsl_add(pixel, Iv::p(0.5))?)
+}
+
+fn absolute_jitter(jitter: f32, interval: Iv) -> Result<Iv, Uncertifiable> {
+    if jitter > 0.0 {
+        Ok(interval)
+    } else if jitter < 0.0 {
+        Ok(interval.neg())
+    } else {
+        Err(Uncertifiable::Density)
+    }
+}
+
+fn tent_pdf(absolute: Iv) -> Result<Iv, Uncertifiable> {
+    let doubled = wgsl_mul(Iv::p(2.0), absolute)?;
+    wgsl_mul(Iv::p(2.0), wgsl_sub(Iv::p(1.0), doubled)?)
+}
+
+fn replay_ndc(pixel: Iv, jitter: Iv, size: Iv, flip_y: bool) -> Result<Iv, Uncertifiable> {
+    let center = wgsl_add(wgsl_add(pixel, Iv::p(0.5))?, jitter)?;
+    let fraction = wgsl_div(center, size)?;
+    let value = if flip_y { wgsl_sub(Iv::p(1.0), fraction)? } else { fraction };
+    wgsl_sub(wgsl_mul(value, Iv::p(2.0))?, Iv::p(1.0))
 }
 
 /// Re-evaluate the shader's captured receiver-to-pixel projection and the
@@ -2488,252 +2003,78 @@ fn validate_inverse_camera_mapping(
     event: &ProjectedEvent,
     audit: &GpuAuditRecord,
 ) -> Result<[f64; 2], Uncertifiable> {
-    macro_rules! mapping_step {
-        ($stage:literal, $result:expr) => {{
-            let _ = $stage;
-            $result?
-        }};
-    }
     let p = event.record.receiver.map(|v| Iv::p(f64::from(v)));
-    let o = [0, 1, 2].map(|k| Iv::p(f64::from(audit.camera_origin[k])));
-    let right = [0, 1, 2].map(|k| Iv::p(f64::from(audit.camera_right[k])));
-    let up = [0, 1, 2].map(|k| Iv::p(f64::from(audit.camera_up[k])));
-    let forward = [0, 1, 2].map(|k| Iv::p(f64::from(audit.camera_forward[k])));
-    let delta = [
-        wgsl_sub(p[0], o[0])?,
-        wgsl_sub(p[1], o[1])?,
-        wgsl_sub(p[2], o[2])?,
-    ];
-    let up_cross_forward = mapping_step!("up-cross-forward", wgsl_cross3(up, forward));
-    let determinant = mapping_step!("basis determinant", wgsl_dot3(right, up_cross_forward));
-    if determinant.sign().is_none() {
-        return Err(Uncertifiable::Camera);
-    }
-    let x = mapping_step!("projected x", wgsl_dot3(delta, up_cross_forward));
-    let forward_cross_right = mapping_step!("forward-cross-right", wgsl_cross3(forward, right));
-    let y = mapping_step!("projected y", wgsl_dot3(delta, forward_cross_right));
-    let right_cross_up = mapping_step!("right-cross-up", wgsl_cross3(right, up));
-    let z = mapping_step!("projected z", wgsl_dot3(delta, right_cross_up));
-    let depth = mapping_step!("camera depth", wgsl_div(z, determinant));
-    if depth.lo <= 0.0 {
-        return Err(Uncertifiable::Camera);
-    }
+    let basis = |v: [f32; 4]| [0, 1, 2].map(|k| Iv::p(f64::from(v[k])));
+    let o = basis(audit.camera_origin);
+    let right = basis(audit.camera_right);
+    let up = basis(audit.camera_up);
+    let forward = basis(audit.camera_forward);
+    let delta = try_components(|k| wgsl_sub(p[k], o[k]))?;
+    let up_cross_forward = wgsl_cross3(up, forward)?;
+    let determinant = wgsl_dot3(right, up_cross_forward)?;
+    reject_if!(determinant.sign().is_none() => Uncertifiable::Camera);
+    let x = wgsl_dot3(delta, up_cross_forward)?;
+    let y = wgsl_dot3(delta, wgsl_cross3(forward, right)?)?;
+    let z = wgsl_dot3(delta, wgsl_cross3(right, up)?)?;
+    let depth = wgsl_div(z, determinant)?;
+    reject_if!(depth.lo <= 0.0 => Uncertifiable::Camera);
     let half_h = Iv::p(f64::from(audit.camera_projection[2]));
     let half_w = Iv::p(f64::from(audit.camera_projection[3]));
-    let ndc_x = mapping_step!(
-        "ndc x",
-        wgsl_div(mapping_step!("x/z", wgsl_div(x, z)), half_w)
-    );
-    let ndc_y = mapping_step!(
-        "ndc y",
-        wgsl_div(mapping_step!("y/z", wgsl_div(y, z)), half_h)
-    );
+    let ndc_x = wgsl_div(wgsl_div(x, z)?, half_w)?;
+    let ndc_y = wgsl_div(wgsl_div(y, z)?, half_h)?;
     let width = exact_u32_f32(audit.camera_dimensions[0])?;
     let height = exact_u32_f32(audit.camera_dimensions[1])?;
     let pixel_x = exact_u32_f32(audit.camera_dimensions[2])?;
     let pixel_y = exact_u32_f32(audit.camera_dimensions[3])?;
-    let jx = mapping_step!(
-        "jitter x",
-        wgsl_sub(
-            mapping_step!(
-                "jitter x scale",
-                wgsl_mul(
-                    mapping_step!(
-                        "jitter x half",
-                        wgsl_mul(
-                            mapping_step!("ndc x + 1", wgsl_add(ndc_x, Iv::p(1.0))),
-                            Iv::p(0.5)
-                        )
-                    ),
-                    width,
-                )
-            ),
-            mapping_step!("pixel x + half", wgsl_add(pixel_x, Iv::p(0.5))),
-        )
-    );
-    let jy = mapping_step!(
-        "jitter y",
-        wgsl_sub(
-            mapping_step!(
-                "jitter y scale",
-                wgsl_mul(
-                    mapping_step!(
-                        "jitter y half",
-                        wgsl_mul(
-                            mapping_step!("1 - ndc y", wgsl_sub(Iv::p(1.0), ndc_y)),
-                            Iv::p(0.5)
-                        )
-                    ),
-                    height,
-                )
-            ),
-            mapping_step!("pixel y + half", wgsl_add(pixel_y, Iv::p(0.5))),
-        )
-    );
+    let jx = projected_jitter(wgsl_add(ndc_x, Iv::p(1.0))?, width, pixel_x)?;
+    let jy = projected_jitter(wgsl_sub(Iv::p(1.0), ndc_y)?, height, pixel_y)?;
     let actual_jx = audit.camera_projection[0];
     let actual_jy = audit.camera_projection[1];
     let ideal_jx = event.camera_proposal.jitter_x;
     let ideal_jy = event.camera_proposal.jitter_y;
-    if !iv_contains(jx, actual_jx)
-        || !iv_contains(jy, actual_jy)
-        || jx.lo <= -0.5
-        || jx.hi >= 0.5
-        || jy.lo <= -0.5
-        || jy.hi >= 0.5
-        || jx.sign().is_none()
-        || jy.sign().is_none()
-        || ideal_jx.sign().is_none()
-        || ideal_jy.sign().is_none()
-        || jx.sign() != ideal_jx.sign()
-        || jy.sign() != ideal_jy.sign()
-    {
-        return Err(Uncertifiable::Density);
+    reject_if! {
+        !iv_contains(jx, actual_jx)
+            || !iv_contains(jy, actual_jy)
+            || jx.lo <= -0.5
+            || jx.hi >= 0.5
+            || jy.lo <= -0.5
+            || jy.hi >= 0.5
+            || jx.sign().is_none()
+            || jy.sign().is_none()
+            || ideal_jx.sign().is_none()
+            || ideal_jy.sign().is_none()
+            || jx.sign() != ideal_jx.sign()
+            || jy.sign() != ideal_jy.sign() => Uncertifiable::Density,
     }
 
     let actual_x = Iv::p(f64::from(actual_jx));
     let actual_y = Iv::p(f64::from(actual_jy));
-    let abs_x = if actual_jx > 0.0 {
-        actual_x
-    } else if actual_jx < 0.0 {
-        actual_x.neg()
-    } else {
-        return Err(Uncertifiable::Density);
-    };
-    let abs_y = if actual_jy > 0.0 {
-        actual_y
-    } else if actual_jy < 0.0 {
-        actual_y.neg()
-    } else {
-        return Err(Uncertifiable::Density);
-    };
-    let pdf_x = mapping_step!(
-        "tent pdf x",
-        wgsl_mul(
-            Iv::p(2.0),
-            mapping_step!(
-                "tent x interior",
-                wgsl_sub(
-                    Iv::p(1.0),
-                    mapping_step!("tent x double", wgsl_mul(Iv::p(2.0), abs_x))
-                )
-            ),
-        )
-    );
-    let pdf_y = mapping_step!(
-        "tent pdf y",
-        wgsl_mul(
-            Iv::p(2.0),
-            mapping_step!(
-                "tent y interior",
-                wgsl_sub(
-                    Iv::p(1.0),
-                    mapping_step!("tent y double", wgsl_mul(Iv::p(2.0), abs_y))
-                )
-            ),
-        )
-    );
-    if pdf_x.lo <= 0.0
-        || pdf_y.lo <= 0.0
-        || event.camera_proposal.tent_pdf_x.lo <= 0.0
-        || event.camera_proposal.tent_pdf_y.lo <= 0.0
-        || event.camera_proposal.jacobian.lo <= 0.0
-        || event.camera_proposal.density.lo <= 0.0
-    {
-        return Err(Uncertifiable::Density);
+    let abs_x = absolute_jitter(actual_jx, actual_x)?;
+    let abs_y = absolute_jitter(actual_jy, actual_y)?;
+    let pdf_x = tent_pdf(abs_x)?;
+    let pdf_y = tent_pdf(abs_y)?;
+    reject_if! {
+        pdf_x.lo <= 0.0
+            || pdf_y.lo <= 0.0
+            || event.camera_proposal.tent_pdf_x.lo <= 0.0
+            || event.camera_proposal.tent_pdf_y.lo <= 0.0
+            || event.camera_proposal.jacobian.lo <= 0.0
+            || event.camera_proposal.density.lo <= 0.0 => Uncertifiable::Density,
     }
 
     // Replay `inv_cam_ray` with the captured jitter and projection operands.
-    let jx = Iv::p(f64::from(actual_jx));
-    let jy = Iv::p(f64::from(actual_jy));
-    let ndc_x = mapping_step!(
-        "forward ndc x",
-        wgsl_sub(
-            mapping_step!(
-                "forward ndc x double",
-                wgsl_mul(
-                    mapping_step!(
-                        "forward ndc x divide",
-                        wgsl_div(
-                            mapping_step!(
-                                "forward pixel x",
-                                wgsl_add(
-                                    mapping_step!(
-                                        "forward pixel x half",
-                                        wgsl_add(pixel_x, Iv::p(0.5))
-                                    ),
-                                    jx
-                                )
-                            ),
-                            width,
-                        )
-                    ),
-                    Iv::p(2.0),
-                )
-            ),
-            Iv::p(1.0),
-        )
-    );
-    let ndc_y = mapping_step!(
-        "forward ndc y",
-        wgsl_sub(
-            mapping_step!(
-                "forward ndc y double",
-                wgsl_mul(
-                    mapping_step!(
-                        "forward ndc y complement",
-                        wgsl_sub(
-                            Iv::p(1.0),
-                            mapping_step!(
-                                "forward ndc y divide",
-                                wgsl_div(
-                                    mapping_step!(
-                                        "forward pixel y",
-                                        wgsl_add(
-                                            mapping_step!(
-                                                "forward pixel y half",
-                                                wgsl_add(pixel_y, Iv::p(0.5))
-                                            ),
-                                            jy
-                                        )
-                                    ),
-                                    height,
-                                )
-                            ),
-                        )
-                    ),
-                    Iv::p(2.0),
-                )
-            ),
-            Iv::p(1.0),
-        )
-    );
-    let camera_ray = mapping_step!(
-        "camera-space normalization",
-        wgsl_normalize3([
-            mapping_step!("camera ray x", wgsl_mul(ndc_x, half_w)),
-            mapping_step!("camera ray y", wgsl_mul(ndc_y, half_h)),
-            Iv::p(-1.0),
-        ])
-    );
-    let world = [0, 1, 2].map(|k| {
-        wgsl_add(
-            wgsl_add(
-                wgsl_mul(camera_ray[0], right[k])?,
-                wgsl_mul(camera_ray[1], up[k])?,
-            )?,
-            wgsl_mul(camera_ray[2], forward[k].neg())?,
-        )
-    });
-    let world = mapping_step!(
-        "world normalization",
-        wgsl_normalize3([world[0]?, world[1]?, world[2]?])
-    );
-    if !(0..3).all(|k| iv_contains(world[k], audit.camera_ray[k])) {
-        return Err(Uncertifiable::Camera);
-    }
+    let ndc_x = replay_ndc(pixel_x, actual_x, width, false)?;
+    let ndc_y = replay_ndc(pixel_y, actual_y, height, true)?;
+    let camera_ray = wgsl_normalize3([
+        wgsl_mul(ndc_x, half_w)?,
+        wgsl_mul(ndc_y, half_h)?,
+        Iv::p(-1.0),
+    ])?;
+    let world = wgsl_world_direction(camera_ray, right, up, forward.map(Iv::neg))?;
+    reject_if!(!(0..3).all(|k| iv_contains(world[k], audit.camera_ray[k])) => Uncertifiable::Camera);
     Ok([
-        outward_interval_difference(jx, ideal_jx)?,
-        outward_interval_difference(jy, ideal_jy)?,
+        outward_interval_difference(actual_x, ideal_jx)?,
+        outward_interval_difference(actual_y, ideal_jy)?,
     ])
 }
 
@@ -2743,17 +2084,11 @@ fn validate_inverse_camera_mapping(
 /// when that proven remainder is no wider than accumulated f64 interval
 /// rounding; there is no empirical tolerance or iteration cap.
 fn ln_unit_interval(m: f64) -> Result<Iv, Uncertifiable> {
-    if !m.is_finite() || !(1.0..=2.0).contains(&m) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    if m == 1.0 {
-        return Ok(Iv::p(0.0));
-    }
+    reject_if!(!m.is_finite() || !(1.0..=2.0).contains(&m) => Uncertifiable::UnresolvedRoot);
+    return_if!(m == 1.0 => Ok(Iv::p(0.0)));
     let y = Iv::p(m).sub(Iv::p(1.0))?.div(Iv::p(m).add(Iv::p(1.0))?)?;
     let y2 = y.mul(y)?;
-    if y.lo < 0.0 || y2.hi >= 1.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(y.lo < 0.0 || y2.hi >= 1.0 => Uncertifiable::UnresolvedRoot);
     let mut power = y;
     let mut sum = y;
     let mut degree = 1_u64;
@@ -2770,15 +2105,9 @@ fn ln_unit_interval(m: f64) -> Result<Iv, Uncertifiable> {
             .mul(after_power)?
             .div(Iv::p(after_degree as f64).mul(Iv::p(1.0).sub(y2)?)?)?;
         let width = up(next_sum.hi - next_sum.lo);
-        if tail.hi <= width {
-            return Ok(Iv {
-                lo: down(2.0 * next_sum.lo),
-                hi: up(2.0 * next_sum.hi + tail.hi),
-            });
-        }
-        if next_power == power || next_sum == sum {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        return_if!(tail.hi <= width =>
+            Ok(Iv::bounds(down(2.0 * next_sum.lo), up(2.0 * next_sum.hi + tail.hi))));
+        reject_if!(next_power == power || next_sum == sum => Uncertifiable::UnresolvedRoot);
         power = next_power;
         sum = next_sum;
         degree = next_degree;
@@ -2791,9 +2120,7 @@ fn ln_two_interval() -> Result<Iv, Uncertifiable> {
 
 /// Exact bit decomposition x=m*2^e followed by the rigorous ln series above.
 fn log2_point_interval(x: f64) -> Result<Iv, Uncertifiable> {
-    if !x.is_normal() || x <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!x.is_normal() || x <= 0.0 => Uncertifiable::UnresolvedRoot);
     let bits = x.to_bits();
     let raw_exp = ((bits >> 52) & 0x7ff) as i32;
     let exponent = raw_exp - 1023;
@@ -2802,15 +2129,10 @@ fn log2_point_interval(x: f64) -> Result<Iv, Uncertifiable> {
 }
 
 fn rigorous_log2(x: Iv) -> Result<Iv, Uncertifiable> {
-    if x.lo <= 0.0 || x.lo > x.hi {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(x.lo <= 0.0 || x.lo > x.hi => Uncertifiable::UnresolvedRoot);
     let lo = log2_point_interval(x.lo)?;
     let hi = log2_point_interval(x.hi)?;
-    Ok(Iv {
-        lo: lo.lo,
-        hi: hi.hi,
-    })
+    Ok(Iv::bounds(lo.lo, hi.hi))
 }
 
 /// Rigorous enclosure of exp(z), 0 <= z < ln(2), using its positive Taylor
@@ -2818,9 +2140,7 @@ fn rigorous_log2(x: Iv) -> Result<Iv, Uncertifiable> {
 /// z/(k+2), yielding next_term/(1-z/(k+2)). Termination is representation-
 /// derived exactly as for `ln_unit_interval`.
 fn exp_unit_interval(z: Iv) -> Result<Iv, Uncertifiable> {
-    if z.lo < 0.0 || z.hi >= 1.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(z.lo < 0.0 || z.hi >= 1.0 => Uncertifiable::UnresolvedRoot);
     let mut sum = Iv::p(1.0);
     let mut term = Iv::p(1.0);
     let mut degree = 0_u64;
@@ -2835,15 +2155,9 @@ fn exp_unit_interval(z: Iv) -> Result<Iv, Uncertifiable> {
         let following = next_term.mul(z)?.div(Iv::p(ratio_den as f64))?;
         let tail = following.div(Iv::p(1.0).sub(ratio)?)?;
         let width = up(next_sum.hi - next_sum.lo);
-        if tail.hi <= width {
-            return Ok(Iv {
-                lo: next_sum.lo,
-                hi: up(next_sum.hi + tail.hi),
-            });
-        }
-        if next_term == term || next_sum == sum {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        return_if!(tail.hi <= width =>
+            Ok(Iv::bounds(next_sum.lo, up(next_sum.hi + tail.hi))));
+        reject_if!(next_term == term || next_sum == sum => Uncertifiable::UnresolvedRoot);
         term = next_term;
         sum = next_sum;
         degree = next_degree;
@@ -2851,20 +2165,14 @@ fn exp_unit_interval(z: Iv) -> Result<Iv, Uncertifiable> {
 }
 
 fn exact_power_of_two(exponent: i32) -> Result<f64, Uncertifiable> {
-    if !(-1022..=1023).contains(&exponent) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!(-1022..=1023).contains(&exponent) => Uncertifiable::UnresolvedRoot);
     Ok(f64::from_bits(((exponent + 1023) as u64) << 52))
 }
 
 fn exp2_point_interval(x: f64) -> Result<Iv, Uncertifiable> {
-    if !x.is_finite() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!x.is_finite() => Uncertifiable::UnresolvedRoot);
     let n = x.floor();
-    if n < f64::from(i32::MIN) || n > f64::from(i32::MAX) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(n < f64::from(i32::MIN) || n > f64::from(i32::MAX) => Uncertifiable::UnresolvedRoot);
     let exponent = n as i32;
     let remainder = Iv::p(x).sub(Iv::p(n))?;
     let z = remainder.mul(ln_two_interval()?)?;
@@ -2874,10 +2182,7 @@ fn exp2_point_interval(x: f64) -> Result<Iv, Uncertifiable> {
 fn rigorous_exp2(x: Iv) -> Result<Iv, Uncertifiable> {
     let lo = exp2_point_interval(x.lo)?;
     let hi = exp2_point_interval(x.hi)?;
-    Ok(Iv {
-        lo: lo.lo,
-        hi: hi.hi,
-    })
+    Ok(Iv::bounds(lo.lo, hi.hi))
 }
 
 /// WGSL §15.7 allowances used here: log2 has absolute error 2^-21 on
@@ -2890,30 +2195,18 @@ fn wgsl_log2(x: Iv) -> Result<Iv, Uncertifiable> {
     } else {
         let lo = raw.lo as f32;
         let hi = raw.hi as f32;
-        if !ordinary_f32(lo) || !ordinary_f32(hi) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        3.0 * f32_ulp(lo)?.max(f32_ulp(hi)?)
+        3.0 * max_endpoint_ulp(lo, hi)?
     };
-    Ok(Iv {
-        lo: down(raw.lo - error),
-        hi: up(raw.hi + error),
-    })
+    Ok(raw.expanded(error))
 }
 
 fn wgsl_exp2(x: Iv) -> Result<Iv, Uncertifiable> {
     let raw = rigorous_exp2(x)?;
     let lo = raw.lo as f32;
     let hi = raw.hi as f32;
-    if !ordinary_f32(lo) || !ordinary_f32(hi) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    let ulp = f32_ulp(lo)?.max(f32_ulp(hi)?);
+    let ulp = max_endpoint_ulp(lo, hi)?;
     let error = (3.0 + 2.0 * x.lo.abs().max(x.hi.abs())) * ulp;
-    Ok(Iv {
-        lo: down(raw.lo - error),
-        hi: up(raw.hi + error),
-    })
+    Ok(raw.expanded(error))
 }
 
 /// WGSL §15.7 gives `exp` the same `(3 + 2*abs(x))` ULP form used for
@@ -2923,15 +2216,11 @@ fn wgsl_exp(x: Iv) -> Result<Iv, Uncertifiable> {
     let raw = rigorous_exp2(x.div(ln_two_interval()?)?)?;
     let lo = raw.lo as f32;
     let hi = raw.hi as f32;
-    if !ordinary_f32(lo) || !ordinary_f32(hi) || lo <= 0.0 || hi <= 0.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!ordinary_f32(lo) || !ordinary_f32(hi) || lo <= 0.0 || hi <= 0.0 =>
+        Uncertifiable::UnresolvedRoot);
     let ulp = f32_ulp(lo)?.max(f32_ulp(hi)?);
     let error = (3.0 + 2.0 * x.lo.abs().max(x.hi.abs())) * ulp;
-    Ok(Iv {
-        lo: down(raw.lo - error),
-        hi: up(raw.hi + error),
-    })
+    Ok(raw.expanded(error))
 }
 
 fn wgsl_pow_srgb(x: Iv) -> Result<Iv, Uncertifiable> {
@@ -2945,10 +2234,7 @@ fn wgsl_srgb(x: Iv) -> Result<Iv, Uncertifiable> {
         wgsl_mul(Iv::p(f64::from(12.92_f32)), x)
     } else if x.lo > threshold {
         let floor = f64::from(1e-8_f32);
-        let base = Iv {
-            lo: x.lo.max(floor),
-            hi: x.hi.max(floor),
-        };
+        let base = Iv::bounds(x.lo.max(floor), x.hi.max(floor));
         wgsl_sub(
             wgsl_mul(Iv::p(f64::from(1.055_f32)), wgsl_pow_srgb(base)?)?,
             Iv::p(f64::from(0.055_f32)),
@@ -2972,43 +2258,26 @@ fn wgsl_loss_interval(
         let tm = wgsl_div(exposed, wgsl_add(Iv::p(1.0), exposed)?)?;
         diff[k] = wgsl_sub(wgsl_srgb(tm)?, wgsl_srgb(Iv::p(f64::from(target[k])))?)?;
     }
-    let square = [
-        wgsl_mul(diff[0], diff[0])?,
-        wgsl_mul(diff[1], diff[1])?,
-        wgsl_mul(diff[2], diff[2])?,
-    ];
-    let rgb_sum = iv_hull(
-        wgsl_add(wgsl_add(square[0], square[1])?, square[2])?,
-        wgsl_add(square[0], wgsl_add(square[1], square[2])?)?,
-    );
+    let rgb_sum = wgsl_sum3(try_components(|k| wgsl_mul(diff[k], diff[k]))?)?;
     let mse = wgsl_div(rgb_sum, Iv::p(3.0))?;
     let lum_term = [
         wgsl_mul(Iv::p(f64::from(0.2126_f32)), diff[0])?,
         wgsl_mul(Iv::p(f64::from(0.7152_f32)), diff[1])?,
         wgsl_mul(Iv::p(f64::from(0.0722_f32)), diff[2])?,
     ];
-    let lum = iv_hull(
-        wgsl_add(wgsl_add(lum_term[0], lum_term[1])?, lum_term[2])?,
-        wgsl_add(lum_term[0], wgsl_add(lum_term[1], lum_term[2])?)?,
-    );
+    let lum = wgsl_sum3(lum_term)?;
     let structural = wgsl_mul(wgsl_mul(Iv::p(f64::from(struct_weight)), lum)?, lum)?;
     wgsl_add(mse, structural)
 }
 
 fn iv_width(iv: Iv) -> Result<f64, Uncertifiable> {
     let width = up(iv.hi - iv.lo);
-    if width.is_finite() && width >= 0.0 {
-        Ok(width)
-    } else {
-        Err(Uncertifiable::UnresolvedRoot)
-    }
+    result_if!(width.is_finite() && width >= 0.0 => width, Uncertifiable::UnresolvedRoot)
 }
 
 fn exact_u32_as_f32(value: u32) -> Result<f32, Uncertifiable> {
     let projected = value as f32;
-    if !ordinary_f32(projected) || projected as u32 != value {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!ordinary_f32(projected) || projected as u32 != value => Uncertifiable::UnresolvedRoot);
     Ok(projected)
 }
 
@@ -3030,11 +2299,7 @@ fn inv_seed_u32(seed: [u32; 2], pixel: u32, frame: u32) -> u32 {
             ^ terrain_seed_hash_u32(pixel)
             ^ terrain_seed_hash_u32(frame.wrapping_add(1)),
     );
-    if result == 0 {
-        0x6d2b_79f5
-    } else {
-        result
-    }
+    select_value!(result == 0 => 0x6d2b_79f5; otherwise result)
 }
 
 fn xorshift_u32(state: &mut u32) -> u32 {
@@ -3056,7 +2321,7 @@ fn validate_source_snapshot(
     audit: &GpuAuditRecord,
 ) -> Result<(), Uncertifiable> {
     let env_height = exact_u32_as_f32(ctx.env_dimensions[1])?;
-    if audit.source_seed
+    reject_if!(audit.source_seed
         != [
             ctx.seed[0],
             ctx.seed[1],
@@ -3085,10 +2350,7 @@ fn validate_source_snapshot(
         || audit.source_environment[0].to_bits() != ctx.env_intensity.to_bits()
         || audit.source_environment[1].to_bits() != env_height.to_bits()
         || audit.source_environment[2].to_bits() != 0.0_f32.to_bits()
-        || audit.source_environment[3].to_bits() != 0.0_f32.to_bits()
-    {
-        return Err(Uncertifiable::InvalidInput);
-    }
+        || audit.source_environment[3].to_bits() != 0.0_f32.to_bits() => Uncertifiable::InvalidInput);
     Ok(())
 }
 
@@ -3098,12 +2360,9 @@ fn validate_source_omega(
 ) -> Result<[Iv; 3], Uncertifiable> {
     let raw = ctx.light_direction.map(|v| Iv::p(f64::from(v)));
     let mut omega = wgsl_normalize3(raw)?;
-    if audit.reservoir_provenance[1] < 3.0 {
-        omega = wgsl_normalize3(omega)?;
-    }
-    if !(0..3).all(|k| iv_contains(omega[k], audit.sun_provenance[k])) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    apply_if!(audit.reservoir_provenance[1] < 3.0 => omega = wgsl_normalize3(omega)?);
+    reject_if!(!(0..3).all(|k| iv_contains(omega[k], audit.sun_provenance[k])) =>
+        Uncertifiable::UnresolvedRoot);
     Ok(omega)
 }
 
@@ -3116,185 +2375,74 @@ fn validate_ibl_direction_source(
     event: &ProjectedEvent,
     audit: &GpuAuditRecord,
 ) -> Result<[Iv; 3], Uncertifiable> {
-    macro_rules! direction_step {
-        ($stage:literal, $result:expr) => {{
-            let _ = $stage;
-            $result?
-        }};
-    }
-    let pixel = event.record.ids[0];
-    let frame = event.record.ids[1];
-    let sample = event.record.ids[2];
+    let [pixel, frame, sample] = [0, 1, 2].map(|i| event.record.ids[i]);
     let mut state = terrain_seed_hash_u32(
         inv_seed_u32(ctx.seed, pixel, frame) ^ terrain_seed_hash_u32(sample) ^ 0xa511_e9b3,
     );
-    if state == 0 {
-        state = 0x6d2b_79f5;
+    apply_if!(state == 0 => state = 0x6d2b_79f5);
+    let mut sample_unit = || {
+        let word = wgsl_u32_to_f32(xorshift_u32(&mut state))?;
+        wgsl_div(word, Iv::p(4_294_967_296.0))
+    };
+    let u1 = sample_unit()?;
+    let u2 = sample_unit()?;
+    reject_if! {
+        !iv_contains(u1, audit.reservoir_provenance[2])
+            || !iv_contains(u2, audit.reservoir_provenance[3]) => Uncertifiable::UnresolvedRoot,
     }
-    let u1 = direction_step!(
-        "first xorshift conversion",
-        wgsl_div(
-            direction_step!(
-                "first u32 conversion",
-                wgsl_u32_to_f32(xorshift_u32(&mut state))
-            ),
-            Iv::p(4_294_967_296.0),
-        )
-    );
-    let u2 = direction_step!(
-        "second xorshift conversion",
-        wgsl_div(
-            direction_step!(
-                "second u32 conversion",
-                wgsl_u32_to_f32(xorshift_u32(&mut state))
-            ),
-            Iv::p(4_294_967_296.0),
-        )
-    );
-    if !iv_contains(u1, audit.reservoir_provenance[2])
-        || !iv_contains(u2, audit.reservoir_provenance[3])
-    {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    let n = [
-        event.record.normal[0],
-        event.record.normal[1],
-        event.record.normal[2],
-    ]
-    .map(|v| Iv::p(f64::from(v)));
-    let sign = Iv::p(if event.record.normal[2] < 0.0 {
-        -1.0
-    } else {
-        1.0
-    });
-    let a = direction_step!(
-        "Frisvad reciprocal",
-        wgsl_div(
-            Iv::p(-1.0),
-            direction_step!("Frisvad denominator", wgsl_add(sign, n[2]))
-        )
-    );
-    let b = direction_step!(
-        "Frisvad b",
-        wgsl_mul(direction_step!("Frisvad xy", wgsl_mul(n[0], n[1])), a)
-    );
+    let n = [0, 1, 2].map(|k| Iv::p(f64::from(event.record.normal[k])));
+    let sign = Iv::p(select_value!(event.record.normal[2] < 0.0 => -1.0; otherwise 1.0));
+    // Frisvad tangent and bitangent. Preserve the grouping of each product.
+    let a = wgsl_div(Iv::p(-1.0), wgsl_add(sign, n[2])?)?;
+    let b = wgsl_mul(wgsl_mul(n[0], n[1])?, a)?;
+    let signed_xx = wgsl_mul(wgsl_mul(sign, n[0])?, n[0])?;
     let t = [
-        direction_step!(
-            "Frisvad tangent x",
-            wgsl_add(
-                Iv::p(1.0),
-                direction_step!(
-                    "Frisvad tangent scale",
-                    wgsl_mul(
-                        direction_step!(
-                            "Frisvad tangent xx",
-                            wgsl_mul(
-                                direction_step!("Frisvad tangent sx", wgsl_mul(sign, n[0])),
-                                n[0]
-                            )
-                        ),
-                        a,
-                    )
-                ),
-            )
-        ),
-        direction_step!("Frisvad tangent y", wgsl_mul(sign, b)),
-        direction_step!("Frisvad tangent z", wgsl_mul(sign.neg(), n[0])),
+        wgsl_add(Iv::p(1.0), wgsl_mul(signed_xx, a)?)?,
+        wgsl_mul(sign, b)?,
+        wgsl_mul(sign.neg(), n[0])?,
     ];
-    let bt = [
-        b,
-        direction_step!(
-            "Frisvad bitangent y",
-            wgsl_add(
-                sign,
-                direction_step!(
-                    "Frisvad bitangent scale",
-                    wgsl_mul(
-                        direction_step!("Frisvad bitangent yy", wgsl_mul(n[1], n[1])),
-                        a
-                    )
-                ),
-            )
-        ),
-        n[1].neg(),
-    ];
+    let bt = [b, wgsl_add(sign, wgsl_mul(wgsl_mul(n[1], n[1])?, a)?)?, n[1].neg()];
     let pi = Iv::p(f64::from(std::f32::consts::PI));
-    let two_pi = direction_step!("two pi", wgsl_mul(Iv::p(2.0), pi));
-    let raw_phi = direction_step!("phase", wgsl_mul(two_pi, u2));
+    let two_pi = wgsl_mul(Iv::p(2.0), pi)?;
+    let raw_phi = wgsl_mul(two_pi, u2)?;
     let phi = if raw_phi.hi <= pi.lo {
         raw_phi
     } else if raw_phi.lo > pi.hi {
-        direction_step!("phase reduction", wgsl_sub(raw_phi, two_pi))
+        wgsl_sub(raw_phi, two_pi)?
     } else {
         return Err(Uncertifiable::UnresolvedRoot);
     };
-    let radial = direction_step!("cosine radial sqrt", wgsl_sqrt(u1));
+    let radial = wgsl_sqrt(u1)?;
     let local = [
-        direction_step!(
-            "cosine local x",
-            wgsl_mul(radial, direction_step!("cosine", wgsl_cos(phi)))
-        ),
-        direction_step!(
-            "cosine local y",
-            wgsl_mul(radial, direction_step!("sine", wgsl_sin(phi)))
-        ),
-        direction_step!(
-            "cosine local z",
-            wgsl_sqrt(direction_step!(
-                "cosine z max",
-                wgsl_max(
-                    Iv::p(0.0),
-                    direction_step!("cosine z subtract", wgsl_sub(Iv::p(1.0), u1)),
-                )
-            ))
-        ),
+        wgsl_mul(radial, wgsl_cos(phi)?)?,
+        wgsl_mul(radial, wgsl_sin(phi)?)?,
+        wgsl_sqrt(wgsl_max(Iv::p(0.0), wgsl_sub(Iv::p(1.0), u1)?)?)?,
     ];
-    let world = [0, 1, 2].map(|k| {
-        wgsl_add(
-            wgsl_add(wgsl_mul(local[0], t[k])?, wgsl_mul(local[1], bt[k])?)?,
-            wgsl_mul(local[2], n[k])?,
-        )
-    });
-    let direction = direction_step!(
-        "cosine world normalization",
-        wgsl_normalize3([
-            direction_step!("cosine world x", world[0]),
-            direction_step!("cosine world y", world[1]),
-            direction_step!("cosine world z", world[2]),
-        ])
-    );
-    if !(0..3).all(|k| iv_contains(direction[k], audit.ibl_ray[k])) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    let direction = wgsl_world_direction(local, t, bt, n)?;
+    reject_if!(!(0..3).all(|k| iv_contains(direction[k], audit.ibl_ray[k])) =>
+        Uncertifiable::UnresolvedRoot);
     Ok(direction)
 }
 
 fn wgsl_clamp(x: Iv, lo: f64, hi: f64) -> Result<Iv, Uncertifiable> {
-    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    if x.hi <= lo {
-        Ok(Iv::p(lo))
-    } else if x.lo >= hi {
-        Ok(Iv::p(hi))
-    } else {
-        Ok(Iv {
+    reject_if!(!lo.is_finite() || !hi.is_finite() || lo > hi => Uncertifiable::UnresolvedRoot);
+    select_value! {
+        x.hi <= lo => Ok(Iv::p(lo)),
+        x.lo >= hi => Ok(Iv::p(hi));
+        otherwise Ok(Iv {
             lo: x.lo.max(lo),
             hi: x.hi.min(hi),
-        })
+        }),
     }
 }
 
 fn stable_floor_fraction(coordinate: Iv, base: u32, extent: u32) -> Result<Iv, Uncertifiable> {
-    if base >= extent {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(base >= extent => Uncertifiable::UnresolvedRoot);
     let base_f = wgsl_u32_to_f32(base)?;
     if base + 1 < extent {
         let next_f = wgsl_u32_to_f32(base + 1)?;
-        if coordinate.lo < base_f.lo || coordinate.hi >= next_f.hi {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(coordinate.lo < base_f.lo || coordinate.hi >= next_f.hi =>
+            Uncertifiable::UnresolvedRoot);
     } else if coordinate.lo < base_f.lo || coordinate.hi > base_f.hi {
         // The clamp makes the final texel exactly integral.  A wider result
         // cannot prove which side of the f32 clamp/floor boundary executed.
@@ -3311,17 +2459,13 @@ fn validate_surface_albedo_source(
     event: &ProjectedEvent,
     audit: &GpuAuditRecord,
 ) -> Result<[Iv; 3], Uncertifiable> {
-    if ctx.terrain_flags & 2 == 0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(ctx.terrain_flags & 2 == 0 => Uncertifiable::UnresolvedRoot);
     let width = u32::try_from(ctx.terrain_width).map_err(|_| Uncertifiable::UnresolvedRoot)?;
     let height = u32::try_from(ctx.terrain_height).map_err(|_| Uncertifiable::UnresolvedRoot)?;
     let texel_count = width
         .checked_mul(height)
         .ok_or(Uncertifiable::UnresolvedRoot)?;
-    if audit.surface_texels[0] >= texel_count {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(audit.surface_texels[0] >= texel_count => Uncertifiable::UnresolvedRoot);
     let p = event.record.receiver;
     let tx = wgsl_clamp(
         wgsl_div(
@@ -3355,9 +2499,7 @@ fn validate_surface_albedo_source(
         z1 * width + x0,
         z1 * width + x1,
     ];
-    if audit.surface_texels != expected_texels {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(audit.surface_texels != expected_texels => Uncertifiable::UnresolvedRoot);
     let fx = stable_floor_fraction(tx, x0, width)?;
     let fz = stable_floor_fraction(tz, z0, height)?;
     let weights = [
@@ -3366,9 +2508,8 @@ fn validate_surface_albedo_source(
         wgsl_mul(wgsl_sub(Iv::p(1.0), fx)?, fz)?,
         wgsl_mul(fx, fz)?,
     ];
-    if !(0..4).all(|k| iv_contains(weights[k], audit.surface_weights[k])) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!(0..4).all(|k| iv_contains(weights[k], audit.surface_weights[k])) =>
+        Uncertifiable::UnresolvedRoot);
     let mut albedo = [Iv::p(0.0); 3];
     for channel in 0..3 {
         let sample = |texel: u32| -> Result<Iv, Uncertifiable> {
@@ -3387,9 +2528,8 @@ fn validate_surface_albedo_source(
         let row0 = wgsl_mix(sample(expected_texels[0])?, sample(expected_texels[1])?, fx)?;
         let row1 = wgsl_mix(sample(expected_texels[2])?, sample(expected_texels[3])?, fx)?;
         albedo[channel] = wgsl_mix(row0, row1, fz)?;
-        if !iv_contains(albedo[channel], audit.surface_albedo[channel]) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!iv_contains(albedo[channel], audit.surface_albedo[channel]) =>
+            Uncertifiable::UnresolvedRoot);
     }
     Ok(albedo)
 }
@@ -3417,23 +2557,17 @@ fn atmosphere_terms(
 }
 
 fn stable_environment_texel(coordinate: Iv, extent: u32) -> Result<u32, Uncertifiable> {
-    if extent == 0 || coordinate.lo < 0.0 || coordinate.hi > 1.0 {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(extent == 0 || coordinate.lo < 0.0 || coordinate.hi > 1.0 =>
+        Uncertifiable::UnresolvedRoot);
     let scaled = wgsl_mul(coordinate, wgsl_u32_to_f32(extent)?)?;
-    if scaled.lo < 0.0 || scaled.hi > f64::from(extent) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(scaled.lo < 0.0 || scaled.hi > f64::from(extent) => Uncertifiable::UnresolvedRoot);
     let lo = scaled.lo.floor();
     let hi = scaled.hi.floor();
-    if lo < 0.0 || hi < 0.0 || lo > f64::from(u32::MAX) || hi > f64::from(u32::MAX) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(lo < 0.0 || hi < 0.0 || lo > f64::from(u32::MAX) || hi > f64::from(u32::MAX) =>
+        Uncertifiable::UnresolvedRoot);
     let lower = (lo as u32).min(extent - 1);
     let upper = (hi as u32).min(extent - 1);
-    if lower != upper {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(lower != upper => Uncertifiable::UnresolvedRoot);
     Ok(lower)
 }
 
@@ -3443,31 +2577,23 @@ fn validate_environment_source(
     omega_y: Iv,
 ) -> Result<[Iv; 3], Uncertifiable> {
     let (haze, _) = atmosphere_terms(ctx, omega_y)?;
-    if audit.environment_effective[3].to_bits() != 0.0_f32.to_bits() {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(audit.environment_effective[3].to_bits() != 0.0_f32.to_bits() =>
+        Uncertifiable::UnresolvedRoot);
     let mut environment = [Iv::p(0.0); 3];
     match ctx.env_map {
         None => {
-            if audit.environment_lookup != [0, 0, 0, 0] {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(audit.environment_lookup != [0, 0, 0, 0] => Uncertifiable::UnresolvedRoot);
             for k in 0..3 {
                 environment[k] = wgsl_mul(Iv::p(f64::from(ctx.env_intensity)), haze)?;
             }
         }
         Some((texels, width, height)) => {
-            if audit.environment_lookup[2] != width || audit.environment_lookup[3] != height {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(audit.environment_lookup[2] != width || audit.environment_lookup[3] != height =>
+                Uncertifiable::UnresolvedRoot);
             // `terrain_env_radiance` normalizes the actual f32 edge ray a
             // second time.  That ray was already source-validated above; we
             // now replay the map lookup from those exact shader operands.
-            let d = wgsl_normalize3([
-                Iv::p(f64::from(audit.ibl_ray[0])),
-                Iv::p(f64::from(audit.ibl_ray[1])),
-                Iv::p(f64::from(audit.ibl_ray[2])),
-            ])?;
+            let d = wgsl_normalize3([0, 1, 2].map(|i| Iv::p(f64::from(audit.ibl_ray[i]))))?;
             let pi = Iv::p(f64::from(std::f32::consts::PI));
             let uu = wgsl_add(
                 wgsl_div(wgsl_atan2(d[2], d[0])?, wgsl_mul(Iv::p(2.0), pi)?)?,
@@ -3476,9 +2602,8 @@ fn validate_environment_source(
             let vv = wgsl_div(wgsl_acos(d[1])?, pi)?;
             let px = stable_environment_texel(uu, width)?;
             let py = stable_environment_texel(vv, height)?;
-            if audit.environment_lookup[0] != px || audit.environment_lookup[1] != py {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(audit.environment_lookup[0] != px || audit.environment_lookup[1] != py =>
+                Uncertifiable::UnresolvedRoot);
             let texel = usize::try_from(py)
                 .ok()
                 .and_then(|row| row.checked_mul(width as usize))
@@ -3487,9 +2612,7 @@ fn validate_environment_source(
                 .ok_or(Uncertifiable::UnresolvedRoot)?;
             for k in 0..3 {
                 let sample = *texels.get(texel + k).ok_or(Uncertifiable::UnresolvedRoot)?;
-                if !ordinary_f32(sample) {
-                    return Err(Uncertifiable::UnresolvedRoot);
-                }
+                reject_if!(!ordinary_f32(sample) => Uncertifiable::UnresolvedRoot);
                 environment[k] = wgsl_mul(
                     wgsl_mul(
                         Iv::p(f64::from(sample)),
@@ -3500,11 +2623,8 @@ fn validate_environment_source(
             }
         }
     }
-    for k in 0..3 {
-        if !iv_contains(environment[k], audit.environment_effective[k]) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-    }
+    reject_if!(for k in 0..3; !iv_contains(environment[k], audit.environment_effective[k]) =>
+            Uncertifiable::UnresolvedRoot);
     Ok(environment)
 }
 
@@ -3515,12 +2635,9 @@ fn validate_source_radiances(
     omega: [Iv; 3],
     ibl_branch: AuditRayBranch,
 ) -> Result<([Iv; 3], [Iv; 3]), Uncertifiable> {
-    if audit.sampled_spectrum[3].to_bits() != 0.0_f32.to_bits()
+    reject_if!(audit.sampled_spectrum[3].to_bits() != 0.0_f32.to_bits()
         || audit.surface_albedo[3] < 0.0
-        || audit.radiance_sun[3].to_bits() != 0.0_f32.to_bits()
-    {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+        || audit.radiance_sun[3].to_bits() != 0.0_f32.to_bits() => Uncertifiable::UnresolvedRoot);
     let albedo = validate_surface_albedo_source(ctx, event, audit)?;
     let (haze, transmit) = atmosphere_terms(ctx, omega[1])?;
     let spectrum = [0, 1, 2].map(|k| wgsl_mul(Iv::p(f64::from(ctx.light_color[k])), transmit[k]));
@@ -3544,19 +2661,11 @@ fn validate_source_radiances(
         spectrum.map(Ok)
     };
     let sampled = [sampled[0]?, sampled[1]?, sampled[2]?];
-    if !(0..3).all(|k| iv_contains(sampled[k], audit.sampled_spectrum[k])) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
-    let n = [
-        event.record.normal[0],
-        event.record.normal[1],
-        event.record.normal[2],
-    ]
-    .map(|v| Iv::p(f64::from(v)));
+    reject_if!(!(0..3).all(|k| iv_contains(sampled[k], audit.sampled_spectrum[k])) =>
+        Uncertifiable::UnresolvedRoot);
+    let n = [0, 1, 2].map(|k| Iv::p(f64::from(event.record.normal[k])));
     let nd = wgsl_max(wgsl_dot3(n, omega)?, Iv::p(0.0))?;
-    if !iv_contains(nd, audit.surface_albedo[3]) {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    reject_if!(!iv_contains(nd, audit.surface_albedo[3]) => Uncertifiable::UnresolvedRoot);
     let environment = validate_environment_source(ctx, audit, omega[1])?;
     // `haze` is retained here to make the exact environment/sun shared
     // atmosphere dependency explicit; `validate_environment_source` repeats
@@ -3566,16 +2675,10 @@ fn validate_source_radiances(
     let mut ibl = [Iv::p(0.0); 3];
     for k in 0..3 {
         sun[k] = wgsl_mul(wgsl_mul(albedo[k], sampled[k])?, nd)?;
-        ibl[k] = if ibl_branch == AuditRayBranch::Clear {
-            wgsl_mul(albedo[k], environment[k])?
-        } else {
-            Iv::p(0.0)
-        };
-        if !iv_contains(sun[k], audit.radiance_sun[k])
-            || !iv_contains(ibl[k], audit.radiance_ibl[k])
-        {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        ibl[k] = select_value!(ibl_branch == AuditRayBranch::Clear =>
+            wgsl_mul(albedo[k], environment[k])?; otherwise Iv::p(0.0));
+        reject_if!(!iv_contains(sun[k], audit.radiance_sun[k])
+            || !iv_contains(ibl[k], audit.radiance_ibl[k]) => Uncertifiable::UnresolvedRoot);
     }
     Ok((sun, ibl))
 }
@@ -3589,17 +2692,10 @@ pub(crate) fn validate_gpu_audits(
     audits: &[GpuAuditRecord],
     atomic_edge_sum: [f32; 3],
 ) -> Result<GpuAuditNumericalBound, Uncertifiable> {
-    macro_rules! audit_step {
-        ($stage:literal, $result:expr) => {{
-            let _ = $stage;
-            $result?
-        }};
-    }
-    if events.len() != audits.len() || !audit_context_valid(ctx, events.len()) {
-        return Err(Uncertifiable::InvalidInput);
-    }
-    if !atomic_edge_sum.into_iter().all(ordinary_f32) {
-        return Err(Uncertifiable::UnresolvedRoot);
+    reject_if! {
+        events.len() != audits.len() || !audit_context_valid(ctx, events.len()) =>
+            Uncertifiable::InvalidInput,
+        !atomic_edge_sum.into_iter().all(ordinary_f32) => Uncertifiable::UnresolvedRoot,
     }
     let mut summary = GpuAuditNumericalBound {
         event_count: events.len(),
@@ -3609,72 +2705,37 @@ pub(crate) fn validate_gpu_audits(
     let mut total_gradient = [Iv::p(0.0); 3];
     let mut sum_abs_gradient = [0.0_f64; 3];
     for (event, audit) in events.iter().zip(audits) {
-        let all = [
-            audit.camera_ray,
-            audit.camera_hit,
-            audit.ibl_ray,
-            audit.ibl_origin,
-            audit.lit_linear,
-            audit.shadow_linear,
-            audit.loss_jump,
-            audit.gradient,
-            audit.radiance_base,
-            audit.radiance_sun,
-            audit.radiance_ibl,
-            audit.target_raw,
-            audit.mean_linear,
-            audit.original_linear,
-            audit.camera_origin,
-            audit.camera_right,
-            audit.camera_up,
-            audit.camera_forward,
-            audit.camera_projection,
-            audit.sun_provenance,
-            audit.reservoir_provenance,
-            audit.source_light_direction,
-            audit.source_lighting,
-            audit.source_environment,
-            audit.surface_albedo,
-            audit.surface_weights,
-            audit.environment_effective,
-            audit.sampled_spectrum,
-        ];
-        if !all.iter().flatten().copied().all(ordinary_f32)
+        let all = field_values!(audit;
+            camera_ray, camera_hit, ibl_ray, ibl_origin, lit_linear, shadow_linear, loss_jump,
+            gradient, radiance_base, radiance_sun, radiance_ibl, target_raw, mean_linear,
+            original_linear, camera_origin, camera_right, camera_up, camera_forward,
+            camera_projection, sun_provenance, reservoir_provenance, source_light_direction,
+            source_lighting, source_environment, surface_albedo, surface_weights,
+            environment_effective, sampled_spectrum,
+        );
+        reject_if!(!all.iter().flatten().copied().all(ordinary_f32)
             || audit.ibl_ray[3].to_bits() != 0.0_f32.to_bits()
-                && audit.ibl_ray[3].to_bits() != 1.0_f32.to_bits()
-        {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+                && audit.ibl_ray[3].to_bits() != 1.0_f32.to_bits() => Uncertifiable::UnresolvedRoot);
         let actual_provenance = gpu_edge_provenance(audit)?;
-        if actual_provenance != ctx.provenance
-            || !audit_matches_provenance(audit, &ctx.provenance)
-            || event.camera != ctx.provenance.camera
-            || !(0..3).all(|k| {
-                (event.sun_direction[k] as f32).to_bits()
-                    == ctx.provenance.sun_direction[k].to_bits()
-                    && f64::from(ctx.provenance.sun_direction[k]).to_bits()
-                        == event.sun_direction[k].to_bits()
-            })
-        {
-            return Err(Uncertifiable::InvalidInput);
+        reject_if! {
+            actual_provenance != ctx.provenance
+                || !audit_matches_provenance(audit, &ctx.provenance)
+                || event.camera != ctx.provenance.camera
+                || !(0..3).all(|k| {
+                    (event.sun_direction[k] as f32).to_bits()
+                        == ctx.provenance.sun_direction[k].to_bits()
+                        && f64::from(ctx.provenance.sun_direction[k]).to_bits()
+                            == event.sun_direction[k].to_bits()
+                }) => Uncertifiable::InvalidInput,
         }
-        audit_step!(
-            "source UBO snapshot",
-            validate_source_snapshot(ctx, event, audit)
-        );
-        let source_omega = audit_step!("source sun direction", validate_source_omega(ctx, audit));
-        let camera_projection_error = audit_step!(
-            "inverse camera mapping",
-            validate_inverse_camera_mapping(event, audit)
-        );
+        validate_source_snapshot(ctx, event, audit)?;
+        let source_omega = validate_source_omega(ctx, audit)?;
+        let camera_projection_error = validate_inverse_camera_mapping(event, audit)?;
         summary.max_camera_jitter_projection_error = summary
             .max_camera_jitter_projection_error
             .max(camera_projection_error[0])
             .max(camera_projection_error[1]);
-        audit_step!(
-            "camera first hit",
-            validate_camera_first_hit(ctx, event, audit)
-        );
+        validate_camera_first_hit(ctx, event, audit)?;
         summary.accepted_camera_witness_count += 1;
         let p = event.record.receiver;
         let n = event.record.normal;
@@ -3687,46 +2748,31 @@ pub(crate) fn validate_gpu_audits(
             let separate = f32_separate_mad_cell(n[k], ctx.normal_offset, p[k])?;
             let fused = f32_rounding_cell(n[k].mul_add(ctx.normal_offset, p[k]))?;
             let possible = iv_hull(separate, fused);
-            if !iv_contains(possible, audit.ibl_origin[k]) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!iv_contains(possible, audit.ibl_origin[k]) => Uncertifiable::UnresolvedRoot);
         }
-        let source_ibl_direction = audit_step!(
-            "keyed IBL direction",
-            validate_ibl_direction_source(ctx, event, audit)
-        );
+        let source_ibl_direction = validate_ibl_direction_source(ctx, event, audit)?;
         for component in source_ibl_direction {
             summary.max_ibl_direction_source_width = summary
                 .max_ibl_direction_source_width
                 .max(iv_width(component)?);
         }
-        let ibl_branch = audit_step!(
-            "IBL visibility",
-            classify_audit_ray(
-                ctx,
-                [
-                    audit.ibl_origin[0],
-                    audit.ibl_origin[1],
-                    audit.ibl_origin[2],
-                ],
-                [audit.ibl_ray[0], audit.ibl_ray[1], audit.ibl_ray[2]],
-                f64::from(ctx.ray_tmin),
-                f64::from(ctx.ray_tmax),
-                None,
-            )
-        );
+        let ibl_branch = classify_audit_ray(
+            ctx,
+            [0, 1, 2].map(|k| audit.ibl_origin[k]),
+            [0, 1, 2].map(|k| audit.ibl_ray[k]),
+            f64::from(ctx.ray_tmin),
+            f64::from(ctx.ray_tmax),
+            None,
+        )?;
         let reported_occluded = audit.ibl_ray[3] == 1.0;
-        if reported_occluded != (ibl_branch == AuditRayBranch::Occluded) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(reported_occluded != (ibl_branch == AuditRayBranch::Occluded) =>
+            Uncertifiable::UnresolvedRoot);
         match ibl_branch {
             AuditRayBranch::Clear => summary.ibl_clear_count += 1,
             AuditRayBranch::Occluded => summary.ibl_occluded_count += 1,
         }
-        let (source_sun, source_ibl) = audit_step!(
-            "event radiance sources",
-            validate_source_radiances(ctx, event, audit, source_omega, ibl_branch)
-        );
+        let (source_sun, source_ibl) =
+            validate_source_radiances(ctx, event, audit, source_omega, ibl_branch)?;
         for component in source_sun.into_iter().chain(source_ibl) {
             let width = iv_width(component)?;
             summary.max_source_radiance_width = summary.max_source_radiance_width.max(width);
@@ -3734,43 +2780,27 @@ pub(crate) fn validate_gpu_audits(
                 summary.max_radiance_reconstruction_width.max(width);
         }
         let ibl_visible = audit.radiance_ibl[3];
-        if (ibl_visible.to_bits() != 0.0_f32.to_bits()
+        reject_if!((ibl_visible.to_bits() != 0.0_f32.to_bits()
             && ibl_visible.to_bits() != 1.0_f32.to_bits())
-            || (ibl_visible == 1.0) != (ibl_branch == AuditRayBranch::Clear)
-        {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        let target = [
-            audit.target_raw[0],
-            audit.target_raw[1],
-            audit.target_raw[2],
-        ];
-        if audit.target_raw[3].to_bits() != 0.0_f32.to_bits()
-            || audit.ibl_origin[3].to_bits() != 0.0_f32.to_bits()
-            || audit.mean_linear[3].to_bits() != 0.0_f32.to_bits()
-            || audit.original_linear[3].to_bits() != 0.0_f32.to_bits()
-            || audit.radiance_sun[3].to_bits() != 0.0_f32.to_bits()
-            || audit.lit_linear[3].to_bits() != 0.0_f32.to_bits()
-            || audit.shadow_linear[3].to_bits() != 0.0_f32.to_bits()
-            || audit.loss_jump[3].to_bits() != 0.0_f32.to_bits()
-            || audit.gradient[3].to_bits() != 0.0_f32.to_bits()
+            || (ibl_visible == 1.0) != (ibl_branch == AuditRayBranch::Clear) =>
+            Uncertifiable::UnresolvedRoot);
+        let target = [0, 1, 2].map(|i| audit.target_raw[i]);
+        let zero_padding = field_values!(audit;
+            target_raw, ibl_origin, mean_linear, original_linear, radiance_sun,
+            lit_linear, shadow_linear, loss_jump, gradient,
+        );
+        reject_if!(zero_padding.iter().any(|v| v[3].to_bits() != 0.0_f32.to_bits())
             || target
                 .into_iter()
-                .any(|v| !ordinary_f32(v) || !(0.0..=1.0).contains(&v))
-        {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+                .any(|v| !ordinary_f32(v) || !(0.0..=1.0).contains(&v)) =>
+            Uncertifiable::UnresolvedRoot);
         let scale = audit.radiance_base[3];
-        if scale <= 0.0 {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(scale <= 0.0 => Uncertifiable::UnresolvedRoot);
         let scale_interval = wgsl_mul(
             Iv::p(f64::from(ctx.mean_image_weight)),
             Iv::p(f64::from(ctx.replay_sample_weight)),
         )?;
-        if !iv_contains(scale_interval, scale) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!iv_contains(scale_interval, scale) => Uncertifiable::UnresolvedRoot);
         summary.max_radiance_reconstruction_width = summary
             .max_radiance_reconstruction_width
             .max(iv_width(scale_interval)?);
@@ -3786,34 +2816,22 @@ pub(crate) fn validate_gpu_audits(
                 Iv::p(f64::from(audit.mean_linear[k])),
                 wgsl_mul(Iv::p(f64::from(audit.original_linear[k])), scale)?,
             )?;
-            if !iv_contains(base, audit.radiance_base[k]) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!iv_contains(base, audit.radiance_base[k]) => Uncertifiable::UnresolvedRoot);
             let sun = source_sun[k];
             let ibl = source_ibl[k];
             lit_reconstructed[k] = wgsl_add(base, wgsl_mul(wgsl_add(sun, ibl)?, scale)?)?;
             shadow_reconstructed[k] = wgsl_add(base, wgsl_mul(ibl, scale)?)?;
-            if !iv_contains(lit_reconstructed[k], audit.lit_linear[k])
-                || !iv_contains(shadow_reconstructed[k], audit.shadow_linear[k])
-            {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!iv_contains(lit_reconstructed[k], audit.lit_linear[k])
+                || !iv_contains(shadow_reconstructed[k], audit.shadow_linear[k]) =>
+                Uncertifiable::UnresolvedRoot);
             summary.max_radiance_reconstruction_width = summary
                 .max_radiance_reconstruction_width
                 .max(iv_width(base)?)
                 .max(iv_width(lit_reconstructed[k])?)
                 .max(iv_width(shadow_reconstructed[k])?);
         }
-        let lit_rgb = [
-            audit.lit_linear[0],
-            audit.lit_linear[1],
-            audit.lit_linear[2],
-        ];
-        let shadow_rgb = [
-            audit.shadow_linear[0],
-            audit.shadow_linear[1],
-            audit.shadow_linear[2],
-        ];
+        let lit_rgb = [0, 1, 2].map(|i| audit.lit_linear[i]);
+        let shadow_rgb = [0, 1, 2].map(|i| audit.shadow_linear[i]);
         if lit_rgb.into_iter().chain(shadow_rgb).any(|v| v < 0.0) {
             return Err(Uncertifiable::UnresolvedRoot);
         }
@@ -3829,11 +2847,8 @@ pub(crate) fn validate_gpu_audits(
             ctx.provenance.camera.camera_exposure as f32,
             ctx.struct_weight,
         )?;
-        if !iv_contains(lit_interval, audit.loss_jump[0])
-            || !iv_contains(shadow_interval, audit.loss_jump[1])
-        {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!iv_contains(lit_interval, audit.loss_jump[0])
+            || !iv_contains(shadow_interval, audit.loss_jump[1]) => Uncertifiable::UnresolvedRoot);
         summary.max_loss_interval_width = summary
             .max_loss_interval_width
             .max(iv_width(lit_interval)?)
@@ -3862,9 +2877,7 @@ pub(crate) fn validate_gpu_audits(
             )?,
             Iv::p(f64::from(ctx.jump_denominator)),
         )?;
-        if !iv_contains(jump_interval, audit.loss_jump[2]) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        reject_if!(!iv_contains(jump_interval, audit.loss_jump[2]) => Uncertifiable::UnresolvedRoot);
         let loss_difference = outward_abs_difference(lit_ref, reported_lit)?
             .max(outward_abs_difference(shadow_ref, reported_shadow)?);
         let jump_difference = outward_abs_difference(jump_ref, reported_jump)?;
@@ -3878,20 +2891,13 @@ pub(crate) fn validate_gpu_audits(
             let multiply_difference = outward_abs_difference(observed, reported_jump * weight)?;
             let upload_error = event.absolute_error[6 + k];
             let actual_gradient = wgsl_mul(jump_interval, Iv::p(weight))?;
-            if !iv_contains(actual_gradient, audit.gradient[k]) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!iv_contains(actual_gradient, audit.gradient[k]) =>
+                Uncertifiable::UnresolvedRoot);
             // Preserve an exactly-zero uploaded weight. Applying f64 outward
             // rounding to `0 ± 0` would manufacture a subnormal sign range
             // even though WGSL multiplies by an exact zero on this channel.
-            let ideal_weight = if weight == 0.0 && upload_error == 0.0 {
-                Iv::p(0.0)
-            } else {
-                Iv {
-                    lo: down(weight - upload_error),
-                    hi: up(weight + upload_error),
-                }
-            };
+            let ideal_weight = select_value!(weight == 0.0 && upload_error == 0.0 =>
+                Iv::p(0.0); otherwise Iv::p(weight).expanded(upload_error));
             total_gradient[k] = total_gradient[k].add(jump_interval.mul(ideal_weight)?)?;
             summary.max_upload_weight_error = summary.max_upload_weight_error.max(upload_error);
             summary.max_gradient_multiply_difference = summary
@@ -3899,9 +2905,7 @@ pub(crate) fn validate_gpu_audits(
                 .max(multiply_difference);
             summary.gradient_sum_f64[k] += observed;
             summary.replay_order_sum_f32[k] += audit.gradient[k];
-            if !ordinary_f32(summary.replay_order_sum_f32[k]) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!ordinary_f32(summary.replay_order_sum_f32[k]) => Uncertifiable::UnresolvedRoot);
             sum_abs_gradient[k] = up(sum_abs_gradient[k] + observed.abs());
         }
     }
@@ -3913,27 +2917,15 @@ pub(crate) fn validate_gpu_audits(
             0.0
         } else {
             let magnitude = sum_abs_gradient[k] as f32;
-            if !ordinary_f32(magnitude) {
-                return Err(Uncertifiable::UnresolvedRoot);
-            }
+            reject_if!(!ordinary_f32(magnitude) => Uncertifiable::UnresolvedRoot);
             up(additions * f32_ulp(magnitude)?)
         };
         summary.accumulation_rounding_bound[k] = rounding;
         let exact_observed_sum = summary.gradient_sum_f64[k];
-        let accumulation = Iv {
-            lo: down(exact_observed_sum - rounding),
-            hi: up(exact_observed_sum + rounding),
-        };
-        if !iv_contains(accumulation, atomic_edge_sum[k]) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        total_gradient[k] = Iv {
-            lo: down(total_gradient[k].lo - rounding),
-            hi: up(total_gradient[k].hi + rounding),
-        };
-        if !iv_contains(total_gradient[k], atomic_edge_sum[k]) {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
+        let accumulation = Iv::p(exact_observed_sum).expanded(rounding);
+        reject_if!(!iv_contains(accumulation, atomic_edge_sum[k]) => Uncertifiable::UnresolvedRoot);
+        total_gradient[k] = total_gradient[k].expanded(rounding);
+        reject_if!(!iv_contains(total_gradient[k], atomic_edge_sum[k]) => Uncertifiable::UnresolvedRoot);
         summary.gradient_total_interval[k] = [total_gradient[k].lo, total_gradient[k].hi];
         summary.atomic_sum_difference[k] =
             up((f64::from(atomic_edge_sum[k]) - f64::from(summary.replay_order_sum_f32[k])).abs());
@@ -4053,11 +3045,7 @@ fn omega(input: &SliceInput<'_>) -> [Ad; 3] {
 fn ray(ctx: &Context<'_>, d: Iv, t: Ad) -> Result<[Ad; 3], Uncertifiable> {
     let o = origin(ctx, d)?;
     let w = omega(ctx.input);
-    Ok([
-        o[0].add(t.mul(w[0])?)?,
-        o[1].add(t.mul(w[1])?)?,
-        o[2].add(t.mul(w[2])?)?,
-    ])
+    try_components(|k| o[k].add(t.mul(w[k])?))
 }
 fn gap(ctx: &Context<'_>, d: Iv, t: Ad) -> Result<Ad, Uncertifiable> {
     let p = ray(ctx, d, t)?;
@@ -4071,11 +3059,8 @@ fn gap_t(ctx: &Context<'_>, d: Iv, t: Ad) -> Result<Ad, Uncertifiable> {
 }
 
 fn midpoint(a: f64, b: f64) -> Option<f64> {
-    let m = if a.signum() != b.signum() {
-        a * 0.5 + b * 0.5
-    } else {
-        a + (b - a) * 0.5
-    };
+    let m = select_value!(a.signum() != b.signum() =>
+        a * 0.5 + b * 0.5; otherwise a + (b - a) * 0.5);
     (m > a && m < b).then_some(m)
 }
 
@@ -4091,9 +3076,7 @@ where
     let mut roots = TrackedVec::new("inverse-cert-scalar-roots");
     while let Some(b) = todo.pop() {
         let y = f(b)?;
-        if y.v.sign().is_some() {
-            continue;
-        }
+        continue_if!(y.v.sign().is_some());
         if y.d[0].sign().is_some() {
             let left = f(Iv::p(b.lo))?.v.sign();
             let right = f(Iv::p(b.hi))?.v.sign();
@@ -4118,25 +3101,13 @@ where
     F: Fn(Iv) -> Result<Ad, Uncertifiable>,
 {
     loop {
-        let m = match midpoint(box_.lo, box_.hi) {
-            Some(v) => v,
-            None => return Ok(box_),
-        };
+        let m = value_or!(midpoint(box_.lo, box_.hi), v => return Ok(box_));
         let derivative = f(box_)?.d[0];
-        if derivative.sign().is_none() {
-            return Ok(box_);
-        }
+        return_if!(derivative.sign().is_none() => Ok(box_));
         let n = Iv::p(m).sub(f(Iv::p(m))?.v.div(derivative)?)?;
-        let smaller = Iv {
-            lo: box_.lo.max(n.lo),
-            hi: box_.hi.min(n.hi),
-        };
-        if smaller.lo > smaller.hi {
-            return Err(Uncertifiable::UnresolvedRoot);
-        }
-        if smaller.lo <= box_.lo && smaller.hi >= box_.hi {
-            return Ok(box_);
-        }
+        let smaller = Iv::bounds(box_.lo.max(n.lo), box_.hi.min(n.hi));
+        reject_if!(smaller.lo > smaller.hi => Uncertifiable::UnresolvedRoot);
+        return_if!(smaller.lo <= box_.lo && smaller.hi >= box_.hi => Ok(box_));
         box_ = smaller;
     }
 }
@@ -4150,9 +3121,7 @@ where
     let mut roots = TrackedVec::new("inverse-cert-smooth-roots");
     while let Some((x, t)) = todo.pop() {
         let (y0, y1) = f(x, t)?;
-        if y0.v.sign().is_some() || y1.v.sign().is_some() {
-            continue;
-        }
+        continue_if!(y0.v.sign().is_some() || y1.v.sign().is_some());
         let mx = midpoint(x.lo, x.hi).ok_or(Uncertifiable::UnresolvedRoot)?;
         let mt = midpoint(t.lo, t.hi).ok_or(Uncertifiable::UnresolvedRoot)?;
         let (c0, c1) = f(Iv::p(mx), Iv::p(mt))?;
@@ -4168,14 +3137,12 @@ where
             let q = [[d / det, -b / det], [-c / det, a / det]];
             if q.iter().flatten().all(|v| v.is_finite()) {
                 let mut m = [[Iv::p(0.0); 2]; 2];
-                for i in 0..2 {
-                    for k in 0..2 {
-                        m[i][k] = Iv::p(if i == k { 1.0 } else { 0.0 }).sub(
-                            Iv::p(q[i][0])
-                                .mul(j[0][k])?
-                                .add(Iv::p(q[i][1]).mul(j[1][k])?)?,
-                        )?;
-                    }
+                for (i, k) in crate::util::grid_indices(0..2, 0..2) {
+                    m[i][k] = Iv::p(if i == k { 1.0 } else { 0.0 }).sub(
+                        Iv::p(q[i][0])
+                            .mul(j[0][k])?
+                            .add(Iv::p(q[i][1]).mul(j[1][k])?)?,
+                    )?;
                 }
                 let contraction =
                     (0..2).all(|i| m[i][0].abs().add(m[i][1].abs()).is_ok_and(|v| v.hi < 1.0));
@@ -4265,9 +3232,7 @@ fn isolate_edge(
     };
     if component == 0.0 {
         let o = origin(ctx, domain)?[axis].v;
-        if o.hi < edge.lo || o.lo > edge.hi {
-            return Ok(TrackedVec::new("inverse-cert-edge-roots"));
-        }
+        return_if!(o.hi < edge.lo || o.lo > edge.hi => Ok(TrackedVec::new("inverse-cert-edge-roots")));
         return Err(Uncertifiable::CoincidentEvent);
     }
     isolate_1d(domain, |d| Ok(scalar_event(ctx, d, kind)?.0))
@@ -4306,41 +3271,31 @@ fn root_in_cell(raw: Raw, input: &SliceInput<'_>) -> Result<bool, Uncertifiable>
     let p = event_position(&ctx, raw.dep, raw.t)?;
     let start = Iv::p(input.tmin);
     let end = Iv::p(input.tmax);
-    if raw.t.hi <= start.lo || raw.t.lo >= end.hi {
-        return Ok(false);
-    }
-    if raw.t.lo <= start.hi || raw.t.hi >= end.lo {
-        return Err(Uncertifiable::UnresolvedRoot);
-    }
+    return_if!(raw.t.hi <= start.lo || raw.t.lo >= end.hi => Ok(false));
+    reject_if!(raw.t.lo <= start.hi || raw.t.hi >= end.lo => Uncertifiable::UnresolvedRoot);
     let c = raw.cell;
     match raw.kind {
         Kind::Smooth | Kind::Cutoff => {
-            if c.strict_contains(p[0], p[2])? {
-                Ok(true)
-            } else if c.may_contain(p[0], p[2])? {
-                Err(Uncertifiable::CoincidentEvent)
-            } else {
-                Ok(false)
+            select_value! {
+                c.strict_contains(p[0], p[2])? => Ok(true),
+                c.may_contain(p[0], p[2])? => Err(Uncertifiable::CoincidentEvent);
+                otherwise Ok(false),
             }
         }
         Kind::EdgeX(_) | Kind::EntryX(_) => {
             let z1 = c.z0.add(Iv::p(c.sz))?;
-            if p[2].lo > c.z0.hi && p[2].hi < z1.lo {
-                Ok(true)
-            } else if p[2].hi < c.z0.lo || p[2].lo > z1.hi {
-                Ok(false)
-            } else {
-                Err(Uncertifiable::CoincidentEvent)
+            select_value! {
+                p[2].lo > c.z0.hi && p[2].hi < z1.lo => Ok(true),
+                p[2].hi < c.z0.lo || p[2].lo > z1.hi => Ok(false);
+                otherwise Err(Uncertifiable::CoincidentEvent),
             }
         }
         Kind::EdgeZ(_) | Kind::EntryZ(_) => {
             let x1 = c.x0.add(Iv::p(c.sx))?;
-            if p[0].lo > c.x0.hi && p[0].hi < x1.lo {
-                Ok(true)
-            } else if p[0].hi < c.x0.lo || p[0].lo > x1.hi {
-                Ok(false)
-            } else {
-                Err(Uncertifiable::CoincidentEvent)
+            select_value! {
+                p[0].lo > c.x0.hi && p[0].hi < x1.lo => Ok(true),
+                p[0].hi < c.x0.lo || p[0].lo > x1.hi => Ok(false);
+                otherwise Err(Uncertifiable::CoincidentEvent),
             }
         }
     }
@@ -4384,17 +3339,12 @@ fn enumerate(input: &SliceInput<'_>) -> Result<TrackedVec<Raw>, Uncertifiable> {
                     class: EventClass::Cutoff,
                 };
                 // tmin is a boundary event, not an admissible hit itself.
-                if cutoff_in_cell(raw, input)? {
-                    out.push(raw)?;
-                }
+                apply_if!(cutoff_in_cell(raw, input)? => out.push(raw)?)
             }
             if t_bound > input.tmin {
                 for (d, t) in isolate_2d(
                     input.dependent,
-                    Iv {
-                        lo: input.tmin,
-                        hi: t_bound,
-                    },
+                    Iv::bounds(input.tmin, t_bound),
                     |d, t| {
                         let tv = Ad::var(t, 2);
                         Ok((gap(&ctx, d, tv)?, gap_t(&ctx, d, tv)?))
@@ -4410,55 +3360,12 @@ fn enumerate(input: &SliceInput<'_>) -> Result<TrackedVec<Raw>, Uncertifiable> {
                         cell,
                         class: EventClass::SmoothGrazing,
                     };
-                    if root_in_cell(raw, input)? {
-                        out.push(raw)?;
-                    }
+                    apply_if!(root_in_cell(raw, input)? => out.push(raw)?)
                 }
             }
             // Each grid edge is enumerated once: left/bottom edges of every cell,
             // plus the right/top DEM perimeter of the final row/column.
-            let ex = cell.x0;
-            let kind = Kind::EdgeX(ex);
-            for d in isolate_edge(&ctx, input.dependent, kind)?.iter().copied() {
-                let (_, t) = scalar_event(&ctx, d, kind)?;
-                let class = if cx == 0 {
-                    EventClass::PerimeterX
-                } else {
-                    EventClass::CreaseX
-                };
-                let raw = Raw {
-                    kind,
-                    dep: d,
-                    t,
-                    cell,
-                    class,
-                };
-                if root_in_cell(raw, input)? {
-                    out.push(raw)?;
-                }
-            }
-            let ez = cell.z0;
-            let kind = Kind::EdgeZ(ez);
-            for d in isolate_edge(&ctx, input.dependent, kind)?.iter().copied() {
-                let (_, t) = scalar_event(&ctx, d, kind)?;
-                let class = if cz == 0 {
-                    EventClass::PerimeterZ
-                } else {
-                    EventClass::CreaseZ
-                };
-                let raw = Raw {
-                    kind,
-                    dep: d,
-                    t,
-                    cell,
-                    class,
-                };
-                if root_in_cell(raw, input)? {
-                    out.push(raw)?;
-                }
-            }
-            if cx == dem.width - 2 {
-                let kind = Kind::EdgeX(cell.x0.add(Iv::p(cell.sx))?);
+            let mut append_edge = |kind, class| -> Result<(), Uncertifiable> {
                 for d in isolate_edge(&ctx, input.dependent, kind)?.iter().copied() {
                     let (_, t) = scalar_event(&ctx, d, kind)?;
                     let raw = Raw {
@@ -4466,28 +3373,27 @@ fn enumerate(input: &SliceInput<'_>) -> Result<TrackedVec<Raw>, Uncertifiable> {
                         dep: d,
                         t,
                         cell,
-                        class: EventClass::PerimeterX,
+                        class,
                     };
-                    if root_in_cell(raw, input)? {
-                        out.push(raw)?;
-                    }
+                    apply_if!(root_in_cell(raw, input)? => out.push(raw)?)
                 }
-            }
-            if cz == dem.height - 2 {
-                let kind = Kind::EdgeZ(cell.z0.add(Iv::p(cell.sz))?);
-                for d in isolate_edge(&ctx, input.dependent, kind)?.iter().copied() {
-                    let (_, t) = scalar_event(&ctx, d, kind)?;
-                    let raw = Raw {
-                        kind,
-                        dep: d,
-                        t,
-                        cell,
-                        class: EventClass::PerimeterZ,
-                    };
-                    if root_in_cell(raw, input)? {
-                        out.push(raw)?;
-                    }
-                }
+                Ok(())
+            };
+            let x_class = select_value!(cx == 0 =>
+                EventClass::PerimeterX; otherwise EventClass::CreaseX);
+            append_edge(Kind::EdgeX(cell.x0), x_class)?;
+            let z_class = select_value!(cz == 0 =>
+                EventClass::PerimeterZ; otherwise EventClass::CreaseZ);
+            append_edge(Kind::EdgeZ(cell.z0), z_class)?;
+            apply_if! {
+                cx == dem.width - 2 => append_edge(
+                    Kind::EdgeX(cell.x0.add(Iv::p(cell.sx))?),
+                    EventClass::PerimeterX,
+                )?,
+                cz == dem.height - 2 => append_edge(
+                    Kind::EdgeZ(cell.z0.add(Iv::p(cell.sz))?),
+                    EventClass::PerimeterZ,
+                )?,
             }
             // The strict tmin test on the conservative below-surface entry
             // creates a separate boundary where an edge's entry time equals
@@ -4496,16 +3402,8 @@ fn enumerate(input: &SliceInput<'_>) -> Result<TrackedVec<Raw>, Uncertifiable> {
             let entry_edges = [
                 Some(Kind::EntryX(cell.x0)),
                 Some(Kind::EntryZ(cell.z0)),
-                if cx == dem.width - 2 {
-                    Some(Kind::EntryX(cell.x0.add(Iv::p(cell.sx))?))
-                } else {
-                    None
-                },
-                if cz == dem.height - 2 {
-                    Some(Kind::EntryZ(cell.z0.add(Iv::p(cell.sz))?))
-                } else {
-                    None
-                },
+                option_if!(cx == dem.width - 2 => Kind::EntryX(cell.x0.add(Iv::p(cell.sx))?)),
+                option_if!(cz == dem.height - 2 => Kind::EntryZ(cell.z0.add(Iv::p(cell.sz))?)),
             ];
             for kind in entry_edges.into_iter().flatten() {
                 for d in isolate_1d(input.dependent, |d| Ok(scalar_event(&ctx, d, kind)?.0))?
@@ -4525,26 +3423,19 @@ fn enumerate(input: &SliceInput<'_>) -> Result<TrackedVec<Raw>, Uncertifiable> {
                         cell,
                         class,
                     };
-                    if entry_in_cell(raw, input)? {
-                        out.push(raw)?;
-                    }
+                    apply_if!(entry_in_cell(raw, input)? => out.push(raw)?)
                 }
             }
         }
     }
     let mut inside = TrackedVec::with_capacity(out.len(), "inverse-cert-inside-roots")?;
     for raw in out.iter().copied() {
-        if receiver_root_in_cell(raw, input)? {
-            inside.push(raw)?;
-        }
+        apply_if!(receiver_root_in_cell(raw, input)? => inside.push(raw)?)
     }
     let mut out = inside;
     out.sort_unstable_by(|a, b| a.dep.lo.total_cmp(&b.dep.lo));
-    for pair in out.windows(2) {
-        if pair[0].dep.hi >= pair[1].dep.lo {
-            return Err(Uncertifiable::CoincidentEvent);
-        }
-    }
+    reject_if!(for pair in out.windows(2);
+        pair[0].dep.hi >= pair[1].dep.lo => Uncertifiable::CoincidentEvent);
     Ok(out)
 }
 
@@ -4556,12 +3447,10 @@ fn receiver_root_in_cell(raw: Raw, input: &SliceInput<'_>) -> Result<bool, Uncer
         Chart::DependentX => (cell.x0, cell.x0.add(Iv::p(cell.sx))?),
         Chart::DependentZ => (cell.z0, cell.z0.add(Iv::p(cell.sz))?),
     };
-    if raw.dep.lo > low.hi && raw.dep.hi < high.lo {
-        Ok(true)
-    } else if raw.dep.hi < low.lo || raw.dep.lo > high.hi {
-        Ok(false)
-    } else {
-        Err(Uncertifiable::CoincidentEvent)
+    select_value! {
+        raw.dep.lo > low.hi && raw.dep.hi < high.lo => Ok(true),
+        raw.dep.hi < low.lo || raw.dep.lo > high.hi => Ok(false);
+        otherwise Err(Uncertifiable::CoincidentEvent),
     }
 }
 
@@ -4574,12 +3463,10 @@ fn cutoff_in_cell(raw: Raw, input: &SliceInput<'_>) -> Result<bool, Uncertifiabl
         blocker: raw.cell,
     };
     let p = event_position(&ctx, raw.dep, raw.t)?;
-    if raw.cell.strict_contains(p[0], p[2])? {
-        Ok(true)
-    } else if raw.cell.may_contain(p[0], p[2])? {
-        Err(Uncertifiable::CoincidentEvent)
-    } else {
-        Ok(false)
+    select_value! {
+        raw.cell.strict_contains(p[0], p[2])? => Ok(true),
+        raw.cell.may_contain(p[0], p[2])? => Err(Uncertifiable::CoincidentEvent);
+        otherwise Ok(false),
     }
 }
 
@@ -4596,30 +3483,22 @@ fn entry_in_cell(raw: Raw, input: &SliceInput<'_>) -> Result<bool, Uncertifiable
     let segment = match raw.kind {
         Kind::EntryX(_) => {
             let end = c.z0.add(Iv::p(c.sz))?;
-            if p[2].hi < c.z0.lo || p[2].lo > end.hi {
-                return Ok(false);
-            }
+            return_if!(p[2].hi < c.z0.lo || p[2].lo > end.hi => Ok(false));
             p[2].lo > c.z0.hi && p[2].hi < end.lo
         }
         Kind::EntryZ(_) => {
             let end = c.x0.add(Iv::p(c.sx))?;
-            if p[0].hi < c.x0.lo || p[0].lo > end.hi {
-                return Ok(false);
-            }
+            return_if!(p[0].hi < c.x0.lo || p[0].lo > end.hi => Ok(false));
             p[0].lo > c.x0.hi && p[0].hi < end.lo
         }
         _ => return Err(Uncertifiable::InvalidInput),
     };
-    if !segment {
-        return Err(Uncertifiable::CoincidentEvent);
-    }
+    reject_if!(!segment => Uncertifiable::CoincidentEvent);
     let f = gap(&ctx, raw.dep, Ad::c(raw.t))?.v;
-    if f.hi < 0.0 {
-        Ok(true)
-    } else if f.lo > 0.0 {
-        Ok(false)
-    } else {
-        Err(Uncertifiable::CoincidentEvent)
+    select_value! {
+        f.hi < 0.0 => Ok(true),
+        f.lo > 0.0 => Ok(false);
+        otherwise Err(Uncertifiable::CoincidentEvent),
     }
 }
 
@@ -4638,11 +3517,9 @@ fn axis_span(
     tmax: f64,
 ) -> Result<Option<(Iv, Iv)>, Uncertifiable> {
     if w == 0.0 {
-        if o.lo > a.hi && o.hi < b.lo {
-            return Ok(Some((Iv::p(tmin), Iv::p(tmax))));
-        }
-        if o.hi < a.lo || o.lo > b.hi {
-            return Ok(None);
+        return_if! {
+            o.lo > a.hi && o.hi < b.lo => Ok(Some((Iv::p(tmin), Iv::p(tmax)))),
+            o.hi < a.lo || o.lo > b.hi => Ok(None),
         }
         return Err(Uncertifiable::FirstHit);
     }
@@ -4666,54 +3543,37 @@ fn classify(input: &SliceInput<'_>, dep: f64) -> Result<Visibility, Uncertifiabl
             let blocker = input.dem.cell(cx, cz)?;
             let x1 = blocker.x0.add(Iv::p(blocker.sx))?;
             let z1 = blocker.z0.add(Iv::p(blocker.sz))?;
-            let Some((xe, xx)) = axis_span(
-                o[0].v,
-                blocker.x0,
-                x1,
-                input.omega[0],
-                input.tmin,
-                input.tmax,
-            )?
-            else {
-                continue;
-            };
-            let Some((ze, zx)) = axis_span(
-                o[2].v,
-                blocker.z0,
-                z1,
-                input.omega[2],
-                input.tmin,
-                input.tmax,
-            )?
-            else {
-                continue;
-            };
-            let enter = Iv {
-                lo: xe.lo.max(ze.lo).max(input.tmin),
-                hi: xe.hi.max(ze.hi).max(input.tmin),
-            };
-            let exit = Iv {
-                lo: xx.lo.min(zx.lo).min(input.tmax),
-                hi: xx.hi.min(zx.hi).min(input.tmax),
-            };
-            if enter.lo > exit.hi {
-                continue;
+            let_or! {
+                Some((xe, xx)) = axis_span(
+                    o[0].v,
+                    blocker.x0,
+                    x1,
+                    input.omega[0],
+                    input.tmin,
+                    input.tmax,
+                )? => continue,
+                Some((ze, zx)) = axis_span(
+                    o[2].v,
+                    blocker.z0,
+                    z1,
+                    input.omega[2],
+                    input.tmin,
+                    input.tmax,
+                )? => continue,
             }
+            repeat_calls! { bind [record Iv; fields (lo, hi)];
+                enter => (xe.lo.max(ze.lo).max(input.tmin), xe.hi.max(ze.hi).max(input.tmin)),
+                exit => (xx.lo.min(zx.lo).min(input.tmax), xx.hi.min(zx.hi).min(input.tmax)),
+            };
+            continue_if!(enter.lo > exit.hi);
             let ctx = Context {
                 input,
                 receiver,
                 blocker,
             };
-            let full = Iv {
-                lo: enter.lo,
-                hi: exit.hi,
-            };
-            if gap(&ctx, Iv::p(dep), Ad::c(full))?.v.lo > 0.0 {
-                continue;
-            }
-            if enter.hi >= exit.lo {
-                return Err(Uncertifiable::FirstHit);
-            }
+            let full = Iv::bounds(enter.lo, exit.hi);
+            continue_if!(gap(&ctx, Iv::p(dep), Ad::c(full))?.v.lo > 0.0);
+            reject_if!(enter.hi >= exit.lo => Uncertifiable::FirstHit);
             let admissible_entry = if enter.lo > input.tmin && enter.hi < input.tmax {
                 true
             } else if enter.hi == input.tmin {
@@ -4722,9 +3582,7 @@ fn classify(input: &SliceInput<'_>, dep: f64) -> Result<Visibility, Uncertifiabl
                 return Err(Uncertifiable::FirstHit);
             };
             let entry_gap = gap(&ctx, Iv::p(dep), Ad::c(enter))?.v;
-            if admissible_entry && entry_gap.hi < 0.0 {
-                return Ok(Visibility::Shadow);
-            }
+            return_if!(admissible_entry && entry_gap.hi < 0.0 => Ok(Visibility::Shadow));
             let mut todo = TrackedVec::new("inverse-cert-first-hit-queue");
             todo.push(full)?;
             let mut interior_sign = None;
@@ -4734,11 +3592,9 @@ fn classify(input: &SliceInput<'_>, dep: f64) -> Result<Visibility, Uncertifiabl
                     let a = t.lo.max(enter.hi);
                     let b = t.hi.min(exit.lo);
                     if a < b {
-                        if s < 0 && admissible_entry {
-                            return Ok(Visibility::Shadow);
-                        }
-                        if interior_sign.is_some_and(|prev| prev != s) {
-                            return Ok(Visibility::Shadow);
+                        return_if! {
+                            s < 0 && admissible_entry => Ok(Visibility::Shadow),
+                            interior_sign.is_some_and(|prev| prev != s) => Ok(Visibility::Shadow),
                         }
                         interior_sign = Some(s);
                     }
@@ -4760,9 +3616,7 @@ fn classify(input: &SliceInput<'_>, dep: f64) -> Result<Visibility, Uncertifiabl
                 todo.push(Iv { lo: m, hi: t.hi })?;
                 todo.push(Iv { lo: t.lo, hi: m })?;
             }
-            if admissible_entry && entry_gap.sign().is_none() {
-                return Err(Uncertifiable::FirstHit);
-            }
+            reject_if!(admissible_entry && entry_gap.sign().is_none() => Uncertifiable::FirstHit);
         }
     }
     Ok(Visibility::Lit)
@@ -4794,30 +3648,23 @@ fn camera_density(
     dep: Iv,
 ) -> Result<Option<CameraProposal>, Uncertifiable> {
     let cam = &input.camera;
-    if cam.width == 0
-        || cam.height == 0
-        || cam.pixel_x >= cam.width
-        || cam.pixel_y >= cam.height
-        || cam.fov_y <= 0.0
-        || cam.half_h <= 0.0
-        || cam.half_w <= 0.0
-        || cam.aspect <= 0.0
-        || cam.camera_exposure <= 0.0
-        || ![
-            cam.fov_y,
-            cam.half_h,
-            cam.half_w,
-            cam.aspect,
-            cam.camera_exposure,
-        ]
-        .into_iter()
-        .chain(cam.origin)
-        .chain(cam.right)
-        .chain(cam.up)
-        .chain(cam.forward)
-        .all(f64::is_finite)
-    {
-        return Err(Uncertifiable::InvalidInput);
+    reject_if! {
+        cam.width == 0
+            || cam.height == 0
+            || cam.pixel_x >= cam.width
+            || cam.pixel_y >= cam.height
+            || cam.fov_y <= 0.0
+            || cam.half_h <= 0.0
+            || cam.half_w <= 0.0
+            || cam.aspect <= 0.0
+            || cam.camera_exposure <= 0.0
+            || !field_values!(cam; fov_y, half_h, half_w, aspect, camera_exposure)
+            .into_iter()
+            .chain(cam.origin)
+            .chain(cam.right)
+            .chain(cam.up)
+            .chain(cam.forward)
+            .all(f64::is_finite) => Uncertifiable::InvalidInput,
     }
     let receiver = input
         .dem
@@ -4825,14 +3672,8 @@ fn camera_density(
     let (x, z) = coords(input, dep);
     let h = receiver.h(x, z)?;
     let p = [x, h, z];
-    let delta = [
-        p[0].sub(Ad::c(Iv::p(cam.origin[0])))?,
-        p[1].sub(Ad::c(Iv::p(cam.origin[1])))?,
-        p[2].sub(Ad::c(Iv::p(cam.origin[2])))?,
-    ];
-    if cam.origin[1] <= input.dem.max_h() {
-        return Err(Uncertifiable::Camera);
-    }
+    let delta = try_components(|k| p[k].sub(Ad::c(Iv::p(cam.origin[k]))))?;
+    reject_if!(cam.origin[1] <= input.dem.max_h() => Uncertifiable::Camera);
     // Along camera-to-receiver t in [0,1], the gap is strictly decreasing
     // across every DEM cell. With the origin above the global height maximum,
     // the receiver is its unique first terrain intersection.
@@ -4842,24 +3683,16 @@ fn camera_density(
             let z1 = c.z0.add(Iv::p(c.sz))?;
             let x1 = c.x0.add(Iv::p(c.sx))?;
             let hx = c
-                .hx(Ad::c(Iv {
-                    lo: c.z0.lo,
-                    hi: z1.hi,
-                }))?
+                .hx(Ad::c(Iv::bounds(c.z0.lo, z1.hi)))?
                 .v;
             let hz = c
-                .hz(Ad::c(Iv {
-                    lo: c.x0.lo,
-                    hi: x1.hi,
-                }))?
+                .hz(Ad::c(Iv::bounds(c.x0.lo, x1.hi)))?
                 .v;
             let slope = delta[1]
                 .v
                 .sub(hx.mul(delta[0].v)?)?
                 .sub(hz.mul(delta[2].v)?)?;
-            if slope.hi >= 0.0 {
-                return Err(Uncertifiable::Camera);
-            }
+            reject_if!(slope.hi >= 0.0 => Uncertifiable::Camera);
         }
     }
     let r = cam.right.map(Iv::p);
@@ -4869,9 +3702,8 @@ fn camera_density(
     let nu = dot_iv(delta, cross_iv(f, r)?)?;
     let nf = dot_iv(delta, cross_iv(r, u)?)?;
     let determinant = dot_iv([Ad::c(r[0]), Ad::c(r[1]), Ad::c(r[2])], cross_iv(u, f)?)?.v;
-    if determinant.sign().is_none() || nf.v.div(determinant)?.lo <= 0.0 {
-        return Err(Uncertifiable::Camera);
-    }
+    reject_if!(determinant.sign().is_none() || nf.v.div(determinant)?.lo <= 0.0 =>
+        Uncertifiable::Camera);
     let ndcx = nr.div(nf)?.div(Ad::c(Iv::p(cam.half_w)))?;
     let ndcy = nu.div(nf)?.div(Ad::c(Iv::p(cam.half_h)))?;
     let two = Ad::c(Iv::p(2.0));
@@ -4886,29 +3718,22 @@ fn camera_density(
         .div(two)?
         .mul(Ad::c(Iv::p(cam.height as f64)))?
         .sub(Ad::c(Iv::p(cam.pixel_y as f64 + 0.5)))?;
-    if jx.v.hi <= -0.5 || jx.v.lo >= 0.5 || jy.v.hi <= -0.5 || jy.v.lo >= 0.5 {
-        return Ok(None);
-    }
-    if jx.v.lo <= -0.5 || jx.v.hi >= 0.5 || jy.v.lo <= -0.5 || jy.v.hi >= 0.5 {
-        return Err(Uncertifiable::Density);
-    }
+    return_if!(jx.v.hi <= -0.5 || jx.v.lo >= 0.5 || jy.v.hi <= -0.5 || jy.v.lo >= 0.5 => Ok(None));
+    reject_if!(jx.v.lo <= -0.5 || jx.v.hi >= 0.5 || jy.v.lo <= -0.5 || jy.v.hi >= 0.5 =>
+        Uncertifiable::Density);
     // The tent proposal has a kink at jitter zero; a straddling interval is
     // rejected instead of hiding an undefined derivative branch.
     let ax = ad_abs(jx)?;
     let ay = ad_abs(jy)?;
     let px = Iv::p(2.0).mul(Iv::p(1.0).sub(Iv::p(2.0).mul(ax.v)?)?)?;
     let py = Iv::p(2.0).mul(Iv::p(1.0).sub(Iv::p(2.0).mul(ay.v)?)?)?;
-    if px.lo <= 0.0 || py.lo <= 0.0 {
-        return Err(Uncertifiable::Density);
-    }
+    reject_if!(px.lo <= 0.0 || py.lo <= 0.0 => Uncertifiable::Density);
     let (ix, iz) = match input.chart {
         Chart::DependentX => (0, 1),
         Chart::DependentZ => (1, 0),
     };
     let jac = jx.d[ix].mul(jy.d[iz])?.sub(jx.d[iz].mul(jy.d[ix])?)?;
-    if jac.sign().is_none() {
-        return Err(Uncertifiable::Density);
-    }
+    reject_if!(jac.sign().is_none() => Uncertifiable::Density);
     let jacobian = jac.abs();
     Ok(Some(CameraProposal {
         jitter_x: jx.v,
@@ -4922,21 +3747,20 @@ fn camera_density(
 
 fn validate_slice(input: &SliceInput<'_>) -> Result<(), Uncertifiable> {
     input.dem.validate()?;
-    if input.receiver_cell.0 >= input.dem.width - 1
-        || input.receiver_cell.1 >= input.dem.height - 1
-        || ![input.free, input.tmin, input.tmax, input.normal_offset]
-            .into_iter()
-            .chain(input.omega)
-            .all(f64::is_finite)
-        || input.omega[1] <= 0.0
-        || input.tmin != 0.001
-        || input.tmax != 1e30
-        || input.normal_offset != 0.001
-        || !input.dependent.lo.is_finite()
-        || !input.dependent.hi.is_finite()
-        || input.dependent.lo >= input.dependent.hi
-    {
-        return Err(Uncertifiable::InvalidInput);
+    reject_if! {
+        input.receiver_cell.0 >= input.dem.width - 1
+            || input.receiver_cell.1 >= input.dem.height - 1
+            || ![input.free, input.tmin, input.tmax, input.normal_offset]
+                .into_iter()
+                .chain(input.omega)
+                .all(f64::is_finite)
+            || input.omega[1] <= 0.0
+            || input.tmin != 0.001
+            || input.tmax != 1e30
+            || input.normal_offset != 0.001
+            || !input.dependent.lo.is_finite()
+            || !input.dependent.hi.is_finite()
+            || input.dependent.lo >= input.dependent.hi => Uncertifiable::InvalidInput,
     }
     let cell = input
         .dem
@@ -4975,9 +3799,7 @@ fn validate_slice(input: &SliceInput<'_>) -> Result<(), Uncertifiable> {
     let escape = Iv::p(input.dem.max_h())
         .sub(Iv::p(oy.lo))?
         .div(Iv::p(input.omega[1]))?;
-    if escape.hi >= input.tmax {
-        return Err(Uncertifiable::InvalidInput);
-    }
+    reject_if!(escape.hi >= input.tmax => Uncertifiable::InvalidInput);
     Ok(())
 }
 
@@ -5008,20 +3830,11 @@ pub(crate) fn certify_slice(
         Chart::DependentZ => Iv::p(input.dem.sx).mul(Iv::p((input.dem.width - 1) as f64))?,
     };
     let q = Iv::p(0.5).div(free_span)?;
-    if q.lo <= 0.0 {
-        return Err(Uncertifiable::Density);
-    }
+    reject_if!(q.lo <= 0.0 => Uncertifiable::Density);
     for (i, raw) in roots.iter().copied().enumerate() {
-        let left_bound = if i == 0 {
-            input.dependent.lo
-        } else {
-            roots[i - 1].dep.hi
-        };
-        let right_bound = if i + 1 == roots.len() {
-            input.dependent.hi
-        } else {
-            roots[i + 1].dep.lo
-        };
+        let left_bound = select_value!(i == 0 => input.dependent.lo; otherwise roots[i - 1].dep.hi);
+        let right_bound = select_value!(i + 1 == roots.len() =>
+            input.dependent.hi; otherwise roots[i + 1].dep.lo);
         let left = midpoint(left_bound, raw.dep.lo).ok_or(Uncertifiable::FirstHit)?;
         let right = midpoint(raw.dep.hi, right_bound).ok_or(Uncertifiable::FirstHit)?;
         let receiver = input
@@ -5031,14 +3844,10 @@ pub(crate) fn certify_slice(
             Chart::DependentX => (receiver.x0, receiver.x0.add(Iv::p(receiver.sx))?),
             Chart::DependentZ => (receiver.z0, receiver.z0.add(Iv::p(receiver.sz))?),
         };
-        if left <= edge0.hi || right >= edge1.lo {
-            return Err(Uncertifiable::FirstHit);
-        }
+        reject_if!(left <= edge0.hi || right >= edge1.lo => Uncertifiable::FirstHit);
         let lower = classify(input, left)?;
         let upper = classify(input, right)?;
-        if lower == upper {
-            continue;
-        }
+        continue_if!(lower == upper);
         let ctx = Context {
             input,
             receiver: input
@@ -5052,9 +3861,7 @@ pub(crate) fn certify_slice(
         };
         let du = equation.d[0];
         let ds = equation.d[1];
-        if du.sign().is_none() {
-            return Err(Uncertifiable::Density);
-        }
+        reject_if!(du.sign().is_none() => Uncertifiable::Density);
         let au = du.abs();
         let as_ = ds.abs();
         let selected = match input.chart {
@@ -5064,25 +3871,16 @@ pub(crate) fn certify_slice(
             Chart::DependentZ if au.hi <= as_.lo => false,
             _ => return Err(Uncertifiable::Density),
         };
-        if !selected {
-            continue;
-        }
-        let Some(camera_proposal) = camera_density(input, raw.dep)? else {
-            continue;
-        };
+        continue_if!(!selected);
+        let_or!(Some(camera_proposal) = camera_density(input, raw.dep)? => continue);
         let density = camera_proposal.density;
-        if density.lo <= 0.0 {
-            return Err(Uncertifiable::Density);
-        }
+        reject_if!(density.lo <= 0.0 => Uncertifiable::Density);
         // The consumer multiplies this by (loss_lit - loss_shadow). Growing
         // the lower-coordinate side contributes (loss_lower-loss_upper)*du/dθ,
         // where du/dθ=-Gθ/G_u. Keep G_u signed and orient by the proven side
         // classification; using |G_u| here would reverse some events.
-        let orientation = if lower == Visibility::Lit {
-            Iv::p(1.0)
-        } else {
-            Iv::p(-1.0)
-        };
+        let orientation = select_value!(lower == Visibility::Lit =>
+            Iv::p(1.0); otherwise Iv::p(-1.0));
         let factor = density.div(q)?.div(du)?.mul(orientation)?;
         let mut weight = [Iv::p(0.0); 3];
         for (k, v) in weight.iter_mut().enumerate() {
@@ -5123,9 +3921,7 @@ pub(crate) fn certify_scene_slice(
     input: &SceneSliceInput<'_>,
 ) -> Result<TrackedVec<CertifiedEvent>, Uncertifiable> {
     input.dem.validate()?;
-    if !input.free.is_finite() {
-        return Err(Uncertifiable::InvalidInput);
-    }
+    reject_if!(!input.free.is_finite() => Uncertifiable::InvalidInput);
     let (global0, global1) = match input.chart {
         Chart::DependentX => (
             Iv::p(input.dem.z0),
@@ -5138,9 +3934,7 @@ pub(crate) fn certify_scene_slice(
                 .add(Iv::p(input.dem.sx).mul(Iv::p((input.dem.width - 1) as f64))?)?,
         ),
     };
-    if input.free <= global0.hi || input.free >= global1.lo {
-        return Err(Uncertifiable::InvalidInput);
-    }
+    reject_if!(input.free <= global0.hi || input.free >= global1.lo => Uncertifiable::InvalidInput);
     let mut events = TrackedVec::new("inverse-cert-scene-events");
     for cz in 0..input.dem.height - 1 {
         for cx in 0..input.dem.width - 1 {
@@ -5149,43 +3943,32 @@ pub(crate) fn certify_scene_slice(
                 Chart::DependentX => (cell.z0, cell.z0.add(Iv::p(cell.sz))?),
                 Chart::DependentZ => (cell.x0, cell.x0.add(Iv::p(cell.sx))?),
             };
-            if input.free <= lo.lo || input.free >= hi.hi {
-                continue;
-            }
-            if input.free <= lo.hi || input.free >= hi.lo {
-                return Err(Uncertifiable::CoincidentEvent);
-            }
+            continue_if!(input.free <= lo.lo || input.free >= hi.hi);
+            reject_if!(input.free <= lo.hi || input.free >= hi.lo => Uncertifiable::CoincidentEvent);
             let (d0, d1) = match input.chart {
                 Chart::DependentX => (cell.x0, cell.x0.add(Iv::p(cell.sx))?),
                 Chart::DependentZ => (cell.z0, cell.z0.add(Iv::p(cell.sz))?),
             };
-            let slice = SliceInput {
-                dem: input.dem,
-                receiver_cell: (cx, cz),
-                chart: input.chart,
-                free: input.free,
-                dependent: Iv {
-                    lo: d0.lo,
-                    hi: d1.hi,
-                },
-                omega: input.omega,
-                tmin: input.tmin,
-                tmax: input.tmax,
-                normal_offset: input.normal_offset,
-                camera: input.camera,
+            let slice = record_fields! { SliceInput;
+                (fields
+                    dem: input.dem,
+                    receiver_cell: (cx, cz),
+                    chart: input.chart,
+                    free: input.free,
+                    dependent: Iv {
+                        lo: d0.lo,
+                        hi: d1.hi,
+                    },
+                )
+                (from input; omega, tmin, tmax, normal_offset, camera)
             };
             let slice_events = certify_slice(&slice)?;
-            for event in slice_events.iter().copied() {
-                events.push(event)?;
-            }
+            try_each!(event in slice_events.iter().copied() => events.push(event));
         }
     }
     events.sort_unstable_by(|a, b| a.receiver.lo.total_cmp(&b.receiver.lo));
-    for pair in events.windows(2) {
-        if pair[0].receiver.hi >= pair[1].receiver.lo {
-            return Err(Uncertifiable::CoincidentEvent);
-        }
-    }
+    reject_if!(for pair in events.windows(2);
+        pair[0].receiver.hi >= pair[1].receiver.lo => Uncertifiable::CoincidentEvent);
     Ok(events)
 }
 
@@ -5326,25 +4109,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bilinear_dem_perimeter_events_are_certified_in_both_charts() {
-        let x_heights = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
-        let z_heights = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
-        let camera = Camera {
+    fn event_camera(half_span: f64) -> Camera {
+        Camera {
             origin: [0.0, 10.0, 0.0],
             right: [1.0, 0.0, 0.0],
             up: [0.0, 0.0, -1.0],
             forward: [0.0, -1.0, 0.0],
-            fov_y: 2.0 * 0.1_f64.atan(),
-            half_h: 0.1,
-            half_w: 0.1,
+            fov_y: 2.0 * half_span.atan(),
+            half_h: half_span,
+            half_w: half_span,
             aspect: 1.0,
             camera_exposure: 1.0,
             width: 1,
             height: 1,
             pixel_x: 0,
             pixel_y: 0,
-        };
+        }
+    }
+
+    fn event_slice(
+        [width, height]: [usize; 2],
+        heights: &[f64],
+        spacing: f64,
+        chart: Chart,
+        free: f64,
+        omega: [f64; 3],
+        camera: Camera,
+    ) -> SliceInput<'_> {
+        SliceInput {
+            dem: Dem {
+                width,
+                height,
+                x0: 0.0,
+                z0: 0.0,
+                sx: spacing,
+                sz: spacing,
+                heights,
+            },
+            receiver_cell: (0, 0),
+            chart,
+            free,
+            dependent: Iv {
+                lo: 0.0,
+                hi: spacing,
+            },
+            omega,
+            tmin: 0.001,
+            tmax: 1e30,
+            normal_offset: 0.001,
+            camera,
+        }
+    }
+
+    #[test]
+    fn bilinear_dem_perimeter_events_are_certified_in_both_charts() {
+        let x_heights = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let z_heights = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+        let camera = event_camera(0.1);
         for (width, height, heights, chart, omega, expected) in [
             (
                 3,
@@ -5363,26 +4184,7 @@ mod tests {
                 EventClass::PerimeterZ,
             ),
         ] {
-            let input = SliceInput {
-                dem: Dem {
-                    width,
-                    height,
-                    x0: 0.0,
-                    z0: 0.0,
-                    sx: 1.0,
-                    sz: 1.0,
-                    heights,
-                },
-                receiver_cell: (0, 0),
-                chart,
-                free: 0.5,
-                dependent: Iv { lo: 0.0, hi: 1.0 },
-                omega,
-                tmin: 0.001,
-                tmax: 1e30,
-                normal_offset: 0.001,
-                camera,
-            };
+            let input = event_slice([width, height], heights, 1.0, chart, 0.5, omega, camera);
             let events = certify_slice(&input).expect("perimeter fixture must certify");
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].class, expected);
@@ -5400,21 +4202,7 @@ mod tests {
         ];
         let entry_x = [0.0, 0.0, 0.004, 0.004, 0.0, 0.0, 0.004, 0.004];
         let entry_z = [0.0, 0.0, 0.0, 0.0, 0.004, 0.004, 0.004, 0.004];
-        let camera = Camera {
-            origin: [0.0, 10.0, 0.0],
-            right: [1.0, 0.0, 0.0],
-            up: [0.0, 0.0, -1.0],
-            forward: [0.0, -1.0, 0.0],
-            fov_y: 2.0 * 0.0005_f64.atan(),
-            half_h: 0.0005,
-            half_w: 0.0005,
-            aspect: 1.0,
-            camera_exposure: 1.0,
-            width: 1,
-            height: 1,
-            pixel_x: 0,
-            pixel_y: 0,
-        };
+        let camera = event_camera(0.0005);
         let c = 3.0_f64.sqrt() / 2.0;
         for (width, height, spacing, heights, chart, free, omega, expected) in [
             (
@@ -5448,30 +4236,16 @@ mod tests {
                 EventClass::CellEntryZ,
             ),
         ] {
-            let events = certify_slice(&SliceInput {
-                dem: Dem {
-                    width,
-                    height,
-                    x0: 0.0,
-                    z0: 0.0,
-                    sx: spacing,
-                    sz: spacing,
-                    heights,
-                },
-                receiver_cell: (0, 0),
+            let input = event_slice(
+                [width, height],
+                heights,
+                spacing,
                 chart,
                 free,
-                dependent: Iv {
-                    lo: 0.0,
-                    hi: spacing,
-                },
                 omega,
-                tmin: 0.001,
-                tmax: 1e30,
-                normal_offset: 0.001,
                 camera,
-            })
-            .expect("strict ray interval fixture must certify");
+            );
+            let events = certify_slice(&input).expect("strict ray interval fixture must certify");
             assert_eq!(events.len(), 1, "{expected:?}");
             assert_eq!(events[0].class, expected);
             assert!(!events[0].lit_on_lower_side);

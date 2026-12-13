@@ -24,8 +24,35 @@ use std::sync::{Arc, Mutex};
 use wgpu::TextureFormatFeatureFlags;
 
 use super::render_params::FilterModeNative;
-use crate::lighting::types::{Light, LightType};
-use crate::lighting::LightBuffer;
+use crate::lighting::{types::{Light, LightType}, LightBuffer};
+
+// Preserve each shared resource's original error across draw, resize, and readback.
+macro_rules! lock_scene_resource {
+    ($scene:expr, $field:ident) => {
+        $crate::terrain::renderer::lock_resource(&$scene.$field, lock_scene_resource!($field))
+    };
+    (pipeline) => {
+        "TerrainRenderer pipeline mutex poisoned"
+    };
+    (aov_pipeline) => {
+        "TerrainRenderer AOV pipeline mutex poisoned"
+    };
+    (orbis_coverage_pipeline) => {
+        "ORBIS coverage pipeline mutex poisoned"
+    };
+    (cpu_visibility_oracle) => {
+        "terrain CPU visibility oracle mutex poisoned"
+    };
+    (pending_cpu_visibility_oracle) => {
+        "terrain pending CPU visibility oracle mutex poisoned"
+    };
+    (water_reflection_view) => {
+        "water_reflection_view mutex poisoned"
+    };
+    (water_reflection_depth_view) => {
+        "water_reflection_depth_view mutex poisoned"
+    };
+}
 
 mod anamnesis;
 mod aov;
@@ -84,3 +111,11 @@ use self::uniforms::{
     SunVisUniforms,
 };
 use self::water_reflection::create_water_reflection_init_resources;
+
+/// Keep the resource's established diagnostic when a renderer mutex is poisoned.
+fn lock_resource<'a, T>(
+    resource: &'a Mutex<T>,
+    poisoned: &'static str,
+) -> Result<std::sync::MutexGuard<'a, T>> {
+    resource.lock().map_err(|_| anyhow::Error::msg(poisoned))
+}

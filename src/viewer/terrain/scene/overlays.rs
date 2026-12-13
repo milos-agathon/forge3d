@@ -7,12 +7,11 @@ impl ViewerTerrainScene {
     }
 
     fn ensure_overlay_stack(&mut self) {
-        if self.overlay_stack.is_none() {
+        apply_if!(self.overlay_stack.is_none() =>
             self.overlay_stack = Some(crate::viewer::terrain::overlay::OverlayStack::new(
                 self.device.clone(),
                 self.queue.clone(),
-            ));
-        }
+            )));
     }
 
     pub(crate) fn stage_review_raster_replacement(
@@ -22,23 +21,20 @@ impl ViewerTerrainScene {
     ) -> Result<(super::super::overlay::OverlayStack, Vec<u32>)> {
         use super::super::overlay::OverlayStack;
         let terrain_grid = self.terrain.as_ref().map(|terrain| &terrain.raster_info);
-        let additions = overlays
-            .iter()
-            .map(|overlay| {
-                let path = std::path::Path::new(&overlay.path);
-                let grid = OverlayStack::geotiff_grid(path, terrain_grid, overlay.extent)?;
-                let config = OverlayStack::load_image_config(
-                    &overlay.name,
-                    path,
-                    overlay.extent,
-                    overlay.opacity.unwrap_or(1.0),
-                    crate::viewer::terrain::overlay::BlendMode::Normal,
-                    overlay.z_order.unwrap_or(0),
-                )
-                .map_err(anyhow::Error::msg)?;
-                Ok((config, grid))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let additions = crate::util::map_collect::<_, _, Result<Vec<_>>>(overlays.iter(), |overlay| {
+            let path = std::path::Path::new(&overlay.path);
+            let grid = OverlayStack::geotiff_grid(path, terrain_grid, overlay.extent)?;
+            let config = OverlayStack::load_image_config(
+                &overlay.name,
+                path,
+                overlay.extent,
+                overlay.opacity.unwrap_or(1.0),
+                crate::viewer::terrain::overlay::BlendMode::Normal,
+                overlay.z_order.unwrap_or(0),
+            )
+            .map_err(anyhow::Error::msg)?;
+            Ok((config, grid))
+        })?;
         let (configs, grids): (Vec<_>, Vec<_>) = additions.into_iter().unzip();
         let (mut candidate, ids) = if let Some(stack) = self.overlay_stack.as_ref() {
             stack.stage_replacement(removed_ids, configs)
@@ -50,9 +46,8 @@ impl ViewerTerrainScene {
         for (&id, grid) in ids.iter().zip(grids) {
             candidate.set_registered_grid(id, grid);
         }
-        if let Some(terrain) = self.terrain.as_ref() {
-            candidate.build_composite(terrain.dimensions.0, terrain.dimensions.1)?;
-        }
+        apply_if!(let Some(terrain) = self.terrain.as_ref() =>
+            candidate.build_composite(terrain.dimensions.0, terrain.dimensions.1)?);
         Ok((candidate, ids))
     }
 
@@ -141,9 +136,7 @@ impl ViewerTerrainScene {
                     }
                 }
                 // Disable overlay system if no visible layers
-                if !stack.has_visible_layers() {
-                    self.pbr_config.overlay.enabled = false;
-                }
+                apply_if!(!stack.has_visible_layers() => self.pbr_config.overlay.enabled = false)
             }
             removed
         } else {
@@ -181,11 +174,8 @@ impl ViewerTerrainScene {
 
     /// Get list of all overlay IDs in z-order
     pub fn list_overlays(&self) -> Vec<u32> {
-        if let Some(ref stack) = self.overlay_stack {
-            stack.list_ids()
-        } else {
-            Vec::new()
-        }
+        select_value!(let Some(ref stack) = self.overlay_stack =>
+            stack.list_ids(); otherwise Vec::new())
     }
 
     /// Set global overlay opacity multiplier (0.0 - 1.0)
@@ -193,14 +183,12 @@ impl ViewerTerrainScene {
         self.pbr_config.overlay.global_opacity = opacity.clamp(0.0, 1.0);
     }
 
-    /// Enable or disable the overlay system
-    pub fn set_overlays_enabled(&mut self, enabled: bool) {
-        self.pbr_config.overlay.enabled = enabled;
-    }
+    field_setters! {
+        /// Enable or disable the overlay system
+        pub fn set_overlays_enabled(&mut self, enabled: bool) => pbr_config.overlay.enabled;
 
-    /// Set overlay solid surface mode (true=show base surface, false=hide where alpha=0)
-    pub fn set_overlay_solid(&mut self, solid: bool) {
-        self.pbr_config.overlay.solid = solid;
+        /// Set overlay solid surface mode (true=show base surface, false=hide where alpha=0)
+        pub fn set_overlay_solid(&mut self, solid: bool) => pbr_config.overlay.solid;
     }
 
     /// Preserve source raster colors by compositing after terrain lighting.
@@ -212,12 +200,11 @@ impl ViewerTerrainScene {
 
     /// Initialize the vector overlay stack if not already initialized
     fn ensure_vector_overlay_stack(&mut self) {
-        if self.vector_overlay_stack.is_none() {
+        apply_if!(self.vector_overlay_stack.is_none() =>
             self.vector_overlay_stack = Some(VectorOverlayStack::new(
                 self.device.clone(),
                 self.queue.clone(),
-            ));
-        }
+            )));
     }
 
     /// Add a vector overlay layer with an externally allocated ID.
@@ -246,9 +233,8 @@ impl ViewerTerrainScene {
     }
 
     pub(crate) fn repack_vector_overlays(&mut self, anchor: &crate::camera::Anchor) {
-        if let Some(stack) = self.vector_overlay_stack.as_mut() {
-            stack.repack_for_anchor(self.terrain.as_ref(), anchor);
-        }
+        apply_if!(let Some(stack) = self.vector_overlay_stack.as_mut() =>
+            stack.repack_for_anchor(self.terrain.as_ref(), anchor));
     }
 
     pub(crate) fn vector_overlay_render_data(
@@ -317,48 +303,37 @@ impl ViewerTerrainScene {
 
     /// Remove a vector overlay by ID. Returns true if found and removed.
     pub fn remove_vector_overlay(&mut self, id: u32) -> bool {
-        if let Some(ref mut stack) = self.vector_overlay_stack {
-            stack.remove(id)
-        } else {
-            false
-        }
+        select_value!(let Some(ref mut stack) = self.vector_overlay_stack =>
+            stack.remove(id); otherwise false)
     }
 
     /// Set vector overlay visibility
     pub fn set_vector_overlay_visible(&mut self, id: u32, visible: bool) {
-        if let Some(ref mut stack) = self.vector_overlay_stack {
-            stack.set_visible(id, visible);
-        }
+        apply_if!(let Some(ref mut stack) = self.vector_overlay_stack =>
+            stack.set_visible(id, visible));
     }
 
     /// Set vector overlay opacity (0.0 - 1.0)
     pub fn set_vector_overlay_opacity(&mut self, id: u32, opacity: f32) {
-        if let Some(ref mut stack) = self.vector_overlay_stack {
-            stack.set_opacity(id, opacity);
-        }
+        apply_if!(let Some(ref mut stack) = self.vector_overlay_stack =>
+            stack.set_opacity(id, opacity));
     }
 
     /// List all vector overlay IDs in z-order
     pub fn list_vector_overlays(&self) -> Vec<u32> {
-        if let Some(ref stack) = self.vector_overlay_stack {
-            stack.list_ids()
-        } else {
-            Vec::new()
-        }
+        select_value!(let Some(ref stack) = self.vector_overlay_stack =>
+            stack.list_ids(); otherwise Vec::new())
     }
 
     /// Enable or disable the vector overlay system
     pub fn set_vector_overlays_enabled(&mut self, enabled: bool) {
-        if let Some(ref mut stack) = self.vector_overlay_stack {
-            stack.set_enabled(enabled);
-        }
+        apply_if!(let Some(ref mut stack) = self.vector_overlay_stack => stack.set_enabled(enabled))
     }
 
     /// Set global vector overlay opacity multiplier (0.0 - 1.0)
     pub fn set_global_vector_overlay_opacity(&mut self, opacity: f32) {
-        if let Some(ref mut stack) = self.vector_overlay_stack {
-            stack.set_global_opacity(opacity);
-        }
+        apply_if!(let Some(ref mut stack) = self.vector_overlay_stack =>
+            stack.set_global_opacity(opacity));
     }
 
     // ensure_depth and render moved to terrain/render.rs

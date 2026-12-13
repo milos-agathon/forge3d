@@ -1,5 +1,6 @@
 //! Typed handoff from an AETHER LUT bake to active renderer consumers.
 
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
 use std::sync::Arc;
 
 use super::{
@@ -8,7 +9,25 @@ use super::{
     WAVELENGTHS_NM,
 };
 use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle};
+use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle, TrackedTexture};
+
+/// The raster and path tracing pipelines sample the same three textures.
+pub(crate) type LutUpload<'a> = (
+    &'a super::LutData,
+    wgpu::TextureDimension,
+    wgpu::TextureViewDimension,
+);
+
+impl AtmosphereLuts {
+    pub(crate) fn gpu_uploads(&self) -> [LutUpload<'_>; 3] {
+        use wgpu::{TextureDimension as Texture, TextureViewDimension as View};
+        [
+            (&self.transmittance, Texture::D2, View::D2),
+            (&self.multiple_scattering, Texture::D3, View::D3),
+            (&self.aerial_perspective, Texture::D3, View::D3),
+        ]
+    }
+}
 
 /// Exact little-endian upload encoding with scoped host-visible accounting.
 pub(crate) struct TrackedLutUploadBytes {
@@ -19,6 +38,29 @@ pub(crate) struct TrackedLutUploadBytes {
 impl TrackedLutUploadBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.bytes
+    }
+
+    #[track_caller]
+    pub(crate) fn upload(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        [width, height, depth]: [u32; 3],
+        dimension: wgpu::TextureDimension,
+        view_dimension: wgpu::TextureViewDimension,
+    ) -> Result<(TrackedTexture, wgpu::TextureView), RenderError> {
+        let size = crate::core::texture_layout::extent_3d(width, height, depth);
+        let texture = device.tracked_sampled_upload(
+            label, (size, dimension), wgpu::TextureFormat::Rgba16Float,
+        )?;
+        queue.write_image(&texture, self.as_slice(), width * 8, size);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some(label),
+            dimension: Some(view_dimension),
+            ..Default::default()
+        });
+        Ok((texture, view))
     }
 }
 
@@ -52,12 +94,11 @@ impl AtmosphereLutHandle {
     pub fn from_luts(luts: AtmosphereLuts) -> Result<Self, AtmosphereError> {
         validate_runtime_luts(&luts)?;
         let deterministic_sha256 = luts.deterministic_sha256();
-        if deterministic_sha256 != luts.sealed_deterministic_sha256() {
-            return Err(AtmosphereError::InvalidConfig(
+        reject_if!(deterministic_sha256 != luts.sealed_deterministic_sha256() =>
+            AtmosphereError::InvalidConfig(
                 "LUT payload or physical metadata changed after bake/load; refusing relabeled provenance"
                     .into(),
             ));
-        }
         Ok(Self {
             luts: Arc::new(luts),
             deterministic_sha256,
@@ -73,49 +114,31 @@ impl AtmosphereLutHandle {
         &self.luts.metadata.config
     }
 
-    pub fn luts(&self) -> &AtmosphereLuts {
-        &self.luts
-    }
+    field_getters! {
+        pub fn luts(&self) -> &AtmosphereLuts = &luts;
 
-    pub fn deterministic_sha256(&self) -> [u8; 32] {
-        self.deterministic_sha256
+        pub fn deterministic_sha256(&self) -> [u8; 32] = deterministic_sha256;
     }
 
     pub fn deterministic_sha256_hex(&self) -> String {
-        self.deterministic_sha256
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::core::provenance::to_hex(&self.deterministic_sha256)
     }
 }
 
-fn expected_dimensions(dimensions: LutDimensions) -> Result<[[u32; 3]; 4], AtmosphereError> {
-    let scattering_depth = dimensions
-        .scattering_height
-        .checked_mul(dimensions.scattering_nu)
-        .ok_or(AtmosphereError::DimensionOverflow)?;
-    Ok([
-        [
-            dimensions.transmittance_mu,
-            dimensions.transmittance_height,
-            1,
-        ],
-        [
-            dimensions.scattering_mu_view,
-            dimensions.scattering_mu_sun,
-            scattering_depth,
-        ],
-        [
-            dimensions.scattering_mu_view,
-            dimensions.scattering_mu_sun,
-            scattering_depth,
-        ],
-        [
-            dimensions.aerial_distance,
-            dimensions.aerial_mu_view,
-            dimensions.aerial_height,
-        ],
-    ])
+impl LutDimensions {
+    pub(crate) fn expected_lut_shapes(self) -> Result<[[u32; 3]; 4], AtmosphereError> {
+        let scattering_depth = self
+            .scattering_height
+            .checked_mul(self.scattering_nu)
+            .ok_or(AtmosphereError::DimensionOverflow)?;
+        let scattering = [self.scattering_mu_view, self.scattering_mu_sun, scattering_depth];
+        Ok([
+            [self.transmittance_mu, self.transmittance_height, 1],
+            scattering,
+            scattering,
+            [self.aerial_distance, self.aerial_mu_view, self.aerial_height],
+        ])
+    }
 }
 
 fn validate_lut_payload(
@@ -128,42 +151,33 @@ fn validate_lut_payload(
         .into_iter()
         .try_fold(4_u64, |count, axis| count.checked_mul(u64::from(axis)))
         .ok_or(AtmosphereError::DimensionOverflow)?;
-    if data.texels.len() as u64 != expected_components {
-        return Err(AtmosphereError::InvalidConfig(format!(
+    reject_if!(data.texels.len() as u64 != expected_components =>
+        AtmosphereError::InvalidConfig(format!(
             "runtime {label} payload has {} components, expected {expected_components}",
             data.texels.len()
         )));
-    }
-    if let Some((index, value)) = data
+    apply_if!(let Some((index, value)) = data
         .texels
         .iter()
         .map(|value| value.to_f32())
         .enumerate()
-        .find(|(_, value)| !value.is_finite() || !(0.0..=max_value).contains(value))
-    {
+        .find(|(_, value)| !value.is_finite() || !(0.0..=max_value).contains(value)) =>
         return Err(AtmosphereError::InvalidConfig(format!(
             "runtime {label} payload component {index} must be finite and in [0, {max_value}], got {value}"
-        )));
-    }
+        ))));
     Ok(())
 }
 
 fn validate_runtime_luts(luts: &AtmosphereLuts) -> Result<(), AtmosphereError> {
     luts.metadata.config.validate()?;
-    if luts.metadata.config.dimensions != luts.metadata.dimensions {
-        return Err(AtmosphereError::InvalidConfig(
+    reject_if! {
+        via AtmosphereError::InvalidConfig;
+        luts.metadata.config.dimensions != luts.metadata.dimensions =>
             "LUT metadata dimensions do not match its physical configuration".into(),
-        ));
-    }
-    if luts.metadata.scattering_orders != luts.metadata.config.scattering_orders {
-        return Err(AtmosphereError::InvalidConfig(
+        luts.metadata.scattering_orders != luts.metadata.config.scattering_orders =>
             "LUT scattering order metadata does not match its physical configuration".into(),
-        ));
-    }
-    if luts.metadata.wavelengths_nm != WAVELENGTHS_NM {
-        return Err(AtmosphereError::InvalidConfig(
+        luts.metadata.wavelengths_nm != WAVELENGTHS_NM =>
             "runtime LUT wavelength basis does not match AETHER's canonical 11 wavelengths".into(),
-        ));
     }
     match (
         luts.metadata.precomputed,
@@ -182,31 +196,25 @@ fn validate_runtime_luts(luts: &AtmosphereLuts) -> Result<(), AtmosphereError> {
             ));
         }
     }
-    if luts.metadata.storage_format != "rgba16float" {
-        return Err(AtmosphereError::InvalidConfig(format!(
-            "runtime LUT storage must be rgba16float, got {}",
-            luts.metadata.storage_format
-        )));
-    }
-    if luts.metadata.scattering_lut_semantics != ACCUMULATED_SCATTERING_LUT_SEMANTICS {
-        return Err(AtmosphereError::InvalidConfig(format!(
+    reject_if! {
+        via AtmosphereError::InvalidConfig;
+        luts.metadata.storage_format != "rgba16float" =>
+            format!("runtime LUT storage must be rgba16float, got {}", luts.metadata.storage_format),
+        luts.metadata.scattering_lut_semantics != ACCUMULATED_SCATTERING_LUT_SEMANTICS => format!(
             "runtime scattering semantics must be {ACCUMULATED_SCATTERING_LUT_SEMANTICS}, got {}",
             luts.metadata.scattering_lut_semantics
-        )));
+        ),
     }
-    let expected = expected_dimensions(luts.metadata.dimensions)?;
-    let actual = [
-        luts.transmittance.dimensions,
-        luts.single_scattering.dimensions,
-        luts.multiple_scattering.dimensions,
-        luts.aerial_perspective.dimensions,
-    ];
-    if actual != expected {
-        return Err(AtmosphereError::InvalidConfig(format!(
+    let expected = luts.metadata.dimensions.expected_lut_shapes()?;
+    let actual = field_values!(luts;
+        transmittance.dimensions, single_scattering.dimensions, multiple_scattering.dimensions,
+        aerial_perspective.dimensions,
+    );
+    reject_if!(actual != expected =>
+        AtmosphereError::InvalidConfig(format!(
             "runtime LUT payload dimensions {actual:?} do not match metadata {expected:?}"
         )));
-    }
-    for (label, data, dimensions, max_value) in [
+    try_each!((label, data, dimensions, max_value) in [
         ("transmittance", &luts.transmittance, expected[0], 1.0),
         (
             "single-scattering",
@@ -226,35 +234,29 @@ fn validate_runtime_luts(luts: &AtmosphereLuts) -> Result<(), AtmosphereError> {
             expected[3],
             1.0,
         ),
-    ] {
-        validate_lut_payload(label, data, dimensions, max_value)?;
-    }
-    if luts.aerial_perspective.texels.chunks_exact(4).any(|rgba| {
-        rgba[0].to_f32() != 0.0
-            || rgba[1].to_f32() != 0.0
-            || rgba[2].to_f32() != 0.0
-            || !(0.0..=1.0).contains(&rgba[3].to_f32())
-    }) {
-        return Err(AtmosphereError::InvalidConfig(
+    ] => validate_lut_payload(label, data, dimensions, max_value));
+    reject_if! {
+        luts.aerial_perspective.texels.chunks_exact(4).any(|rgba| {
+            rgba[0].to_f32() != 0.0
+                || rgba[1].to_f32() != 0.0
+                || rgba[2].to_f32() != 0.0
+                || !(0.0..=1.0).contains(&rgba[3].to_f32())
+        }) => AtmosphereError::InvalidConfig(
             "runtime aerial-perspective payload must store zero RGB and unit-bounded transmittance alpha"
                 .into(),
-        ));
-    }
-    if luts.order_deltas.len() != luts.metadata.scattering_orders as usize
-        || luts
-            .order_deltas
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-    {
-        return Err(AtmosphereError::InvalidConfig(
+        ),
+        luts.order_deltas.len() != luts.metadata.scattering_orders as usize
+            || luts
+                .order_deltas
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0) => AtmosphereError::InvalidConfig(
             "runtime scattering-order deltas must contain one finite nonnegative value per order"
                 .into(),
-        ));
-    }
-    if luts.byte_size() != luts.metadata.dimensions.payload_bytes()? {
-        return Err(AtmosphereError::InvalidConfig(
-            "runtime LUT byte size does not match its tracked metadata budget".into(),
-        ));
+        ),
+        luts.byte_size() != luts.metadata.dimensions.payload_bytes()? =>
+            AtmosphereError::InvalidConfig(
+                "runtime LUT byte size does not match its tracked metadata budget".into(),
+            ),
     }
     Ok(())
 }

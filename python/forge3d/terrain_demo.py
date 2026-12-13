@@ -240,25 +240,22 @@ def _build_renderer_config(args: Any):
     shadow_tech = getattr(args, "shadow_technique", None) or getattr(args, "shadows", None)
     if shadow_tech:
         overrides["shadows"] = shadow_tech
-    if getattr(args, "shadow_map_res", None) is not None:
-        overrides["shadow_map_res"] = int(args.shadow_map_res)
-    if getattr(args, "cascades", None) is not None:
-        overrides["cascades"] = int(args.cascades)
-    if getattr(args, "pcss_blocker_radius", None) is not None:
-        overrides["pcss_blocker_radius"] = float(args.pcss_blocker_radius)
-    if getattr(args, "pcss_filter_radius", None) is not None:
-        overrides["pcss_filter_radius"] = float(args.pcss_filter_radius)
-    if getattr(args, "shadow_light_size", None) is not None:
-        overrides["light_size"] = float(args.shadow_light_size)
-    if getattr(args, "shadow_moment_bias", None) is not None:
-        overrides["moment_bias"] = float(args.shadow_moment_bias)
+    for option, field, convert in (
+        ("shadow_map_res", "shadow_map_res", int),
+        ("cascades", "cascades", int),
+        ("pcss_blocker_radius", "pcss_blocker_radius", float),
+        ("pcss_filter_radius", "pcss_filter_radius", float),
+        ("shadow_light_size", "light_size", float),
+        ("shadow_moment_bias", "moment_bias", float),
+    ):
+        if getattr(args, option, None) is not None:
+            overrides[field] = convert(getattr(args, option))
     if getattr(args, "gi", None):
         modes = [item.strip() for item in str(args.gi).split(",") if item.strip()]
         overrides["gi"] = modes
-    if getattr(args, "sky", None):
-        overrides["sky"] = args.sky
-    if getattr(args, "hdr", None):
-        overrides["hdr"] = args.hdr
+    for option in ("sky", "hdr"):
+        if getattr(args, option, None):
+            overrides[option] = getattr(args, option)
     if getattr(args, "volumetric", None):
         overrides["volumetric"] = _parse_volumetric_spec(str(args.volumetric))
     # P0.1/M1: Wire OIT mode to renderer config
@@ -271,6 +268,7 @@ def _build_renderer_config(args: Any):
     taa_weight = getattr(args, "taa_history_weight", None)
     if taa_weight is not None:
         overrides["taa_history_weight"] = float(taa_weight)
+    preset_map = None
     if getattr(args, "preset", None):
         try:
             from . import presets as _presets
@@ -279,8 +277,7 @@ def _build_renderer_config(args: Any):
             preset_map.pop("cli_params", None)
         except Exception as exc:  # pragma: no cover - defensive
             raise SystemExit(f"Unknown or unavailable preset '{args.preset}': {exc}")
-        return load_renderer_config(preset_map, overrides)
-    return load_renderer_config(None, overrides)
+    return load_renderer_config(preset_map, overrides)
 
 
 def _split_key_value_string(spec: str) -> dict[str, str]:
@@ -334,16 +331,10 @@ def _parse_light_spec(spec: str) -> dict[str, Any]:
 
 def _parse_volumetric_spec(spec: str) -> dict[str, Any]:
     mapping = _split_key_value_string(spec)
-    out: dict[str, Any] = {}
-    if "density" in mapping:
-        out["density"] = float(mapping["density"])
-    if "phase" in mapping:
-        out["phase"] = mapping["phase"]
-    if "g" in mapping:
-        out["g"] = float(mapping["g"])
-    if "anisotropy" in mapping:
-        out["anisotropy"] = float(mapping["anisotropy"])
-    return out
+    return {
+        key: mapping[key] if key == "phase" else float(mapping[key])
+        for key in ("density", "phase", "g", "anisotropy") if key in mapping
+    }
 
 
 def _make_terrain_shadow_settings(shadow_config) -> TerrainShadowSettings:
@@ -354,25 +345,7 @@ def _make_terrain_shadow_settings(shadow_config) -> TerrainShadowSettings:
     Raises:
         ValueError: If the technique is not supported for terrain.
     """
-    settings = TerrainShadowSettings(
-        enabled=shadow_config.enabled if shadow_config else True,
-        technique=shadow_config.technique.upper() if shadow_config else "PCSS",
-        resolution=shadow_config.map_size if shadow_config else 4096,
-        cascades=shadow_config.cascades if shadow_config else 3,
-        max_distance=4000.0,
-        softness=1.5,
-        intensity=0.8,
-        slope_scale_bias=0.001,
-        depth_bias=shadow_config.moment_bias if shadow_config else 0.0005,
-        normal_bias=0.0002,
-        min_variance=1e-4,
-        light_bleed_reduction=0.5,
-        evsm_exponent=40.0,
-        fade_start=1.0,
-        pcss_blocker_radius=shadow_config.pcss_blocker_radius if shadow_config else 6.0,
-        pcss_filter_radius=shadow_config.pcss_filter_radius if shadow_config else 4.0,
-        light_size=shadow_config.light_size if shadow_config else 1.0,
-    )
+    settings = TerrainShadowSettings._from_renderer_config(shadow_config)
     # Validate that technique is implemented in terrain shader
     settings.validate_for_terrain()
     return settings
@@ -390,16 +363,8 @@ def _build_colormap(
 ):
     """Build a Colormap1D for the DEM elevation domain."""
 
-    def quantile_stops(colors: list[str]):
-        if heightmap is None:
-            return None
-        h = np.asarray(heightmap, dtype=np.float32).reshape(-1)
-        h = h[np.isfinite(h)]
-        if h.size == 0:
-            return None
-        qs = np.linspace(q_lo, q_hi, len(colors))
-        elevs = np.quantile(h, qs)
-        return list(zip([float(e) for e in elevs], colors))
+    def elevation_stops(colors: list[str]):
+        return _cm_elevation_stops(domain, colors, heightmap=heightmap, q_lo=q_lo, q_hi=q_hi)
 
     # Custom hex palette
     if colormap_name and "," in colormap_name:
@@ -418,13 +383,7 @@ def _build_colormap(
             if interpolate_custom and len(hex_colors) >= 2:
                 hex_colors = _cm_interpolate_hex_colors(hex_colors, size=custom_size)
 
-            stops = _cm_elevation_stops(
-                domain,
-                hex_colors,
-                heightmap=heightmap,
-                q_lo=q_lo,
-                q_hi=q_hi,
-            )
+            stops = elevation_stops(hex_colors)
             print(f"Custom colormap created with {len(hex_colors)} colors")
             return f3d.Colormap1D.from_stops(stops=stops, domain=domain)
 
@@ -441,13 +400,7 @@ def _build_colormap(
                 r, g, b = int(rgba[0] * 255), int(rgba[1] * 255), int(rgba[2] * 255)
                 colors_hex.append(f"#{r:02x}{g:02x}{b:02x}")
 
-            stops = _cm_elevation_stops(
-                domain,
-                colors_hex,
-                heightmap=heightmap,
-                q_lo=q_lo,
-                q_hi=q_hi,
-            )
+            stops = elevation_stops(colors_hex)
             return f3d.Colormap1D.from_stops(stops=stops, domain=domain)
         except Exception as exc:  # pragma: no cover - defensive
             print(f"Warning: Failed to load colormap '{colormap_name}': {exc}")
@@ -692,10 +645,7 @@ def _apply_luminance_unsharp(frame, strength: float):
     rgb_enhanced = np.clip(rgb * scale[..., np.newaxis], 0.0, 1.0)
     
     # Reconstruct with alpha
-    if alpha is not None:
-        result = np.concatenate([rgb_enhanced, alpha], axis=-1)
-    else:
-        result = rgb_enhanced
+    result = np.concatenate([rgb_enhanced, alpha], axis=-1) if alpha is not None else rgb_enhanced
     
     # Convert back to uint8 if needed
     if was_uint8:
@@ -926,6 +876,24 @@ def render_sunrise_to_noon_sequence(
         outputs.append(out_path)
 
     return outputs
+
+
+def _renderer_light(light: Any) -> dict[str, Any]:
+    data = {"type": light.type}
+    for field in (
+        "azimuth", "elevation", "position", "direction", "intensity", "color",
+        "range", "cone_angle", "inner_angle", "outer_angle", "area_extent", "radius",
+    ):
+        if getattr(light, field, None) is None:
+            continue
+        if field == "color":
+            try:
+                data[field] = list(light.color)
+            except TypeError:
+                data[field] = light.color
+        else:
+            data[field] = getattr(light, field)
+    return data
 
 
 def run(args: Any) -> int:
@@ -1188,38 +1156,7 @@ def run(args: Any) -> int:
     renderer = f3d.TerrainRenderer(sess)
 
     if renderer_config.lighting.lights:
-        light_dicts = []
-        for light in renderer_config.lighting.lights:
-            d: dict[str, Any] = {"type": light.type}
-            if getattr(light, "azimuth", None) is not None:
-                d["azimuth"] = light.azimuth
-            if getattr(light, "elevation", None) is not None:
-                d["elevation"] = light.elevation
-            if getattr(light, "position", None) is not None:
-                d["position"] = light.position
-            if getattr(light, "direction", None) is not None:
-                d["direction"] = light.direction
-            if getattr(light, "intensity", None) is not None:
-                d["intensity"] = light.intensity
-            if getattr(light, "color", None) is not None:
-                try:
-                    d["color"] = list(light.color)
-                except TypeError:
-                    d["color"] = light.color
-            if getattr(light, "range", None) is not None:
-                d["range"] = light.range
-            if getattr(light, "cone_angle", None) is not None:
-                d["cone_angle"] = light.cone_angle
-            if getattr(light, "inner_angle", None) is not None:
-                d["inner_angle"] = light.inner_angle
-            if getattr(light, "outer_angle", None) is not None:
-                d["outer_angle"] = light.outer_angle
-            if getattr(light, "area_extent", None) is not None:
-                d["area_extent"] = light.area_extent
-            if getattr(light, "radius", None) is not None:
-                d["radius"] = light.radius
-            light_dicts.append(d)
-
+        light_dicts = [_renderer_light(light) for light in renderer_config.lighting.lights]
         try:
             renderer.set_lights(light_dicts)
             print(f"[P1-09] Uploaded {len(light_dicts)} light(s) to GPU")

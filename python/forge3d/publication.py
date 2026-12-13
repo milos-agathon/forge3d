@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from . import gis
 from ._png import load_png_rgba, save_png
 from .map_plate import BBox, MapPlate, MapPlateConfig
@@ -222,8 +223,7 @@ class PublicationRecipe:
         files are atomic, but the whole series is not a transaction.
         """
         times, pages = tuple(presentation_times), tuple(pages)
-        if not times:
-            raise ValueError("A time series requires declared presentation times")
+        _reject_if(not times, "A time series requires declared presentation times")
         _distinct_ids([p.page_id for p in pages])
         selected = track.select(times)
         sources = [None if s.record is None else PublicationSource(**s.record.to_dict()["payload"]["source"])
@@ -320,8 +320,7 @@ class PublicationRecipe:
     @staticmethod
     def _window(bounds, grid, resolution, shape):
         _bbox(bounds)
-        if bounds.crs != grid.crs:
-            raise ValueError("Publication extents must use the source CRS")
+        _reject_if(bounds.crs != grid.crs, "Publication extents must use the source CRS")
         dx, dy = resolution
         indices = ((bounds.west - grid.west) / dx, (grid.north - bounds.north) / dy,
                    (bounds.east - grid.west) / dx, (grid.north - bounds.south) / dy)
@@ -342,8 +341,7 @@ class PublicationRecipe:
         return slice(r0, r1), slice(c0, c1)
 
     def _classify(self, values, valid) -> tuple[np.ndarray, CategoricalRasterStyle, RasterStyleResult, list]:
-        if not isinstance(self.right, bool):
-            raise ValueError("right must be boolean")
+        _reject_if(not isinstance(self.right, bool), "right must be boolean")
         # Classification and bin validation belong to the existing native GIS API.
         classified = gis.classify_raster(values, bins=self.breaks, right=self.right, valid_mask=valid)
         table = classified["class_table"]
@@ -473,8 +471,7 @@ class PublicationRecipe:
                     raise ValueError("Inset rectangle must have integer pixel edges inside the page")
                 if any(r[0] < b[2] and b[0] < r[2] and r[1] < b[3] and b[1] < r[3] for b in occupied):
                     raise ValueError("Inset rectangle overlaps map, furniture or another inset; reserve layout margin space")
-                if not inset.title.strip():
-                    raise ValueError("Inset title must be nonempty")
+                _reject_if(not inset.title.strip(), "Inset title must be nonempty")
                 occupied.append(r)
         source_id = _identity(description)
         classification_id = _identity({"source": source_id, "style": style.to_dict(),
@@ -496,8 +493,7 @@ class PublicationRecipe:
                 panel = np.full((y1 - y0, x1 - x0, 4), 255, np.uint8)
                 heading = _text_block(panel, inset.title, (0, 0), x1 - x0, y1 - y0, 22)
                 available = (x1 - x0, y1 - y0 - heading)
-                if min(available) <= 0:
-                    raise ValueError("Inset rectangle leaves no space for its map")
+                _reject_if(min(available) <= 0, "Inset rectangle leaves no space for its map")
                 inset_size = self._size(inset.bounds, available)
                 inset_scene = self._scene(classes[window], style, inset.bounds, inset_size, description)
                 pixels, render = self._render(inset_scene, temp / "inset.png", cache=cache, style=style)

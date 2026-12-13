@@ -16,8 +16,51 @@ mod ir;
 
 use serde::Serialize;
 use serde_json::json;
-use std::collections::BTreeSet;
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
+
+/// Visit child blocks in WGSL source order, marking loop and continuing blocks.
+fn find_in_child_blocks<'a, T>(
+    statement: &'a naga::Statement,
+    mut visit: impl FnMut(&'a naga::Block, bool) -> Option<T>,
+) -> Option<T> {
+    use naga::Statement;
+    match statement {
+        Statement::Block(block) => visit(block, false),
+        Statement::If { accept, reject, .. } => {
+            visit(accept, false).or_else(|| visit(reject, false))
+        }
+        Statement::Switch { cases, .. } => cases.iter().find_map(|case| visit(&case.body, false)),
+        Statement::Loop {
+            body, continuing, ..
+        } => visit(body, true).or_else(|| visit(continuing, true)),
+        _ => None,
+    }
+}
+
+fn find_statement<'a, T>(
+    block: &'a naga::Block,
+    in_loop: bool,
+    visit: &mut impl FnMut(&'a naga::Statement, bool) -> Option<T>,
+) -> Option<T> {
+    for statement in block {
+        apply_if!(let Some(value) = visit(statement, in_loop) => return Some(value));
+        let nested = find_in_child_blocks(statement, |child, starts_loop| {
+            find_statement(child, in_loop || starts_loop, visit)
+        });
+        return_if!(nested.is_some() => nested);
+    }
+    None
+}
+
+pub(crate) fn visit_statements<'a>(
+    block: &'a naga::Block,
+    mut visit: impl FnMut(&'a naga::Statement, bool),
+) {
+    let _ = find_statement(block, false, &mut |statement, in_loop| {
+        visit(statement, in_loop);
+        None::<()>
+    });
+}
 
 const REGISTERED_WGSL_MODULES: &[&str] = include!(concat!(env!("OUT_DIR"), "/registered_wgsl.rs"));
 
@@ -28,6 +71,31 @@ struct Target {
     entry: &'static str,
     contract: &'static str,
     kind: &'static str,
+}
+
+impl Target {
+    fn verify_source(self, source: &str) -> Verdict {
+        verify_source(self.module, self.path, self.entry, source, self.contract)
+    }
+}
+
+// Most proof names match their shader and contract file stems. Specify both
+// explicitly for lemmas and submodules that have a different proof name.
+macro_rules! shader_target {
+    ($kind:ident $module:literal, $entry:literal) => {
+        shader_target!(
+            $kind $module, $entry, concat!("src/shaders/", $module, ".wgsl"), $module
+        )
+    };
+    ($kind:ident $module:literal, $entry:literal, $path:expr, $contract:literal) => {
+        Target {
+            module: $module,
+            path: $path,
+            entry: $entry,
+            contract: concat!("shaders/contracts/", $contract, ".toml"),
+            kind: stringify!($kind),
+        }
+    };
 }
 
 const fn determinism_target(entry: &'static str) -> Target {
@@ -51,100 +119,34 @@ const fn rgba_composite_target(entry: &'static str) -> Target {
 }
 
 const PROVEN_TARGETS: &[Target] = &[
-    Target {
-        module: "terrain_categorical_history",
-        path: "src/shaders/terrain_categorical_history.wgsl",
-        entry: "load_previous_categorical_id",
-        contract: "shaders/contracts/terrain_categorical_history.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "terrain_categorical_history",
-        path: "src/shaders/terrain_categorical_history.wgsl",
-        entry: "load_categorical_candidate",
-        contract: "shaders/contracts/terrain_categorical_history.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "terrain_categorical_history",
-        path: "src/shaders/terrain_categorical_history.wgsl",
-        entry: "select_categorical_history",
-        contract: "shaders/contracts/terrain_categorical_history.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "hybrid_terrain_categorical",
-        path: "src/shaders/hybrid_terrain_categorical.wgsl",
-        entry: "terrain_class_sample",
-        contract: "shaders/contracts/hybrid_terrain_categorical.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "hybrid_terrain_categorical",
-        path: "src/shaders/hybrid_terrain_categorical.wgsl",
-        entry: "terrain_class_display",
-        contract: "shaders/contracts/hybrid_terrain_categorical.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "rgba_source_over",
-        path: "src/shaders/includes/rgba_source_over.wgsl",
-        entry: "rgba_over",
-        contract: "shaders/contracts/rgba_source_over.toml",
-        kind: "lemma",
-    },
+    shader_target!(lemma "terrain_categorical_history", "load_previous_categorical_id"),
+    shader_target!(lemma "terrain_categorical_history", "load_categorical_candidate"),
+    shader_target!(lemma "terrain_categorical_history", "select_categorical_history"),
+    shader_target!(lemma "hybrid_terrain_categorical", "terrain_class_sample"),
+    shader_target!(lemma "hybrid_terrain_categorical", "terrain_class_display"),
+    shader_target!(
+        lemma "rgba_source_over", "rgba_over",
+        "src/shaders/includes/rgba_source_over.wgsl", "rgba_source_over"
+    ),
     rgba_composite_target("rgba_over_opaque"),
     rgba_composite_target("rgba_fade_composited"),
     rgba_composite_target("rgba_encode_srgb"),
-    Target {
-        module: "overlays_linear",
-        path: "src/shaders/overlays_linear.wgsl",
-        entry: "fs_overlay_linear",
-        contract: "shaders/contracts/overlays_linear.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "concordia_label_fade_linear",
-        path: "src/shaders/concordia_label_fade_linear.wgsl",
-        entry: "main",
-        contract: "shaders/contracts/concordia_label_fade_linear.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "concordia_label_fade_linear",
-        path: "src/shaders/concordia_label_fade_linear.wgsl",
-        entry: "publish",
-        contract: "shaders/contracts/concordia_label_fade_linear.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "concordia_height_ao",
-        path: "src/shaders/concordia_height_ao.wgsl",
-        entry: "sample_height",
-        contract: "shaders/contracts/concordia_height_ao.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "terrain_masked_patch",
-        path: "src/shaders/hybrid_terrain_traversal.wgsl",
-        entry: "terrain_patch_coeff",
-        contract: "shaders/contracts/hybrid_terrain_traversal.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "masked_height",
-        path: "src/shaders/includes/masked_height.wgsl",
-        entry: "height_footprint",
-        contract: "shaders/contracts/masked_height.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "viewer_masked_grid",
-        path: "src/viewer/terrain/shader_pbr/masked_grid.wgsl",
-        entry: "viewer_masked_normal",
-        contract: "shaders/contracts/viewer_masked_grid.toml",
-        kind: "lemma",
-    },
+    shader_target!(entry "overlays_linear", "fs_overlay_linear"),
+    shader_target!(entry "concordia_label_fade_linear", "main"),
+    shader_target!(entry "concordia_label_fade_linear", "publish"),
+    shader_target!(lemma "concordia_height_ao", "sample_height"),
+    shader_target!(
+        lemma "terrain_masked_patch", "terrain_patch_coeff",
+        "src/shaders/hybrid_terrain_traversal.wgsl", "hybrid_terrain_traversal"
+    ),
+    shader_target!(
+        lemma "masked_height", "height_footprint",
+        "src/shaders/includes/masked_height.wgsl", "masked_height"
+    ),
+    shader_target!(
+        lemma "viewer_masked_grid", "viewer_masked_normal",
+        "src/viewer/terrain/shader_pbr/masked_grid.wgsl", "viewer_masked_grid"
+    ),
     determinism_target("det_barrier"),
     determinism_target("det_barrier3"),
     determinism_target("det_barrier4"),
@@ -260,104 +262,38 @@ const PROVEN_TARGETS: &[Target] = &[
     determinism_target("det_mat3_mul_mat3"),
     determinism_target("det_vec4_mul_mat4"),
     determinism_target("det_mat4_mul_mat4"),
-    Target {
-        module: "tonemap_common",
-        path: "src/shaders/includes/tonemap_common.wgsl",
-        entry: "tonemap_reinhard",
-        contract: "shaders/contracts/tonemap_common.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "line_aa",
-        path: "src/shaders/line_aa.wgsl",
-        entry: "fs_main",
-        contract: "shaders/contracts/line_aa.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "polygon_fill",
-        path: "src/shaders/polygon_fill.wgsl",
-        entry: "fs_main",
-        contract: "shaders/contracts/polygon_fill.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "overlays",
-        path: "src/shaders/overlays.wgsl",
-        entry: "fs_overlay",
-        contract: "shaders/contracts/overlays.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "water_surface",
-        path: "src/shaders/water_surface.wgsl",
-        entry: "fs_main",
-        contract: "shaders/contracts/water_surface.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "hybrid_terrain_traversal",
-        path: "src/shaders/hybrid_terrain_traversal.wgsl",
-        entry: "main_terrain",
-        contract: "shaders/contracts/hybrid_terrain_traversal.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "hybrid_terrain_traversal",
-        path: "src/shaders/hybrid_terrain_traversal.wgsl",
-        entry: "main_terrain_publish",
-        contract: "shaders/contracts/hybrid_terrain_traversal.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "gi_composite",
-        path: "src/shaders/gi/composite.wgsl",
-        entry: "cs_gi_composite",
-        contract: "shaders/contracts/gi_composite.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "brdf_tile",
-        path: "src/shaders/brdf_tile.wgsl",
-        entry: "fs_main",
-        contract: "shaders/contracts/brdf_tile.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "terrain_pbr_pom",
-        path: "src/shaders/terrain_pbr_pom.wgsl",
-        entry: "fs_main",
-        contract: "shaders/contracts/terrain_pbr_pom.toml",
-        kind: "entry",
-    },
-    Target {
-        module: "terrain_drape",
-        path: "src/shaders/terrain_pbr_pom.wgsl",
-        entry: "sample_drape",
-        contract: "shaders/contracts/terrain_pbr_pom.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "terrain_drape",
-        path: "src/shaders/terrain_pbr_pom.wgsl",
-        entry: "composite_drape",
-        contract: "shaders/contracts/terrain_pbr_pom.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "aether_terrain_segment",
-        path: "src/shaders/terrain_pbr_pom.wgsl",
-        entry: "aether_terrain_segment_transmittance",
-        contract: "shaders/contracts/terrain_pbr_pom.toml",
-        kind: "lemma",
-    },
-    Target {
-        module: "aether_terrain_apply",
-        path: "src/shaders/terrain_pbr_pom.wgsl",
-        entry: "aether_terrain_apply_segment",
-        contract: "shaders/contracts/terrain_pbr_pom.toml",
-        kind: "lemma",
-    },
+    shader_target!(
+        lemma "tonemap_common", "tonemap_reinhard",
+        "src/shaders/includes/tonemap_common.wgsl", "tonemap_common"
+    ),
+    shader_target!(entry "line_aa", "fs_main"),
+    shader_target!(entry "polygon_fill", "fs_main"),
+    shader_target!(entry "overlays", "fs_overlay"),
+    shader_target!(entry "water_surface", "fs_main"),
+    shader_target!(entry "hybrid_terrain_traversal", "main_terrain"),
+    shader_target!(entry "hybrid_terrain_traversal", "main_terrain_publish"),
+    shader_target!(
+        entry "gi_composite", "cs_gi_composite",
+        "src/shaders/gi/composite.wgsl", "gi_composite"
+    ),
+    shader_target!(entry "brdf_tile", "fs_main"),
+    shader_target!(entry "terrain_pbr_pom", "fs_main"),
+    shader_target!(
+        lemma "terrain_drape", "sample_drape",
+        "src/shaders/terrain_pbr_pom.wgsl", "terrain_pbr_pom"
+    ),
+    shader_target!(
+        lemma "terrain_drape", "composite_drape",
+        "src/shaders/terrain_pbr_pom.wgsl", "terrain_pbr_pom"
+    ),
+    shader_target!(
+        lemma "aether_terrain_segment", "aether_terrain_segment_transmittance",
+        "src/shaders/terrain_pbr_pom.wgsl", "terrain_pbr_pom"
+    ),
+    shader_target!(
+        lemma "aether_terrain_apply", "aether_terrain_apply_segment",
+        "src/shaders/terrain_pbr_pom.wgsl", "terrain_pbr_pom"
+    ),
 ];
 
 #[derive(Debug, Serialize)]
@@ -385,9 +321,7 @@ struct Verdict {
 
 pub fn shader_report(mode: Option<&str>) -> anyhow::Result<serde_json::Value> {
     let mut verdicts = Vec::new();
-    for target in PROVEN_TARGETS {
-        verdicts.push(verify_target(*target, mode)?);
-    }
+    push_each! { verdicts, for target in PROVEN_TARGETS => verify_target(*target, mode)? }
 
     let registered_modules = registered_wgsl_modules()?;
     let proven_paths: BTreeSet<_> = PROVEN_TARGETS.iter().map(|t| t.path.to_string()).collect();
@@ -446,13 +380,7 @@ fn verify_target(target: Target, mode: Option<&str>) -> anyhow::Result<Verdict> 
         }
         _ => load_target_source(target)?,
     };
-    Ok(verify_source(
-        target.module,
-        target.path,
-        target.entry,
-        &source,
-        target.contract,
-    ))
+    Ok(target.verify_source(&source))
 }
 
 fn verify_source(
@@ -504,7 +432,7 @@ fn verify_source(
         .as_ref()
         .and_then(|value| value.as_ref().ok())
     {
-        if contract.module.path != path {
+        apply_if!(contract.module.path != path =>
             alarms.push(Alarm {
                 file: contract_path.to_string(),
                 line: 1,
@@ -513,27 +441,24 @@ fn verify_source(
                     "contract names {:?}, target is {path:?}",
                     contract.module.path
                 ),
-            });
-        }
+            }));
     }
-    if !parsed_by_naga {
+    apply_if!(!parsed_by_naga =>
         alarms.push(Alarm {
             file: path.to_string(),
             line: 1,
             kind: "parse".to_string(),
             detail: "naga rejected the post-preprocess WGSL source".to_string(),
-        });
-    }
+        }));
     if let Some(contract) = entry_contract {
         if let Ok(module) = &naga_module {
-            if let Err(error) = contract::validate_contract_semantics(module, entry, contract) {
+            apply_if!(let Err(error) = contract::validate_contract_semantics(module, entry, contract) =>
                 alarms.push(Alarm {
                     file: contract_path.to_string(),
                     line: 1,
                     kind: "contract_semantic".to_string(),
                     detail: error.to_string(),
-                });
-            }
+                }));
         }
         match ir::prove_wgsl(source, entry, contract) {
             Ok(proof) => alarms.extend(proof.alarms.into_iter().map(|alarm| Alarm {
@@ -551,11 +476,7 @@ fn verify_source(
         }
     }
 
-    let proof_status = if alarms.is_empty() {
-        "proven"
-    } else {
-        "unproven"
-    };
+    let proof_status = select_value!(alarms.is_empty() => "proven"; otherwise "unproven");
     Verdict {
         module: module.to_string(),
         path: path.to_string(),
@@ -617,10 +538,7 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
 }
 
 fn registered_wgsl_modules() -> anyhow::Result<Vec<String>> {
-    let mut out = REGISTERED_WGSL_MODULES
-        .iter()
-        .map(|path| (*path).to_string())
-        .collect::<Vec<_>>();
+    let mut out = crate::util::map_vec(REGISTERED_WGSL_MODULES.iter(), |path| (*path).to_string());
     out.sort();
     Ok(out)
 }
@@ -634,65 +552,39 @@ fn embedded_unsafe_fixture() -> &'static str {
 }
 
 fn embedded_contract(path: &str) -> Option<&'static str> {
-    Some(match path {
-        "shaders/contracts/brdf_tile.toml" => {
-            include_str!("../../shaders/contracts/brdf_tile.toml")
-        }
-        "shaders/contracts/determinism.toml" => {
-            include_str!("../../shaders/contracts/determinism.toml")
-        }
-        "shaders/contracts/gi_composite.toml" => {
-            include_str!("../../shaders/contracts/gi_composite.toml")
-        }
-        "shaders/contracts/hybrid_terrain_traversal.toml" => {
-            include_str!("../../shaders/contracts/hybrid_terrain_traversal.toml")
-        }
-        "shaders/contracts/hybrid_terrain_categorical.toml" => {
-            include_str!("../../shaders/contracts/hybrid_terrain_categorical.toml")
-        }
-        "shaders/contracts/concordia_height_ao.toml" => {
-            include_str!("../../shaders/contracts/concordia_height_ao.toml")
-        }
-        "shaders/contracts/masked_height.toml" => include_str!("../../shaders/contracts/masked_height.toml"),
-        "shaders/contracts/viewer_masked_grid.toml" => include_str!("../../shaders/contracts/viewer_masked_grid.toml"),
-        "shaders/contracts/line_aa.toml" => include_str!("../../shaders/contracts/line_aa.toml"),
-        "shaders/contracts/overlays.toml" => include_str!("../../shaders/contracts/overlays.toml"),
-        "shaders/contracts/overlays_linear.toml" => {
-            include_str!("../../shaders/contracts/overlays_linear.toml")
-        }
-        "shaders/contracts/rgba_composite.toml" => {
-            include_str!("../../shaders/contracts/rgba_composite.toml")
-        }
-        "shaders/contracts/rgba_source_over.toml" => {
-            include_str!("../../shaders/contracts/rgba_source_over.toml")
-        }
-        "shaders/contracts/concordia_label_fade_linear.toml" => {
-            include_str!("../../shaders/contracts/concordia_label_fade_linear.toml")
-        }
-        "shaders/contracts/polygon_fill.toml" => {
-            include_str!("../../shaders/contracts/polygon_fill.toml")
-        }
-        "shaders/contracts/pt_shade.toml" => include_str!("../../shaders/contracts/pt_shade.toml"),
-        "shaders/contracts/pt_shade_guard.toml" => {
-            include_str!("../../shaders/contracts/pt_shade_guard.toml")
-        }
-        "shaders/contracts/terrain_pbr_pom.toml" => {
-            include_str!("../../shaders/contracts/terrain_pbr_pom.toml")
-        }
-        "shaders/contracts/terrain_categorical_history.toml" => {
-            include_str!("../../shaders/contracts/terrain_categorical_history.toml")
-        }
-        "shaders/contracts/tonemap_common.toml" => {
-            include_str!("../../shaders/contracts/tonemap_common.toml")
-        }
-        "shaders/contracts/unguarded_zero_div.toml" => {
-            include_str!("../../shaders/contracts/unguarded_zero_div.toml")
-        }
-        "shaders/contracts/water_surface.toml" => {
-            include_str!("../../shaders/contracts/water_surface.toml")
-        }
-        _ => return None,
-    })
+    macro_rules! contracts {
+        ($($name:literal),+ $(,)?) => {
+            match path {
+                $(concat!("shaders/contracts/", $name, ".toml") =>
+                    Some(include_str!(concat!("../../shaders/contracts/", $name, ".toml"))),)+
+                _ => None,
+            }
+        };
+    }
+    contracts!(
+        "brdf_tile",
+        "determinism",
+        "gi_composite",
+        "hybrid_terrain_traversal",
+        "hybrid_terrain_categorical",
+        "concordia_height_ao",
+        "masked_height",
+        "viewer_masked_grid",
+        "line_aa",
+        "overlays",
+        "overlays_linear",
+        "rgba_composite",
+        "rgba_source_over",
+        "concordia_label_fade_linear",
+        "polygon_fill",
+        "pt_shade",
+        "pt_shade_guard",
+        "terrain_pbr_pom",
+        "terrain_categorical_history",
+        "tonemap_common",
+        "unguarded_zero_div",
+        "water_surface",
+    )
 }
 
 fn embedded_shader(path: &str) -> Option<&'static str> {
@@ -797,9 +689,8 @@ fn runtime_assert_report(mode: Option<&str>) -> serde_json::Value {
     } else {
         let observations = crate::core::shader_contract_runtime::last_observations();
         if !observations.is_empty() {
-            let failures = observations
-                .iter()
-                .flat_map(|observation| {
+            let failures =
+                crate::util::flat_map_collect::<_, _, Vec<_>>(observations.iter(), |observation| {
                     observation
                         .checked_bindings
                         .iter()
@@ -813,8 +704,7 @@ fn runtime_assert_report(mode: Option<&str>) -> serde_json::Value {
                             })
                         })
                         .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
+                });
             return json!({
                 "status": if !failures.is_empty() { "failed" } else if observations.iter().any(|o| o.status == "excluded") { "excluded" } else { "passed" },
                 "checked_scenes": observations.iter().filter(|o| o.status != "excluded").count(),
@@ -852,18 +742,14 @@ fn containment_report() -> serde_json::Value {
 }
 
 fn runtime_contract_entries() -> Vec<serde_json::Value> {
-    PROVEN_TARGETS
-        .iter()
-        .filter(|target| target.kind == "entry")
-        .map(|target| {
-            json!({
-                "module": target.module,
-                "entry_point": target.entry,
-                "path": target.path,
-                "contract": target.contract,
-            })
+    crate::util::map_collect(PROVEN_TARGETS.iter().filter(|target| target.kind == "entry"), |target| {
+        json!({
+            "module": target.module,
+            "entry_point": target.entry,
+            "path": target.path,
+            "contract": target.contract,
         })
-        .collect()
+    })
 }
 
 const CONTAINMENT_OPS: &[&str] = &[
@@ -924,20 +810,10 @@ fn run_containment_samples(samples: u64) -> Vec<String> {
 
         let root = domain::Interval::new(0.5, 100.0);
         let root_value = rng.finite(root.lo, root.hi);
-        check_contains(
-            &mut failures,
-            "sqrt",
-            sample,
-            root.sqrt(),
-            root_value.sqrt(),
-        );
-        check_contains(
-            &mut failures,
-            "inverseSqrt",
-            sample,
-            root.inverse_sqrt(),
-            1.0 / root_value.sqrt(),
-        );
+        repeat_calls! { run [function check_contains; before (&mut failures)];
+            ("sqrt", sample, root.sqrt(), root_value.sqrt()),
+            ("inverseSqrt", sample, root.inverse_sqrt(), 1.0 / root_value.sqrt()),
+        };
 
         let vector = [
             domain::Interval::new(0.5, 1.0),
@@ -972,16 +848,17 @@ fn check_contains(
     interval: domain::Interval,
     concrete: f32,
 ) {
-    if !interval.contains(concrete) {
-        failures.push(format!(
-            "{op} sample {sample}: {interval:?} does not contain {concrete:?}"
-        ));
-    }
+    apply_if!(!interval.contains(concrete) =>
+        failures.push(format!("{op} sample {sample}: {interval:?} does not contain {concrete:?}")));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_alarm(verdict: &Verdict, kind: &str) -> bool {
+        verdict.alarms.iter().any(|alarm| alarm.kind == kind)
+    }
 
     #[test]
     fn unsafe_fixture_is_rejected() {
@@ -1150,18 +1027,9 @@ mod tests {
             "safe_half_vector(view_dir, light_dir, normal)",
             "normalize(view_dir + light_dir)",
         );
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&source);
         assert_eq!(mutant.proof_status, "unproven");
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]
@@ -1174,17 +1042,8 @@ mod tests {
         let coordinate = "clamp(p+vec2<i32>(1,0),vec2<i32>(0),last)";
         assert_eq!(source.matches(coordinate).count(), 1);
         let removed = source.replace(coordinate, "(p+vec2<i32>(1,0))");
-        let report = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &removed,
-            target.contract,
-        );
-        assert!(report
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_oob"));
+        let report = target.verify_source(&removed);
+        assert!(has_alarm(&report, "possible_oob"));
     }
 
     #[test]
@@ -1227,18 +1086,9 @@ mod tests {
             "let path_per_sample = det_barrier(det_barrier(bounded_distance_m * density_scale) * 0.0625);",
             "let path_per_sample = distance_m / (density_scale - density_scale);",
         );
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&source);
         assert_eq!(mutant.proof_status, "unproven");
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]
@@ -1260,18 +1110,9 @@ mod tests {
             "let transported = det_barrier3(bounded_surface * transmittance) + det_barrier3(finite_inscatter);",
             "let transported = bounded_surface / (transmittance - transmittance);",
         );
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&source);
         assert_eq!(mutant.proof_status, "unproven");
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]
@@ -1294,21 +1135,12 @@ mod tests {
             ),
         ] {
             let source = crate::shader_sources::terrain().replace(safe, unsafe_normalize);
-            let mutant = verify_source(
-                target.module,
-                target.path,
-                target.entry,
-                &source,
-                target.contract,
-            );
+            let mutant = target.verify_source(&source);
             assert_eq!(
                 mutant.proof_status, "unproven",
                 "raw normalization unexpectedly proved: {unsafe_normalize}"
             );
-            assert!(mutant
-                .alarms
-                .iter()
-                .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+            assert!(has_alarm(&mutant, "possible_nan_or_inf"));
         }
     }
 
@@ -1324,18 +1156,9 @@ mod tests {
             "let sharpen = det_pow3(",
             "let invalid = 1.0 / (blend_sharpness - blend_sharpness);\n    let sharpen = vec3<f32>(invalid) + det_pow3(",
         );
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&source);
         assert_eq!(mutant.proof_status, "unproven");
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]
@@ -1356,18 +1179,9 @@ mod tests {
             safe,
             "final_albedo = vec3<f32>(1.0 / (input.tex_coord.x - input.tex_coord.x));",
         );
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&source);
         assert_eq!(mutant.proof_status, "unproven");
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]
@@ -1390,15 +1204,9 @@ mod tests {
             ),
         ] {
             assert_eq!(source.matches(guarded).count(), 1);
-            let mutant = verify_source(
-                target.module,
-                target.path,
-                target.entry,
-                &source.replace(guarded, unguarded),
-                target.contract,
-            );
+            let mutant = target.verify_source(&source.replace(guarded, unguarded));
             assert_eq!(mutant.proof_status, "unproven");
-            assert!(mutant.alarms.iter().any(|alarm| alarm.kind == "possible_oob"));
+            assert!(has_alarm(&mutant, "possible_oob"));
         }
     }
 
@@ -1422,15 +1230,9 @@ mod tests {
             ),
         ] {
             assert_eq!(source.matches(guarded).count(), 1);
-            let mutant = verify_source(
-                target.module,
-                target.path,
-                target.entry,
-                &source.replace(guarded, unguarded),
-                target.contract,
-            );
+            let mutant = target.verify_source(&source.replace(guarded, unguarded));
             assert_eq!(mutant.proof_status, "unproven");
-            assert!(mutant.alarms.iter().any(|alarm| alarm.kind == "possible_oob"));
+            assert!(has_alarm(&mutant, "possible_oob"));
         }
     }
 
@@ -1473,18 +1275,9 @@ mod tests {
             "w_sum / (target_pdf - target_pdf)",
         );
         assert_ne!(source, original);
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&source);
         assert_eq!(mutant.proof_status, "unproven");
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]
@@ -1531,18 +1324,9 @@ mod tests {
 
         let mutant_source = source.replace("if (r.m > TERRAIN_RESTIR_M_CAP) {", "if (r.m >= 0u) {");
         assert_ne!(source, mutant_source);
-        let mutant = verify_source(
-            target.module,
-            target.path,
-            target.entry,
-            &mutant_source,
-            target.contract,
-        );
+        let mutant = target.verify_source(&mutant_source);
         assert_eq!(mutant.proof_status, "unproven", "{:#?}", mutant.alarms);
-        assert!(mutant
-            .alarms
-            .iter()
-            .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+        assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }
 
     #[test]

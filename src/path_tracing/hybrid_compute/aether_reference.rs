@@ -5,10 +5,12 @@
 //! [`HybridPathTracer`], reusing PROMETHEUS camera rays, RNG, heightfield
 //! traversal and shadow visibility while binding no AETHER LUT or environment.
 
+use crate::core::{gpu_types::{DeviceSetup as _, labeled_encoder}, gpu::read_mapped_vec};
 use super::terrain_heightfield::TerrainPtScene;
 use super::*;
+use crate::path_tracing::compute::readback::{map_idle_readback, stage_readback};
 use crate::core::memory_tracker::global_tracker;
-use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_buffer_init};
+use crate::core::resource_tracker::{tracked_uniform_buffer, StorageBufferUsage};
 
 /// Inputs for the dedicated AETHER acceptance reference.
 #[derive(Clone)]
@@ -80,75 +82,60 @@ fn aether_finalize_xyz_sum(sum_xyz: [f32; 3], sample_count: u32) -> [f32; 3] {
 
 fn validate_desc(desc: &AetherSpectralReferenceDesc) -> Result<(), RenderError> {
     let invalid = |message: &str| Err(RenderError::Render(message.into()));
-    if desc.width == 0 || desc.height == 0 {
-        return invalid("AETHER spectral reference requires non-zero width and height");
-    }
-    if desc.spp == 0 || desc.spp > 4096 {
-        return invalid("AETHER spectral reference spp must be in 1..=4096");
+    return_if! {
+        desc.width == 0 || desc.height == 0 =>
+            invalid("AETHER spectral reference requires non-zero width and height"),
+        desc.spp == 0 || desc.spp > 4096 => invalid("AETHER spectral reference spp must be in 1..=4096"),
     }
     let spectral_paths = (desc.width as u64)
         .saturating_mul(desc.height as u64)
         .saturating_mul(desc.spp as u64)
         .saturating_mul(crate::core::atmosphere::NUM_WAVELENGTHS as u64);
-    if spectral_paths > 8_000_000 {
-        return Err(RenderError::Render(format!(
-            "AETHER spectral reference request has {spectral_paths} wavelength paths; acceptance lane limit is 8000000"
-        )));
-    }
-    if !(desc.spacing.0.is_finite()
-        && desc.spacing.0 > 0.0
-        && desc.spacing.1.is_finite()
-        && desc.spacing.1 > 0.0)
-    {
-        return invalid("AETHER spectral reference spacing must be finite and positive");
-    }
-    if !(desc.exaggeration.is_finite() && desc.exaggeration > 0.0) {
-        return invalid("AETHER spectral reference exaggeration must be finite and positive");
-    }
-    if !(finite3(desc.cam_origin) && finite3(desc.cam_look_at) && finite3(desc.cam_up)) {
-        return invalid("AETHER spectral reference camera vectors must be finite");
+    reject_if!(spectral_paths > 8_000_000 => RenderError::Render(format!(
+        "AETHER spectral reference request has {spectral_paths} wavelength paths; acceptance lane limit is 8000000"
+    )));
+    return_if! {
+        !(desc.spacing.0.is_finite()
+            && desc.spacing.0 > 0.0
+            && desc.spacing.1.is_finite()
+            && desc.spacing.1 > 0.0) =>
+            invalid("AETHER spectral reference spacing must be finite and positive"),
+        !(desc.exaggeration.is_finite() && desc.exaggeration > 0.0) =>
+            invalid("AETHER spectral reference exaggeration must be finite and positive"),
+        !(finite3(desc.cam_origin) && finite3(desc.cam_look_at) && finite3(desc.cam_up)) =>
+            invalid("AETHER spectral reference camera vectors must be finite"),
     }
     let origin = glam::Vec3::from(desc.cam_origin);
     let forward = glam::Vec3::from(desc.cam_look_at) - origin;
-    if forward.length() < 1e-6
-        || forward
-            .normalize()
-            .cross(glam::Vec3::from(desc.cam_up))
-            .length()
-            < 1e-6
-    {
-        return invalid("AETHER spectral reference camera basis is degenerate");
+    return_if! {
+        forward.length() < 1e-6
+            || forward
+                .normalize()
+                .cross(glam::Vec3::from(desc.cam_up))
+                .length()
+                < 1e-6 => invalid("AETHER spectral reference camera basis is degenerate"),
     }
     let planet_center = glam::Vec3::new(0.0, -6_360_000.0, 0.0);
     let observer_altitude = (origin - planet_center).length() - 6_360_000.0;
-    if !(observer_altitude >= 0.0 && observer_altitude < 100_000.0) {
-        return invalid("AETHER spectral reference camera must be inside the 0..100 km atmosphere");
-    }
-    if !(desc.fov_y_deg.is_finite() && desc.fov_y_deg > 0.0 && desc.fov_y_deg < 180.0) {
-        return invalid("AETHER spectral reference fov_y_deg must be in (0, 180)");
-    }
-    if !(desc.sun_azimuth_deg.is_finite()
-        && desc.sun_elevation_deg.is_finite()
-        && desc.sun_intensity.is_finite()
-        && desc.sun_intensity >= 0.0)
-    {
-        return invalid(
+    return_if! {
+        !(observer_altitude >= 0.0 && observer_altitude < 100_000.0) =>
+            invalid("AETHER spectral reference camera must be inside the 0..100 km atmosphere"),
+        !(desc.fov_y_deg.is_finite() && desc.fov_y_deg > 0.0 && desc.fov_y_deg < 180.0) =>
+            invalid("AETHER spectral reference fov_y_deg must be in (0, 180)"),
+        !(desc.sun_azimuth_deg.is_finite()
+            && desc.sun_elevation_deg.is_finite()
+            && desc.sun_intensity.is_finite()
+            && desc.sun_intensity >= 0.0) => invalid(
             "AETHER spectral reference sun inputs must be finite and intensity non-negative",
-        );
+        ),
     }
     let mut atmosphere = crate::core::atmosphere::AtmosphereConfig::default();
-    atmosphere.turbidity = desc.turbidity;
-    atmosphere.ozone_du = desc.ozone_du;
-    atmosphere.mie_g = desc.mie_g;
-    atmosphere.ground_albedo = desc.ground_albedo;
-    atmosphere.validate().map_err(|error| {
-        RenderError::Render(format!(
-            "invalid canonical AETHER settings for spectral reference: {error}"
-        ))
-    })?;
-    if !(desc.variance_threshold.is_finite() && desc.variance_threshold > 0.0) {
-        return invalid("AETHER spectral reference variance_threshold must be finite and positive");
-    }
+    assign_fields!(atmosphere; from desc => turbidity, ozone_du, mie_g, ground_albedo);
+    atmosphere.validate().map_err(format_error!(block error => RenderError::Render;
+        "invalid canonical AETHER settings for spectral reference: {error}"
+    ))?;
+    return_if!(!(desc.variance_threshold.is_finite() && desc.variance_threshold > 0.0) =>
+        invalid("AETHER spectral reference variance_threshold must be finite and positive"));
     Ok(())
 }
 
@@ -158,26 +145,21 @@ fn read_buffer(
     source: &wgpu::Buffer,
     size: u64,
 ) -> Result<Vec<u8>, RenderError> {
-    let staging = tracked_create_buffer(
+    let (staging, _) = stage_readback(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("aether-spectral-reference-readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        queue,
+        (
+            "aether-spectral-reference-readback",
+            "aether-spectral-reference-readback-encoder",
+        ),
+        size,
+        |encoder, staging| {
+            encoder.copy_buffer_to_buffer(source, 0, staging, 0, size);
         },
     )?;
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("aether-spectral-reference-readback-encoder"),
-    });
-    encoder.copy_buffer_to_buffer(source, 0, &staging, 0, size);
-    queue.submit([encoder.finish()]);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    crate::core::gpu::wait_for_device_idle(&device);
-    let bytes = slice.get_mapped_range().to_vec();
-    staging.unmap();
-    Ok(bytes)
+
+    let slice = map_idle_readback(device, &staging);
+    Ok(read_mapped_vec(&staging, &slice))
 }
 
 impl HybridPathTracer {
@@ -199,6 +181,7 @@ impl HybridPathTracer {
         &self,
         desc: &AetherSpectralReferenceDesc,
     ) -> Result<AetherSpectralReferenceOutput, RenderError> {
+        use crate::core::gpu_types::descriptor;
         validate_desc(desc)?;
         let context = &self.context;
         let device = &context.device;
@@ -260,26 +243,10 @@ impl HybridPathTracer {
             sensor_rect: [0.0, 0.0, 1.0, 1.0],
         };
         let lighting = LightingUniforms {
-            light_dir: sun_direction,
-            lighting_type: 1,
-            light_color: [desc.sun_intensity; 3],
-            shadows_enabled: 1,
-            ambient_color: [0.0; 3],
-            shadow_intensity: 1.0,
-            hdri_intensity: 0.0,
-            hdri_rotation: 0.0,
             specular_power: 0.0,
-            _pad: [0; 5],
+            ..LightingUniforms::directional(sun_direction, [desc.sun_intensity; 3], 0.0)
         };
-        let hybrid = HybridUniforms {
-            sdf_primitive_count: 0,
-            sdf_node_count: 0,
-            mesh_vertex_count: 0,
-            mesh_index_count: 0,
-            mesh_bvh_node_count: 0,
-            traversal_mode: TraversalMode::TerrainOnly as u32,
-            _pad: [0; 2],
-        };
+        let hybrid = HybridUniforms::empty(TraversalMode::TerrainOnly);
         let mut terrain = terrain_scene.uniforms(desc.spp, 2);
         terrain.mips[1] = 1;
         terrain.h_params[3] = desc.ozone_du / 300.0;
@@ -287,38 +254,15 @@ impl HybridPathTracer {
         terrain.extra[2] = desc.turbidity.to_bits();
         terrain.extra[3] = desc.mie_g.to_bits();
 
-        let base_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("aether-spectral-reference-base-ubo"),
-                contents: bytemuck::bytes_of(&base),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let lighting_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("aether-spectral-reference-lighting-ubo"),
-                contents: bytemuck::bytes_of(&lighting),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let hybrid_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("aether-spectral-reference-hybrid-ubo"),
-                contents: bytemuck::bytes_of(&hybrid),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let terrain_ubo = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("aether-spectral-reference-terrain-ubo"),
-                contents: bytemuck::bytes_of(&terrain),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        repeat_calls! { bind [function tracked_uniform_buffer; before (device) then (?)];
+            base_ubo => ("aether-spectral-reference-base-ubo", bytemuck::bytes_of(&base)),
+            lighting_ubo => (
+                "aether-spectral-reference-lighting-ubo",
+                bytemuck::bytes_of(&lighting),
+            ),
+            hybrid_ubo => ("aether-spectral-reference-hybrid-ubo", bytemuck::bytes_of(&hybrid)),
+            terrain_ubo => ("aether-spectral-reference-terrain-ubo", bytemuck::bytes_of(&terrain)),
+        };
         // The shared accum layout carries HELIOS earth curvature at binding
         // 10. This reference has no earth/refraction model (local terrain), so
         // it binds the disabled flat-Earth uniform rather than omitting it.
@@ -328,177 +272,63 @@ impl HybridPathTracer {
             [0.0, 0.0],
             0.0,
         )?;
-        let earth_curvature_ubo = tracked_create_buffer_init(
+        let earth_curvature_ubo = device
+            .tracked_uniform("aether-spectral-reference-earth-curvature-ubo", &earth_curvature)?;
+        let scene_buffer = StorageBufferUsage::NO_COPY.allocate(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("aether-spectral-reference-earth-curvature-ubo"),
-                contents: bytemuck::bytes_of(&earth_curvature),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let scene_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("aether-spectral-reference-scene-dummy"),
-                size: std::mem::size_of::<Sphere>() as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
+            "aether-spectral-reference-scene-dummy",
+            std::mem::size_of::<Sphere>() as u64,
         )?;
         let pixel_count = (desc.width as u64) * (desc.height as u64);
-        let accum_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("aether-spectral-reference-accum"),
-                size: pixel_count * 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
+        let accum_buffer = StorageBufferUsage::COPY_SRC
+            .allocate(device, "aether-spectral-reference-accum", pixel_count * 16)?;
         // One canonical 48-byte TerrainStatistics record per pixel: the shared
         // kernel declares terrain_welford as array<TerrainStatistics>.
         let statistics_stride =
             std::mem::size_of::<super::render_terrain::TerrainStatistics>() as u64;
-        let welford_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("aether-spectral-reference-welford"),
-                size: pixel_count * statistics_stride,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
+        let welford_buffer = StorageBufferUsage::COPY_SRC
+            .allocate(device, "aether-spectral-reference-welford", pixel_count * statistics_stride)?;
         let reservoir_stride = std::mem::size_of::<crate::path_tracing::restir::Reservoir>() as u64;
-        let reservoir_curr = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("aether-spectral-reference-reservoir-curr-dummy"),
-                size: reservoir_stride,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
-        let reservoir_prev = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("aether-spectral-reference-reservoir-prev-dummy"),
-                size: reservoir_stride,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
+        let reservoir_curr = StorageBufferUsage::NO_COPY
+            .allocate(device, "aether-spectral-reference-reservoir-curr-dummy", reservoir_stride)?;
+        let reservoir_prev = StorageBufferUsage::NO_COPY
+            .allocate(device, "aether-spectral-reference-reservoir-prev-dummy", reservoir_stride)?;
 
         let metrics = global_tracker().get_metrics();
-        if metrics.total_bytes > metrics.limit_bytes
-            || metrics.host_visible_bytes > metrics.limit_bytes
-        {
-            return Err(RenderError::Budget(format!(
+        reject_if! {
+            metrics.total_bytes > metrics.limit_bytes
+                || metrics.host_visible_bytes > metrics.limit_bytes => RenderError::Budget(format!(
                     "AETHER spectral reference exceeds memory budget: total={} host_visible={} limit={}",
                     metrics.total_bytes, metrics.host_visible_bytes, metrics.limit_bytes
-                )));
+                )),
         }
 
         // Fail closed: an invalid bind group or dispatch must not read back the
         // zero-initialized accumulation as if transport had run.
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("aether-spectral-reference-bg0"),
-            layout: &self.layouts.uniforms,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: base_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lighting_ubo.as_entire_binding(),
-                },
-            ],
-        });
-        let mut group1_entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: hybrid_ubo.as_entire_binding(),
-            },
-        ];
-        group1_entries.extend(
-            hybrid_scene
-                .get_mesh_bind_entries_on(context)?
-                .into_iter()
-                .enumerate()
-                .map(|(index, mut entry)| {
-                    entry.binding = index as u32 + 2;
-                    entry
-                }),
+        let group0 = self.create_frame_bind_group(
+            device,
+            "aether-spectral-reference-bg0",
+            &base_ubo,
+            &lighting_ubo,
         );
-        let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("aether-spectral-reference-bg1"),
-            layout: &self.layouts.scene,
-            entries: &group1_entries,
-        });
-        let height_view = terrain_scene
-            .pyramid
-            .height_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let minmax_view = terrain_scene
-            .pyramid
-            .minmax_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let env_view = terrain_scene
-            .env_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let albedo_view = terrain_scene
-            .albedo_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let group1 = self.create_scene_bind_group(
+            context,
+            "aether-spectral-reference-bg1",
+            &hybrid_scene,
+            &scene_buffer,
+            &hybrid_ubo,
+        )?;
+        let [height_view, minmax_view, env_view, albedo_view] =
+            super::layouts::terrain_accum_views(&terrain_scene);
         let group2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("aether-spectral-reference-bg2"),
             layout: &self.layouts.accum,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: accum_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&height_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&minmax_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: welford_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: reservoir_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&env_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: reservoir_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: earth_curvature_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: wgpu::BindingResource::TextureView(&albedo_view),
-                },
-            ],
+            entries: &super::layouts::terrain_accum_entries(
+                [&height_view, &minmax_view, &env_view, &albedo_view],
+                [&accum_buffer, &welford_buffer, &reservoir_curr, &reservoir_prev],
+                [&terrain_ubo, &earth_curvature_ubo],
+            ),
         });
 
         let mut timing = desc.collect_timing.then(|| {
@@ -507,24 +337,18 @@ impl HybridPathTracer {
                 context.queue.clone(),
             )
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("aether-spectral-reference-encoder"),
-        });
+        let mut encoder = labeled_encoder(device, "aether-spectral-reference-encoder");
         let timing_scope = timing
             .as_mut()
             .and_then(|timing| timing.begin(&mut encoder, "hybrid_pt.aether_spectral_reference"));
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("aether-spectral-reference-pass"),
-                ..Default::default()
-            });
+            let mut pass = encoder
+                .begin_compute_pass(&descriptor::compute_pass("aether-spectral-reference-pass"));
             // setup.rs registers this exact assembled source under the
             // canonical hybrid label; certificate provenance must use it.
             crate::core::shader_registry::record_shader_use("hybrid-pt-kernel");
             pass.set_pipeline(&self.pipeline_aether_reference);
-            pass.set_bind_group(0, &group0, &[]);
-            pass.set_bind_group(1, &group1, &[]);
-            pass.set_bind_group(2, &group2, &[]);
+            bind_groups!(pass; 0 => &group0, 1 => &group1, 2 => &group2);
             pass.dispatch_workgroups(desc.width.div_ceil(8), desc.height.div_ceil(8), 1);
         }
         if let Some(timing) = timing.as_mut() {
@@ -533,19 +357,13 @@ impl HybridPathTracer {
         }
         queue.submit([encoder.finish()]);
         crate::core::gpu::wait_for_device_idle(&device);
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        apply_if!(let Some(error) = pollster::block_on(device.pop_error_scope()) =>
             return Err(RenderError::Render(format!(
                 "AETHER spectral reference dispatch failed GPU validation: {error}"
-            )));
-        }
+            ))));
         if let Some(timing) = timing {
-            if !timing.record_into_certificate() {
-                crate::core::certificate::record_pass(
-                    "hybrid_pt.aether_spectral_reference",
-                    0.0,
-                    1,
-                );
-            }
+            apply_if!(!timing.record_into_certificate() =>
+                crate::core::certificate::record_pass("hybrid_pt.aether_spectral_reference", 0.0, 1));
         } else {
             // `certificate=` controls emission, but CENSOR keeps the last
             // capture inspectable even when emission is off. State the
@@ -559,25 +377,21 @@ impl HybridPathTracer {
             crate::core::certificate::record_pass("hybrid_pt.aether_spectral_reference", 0.0, 1);
         }
 
-        let accum_bytes = read_buffer(device, queue, &accum_buffer, pixel_count * 16)?;
-        let welford_bytes = read_buffer(
-            device,
-            queue,
-            &welford_buffer,
-            pixel_count * statistics_stride,
-        )?;
+        repeat_calls! { bind [function read_buffer; before (device, queue) then (?)];
+            accum_bytes => (&accum_buffer, pixel_count * 16),
+            welford_bytes => (&welford_buffer, pixel_count * statistics_stride),
+        };
         let accum: &[f32] = bytemuck::cast_slice(&accum_bytes);
         let welford: Vec<super::render_terrain::TerrainStatistics> =
             bytemuck::pod_collect_to_vec(&welford_bytes);
-        if accum
-            .iter()
-            .copied()
-            .chain(welford.iter().flat_map(|stats| [stats.x, stats.y]))
-            .any(|value| !value.is_finite())
-        {
-            return Err(RenderError::Render(
-                "AETHER spectral reference produced non-finite transport output".into(),
-            ));
+        reject_if! {
+            accum
+                .iter()
+                .copied()
+                .chain(welford.iter().flat_map(|stats| [stats.x, stats.y]))
+                .any(|value| !value.is_finite()) => RenderError::render(
+                    "AETHER spectral reference produced non-finite transport output",
+                ),
         }
         let mut mean_xyz = Vec::with_capacity(pixel_count as usize * 3);
         let mut linear_rgb = Vec::with_capacity(pixel_count as usize * 3);
@@ -738,46 +552,15 @@ mod tests {
             .any(|(unbiased, biased)| (unbiased - biased).abs() > 1.0e-3));
     }
 
-    #[test]
-    fn rejects_a_camera_outside_the_atmosphere() {
-        let desc = AetherSpectralReferenceDesc {
+    fn atmosphere_fixture(camera_height: f32) -> AetherSpectralReferenceDesc {
+        AetherSpectralReferenceDesc {
             heights: vec![0.0; 4],
             dem_width: 2,
             dem_height: 2,
             spacing: (1.0, 1.0),
             exaggeration: 1.0,
-            cam_origin: [0.0, 100_001.0, 0.0],
-            cam_look_at: [1.0, 100_001.0, 0.0],
-            cam_up: [0.0, 1.0, 0.0],
-            fov_y_deg: 45.0,
-            sun_azimuth_deg: 90.0,
-            sun_elevation_deg: 10.0,
-            sun_intensity: 1.0,
-            turbidity: 2.0,
-            ozone_du: 300.0,
-            mie_g: 0.8,
-            ground_albedo: 0.3,
-            width: 1,
-            height: 1,
-            seed: 7,
-            spp: 1,
-            enabled: true,
-            variance_threshold: 1e-3,
-            collect_timing: false,
-        };
-        assert!(validate_desc(&desc).is_err());
-    }
-
-    #[test]
-    fn atmosphere_parameter_domain_matches_canonical_config() {
-        let base = AetherSpectralReferenceDesc {
-            heights: vec![0.0; 4],
-            dem_width: 2,
-            dem_height: 2,
-            spacing: (1.0, 1.0),
-            exaggeration: 1.0,
-            cam_origin: [0.0, 1.0, 0.0],
-            cam_look_at: [1.0, 1.0, 0.0],
+            cam_origin: [0.0, camera_height, 0.0],
+            cam_look_at: [1.0, camera_height, 0.0],
             cam_up: [0.0, 1.0, 0.0],
             fov_y_deg: 45.0,
             sun_azimuth_deg: 90.0,
@@ -794,7 +577,22 @@ mod tests {
             enabled: true,
             variance_threshold: 1e-3,
             collect_timing: false,
+        }
+    }
+
+    #[test]
+    fn rejects_a_camera_outside_the_atmosphere() {
+        let desc = AetherSpectralReferenceDesc {
+            ozone_du: 300.0,
+            mie_g: 0.8,
+            ..atmosphere_fixture(100_001.0)
         };
+        assert!(validate_desc(&desc).is_err());
+    }
+
+    #[test]
+    fn atmosphere_parameter_domain_matches_canonical_config() {
+        let base = atmosphere_fixture(1.0);
         assert!(validate_desc(&base).is_ok());
         let mut upper = base.clone();
         upper.ozone_du = 600.0;

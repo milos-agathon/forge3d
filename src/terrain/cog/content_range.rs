@@ -10,9 +10,7 @@
 /// otherwise unparseable — all of which callers must reject.
 pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let (unit, rest) = value.trim().split_once(' ')?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
+    return_if!(!unit.eq_ignore_ascii_case("bytes") => None);
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_str, end_str) = range_part.split_once('-')?;
     Some((
@@ -26,9 +24,7 @@ pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
 /// string, all of which `str::parse::<u64>` would otherwise tolerate or which
 /// would loosen the Content-Range grammar).
 fn parse_decimal_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
+    return_if!(s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) => None);
     s.parse().ok()
 }
 

@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::viewer::viewer_enums::ViewerCmd;
+
 use super::defaults::{
     default_depth_bias, default_drape_offset, default_fov, default_intensity, default_line_width,
     default_max_points, default_oit_mode, default_opacity, default_phi, default_point_size,
@@ -13,26 +15,52 @@ use super::payloads::{
     IpcVolumetricsConfig,
 };
 
-#[rustfmt::skip]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum IpcRequest {
-    GetStats,
-    LoadObj { path: String },
-    LoadGltf { path: String },
+// Struct-like requests normally forward their declared fields to the same viewer command.
+// Requests marked "custom" use the query, validation or conversion logic in translate.
+macro_rules! ipc_requests {
+    ($($variant:ident $({
+        $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)?
+    })? $(=> $route:ident)?),* $(,)?) => {
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(tag = "cmd", rename_all = "snake_case")]
+        pub enum IpcRequest {
+            $($variant $({ $($(#[$attr])* $field: $ty,)* })?,)*
+        }
+
+        impl IpcRequest {
+            pub(super) fn direct_command(&self) -> Option<ViewerCmd> {
+                match self {
+                    $(ipc_requests!(@pattern $variant $({ $($field),* })? $(=> $route)?) =>
+                        ipc_requests!(@command $variant $({ $($field),* })? $(=> $route)?),)*
+                }
+            }
+        }
+    };
+    (@pattern $variant:ident $( { $($field:ident),* } )? => custom) => { Self::$variant { .. } };
+    (@pattern $variant:ident $($fields:tt)?) => { Self::$variant $($fields)? };
+    (@command $variant:ident $( { $($field:ident),* } )? => custom) => { None };
+    (@command $variant:ident $({ $($field:ident),* })?) => {
+        Some(ViewerCmd::$variant $({ $($field: Clone::clone($field)),* })?)
+    };
+}
+
+ipc_requests! {
+    GetStats => custom,
+    LoadObj { path: String } => custom,
+    LoadGltf { path: String } => custom,
     SetTransform { #[serde(default)] translation: Option<[f64; 3]>, #[serde(default)] rotation_quat: Option<[f32; 4]>, #[serde(default)] scale: Option<[f32; 3]> },
-    CamLookat { eye: [f64; 3], target: [f64; 3], #[serde(default = "default_up")] up: [f32; 3] },
-    SetFov { deg: f32 },
-    LitSun { azimuth_deg: f32, elevation_deg: f32 },
+    CamLookat { eye: [f64; 3], target: [f64; 3], #[serde(default = "default_up")] up: [f32; 3] } => custom,
+    SetFov { deg: f32 } => custom,
+    LitSun { azimuth_deg: f32, elevation_deg: f32 } => custom,
     SetObservation { year: i32, month: u8, day: u8, hour: u8, minute: u8, second: f64, latitude_deg: f64, longitude_deg: f64, #[serde(default)] height_m: f64 },
-    LitIbl { path: String, #[serde(default = "default_intensity")] intensity: f32 },
-    SetZScale { value: f32 },
+    LitIbl { path: String, #[serde(default = "default_intensity")] intensity: f32 } => custom,
+    SetZScale { value: f32 } => custom,
     SnapshotGeoTiff { path: String, width: u32, height: u32, #[serde(default)] overwrite: bool },
-    Snapshot { path: String, #[serde(default)] width: Option<u32>, #[serde(default)] height: Option<u32> },
-    Close,
+    Snapshot { path: String, #[serde(default)] width: Option<u32>, #[serde(default)] height: Option<u32> } => custom,
+    Close => custom,
     SaveBundle { path: String, #[serde(default)] name: Option<String> },
     LoadBundle { path: String },
-    LoadTerrain { path: String },
+    LoadTerrain { path: String } => custom,
     SetTerrainCamera {
         #[serde(default = "default_phi")] phi_deg: f32,
         #[serde(default = "default_theta")] theta_deg: f32,
@@ -40,7 +68,7 @@ pub enum IpcRequest {
         #[serde(default = "default_fov")] fov_deg: f32,
         #[serde(default)] target: Option<[f64; 3]>,
     },
-    SetTerrainSun { #[serde(default = "default_sun_azimuth")] azimuth_deg: f32, #[serde(default = "default_sun_elevation")] elevation_deg: f32, #[serde(default)] intensity: Option<f32>, #[serde(default)] source: Option<String> },
+    SetTerrainSun { #[serde(default = "default_sun_azimuth")] azimuth_deg: f32, #[serde(default = "default_sun_elevation")] elevation_deg: f32, #[serde(default)] intensity: Option<f32>, #[serde(default)] source: Option<String> } => custom,
     SetTerrain {
         #[serde(default)] phi: Option<f32>, #[serde(default)] theta: Option<f32>, #[serde(default)] radius: Option<f32>,
         #[serde(default)] fov: Option<f32>, #[serde(default)] sun_azimuth: Option<f32>, #[serde(default)] sun_elevation: Option<f32>,
@@ -49,10 +77,10 @@ pub enum IpcRequest {
         #[serde(default)] water_color: Option<[f32; 3]>,
         #[serde(default)] target: Option<[f64; 3]>,
     },
-    SetTerrainScatter { #[serde(default)] batches: Vec<IpcTerrainScatterBatch> },
+    SetTerrainScatter { #[serde(default)] batches: Vec<IpcTerrainScatterBatch> } => custom,
     ClearTerrainScatter,
     GetTerrainParams,
-    GetTerrainVolumetricsReport,
+    GetTerrainVolumetricsReport => custom,
     SetMedia {
         #[serde(default)]
         media: Option<serde_json::Value>,
@@ -62,7 +90,7 @@ pub enum IpcRequest {
         ambient_radiance: Option<[f32; 3]>,
         #[serde(default)]
         froxel_depth_slices: Option<u32>,
-    },
+    } => custom,
     SetTerrainPbr {
         #[serde(default)] enabled: Option<bool>, #[serde(default)] hdr_path: Option<String>, #[serde(default)] ibl_intensity: Option<f32>,
         #[serde(default, alias = "hdr_rotate")] hdr_rotate_deg: Option<f32>,
@@ -73,7 +101,7 @@ pub enum IpcRequest {
         #[serde(default)] dof: Option<IpcDofConfig>, #[serde(default)] motion_blur: Option<IpcMotionBlurConfig>,
         #[serde(default)] lens_effects: Option<IpcLensEffectsConfig>, #[serde(default)] denoise: Option<IpcDenoiseConfig>,
         #[serde(default)] volumetrics: Option<IpcVolumetricsConfig>, #[serde(default)] sky: Option<IpcSkyConfig>, #[serde(default)] debug_mode: Option<u32>,
-    },
+    } => custom,
     LoadOverlay { name: String, path: String, #[serde(default)] extent: Option<[f32; 4]>, #[serde(default)] opacity: Option<f32>, #[serde(default)] z_order: Option<i32> },
     RemoveOverlay { id: u32 },
     SetOverlayVisible { id: u32, visible: bool },
@@ -135,22 +163,22 @@ pub enum IpcRequest {
     SetLabelTypography { #[serde(default)] tracking: Option<f32>, #[serde(default)] kerning: Option<bool>, #[serde(default)] line_height: Option<f32>, #[serde(default)] word_spacing: Option<f32> },
     SetDeclutterAlgorithm { algorithm: String, #[serde(default)] seed: Option<u64>, #[serde(default)] max_iterations: Option<usize> },
     PickAt { x: u32, y: u32, #[serde(default)] shift: bool, #[serde(default)] ctrl: bool },
-    PollPickEvents,
+    PollPickEvents => custom,
     UpdateLabels,
     SetLassoMode { enabled: bool },
-    GetLassoState,
+    GetLassoState => custom,
     ClearSelection,
-    SetSceneReviewState { state: IpcSceneReviewState },
-    ListSceneVariants,
-    ListReviewLayers,
-    GetActiveSceneVariant,
+    SetSceneReviewState { state: IpcSceneReviewState } => custom,
+    ListSceneVariants => custom,
+    ListReviewLayers => custom,
+    GetActiveSceneVariant => custom,
     ApplySceneVariant { variant_id: String },
     SetReviewLayerVisible { layer_id: String, visible: bool },
     SetOitEnabled { enabled: bool, #[serde(default = "default_oit_mode")] mode: String },
     GetOitMode,
-    SetTaaEnabled { enabled: bool },
-    GetTaaStatus,
+    SetTaaEnabled { enabled: bool } => custom,
+    GetTaaStatus => custom,
     SetTaaParams { #[serde(default)] history_weight: Option<f32>, #[serde(default)] jitter_scale: Option<f32>, #[serde(default)] enable_jitter: Option<bool> },
-    PollPendingBundleSave,
-    PollPendingBundleLoad,
+    PollPendingBundleSave => custom,
+    PollPendingBundleLoad => custom,
 }

@@ -1,6 +1,7 @@
 #![cfg(feature = "enable-globe")]
 
 use super::*;
+use crate::core::gpu_types::DeviceSetup as _;
 use crate::core::resource_tracker::{
     tracked_create_buffer_init, tracked_create_texture, TrackedTexture,
 };
@@ -146,22 +147,20 @@ fn production_shader_samples_regional_overview_at_two_global_positions() {
     .unwrap();
     let output = tracked_create_buffer(
         &device,
-        &wgpu::BufferDescriptor {
-            label: Some("orbis.overview-probe.output"),
-            size: 12,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
+        &crate::core::gpu_types::unmapped_buffer_descriptor(
+            "orbis.overview-probe.output",
+            12,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        ),
     )
     .unwrap();
     let readback = tracked_create_buffer(
         &device,
-        &wgpu::BufferDescriptor {
-            label: Some("orbis.overview-probe.readback"),
-            size: 12,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
+        &crate::core::gpu_types::unmapped_buffer_descriptor(
+            "orbis.overview-probe.readback",
+            12,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        ),
     )
     .unwrap();
     let shader = format!(
@@ -185,12 +184,11 @@ fn production_shader_samples_regional_overview_at_two_global_positions() {
     // detail blend); zeroed terrain uniforms select the plain page walk.
     let terrain_uniforms = tracked_create_buffer(
         &device,
-        &wgpu::BufferDescriptor {
-            label: Some("orbis.overview-probe.terrain-uniforms"),
-            size: 176,
-            usage: wgpu::BufferUsages::UNIFORM,
-            mapped_at_creation: false,
-        },
+        &crate::core::gpu_types::unmapped_buffer_descriptor(
+            "orbis.overview-probe.terrain-uniforms",
+            176,
+            wgpu::BufferUsages::UNIFORM,
+        ),
     )
     .unwrap();
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -254,10 +252,10 @@ fn production_shader_samples_regional_overview_at_two_global_positions() {
             entry_point: "cs_orbis_overview_probe",
         },
     );
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("orbis.overview-probe.bind-group"),
-        layout: &layout,
-        entries: &[
+    let bind_group = device.bind_group(
+        "orbis.overview-probe.bind-group",
+        &layout,
+        &[
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: terrain_uniforms.as_entire_binding(),
@@ -287,15 +285,13 @@ fn production_shader_samples_regional_overview_at_two_global_positions() {
                 resource: output.as_entire_binding(),
             },
         ],
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("orbis.overview-probe.encoder"),
-    });
+    );
+    let mut encoder =
+        crate::core::gpu_types::labeled_encoder(&device, "orbis.overview-probe.encoder");
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("orbis.overview-probe.pass"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.begin_compute_pass(
+            &crate::core::gpu_types::descriptor::compute_pass("orbis.overview-probe.pass"),
+        );
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(3, 1, 1);
@@ -333,14 +329,12 @@ fn production_shader_samples_regional_overview_at_two_global_positions() {
     )
     .unwrap();
     queue.write_buffer(&page_table, 0, &populated.bytes());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("orbis.overview-probe.resident-encoder"),
-    });
+    let mut encoder =
+        crate::core::gpu_types::labeled_encoder(&device, "orbis.overview-probe.resident-encoder");
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("orbis.overview-probe.resident-pass"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.begin_compute_pass(
+            &crate::core::gpu_types::descriptor::compute_pass("orbis.overview-probe.resident-pass"),
+        );
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(3, 1, 1);

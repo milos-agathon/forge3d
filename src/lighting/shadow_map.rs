@@ -1,8 +1,8 @@
 // src/lighting/shadow_map.rs
 // P0-S3: Shadow mapping infrastructure (Hard + PCF)
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use crate::core::resource_tracker::TrackedTexture;
 use crate::lighting::types::{Light, ShadowSettings, ShadowTechnique};
 use wgpu::{Device, TextureFormat, TextureView};
 
@@ -25,71 +25,27 @@ pub struct ShadowMap {
 impl ShadowMap {
     /// Create a new shadow map with the given settings
     pub fn new(device: &Device, settings: ShadowSettings) -> RenderResult<Self> {
+        use crate::core::gpu_types::descriptor;
         let resolution = settings.map_res;
 
         // D32Float keeps depth precision for shadow comparisons.
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("Shadow Map Depth Texture"),
-                size: wgpu::Extent3d {
-                    width: resolution,
-                    height: resolution,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let texture = device.tracked_sampled_target(
+            "Shadow Map Depth Texture", [resolution, resolution], TextureFormat::Depth32Float,
         )?;
 
-        let depth_view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("Shadow Map Depth View"),
-            format: Some(TextureFormat::Depth32Float),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            aspect: wgpu::TextureAspect::DepthOnly,
-            ..Default::default()
-        });
+        let depth_view = texture.create_view(&descriptor::depth_view("Shadow Map Depth View"));
 
-        let sampled_view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("Shadow Map Sampled View"),
-            format: Some(TextureFormat::Depth32Float),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            aspect: wgpu::TextureAspect::DepthOnly,
-            ..Default::default()
-        });
+        let sampled_view = texture.create_view(&descriptor::depth_view("Shadow Map Sampled View"));
 
         // Create sampler based on shadow technique
         let sampler = if settings.tech == ShadowTechnique::Hard as u32 {
             // Comparison sampler for hard shadows (hardware PCF at 1 sample)
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Shadow Map Comparison Sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Nearest,
-                compare: Some(wgpu::CompareFunction::LessEqual),
-                ..Default::default()
-            })
+            device.create_sampler(
+                &crate::core::gpu_types::descriptor::comparison_sampler("Shadow Map Comparison Sampler"),
+            )
         } else {
             // Regular sampler for PCF (manual sampling in shader)
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Shadow Map PCF Sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Nearest,
-                compare: None,
-                ..Default::default()
-            })
+            device.linear_sampler("Shadow Map PCF Sampler", wgpu::FilterMode::Nearest)
         };
 
         Ok(Self {
@@ -116,14 +72,10 @@ impl ShadowMap {
     /// Validate memory budget (<= 32 MiB for P0).
     pub fn validate_budget(&self) -> Result<(), String> {
         let mb = self.memory_mb();
-        if mb > 32.0 {
-            Err(format!(
-                "Shadow map exceeds budget: {:.2} MiB (max 32 MiB)",
-                mb
-            ))
-        } else {
-            Ok(())
-        }
+        result_if!(
+            unless mb > 32.0 => (),
+            format!("Shadow map exceeds budget: {mb:.2} MiB (max 32 MiB)"),
+        )
     }
 
     /// Recreate shadow map with new settings

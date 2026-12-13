@@ -4,21 +4,15 @@ use super::math::{
     distance, geodesic_distance, geodesic_line_length, geodesic_point_along, line_length,
 };
 use super::model::{
-    empty_geometry_error, polygon_topology_error, Coord, Geometry, EPSILON, INVALID_ARGUMENT,
-    INVALID_GEOMETRY, UNSUPPORTED_GEOMETRY_TYPE,
+    empty_geometry_error, polygon_topology_error, Coord, Geometry, GeometryParts, EPSILON,
+    UNSUPPORTED_GEOMETRY_TYPE,
 };
 use super::validate::validate_geometry_or_error;
 
 pub(super) fn validate_distance(distance: f64) -> GisResult<()> {
-    if !distance.is_finite() {
-        return Err(GisError::InvalidArgument(format!(
-            "{INVALID_ARGUMENT}: distance must be finite"
-        )));
-    }
-    if distance < 0.0 {
-        return Err(GisError::InvalidArgument(format!(
-            "{INVALID_ARGUMENT}: distance must be non-negative"
-        )));
+    reject_if! {
+        !distance.is_finite() => GisError::invalid_argument("distance must be finite"),
+        distance < 0.0 => GisError::invalid_argument("distance must be non-negative"),
     }
     Ok(())
 }
@@ -27,70 +21,41 @@ pub(super) fn representative_for_geometry(
     geometry: &Geometry,
     geographic: bool,
 ) -> GisResult<Coord> {
-    match geometry {
-        Geometry::Empty => Err(empty_geometry_error()),
-        Geometry::Point(point) => Ok(*point),
-        Geometry::MultiPoint(points) => points.first().copied().ok_or_else(empty_geometry_error),
-        Geometry::LineString(points) => {
-            validate_geometry_or_error(geometry)?;
-            representative_for_lines(std::slice::from_ref(points), geographic)
-        }
-        Geometry::MultiLineString(lines) => {
+    match geometry.parts() {
+        GeometryParts::Empty => Err(empty_geometry_error()),
+        GeometryParts::Points(points) => points.first().copied().ok_or_else(empty_geometry_error),
+        GeometryParts::Lines(lines) => {
             validate_geometry_or_error(geometry)?;
             representative_for_lines(lines, geographic)
         }
-        Geometry::Polygon(_) | Geometry::MultiPolygon(_) => {
-            Err(polygon_topology_error("polygon representative_point"))
-        }
-        Geometry::Collection(geometries) => representative_for_collection(geometries, geographic),
+        GeometryParts::Polygons(_) => Err(polygon_topology_error("polygon representative_point")),
+        GeometryParts::Collection(items) => representative_for_collection(items, geographic),
     }
 }
 
 fn representative_for_collection(geometries: &[Geometry], geographic: bool) -> GisResult<Coord> {
-    if geometries
+    reject_if!(geometries.iter().any(|geometry| !geometry.is_empty() && geometry.is_polygonal()) =>
+        polygon_topology_error("polygon representative_point"));
+    let first = geometries
         .iter()
-        .any(|geometry| !geometry.is_empty() && geometry.is_polygonal())
-    {
-        return Err(polygon_topology_error("polygon representative_point"));
-    }
-    for geometry in geometries {
-        if geometry.is_empty() {
-            continue;
-        }
-        if matches!(
-            geometry,
-            Geometry::Point(_)
-                | Geometry::MultiPoint(_)
-                | Geometry::LineString(_)
-                | Geometry::MultiLineString(_)
-        ) {
-            return representative_for_geometry(geometry, geographic);
-        }
-        if let Geometry::Collection(_) = geometry {
-            return representative_for_geometry(geometry, geographic);
-        }
-    }
-    Err(empty_geometry_error())
+        .find(|geom| !geom.is_empty())
+        .ok_or_else(empty_geometry_error)?;
+    representative_for_geometry(first, geographic)
 }
 
 fn representative_for_lines(lines: &[Vec<Coord>], geographic: bool) -> GisResult<Coord> {
     let total = total_line_length(lines, geographic);
-    if total <= EPSILON {
-        return Err(GisError::InvalidGeometry(format!(
-            "{INVALID_GEOMETRY}: line length must be positive"
-        )));
-    }
+    reject_if!(total <= EPSILON => GisError::invalid_geometry("line length must be positive"));
     interpolate_lines(lines, total * 0.5, geographic)
 }
 
-pub(super) fn lines_for_interpolation(geometry: &Geometry) -> GisResult<Vec<Vec<Coord>>> {
-    match geometry {
-        Geometry::LineString(points) => Ok(vec![points.clone()]),
-        Geometry::MultiLineString(lines) => Ok(lines.clone()),
-        Geometry::Empty => Err(empty_geometry_error()),
-        other => Err(GisError::InvalidGeometry(format!(
+pub(super) fn lines_for_interpolation(geometry: &Geometry) -> GisResult<&[Vec<Coord>]> {
+    match geometry.parts() {
+        GeometryParts::Lines(lines) => Ok(lines),
+        GeometryParts::Empty => Err(empty_geometry_error()),
+        _ => Err(GisError::InvalidGeometry(format!(
             "{UNSUPPORTED_GEOMETRY_TYPE}: interpolate_line requires LineString or MultiLineString, got {}",
-            other.geometry_type()
+            geometry.geometry_type()
         ))),
     }
 }
@@ -101,18 +66,13 @@ pub(super) fn normalized_target_distance(
     total: f64,
 ) -> GisResult<f64> {
     if normalized {
-        if distance > 1.0 {
-            return Err(GisError::InvalidArgument(format!(
-                "{INVALID_ARGUMENT}: normalized distance must be in [0.0, 1.0]"
-            )));
-        }
+        reject_if!(
+            distance > 1.0 => GisError::invalid_argument("normalized distance must be in [0.0, 1.0]")
+        );
         Ok(distance * total)
     } else {
-        if distance > total + EPSILON {
-            return Err(GisError::InvalidArgument(format!(
-                "{INVALID_ARGUMENT}: distance exceeds line length"
-            )));
-        }
+        reject_if!(distance > total + EPSILON =>
+            GisError::invalid_argument("distance exceeds line length"));
         Ok(distance.min(total))
     }
 }
@@ -136,31 +96,20 @@ pub(super) fn interpolate_lines(
     let mut first = None;
     let mut last = None;
     for line in lines {
-        if let Some(point) = line.first().copied() {
-            first.get_or_insert(point);
-        }
-        if let Some(point) = line.last().copied() {
-            last = Some(point);
-        }
+        apply_if!(let Some(point) = line.first().copied() => first.get_or_insert(point));
+        apply_if!(let Some(point) = line.last().copied() => last = Some(point))
     }
-    if distance_along <= EPSILON {
-        return first.ok_or_else(empty_geometry_error);
-    }
+    return_if!(distance_along <= EPSILON => first.ok_or_else(empty_geometry_error));
     let total = total_line_length(lines, geographic);
-    if distance_along >= total - EPSILON {
-        return last.ok_or_else(empty_geometry_error);
-    }
+    return_if!(distance_along >= total - EPSILON => last.ok_or_else(empty_geometry_error));
     let mut traversed = 0.0;
     for line in lines {
         for segment in line.windows(2) {
-            let segment_length = if geographic {
-                geodesic_distance(segment[0], segment[1])
-            } else {
-                distance(segment[0], segment[1])
+            let segment_length = select_value! {
+                geographic => geodesic_distance(segment[0], segment[1]);
+                otherwise distance(segment[0], segment[1]),
             };
-            if segment_length <= EPSILON {
-                continue;
-            }
+            continue_if!(segment_length <= EPSILON);
             if traversed + segment_length >= distance_along {
                 if geographic {
                     // Solve the direct geodesic problem for the point the

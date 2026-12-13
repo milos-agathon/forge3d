@@ -1,3 +1,4 @@
+use crate::core::gpu::read_mapped;
 use super::*;
 
 pub(super) const SELECTION_READBACK_SLOTS: usize = 2;
@@ -33,19 +34,12 @@ pub(super) enum SelectionReadbackTicketState {
     Submitted,
 }
 
-#[derive(Debug)]
-pub(super) struct SelectionReadbackTickets {
-    next_id: u64,
-    slots:
-        [Option<(SelectionReadbackTicket, SelectionReadbackTicketState)>; SELECTION_READBACK_SLOTS],
-}
-
-impl Default for SelectionReadbackTickets {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            slots: [None; SELECTION_READBACK_SLOTS],
-        }
+settings_with_defaults! {
+    #[derive(Debug)]
+    pub(super) struct SelectionReadbackTickets {
+        next_id: u64 = 1,
+        slots: [Option<(SelectionReadbackTicket, SelectionReadbackTicketState)>; SELECTION_READBACK_SLOTS] =
+            [None; SELECTION_READBACK_SLOTS],
     }
 }
 
@@ -70,17 +64,13 @@ impl SelectionReadbackTickets {
         else {
             return false;
         };
-        if *current != ticket || *state != SelectionReadbackTicketState::Staged {
-            return false;
-        }
+        return_if!(*current != ticket || *state != SelectionReadbackTicketState::Staged => false);
         *state = SelectionReadbackTicketState::Submitted;
         true
     }
 
     pub(super) fn cancel(&mut self, ticket: SelectionReadbackTicket) -> bool {
-        if self.state(ticket) != Some(SelectionReadbackTicketState::Staged) {
-            return false;
-        }
+        return_if!(self.state(ticket) != Some(SelectionReadbackTicketState::Staged) => false);
         self.slots[ticket.slot] = None;
         true
     }
@@ -106,27 +96,17 @@ impl SelectionReadbackTickets {
     }
 
     pub(super) fn complete(&mut self, ticket: SelectionReadbackTicket) -> bool {
-        if self.state(ticket) != Some(SelectionReadbackTicketState::Submitted) {
-            return false;
-        }
+        return_if!(self.state(ticket) != Some(SelectionReadbackTicketState::Submitted) => false);
         self.slots[ticket.slot] = None;
         true
     }
 }
 
+#[derive(Default)]
 pub(super) struct SelectionReadbackRuntime {
     tickets: SelectionReadbackTickets,
     receivers: [Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>;
         SELECTION_READBACK_SLOTS],
-}
-
-impl Default for SelectionReadbackRuntime {
-    fn default() -> Self {
-        Self {
-            tickets: SelectionReadbackTickets::default(),
-            receivers: [None, None],
-        }
-    }
 }
 
 /// GPU resources kept alive until the render pass consumes the indirect list.
@@ -177,9 +157,7 @@ impl GpuLodDrawResources {
             .selection_readback
             .lock()
             .expect("LOD selection readback mutex poisoned");
-        if !runtime.tickets.mark_submitted(ticket) {
-            return false;
-        }
+        return_if!(!runtime.tickets.mark_submitted(ticket) => false);
         let (sender, receiver) = std::sync::mpsc::channel();
         self.selection_readbacks[ticket.slot].slice(..).map_async(
             wgpu::MapMode::Read,
@@ -197,9 +175,7 @@ impl GpuLodDrawResources {
             .selection_readback
             .lock()
             .expect("LOD selection readback mutex poisoned");
-        if runtime.receivers[ticket.slot].is_some() {
-            return false;
-        }
+        return_if!(runtime.receivers[ticket.slot].is_some() => false);
         runtime.tickets.cancel(ticket)
     }
 
@@ -214,21 +190,15 @@ impl GpuLodDrawResources {
             .selection_readback
             .lock()
             .map_err(|_| RenderError::readback("LOD selection readback mutex poisoned"))?;
-        let Some(ticket) = runtime.tickets.oldest_submitted() else {
-            return Ok(None);
-        };
+        let_or!(Some(ticket) = runtime.tickets.oldest_submitted() => return Ok(None));
         let slot = ticket.slot;
-        let Some(receiver) = runtime.receivers[slot].as_ref() else {
-            return Ok(None);
-        };
+        let_or!(Some(receiver) = runtime.receivers[slot].as_ref() => return Ok(None));
         match receiver.try_recv() {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 runtime.receivers[slot] = None;
                 runtime.tickets.complete(ticket);
-                return Err(RenderError::readback(format!(
-                    "LOD selection map failed: {error}"
-                )));
+                return Err(RenderError::readback(format_args!("LOD selection map failed: {error}")));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -239,10 +209,7 @@ impl GpuLodDrawResources {
         }
 
         let readback = &self.selection_readbacks[slot];
-        let mapped = readback.slice(..).get_mapped_range();
-        let result = self.parse_selection(&mapped);
-        drop(mapped);
-        readback.unmap();
+        let result = read_mapped(readback, &readback.slice(..), |data| self.parse_selection(data));
         runtime.receivers[slot] = None;
         runtime.tickets.complete(ticket);
         result.map(|selection| {
@@ -254,19 +221,16 @@ impl GpuLodDrawResources {
     }
 
     fn parse_selection(&self, mapped: &[u8]) -> RenderResult<LodSelectionResult> {
-        if mapped.len() != self.selection_readback_size() as usize {
-            return Err(RenderError::readback("LOD selection readback size drift"));
-        }
+        reject_if!(mapped.len() != self.selection_readback_size() as usize =>
+            RenderError::readback("LOD selection readback size drift"));
         let header_bytes = std::mem::size_of::<OutputHeader>();
         let header = bytemuck::pod_read_unaligned::<OutputHeader>(&mapped[..header_bytes]);
         let visible_count = header.visible_count.min(self.max_draw_count) as usize;
         let tile_size = std::mem::size_of::<TileInfo>();
-        let visible_tiles = (0..visible_count)
-            .map(|index| {
-                let start = header_bytes + index * tile_size;
-                bytemuck::pod_read_unaligned::<TileInfo>(&mapped[start..start + tile_size])
-            })
-            .collect();
+        let visible_tiles = crate::util::map_collect(0..visible_count, |index| {
+            let start = header_bytes + index * tile_size;
+            bytemuck::pod_read_unaligned::<TileInfo>(&mapped[start..start + tile_size])
+        });
         Ok(LodSelectionResult {
             visible_tiles,
             total_triangles: header.total_triangles,

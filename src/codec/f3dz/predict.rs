@@ -1,5 +1,6 @@
 //! Deterministic lattice quantization and DEM predictors.
 
+use crate::core::error::OrError as _;
 use super::format::{
     PREDICTOR_LORENZO, PREDICTOR_ORDER_ZERO, PREDICTOR_PLANE, PREDICTOR_PREVIOUS_LOD,
 };
@@ -23,22 +24,13 @@ pub struct PlaneModel {
 }
 
 pub fn quantize_source(values: &[f32], step: f32, bound: f32) -> F3dzResult<Vec<QuantizedSample>> {
-    if !step.is_finite() || step <= 0.0 || !bound.is_finite() || bound < 0.0 {
-        return Err(F3dzError::InvalidArgument(
-            "quantization step/bound must be finite and positive".to_string(),
-        ));
-    }
+    reject_if!(!step.is_finite() || step <= 0.0 || !bound.is_finite() || bound < 0.0 =>
+        F3dzError::argument("quantization step/bound must be finite and positive"));
     let mut quantized = Vec::with_capacity(values.len());
     for (index, &value) in values.iter().enumerate() {
-        if value.is_nan() {
-            quantized.push(QuantizedSample::Nan(value.to_bits()));
-            continue;
-        }
-        if !value.is_finite() {
-            return Err(F3dzError::InvalidArgument(format!(
-                "infinite height at sample {index}"
-            )));
-        }
+        exit_if!(value.is_nan() => quantized.push(QuantizedSample::Nan(value.to_bits())); continue);
+        reject_if!(!value.is_finite() =>
+            F3dzError::InvalidArgument(format!("infinite height at sample {index}")));
         // Both operands are binary32 dyadic rationals. Compute their ratio and
         // round to nearest, ties-to-even with integer arithmetic so the stream
         // is independent of host floating-point division behavior.
@@ -74,10 +66,8 @@ pub fn quantize_source(values: &[f32], step: f32, bound: f32) -> F3dzResult<Vec<
         // The GPU decoder reserves i32::MIN as the "no causal value" marker in
         // workgroup memory. Preserve such a perfectly finite source through
         // the RAW escape instead of making the marker ambiguous.
-        if code == i32::MIN || !reconstructed.is_finite() || error > bound {
-            quantized.push(QuantizedSample::Raw(value.to_bits()));
-            continue;
-        }
+        exit_if!(code == i32::MIN || !reconstructed.is_finite() || error > bound =>
+            quantized.push(QuantizedSample::Raw(value.to_bits())); continue);
         quantized.push(QuantizedSample::Code(code));
     }
     Ok(quantized)
@@ -88,9 +78,7 @@ pub fn fit_least_squares_plane(
     width: usize,
     height: usize,
 ) -> PlaneModel {
-    if width == 0 || height == 0 || quantized.len() != width * height {
-        return PlaneModel::default();
-    }
+    return_if!(width == 0 || height == 0 || quantized.len() != width * height => PlaneModel::default());
     let mut n = 0i128;
     let mut sx = 0i128;
     let mut sy = 0i128;
@@ -100,39 +88,32 @@ pub fn fit_least_squares_plane(
     let mut sz = 0i128;
     let mut sxz = 0i128;
     let mut syz = 0i128;
-    for y in 0..height {
-        for x in 0..width {
-            let QuantizedSample::Code(z) = quantized[y * width + x] else {
-                continue;
-            };
-            let x = x as i128;
-            let y = y as i128;
-            let z = i128::from(z);
-            n += 1;
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            syy += y * y;
-            sxy += x * y;
-            sz += z;
-            sxz += x * z;
-            syz += y * z;
-        }
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        let_or!(QuantizedSample::Code(z) = quantized[y * width + x] => continue);
+        let x = x as i128;
+        let y = y as i128;
+        let z = i128::from(z);
+        n += 1;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+        sz += z;
+        sxz += x * z;
+        syz += y * z;
     }
-    if n == 0 {
-        return PlaneModel::default();
-    }
+    return_if!(n == 0 => PlaneModel::default());
     let matrix = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]];
     let rhs = [sxz, syz, sz];
     let determinant = det3(matrix);
-    if determinant == 0 {
-        return PlaneModel {
+    return_if!(determinant == 0 =>
+        PlaneModel {
             intercept: round_ratio_i128(sz, n)
                 .and_then(|value| i32::try_from(value).ok())
                 .unwrap_or_default(),
             ..PlaneModel::default()
-        };
-    }
+        });
     let x_num = det3([
         [rhs[0], matrix[0][1], matrix[0][2]],
         [rhs[1], matrix[1][1], matrix[1][2]],
@@ -162,17 +143,13 @@ pub fn encode_residual_tokens(
     plane: PlaneModel,
     previous: Option<&[QuantizedSample]>,
 ) -> F3dzResult<Vec<u32>> {
-    if width == 0 || !quantized.len().is_multiple_of(width) {
-        return Err(F3dzError::InvalidArgument(
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        width == 0 || !quantized.len().is_multiple_of(width) =>
             "invalid predictor grid dimensions".to_string(),
-        ));
-    }
-    if predictor_id == PREDICTOR_PREVIOUS_LOD
-        && previous.map(|values| values.len()) != Some(quantized.len())
-    {
-        return Err(F3dzError::InvalidArgument(
+        predictor_id == PREDICTOR_PREVIOUS_LOD
+            && previous.map(|values| values.len()) != Some(quantized.len()) =>
             "previous-LOD predictor requires a same-sized reconstructed base".to_string(),
-        ));
     }
     let mut reconstructed = vec![None; quantized.len()];
     let mut tokens = Vec::with_capacity(quantized.len());
@@ -184,8 +161,7 @@ pub fn encode_residual_tokens(
                 continue;
             }
             QuantizedSample::Raw(bits) => {
-                tokens.push(RAW_TOKEN);
-                tokens.push(bits);
+                push_each!(tokens; RAW_TOKEN, bits);
                 reconstructed[index] = None;
                 continue;
             }
@@ -201,11 +177,10 @@ pub fn encode_residual_tokens(
             F3dzError::InvalidArgument(format!("predictor residual overflow at sample {index}"))
         })?;
         let token = zigzag(residual);
-        if token >= RAW_TOKEN {
-            return Err(F3dzError::InvalidArgument(format!(
+        reject_if!(token >= RAW_TOKEN =>
+            F3dzError::InvalidArgument(format!(
                 "predictor residual at sample {index} collides with an escape token"
             )));
-        }
         tokens.push(token);
         reconstructed[index] = Some(value);
     }
@@ -219,18 +194,12 @@ pub fn decode_residual_tokens(
     plane: PlaneModel,
     previous: Option<&[QuantizedSample]>,
 ) -> F3dzResult<Vec<QuantizedSample>> {
-    if width == 0 {
-        return Err(F3dzError::InvalidArgument(
-            "invalid predictor grid dimensions".to_string(),
-        ));
-    }
+    reject_if!(
+        width == 0 => F3dzError::argument("invalid predictor grid dimensions")
+    );
     let mut reconstructed: Vec<Option<i32>> = Vec::with_capacity(tokens.len());
     let mut output = Vec::with_capacity(tokens.len());
-    let mut cursor = 0usize;
-    while cursor < tokens.len() {
-        let token = tokens[cursor];
-        cursor += 1;
-        let index = output.len();
+    for (index, (token, payload)) in residual_words(tokens).enumerate() {
         if token == NAN_TOKEN {
             let bits = f32::NAN.to_bits();
             reconstructed.push(None);
@@ -238,18 +207,16 @@ pub fn decode_residual_tokens(
             continue;
         }
         if token == RAW_TOKEN {
-            let bits = *tokens.get(cursor).ok_or_else(|| {
+            let bits = payload.ok_or_else(|| {
                 F3dzError::InvalidArgument(format!(
                     "escape token at sample {index} is missing its binary32 payload"
                 ))
             })?;
-            cursor += 1;
             let value = f32::from_bits(bits);
-            if !value.is_finite() {
-                return Err(F3dzError::InvalidArgument(format!(
+            reject_if!(!value.is_finite() =>
+                F3dzError::InvalidArgument(format!(
                     "raw escape at sample {index} carries non-finite bits"
                 )));
-            }
             reconstructed.push(None);
             output.push(QuantizedSample::Raw(bits));
             continue;
@@ -257,24 +224,17 @@ pub fn decode_residual_tokens(
         let predicted = predict(predictor_id, &reconstructed, width, index, plane, previous)?;
         let value = i64::from(predicted) + i64::from(unzigzag(token));
         let value = i32::try_from(value).map_err(|_| {
-            F3dzError::InvalidArgument(format!(
-                "reconstructed lattice value overflow at sample {index}"
-            ))
+            F3dzError::argument(format_args!("reconstructed lattice value overflow at sample {index}"))
         })?;
         reconstructed.push(Some(value));
         output.push(QuantizedSample::Code(value));
     }
-    if !output.len().is_multiple_of(width) {
-        return Err(F3dzError::InvalidArgument(
-            "decoded predictor grid is not row-aligned".to_string(),
-        ));
-    }
-    if predictor_id == PREDICTOR_PREVIOUS_LOD
-        && previous.map(|values| values.len()) != Some(output.len())
-    {
-        return Err(F3dzError::InvalidArgument(
+    reject_if! {
+        via F3dzError::InvalidArgument;
+        !output.len().is_multiple_of(width) => "decoded predictor grid is not row-aligned".to_string(),
+        predictor_id == PREDICTOR_PREVIOUS_LOD
+            && previous.map(|values| values.len()) != Some(output.len()) =>
             "previous-LOD predictor requires a same-sized reconstructed base".to_string(),
-        ));
     }
     Ok(output)
 }
@@ -289,6 +249,24 @@ pub fn reconstruct_values(quantized: &[QuantizedSample], step: f32) -> Vec<f32> 
         .collect()
 }
 
+/// Read each residual or sentinel with its raw binary32 word, when present.
+fn residual_words(tokens: &[u32]) -> impl Iterator<Item = (u32, Option<u32>)> + '_ {
+    let mut words = tokens.iter().copied();
+    std::iter::from_fn(move || {
+        let token = words.next()?;
+        let payload = select_value!(token == RAW_TOKEN => words.next(); otherwise None);
+        Some((token, payload))
+    })
+}
+
+fn residual_samples(tokens: &[u32]) -> impl Iterator<Item = F3dzResult<(u32, Option<u32>)>> + '_ {
+    residual_words(tokens).map(|(token, payload)| {
+        reject_if!(token == RAW_TOKEN && payload.is_none() =>
+            F3dzError::argument("RAW token is missing its binary32 payload"));
+        Ok((token, payload))
+    })
+}
+
 /// Pack predictor tokens into the byte stream consumed by rANS.
 ///
 /// Each logical sample begins with a canonical unsigned LEB128 value:
@@ -299,28 +277,11 @@ pub fn reconstruct_values(quantized: &[QuantizedSample], step: f32) -> Vec<f32> 
 /// the spatial coherence available to an otherwise static entropy model.
 pub(crate) fn pack_residual_tokens(tokens: &[u32]) -> F3dzResult<Vec<u8>> {
     let mut samples = Vec::with_capacity(tokens.len());
-    let mut cursor = 0usize;
-    while cursor < tokens.len() {
-        let token = tokens[cursor];
-        cursor += 1;
-        match token {
-            NAN_TOKEN => samples.push((NAN_TOKEN, None)),
-            RAW_TOKEN => {
-                let bits = *tokens.get(cursor).ok_or_else(|| {
-                    F3dzError::InvalidArgument(
-                        "RAW token is missing its binary32 payload".to_string(),
-                    )
-                })?;
-                cursor += 1;
-                if !f32::from_bits(bits).is_finite() {
-                    return Err(F3dzError::InvalidArgument(
-                        "RAW token carries non-finite binary32 bits".to_string(),
-                    ));
-                }
-                samples.push((RAW_TOKEN, Some(bits)));
-            }
-            residual => samples.push((residual, None)),
-        }
+    for sample in residual_samples(tokens) {
+        let (token, payload) = sample?;
+        reject_if!(payload.is_some_and(|bits| !f32::from_bits(bits).is_finite()) =>
+            F3dzError::argument("RAW token carries non-finite binary32 bits"));
+        samples.push((token, payload));
     }
     let mut packed = Vec::with_capacity(samples.len());
     let mut sample = 0usize;
@@ -362,13 +323,9 @@ pub(crate) fn pack_residual_tokens(tokens: &[u32]) -> F3dzResult<Vec<u8>> {
 pub(crate) fn pack_direct_residual_tokens(tokens: &[u32]) -> Option<Vec<u8>> {
     let mut packed = Vec::with_capacity(tokens.len());
     for &token in tokens {
-        if token >= RAW_TOKEN {
-            return None;
-        }
+        return_if!(token >= RAW_TOKEN => None);
         let mapped = token.checked_add(3)?;
-        if mapped > 0x7f {
-            return None;
-        }
+        return_if!(mapped > 0x7f => None);
         packed.push(mapped as u8);
     }
     Some(packed)
@@ -388,22 +345,19 @@ pub(crate) fn unpack_residual_tokens(packed: &[u8], sample_count: usize) -> F3dz
                 sample += 1;
             }
             1 => {
-                let end = cursor.checked_add(4).ok_or_else(|| {
-                    F3dzError::InvalidArgument("RAW payload range overflow".to_string())
-                })?;
+                let end = cursor.checked_add(4)
+                    .or_message(F3dzError::InvalidArgument, "RAW payload range overflow")?;
                 let bytes = packed.get(cursor..end).ok_or_else(|| {
                     F3dzError::InvalidArgument(format!(
                         "sample {sample} RAW token is missing its binary32 payload"
                     ))
                 })?;
                 let bits = u32::from_le_bytes(bytes.try_into().unwrap());
-                if !f32::from_bits(bits).is_finite() {
-                    return Err(F3dzError::InvalidArgument(format!(
+                reject_if!(!f32::from_bits(bits).is_finite() =>
+                    F3dzError::InvalidArgument(format!(
                         "sample {sample} RAW token carries non-finite bits"
                     )));
-                }
-                tokens.push(RAW_TOKEN);
-                tokens.push(bits);
+                push_each!(tokens; RAW_TOKEN, bits);
                 cursor = end;
                 sample += 1;
             }
@@ -414,21 +368,13 @@ pub(crate) fn unpack_residual_tokens(packed: &[u8], sample_count: usize) -> F3dz
                 let run_length = read_uleb128(packed, &mut cursor).map_err(|reason| {
                     F3dzError::InvalidArgument(format!("sample {sample} run length: {reason}"))
                 })? as usize;
-                if run_length < 4 || run_length > sample_count - sample {
-                    return Err(F3dzError::InvalidArgument(format!(
-                        "sample {sample} run length {run_length} is invalid"
-                    )));
+                reject_if! {
+                    via F3dzError::InvalidArgument;
+                    run_length < 4 || run_length > sample_count - sample =>
+                        format!("sample {sample} run length {run_length} is invalid"),
+                    run_code >= RAW_TOKEN => format!("sample {sample} run code {run_code} is invalid"),
                 }
-                if run_code >= RAW_TOKEN {
-                    return Err(F3dzError::InvalidArgument(format!(
-                        "sample {sample} run code {run_code} is invalid"
-                    )));
-                }
-                let token = if run_code == 0 {
-                    NAN_TOKEN
-                } else {
-                    run_code - 1
-                };
+                let token = select_value!(run_code == 0 => NAN_TOKEN; otherwise run_code - 1);
                 tokens.extend(std::iter::repeat_n(token, run_length));
                 sample += run_length;
             }
@@ -438,12 +384,8 @@ pub(crate) fn unpack_residual_tokens(packed: &[u8], sample_count: usize) -> F3dz
             }
         }
     }
-    if cursor != packed.len() {
-        return Err(F3dzError::InvalidArgument(format!(
-            "token stream has {} trailing bytes",
-            packed.len() - cursor
-        )));
-    }
+    reject_if!(cursor != packed.len() =>
+        F3dzError::InvalidArgument(format!("token stream has {} trailing bytes", packed.len() - cursor)));
     Ok(tokens)
 }
 
@@ -454,79 +396,40 @@ pub(crate) fn unpack_residual_tokens(packed: &[u8], sample_count: usize) -> F3dz
 /// a redundant factor of ten in every residual.
 pub(crate) fn normalize_residual_tokens(tokens: &[u32]) -> F3dzResult<(u32, Vec<u32>)> {
     let mut scale = 0u32;
-    let mut cursor = 0usize;
-    while cursor < tokens.len() {
-        let token = tokens[cursor];
-        cursor += 1;
-        match token {
-            NAN_TOKEN => {}
-            RAW_TOKEN => {
-                if cursor >= tokens.len() {
-                    return Err(F3dzError::InvalidArgument(
-                        "RAW token is missing its binary32 payload".to_string(),
-                    ));
-                }
-                cursor += 1;
-            }
-            residual => {
-                scale = gcd(scale, unzigzag(residual).unsigned_abs());
-            }
-        }
+    for sample in residual_samples(tokens) {
+        let (token, _) = sample?;
+        apply_if!(token < RAW_TOKEN => scale = gcd(scale, unzigzag(token).unsigned_abs()))
     }
     let scale = scale.max(1);
-    let mut normalized = Vec::with_capacity(tokens.len());
-    cursor = 0;
-    while cursor < tokens.len() {
-        let token = tokens[cursor];
-        cursor += 1;
-        match token {
-            NAN_TOKEN => normalized.push(NAN_TOKEN),
-            RAW_TOKEN => {
-                normalized.push(RAW_TOKEN);
-                normalized.push(tokens[cursor]);
-                cursor += 1;
-            }
-            residual => normalized.push(zigzag(unzigzag(residual) / scale as i32)),
-        }
-    }
+    let normalized = rescale_residuals(tokens, |value| Ok(value / scale as i32))?;
     Ok((scale, normalized))
 }
 
-pub(crate) fn denormalize_residual_tokens(tokens: &[u32], scale: u32) -> F3dzResult<Vec<u32>> {
-    if scale == 0 || scale > i32::MAX as u32 {
-        return Err(F3dzError::InvalidArgument(format!(
-            "invalid residual scale {scale}"
-        )));
-    }
-    let mut restored = Vec::with_capacity(tokens.len());
-    let mut cursor = 0usize;
-    while cursor < tokens.len() {
-        let token = tokens[cursor];
-        cursor += 1;
-        match token {
-            NAN_TOKEN => restored.push(NAN_TOKEN),
-            RAW_TOKEN => {
-                let bits = *tokens.get(cursor).ok_or_else(|| {
-                    F3dzError::InvalidArgument(
-                        "RAW token is missing its binary32 payload".to_string(),
-                    )
-                })?;
-                restored.push(RAW_TOKEN);
-                restored.push(bits);
-                cursor += 1;
-            }
-            residual => {
-                let value = i64::from(unzigzag(residual)) * i64::from(scale);
-                let value = i32::try_from(value).map_err(|_| {
-                    F3dzError::InvalidArgument(
-                        "scaled predictor residual overflows i32".to_string(),
-                    )
-                })?;
-                restored.push(zigzag(value));
-            }
+fn rescale_residuals(
+    tokens: &[u32],
+    transform: impl Fn(i32) -> F3dzResult<i32>,
+) -> F3dzResult<Vec<u32>> {
+    let mut result = Vec::with_capacity(tokens.len());
+    for sample in residual_samples(tokens) {
+        let (token, payload) = sample?;
+        if let Some(bits) = payload {
+            result.extend([RAW_TOKEN, bits]);
+        } else if token == NAN_TOKEN {
+            result.push(NAN_TOKEN);
+        } else {
+            result.push(zigzag(transform(unzigzag(token))?));
         }
     }
-    Ok(restored)
+    Ok(result)
+}
+
+pub(crate) fn denormalize_residual_tokens(tokens: &[u32], scale: u32) -> F3dzResult<Vec<u32>> {
+    reject_if!(scale == 0 || scale > i32::MAX as u32 =>
+        F3dzError::InvalidArgument(format!("invalid residual scale {scale}")));
+    rescale_residuals(tokens, |residual| {
+        residual.checked_mul(scale as i32)
+            .or_message(F3dzError::InvalidArgument, "scaled predictor residual overflows i32")
+    })
 }
 
 /// Prove that a Lorenzo page is exactly reconstructible by a horizontal
@@ -542,38 +445,27 @@ pub(crate) fn lorenzo_prefix_safe(
     width: usize,
     expected: &[QuantizedSample],
 ) -> bool {
-    if width == 0
-        || expected.is_empty()
-        || !expected.len().is_multiple_of(width)
-        || residual_tokens.len() != expected.len()
-    {
-        return false;
+    return_if! {
+        width == 0
+            || expected.is_empty()
+            || !expected.len().is_multiple_of(width)
+            || residual_tokens.len() != expected.len() => false,
     }
     let mut prefix = Vec::with_capacity(residual_tokens.len());
     for &token in residual_tokens {
-        if token >= RAW_TOKEN {
-            return false;
-        }
+        return_if!(token >= RAW_TOKEN => false);
         prefix.push(unzigzag(token));
     }
     let height = expected.len() / width;
-    for y in 0..height {
-        for x in 1..width {
-            let index = y * width + x;
-            let Some(value) = prefix[index].checked_add(prefix[index - 1]) else {
-                return false;
-            };
-            prefix[index] = value;
-        }
+    for (y, x) in crate::util::grid_indices(0..height, 1..width) {
+        let index = y * width + x;
+        let_or!(Some(value) = prefix[index].checked_add(prefix[index - 1]) => return false);
+        prefix[index] = value;
     }
-    for x in 0..width {
-        for y in 1..height {
-            let index = y * width + x;
-            let Some(value) = prefix[index].checked_add(prefix[index - width]) else {
-                return false;
-            };
-            prefix[index] = value;
-        }
+    for (x, y) in crate::util::grid_indices(0..width, 1..height) {
+        let index = y * width + x;
+        let_or!(Some(value) = prefix[index].checked_add(prefix[index - width]) => return false);
+        prefix[index] = value;
     }
     prefix.iter().zip(expected).all(
         |(&actual, expected)| matches!(expected, QuantizedSample::Code(value) if *value == actual),
@@ -593,10 +485,7 @@ fn write_uleb128(mut value: u32, out: &mut Vec<u8>) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
+        exit_if!(value == 0 => out.push(byte); return);
         out.push(byte | 0x80);
     }
 }
@@ -606,14 +495,10 @@ fn read_uleb128(data: &[u8], cursor: &mut usize) -> Result<u32, &'static str> {
     for byte_index in 0..5 {
         let byte = *data.get(*cursor).ok_or("truncated unsigned LEB128")?;
         *cursor += 1;
-        if byte_index == 4 && byte > 0x0f {
-            return Err("unsigned LEB128 overflows u32");
-        }
+        reject_if!(byte_index == 4 && byte > 0x0f => "unsigned LEB128 overflows u32");
         value |= u32::from(byte & 0x7f) << (byte_index * 7);
         if byte & 0x80 == 0 {
-            if byte_index > 0 && byte == 0 {
-                return Err("unsigned LEB128 is not minimally encoded");
-            }
+            reject_if!(byte_index > 0 && byte == 0 => "unsigned LEB128 is not minimally encoded");
             return Ok(value);
         }
     }
@@ -637,9 +522,7 @@ fn predict(
                 + i64::from(plane.y_slope) * y
                 + i64::from(plane.intercept);
             i32::try_from(prediction).map_err(|_| {
-                F3dzError::InvalidArgument(format!(
-                    "least-squares plane overflows at sample {index}"
-                ))
+                F3dzError::argument(format_args!("least-squares plane overflows at sample {index}"))
             })
         }
         PREDICTOR_PREVIOUS_LOD => {
@@ -658,9 +541,7 @@ fn predict(
             }
         }
         PREDICTOR_ORDER_ZERO => Ok(0),
-        other => Err(F3dzError::InvalidArgument(format!(
-            "unknown predictor id {other}"
-        ))),
+        other => Err(F3dzError::argument(format_args!("unknown predictor id {other}"))),
     }
 }
 
@@ -704,9 +585,7 @@ fn coefficient_i32(numerator: i128, denominator: i128) -> i32 {
 }
 
 fn round_ratio_i128(numerator: i128, denominator: i128) -> Option<i128> {
-    if denominator == 0 {
-        return None;
-    }
+    return_if!(denominator == 0 => None);
     let negative = (numerator < 0) ^ (denominator < 0);
     let numerator = numerator.unsigned_abs();
     let denominator = denominator.unsigned_abs();
@@ -725,11 +604,9 @@ fn round_ratio_i128(numerator: i128, denominator: i128) -> Option<i128> {
 fn round_f32_ratio_ties_even(value: f32, step: f32) -> Option<i32> {
     let (value_negative, value_mantissa, value_exponent) = f32_dyadic(value)?;
     let (_, step_mantissa, step_exponent) = f32_dyadic(step)?;
-    if step_mantissa == 0 {
-        return None;
-    }
-    if value_mantissa == 0 {
-        return Some(0);
+    return_if! {
+        step_mantissa == 0 => None,
+        value_mantissa == 0 => Some(0),
     }
     let exponent_delta = value_exponent - step_exponent;
     let (numerator, denominator) = if exponent_delta >= 0 {
@@ -740,9 +617,7 @@ fn round_f32_ratio_ties_even(value: f32, step: f32) -> Option<i32> {
         )
     } else {
         let shift = u32::try_from(-exponent_delta).ok()?;
-        if shift >= 128 {
-            return Some(0);
-        }
+        return_if!(shift >= 128 => Some(0));
         (
             u128::from(value_mantissa),
             u128::from(step_mantissa).checked_shl(shift)?,
@@ -767,17 +642,14 @@ fn round_f32_ratio_ties_even(value: f32, step: f32) -> Option<i32> {
 /// Return `(negative, mantissa, exponent)` such that
 /// `value == (-1)^negative * mantissa * 2^exponent`.
 fn f32_dyadic(value: f32) -> Option<(bool, u32, i32)> {
-    if !value.is_finite() {
-        return None;
-    }
+    return_if!(!value.is_finite() => None);
     let bits = value.to_bits();
     let negative = bits >> 31 != 0;
     let exponent_bits = ((bits >> 23) & 0xff) as i32;
     let fraction = bits & 0x7f_ffff;
-    if exponent_bits == 0 {
-        Some((negative, fraction, -149))
-    } else {
-        Some((negative, (1 << 23) | fraction, exponent_bits - 127 - 23))
+    select_value! {
+        exponent_bits == 0 => Some((negative, fraction, -149));
+        otherwise Some((negative, (1 << 23) | fraction, exponent_bits - 127 - 23)),
     }
 }
 

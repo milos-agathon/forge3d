@@ -79,10 +79,7 @@ pub fn push_text_3x5(
     color: [f32; 4],
 ) -> f32 {
     for ch in text.chars() {
-        if ch == ' ' {
-            x += 2.0 * scale;
-            continue;
-        }
+        exit_if!(ch == ' ' => x += 2.0 * scale; continue);
         x += push_char_3x5(inst, x, y, scale, ch, color);
     }
     x
@@ -111,64 +108,29 @@ pub fn push_digit(
     let w = 10.0 * scale; // char width
     let h = 18.0 * scale; // char height
     let mut seg = |a: bool, b: bool, c: bool, d: bool, e: bool, f: bool, g: bool, dp: bool| {
-        if a {
-            push_rect(inst, x + thick, y, x + w - thick, y + thick, color);
-        }
-        if b {
-            push_rect(
-                inst,
-                x + w - thick,
-                y + thick,
-                x + w,
-                y + h / 2.0 - thick,
-                color,
-            );
-        }
-        if c {
-            push_rect(
-                inst,
-                x + w - thick,
-                y + h / 2.0 + thick,
-                x + w,
-                y + h - thick,
-                color,
-            );
-        }
-        if d {
-            push_rect(inst, x + thick, y + h - thick, x + w - thick, y + h, color);
-        }
-        if e {
-            push_rect(
-                inst,
-                x,
-                y + h / 2.0 + thick,
-                x + thick,
-                y + h - thick,
-                color,
-            );
-        }
-        if f {
-            push_rect(inst, x, y + thick, x + thick, y + h / 2.0 - thick, color);
-        }
-        if g {
-            push_rect(
+        apply_if! {
+            a => push_rect(inst, x + thick, y, x + w - thick, y + thick, color),
+            b => push_rect(inst, x + w - thick, y + thick, x + w, y + h / 2.0 - thick, color),
+            c => push_rect(inst, x + w - thick, y + h / 2.0 + thick, x + w, y + h - thick, color),
+            d => push_rect(inst, x + thick, y + h - thick, x + w - thick, y + h, color),
+            e => push_rect(inst, x, y + h / 2.0 + thick, x + thick, y + h - thick, color),
+            f => push_rect(inst, x, y + thick, x + thick, y + h / 2.0 - thick, color),
+            g => push_rect(
                 inst,
                 x + thick,
                 y + h / 2.0 - thick / 2.0,
                 x + w - thick,
                 y + h / 2.0 + thick / 2.0,
                 color,
-            );
-        }
-        if dp {
-            push_rect(
+            ),
+            dp => push_rect(
                 inst,
                 x + w + thick * 0.5,
                 y + h - thick * 1.5,
                 x + w + thick * 1.5,
                 y + h - thick * 0.5,
                 color,
-            );
+            ),
         }
     };
     match ch {
@@ -209,9 +171,7 @@ pub fn push_number(
     // Optionally truncate/limit total characters
     let mut count = 0usize;
     for ch in s.chars() {
-        if count >= digits + 1 {
-            break;
-        }
+        break_if!(count >= digits + 1);
         x += push_digit(inst, x, y, scale, ch, color);
         count += 1;
     }

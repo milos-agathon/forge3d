@@ -71,15 +71,10 @@ impl MaterialSet {
         blend_sharpness: f32,
     ) -> PyResult<Self> {
         validate_common_inputs(triplanar_scale, normal_strength, blend_sharpness)?;
-        if !(0.0..=1.0).contains(&metallic) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "metallic must be in [0, 1]",
-            ));
-        }
-        if !(0.04..=1.0).contains(&roughness) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "roughness must be in [0.04, 1.0]",
-            ));
+        reject_if! {
+            via pyo3::exceptions::PyValueError::new_err;
+            !(0.0..=1.0).contains(&metallic) => "metallic must be in [0, 1]",
+            !(0.04..=1.0).contains(&roughness) => "roughness must be in [0.04, 1.0]",
         }
 
         let color = glam::Vec3::new(base_color.0, base_color.1, base_color.2);
@@ -136,20 +131,11 @@ fn validate_common_inputs(
     normal_strength: f32,
     blend_sharpness: f32,
 ) -> PyResult<()> {
-    if triplanar_scale <= 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "triplanar_scale must be > 0",
-        ));
-    }
-    if normal_strength < 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "normal_strength must be >= 0",
-        ));
-    }
-    if blend_sharpness <= 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "blend_sharpness must be > 0",
-        ));
+    reject_if! {
+        via pyo3::exceptions::PyValueError::new_err;
+        triplanar_scale <= 0.0 => "triplanar_scale must be > 0",
+        normal_strength < 0.0 => "normal_strength must be >= 0",
+        blend_sharpness <= 0.0 => "blend_sharpness must be > 0",
     }
     Ok(())
 }

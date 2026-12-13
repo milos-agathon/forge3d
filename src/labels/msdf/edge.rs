@@ -1,5 +1,5 @@
-use lyon_geom::{CubicBezierSegment, LineSegment, QuadraticBezierSegment};
-use lyon_path::{math::Point, Event, Path};
+use crate::labels::font::outline::{command_points, for_each_segment, GlyphTransform};
+use lyon_path::{iterator::PathIterator, math::Point, Event, Path};
 
 pub const CYAN: u8 = 0b110;
 pub const MAGENTA: u8 = 0b101;
@@ -32,29 +32,22 @@ pub fn contour_orientation(contour: &Contour) -> f32 {
 
 fn normalized(vector: Point) -> Point {
     let length = vector.x.hypot(vector.y);
-    if length == 0.0 {
-        Point::new(0.0, 0.0)
-    } else {
-        Point::new(vector.x / length, vector.y / length)
-    }
+    select_value!(length == 0.0 =>
+        Point::new(0.0, 0.0); otherwise Point::new(vector.x / length, vector.y / length))
 }
 
 pub fn sharp_corners(contour: &Contour) -> Vec<usize> {
     let count = contour.points.len().saturating_sub(1);
-    if count < 2 {
-        return Vec::new();
-    }
+    return_if!(count < 2 => Vec::new());
     let threshold = CORNER_ANGLE_RADIANS.cos();
-    (0..count)
-        .filter(|&index| {
-            let previous = contour.points[(index + count - 1) % count];
-            let vertex = contour.points[index];
-            let next = contour.points[(index + 1) % count];
-            let incoming = normalized(Point::new(vertex.x - previous.x, vertex.y - previous.y));
-            let outgoing = normalized(Point::new(next.x - vertex.x, next.y - vertex.y));
-            incoming.x * outgoing.x + incoming.y * outgoing.y < threshold
-        })
-        .collect()
+    crate::util::filter_collect(0..count, |&index| {
+        let previous = contour.points[(index + count - 1) % count];
+        let vertex = contour.points[index];
+        let next = contour.points[(index + 1) % count];
+        let incoming = normalized(Point::new(vertex.x - previous.x, vertex.y - previous.y));
+        let outgoing = normalized(Point::new(next.x - vertex.x, next.y - vertex.y));
+        incoming.x * outgoing.x + incoming.y * outgoing.y < threshold
+    })
 }
 
 fn compare_points(left: Point, right: Point) -> std::cmp::Ordering {
@@ -80,9 +73,7 @@ fn canonical_index(contour: &Contour, candidates: &[usize]) -> usize {
 }
 
 fn span_colors(count: usize, phase: usize) -> Vec<u8> {
-    let mut colors = (0..count)
-        .map(|index| COLORS[(phase + index) % COLORS.len()])
-        .collect::<Vec<_>>();
+    let mut colors = crate::util::map_vec(0..count, |index| COLORS[(phase + index) % COLORS.len()]);
     if count > 1 && colors.first() == colors.last() {
         let first = colors[0];
         let previous = colors[count - 2];
@@ -98,23 +89,16 @@ fn span_colors(count: usize, phase: usize) -> Vec<u8> {
 fn color_edges_with_phase(contour: &Contour, phase: usize) -> Vec<Edge> {
     let corners = sharp_corners(contour);
     let count = contour.points.len().saturating_sub(1);
-    if count == 0 {
-        return Vec::new();
-    }
+    return_if!(count == 0 => Vec::new());
     let winding = contour_orientation(contour).signum();
     let winding = if winding == 0.0 { 1.0 } else { winding };
-    if corners.is_empty() {
-        return contour
-            .points
-            .windows(2)
-            .map(|points| Edge {
-                from: points[0],
-                to: points[1],
-                color: CYAN | MAGENTA | YELLOW,
-                winding,
-            })
-            .collect();
-    }
+    return_if!(corners.is_empty() =>
+        crate::util::map_collect(contour.points.windows(2), |points| Edge {
+            from: points[0],
+            to: points[1],
+            color: CYAN | MAGENTA | YELLOW,
+            winding,
+        }));
 
     let start = canonical_index(contour, &corners);
     let colors = if corners.len() == 1 {
@@ -125,33 +109,26 @@ fn color_edges_with_phase(contour: &Contour, phase: usize) -> Vec<Edge> {
     } else {
         span_colors(corners.len(), phase)
     };
-    let mut corner_offsets = corners
-        .iter()
-        .map(|&corner| (corner + count - start) % count)
-        .collect::<Vec<_>>();
+    let mut corner_offsets =
+        crate::util::map_vec(corners.iter(), |&corner| (corner + count - start) % count);
     corner_offsets.sort_unstable();
 
-    contour
-        .points
-        .windows(2)
-        .enumerate()
-        .map(|(index, points)| {
-            let offset = (index + count - start) % count;
-            let span = if corners.len() == 1 {
-                (offset * colors.len() / count).min(colors.len() - 1)
-            } else {
-                corner_offsets
-                    .partition_point(|&corner_offset| corner_offset <= offset)
-                    .saturating_sub(1)
-            };
-            Edge {
-                from: points[0],
-                to: points[1],
-                color: colors[span],
-                winding,
-            }
-        })
-        .collect()
+    crate::util::map_collect(contour.points.windows(2).enumerate(), |(index, points)| {
+        let offset = (index + count - start) % count;
+        let span = if corners.len() == 1 {
+            (offset * colors.len() / count).min(colors.len() - 1)
+        } else {
+            corner_offsets
+                .partition_point(|&corner_offset| corner_offset <= offset)
+                .saturating_sub(1)
+        };
+        Edge {
+            from: points[0],
+            to: points[1],
+            color: colors[span],
+            winding,
+        }
+    })
 }
 
 pub fn color_edges(contour: &Contour) -> Vec<Edge> {
@@ -162,21 +139,16 @@ pub fn color_edges(contour: &Contour) -> Vec<Edge> {
 pub fn color_contours(contours: &[Contour]) -> Vec<Edge> {
     let mut ordered = contours.iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
-        let left_index = canonical_index(
-            left,
-            &(0..left.points.len().saturating_sub(1)).collect::<Vec<_>>(),
-        );
-        let right_index = canonical_index(
-            right,
-            &(0..right.points.len().saturating_sub(1)).collect::<Vec<_>>(),
-        );
+        repeat_calls! { bind [function canonical_index];
+            left_index => (left, &(0..left.points.len().saturating_sub(1)).collect::<Vec<_>>()),
+            right_index => (right, &(0..right.points.len().saturating_sub(1)).collect::<Vec<_>>()),
+        };
         compare_points(left.points[left_index], right.points[right_index])
     });
-    ordered
-        .into_iter()
-        .enumerate()
-        .flat_map(|(index, contour)| color_edges_with_phase(contour, index % COLORS.len()))
-        .collect()
+    crate::util::flat_map_collect(
+        ordered.into_iter().enumerate(),
+        |(index, contour)| color_edges_with_phase(contour, index % COLORS.len()),
+    )
 }
 
 pub fn flatten_path(path: &Path, scale: f32, offset: Point) -> Vec<Contour> {
@@ -190,98 +162,32 @@ pub(crate) fn flatten_path_with_tolerance(
     offset: Point,
     tolerance: f32,
 ) -> Vec<Contour> {
-    let transform =
-        |point: Point| Point::new(offset.x + point.x * scale, offset.y + point.y * scale);
+    let transform = GlyphTransform { scale, offset };
     let coordinate_scale = path
         .iter()
-        .map(|event| match event {
-            Event::Begin { at } => at.x.abs().max(at.y.abs()),
-            Event::Line { from, to }
-            | Event::End {
-                last: from,
-                first: to,
-                ..
-            } => from
-                .x
-                .abs()
-                .max(from.y.abs())
-                .max(to.x.abs())
-                .max(to.y.abs()),
-            Event::Quadratic { from, ctrl, to } => from
-                .x
-                .abs()
-                .max(from.y.abs())
-                .max(ctrl.x.abs())
-                .max(ctrl.y.abs())
-                .max(to.x.abs())
-                .max(to.y.abs()),
-            Event::Cubic {
-                from,
-                ctrl1,
-                ctrl2,
-                to,
-            } => from
-                .x
-                .abs()
-                .max(from.y.abs())
-                .max(ctrl1.x.abs())
-                .max(ctrl1.y.abs())
-                .max(ctrl2.x.abs())
-                .max(ctrl2.y.abs())
-                .max(to.x.abs())
-                .max(to.y.abs()),
-        })
-        .fold(1.0f32, f32::max)
+        .flat_map(command_points)
+        .fold(1.0f32, |extent, p| extent.max(p.x.abs()).max(p.y.abs()))
         * scale.abs();
     let tolerance = tolerance.max(coordinate_scale.max(1.0) * f32::EPSILON);
     let mut contours = Vec::new();
     let mut points = Vec::new();
-    for event in path.iter() {
+    for event in path.iter().transformed(&transform) {
         match event {
             Event::Begin { at } => {
-                if !points.is_empty() {
+                apply_if!(!points.is_empty() =>
                     contours.push(Contour {
                         points: std::mem::take(&mut points),
-                    });
-                }
-                points.push(transform(at));
+                    }));
+                points.push(at);
             }
-            Event::Line { to, .. } => points.push(transform(to)),
-            Event::Quadratic { from, ctrl, to } => {
-                QuadraticBezierSegment {
-                    from: transform(from),
-                    ctrl: transform(ctrl),
-                    to: transform(to),
-                }
-                .for_each_flattened(tolerance, &mut |line: &LineSegment<f32>| {
-                    points.push(line.to)
-                });
-            }
-            Event::Cubic {
-                from,
-                ctrl1,
-                ctrl2,
-                to,
-            } => CubicBezierSegment {
-                from: transform(from),
-                ctrl1: transform(ctrl1),
-                ctrl2: transform(ctrl2),
-                to: transform(to),
-            }
-            .for_each_flattened(tolerance, &mut |line: &LineSegment<f32>| {
-                points.push(line.to)
-            }),
             Event::End { first, close, .. } => {
-                let first = transform(first);
-                if close && points.last().copied() != Some(first) {
-                    points.push(first);
-                }
-                if !points.is_empty() {
+                apply_if!(close && points.last().copied() != Some(first) => points.push(first));
+                apply_if!(!points.is_empty() =>
                     contours.push(Contour {
                         points: std::mem::take(&mut points),
-                    });
-                }
+                    }));
             }
+            _ => for_each_segment(event, tolerance, |line| points.push(line.to)),
         }
     }
     contours

@@ -5,15 +5,18 @@ require an explicit caller-supplied transform into that same contract.
 """
 from __future__ import annotations
 
+from os import PathLike
+
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Sequence, Any, TYPE_CHECKING
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from ._native import get_native_module
 from .animation import CameraAnimation, CameraKeyframe
 from .camera_rigs import TerrainClearance, _unwrap_keyframes
@@ -24,8 +27,7 @@ __all__ = ["Subject", "FramingSpec", "Shot", "ShotPlan", "CinemaInfeasible", "Ci
 
 def _canonical(value):
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("cinema artifacts require finite numbers")
+        _reject_if(not math.isfinite(value), "cinema artifacts require finite numbers")
         return 0.0 if value == 0.0 else value
     if isinstance(value, dict):
         return {str(k): _canonical(v) for k, v in value.items()}
@@ -56,9 +58,9 @@ def _number(value, name):
 
 class CinemaInfeasible(ValueError):
     """A binding constraint prevents a validated shot from being emitted."""
-    def __init__(self, diagnostic):
-        self.diagnostic = diagnostic
-        self.binding_constraint = diagnostic.get("binding_constraint", "spec")
+    def __init__(self, diagnostic: dict[str, Any]) -> None:
+        self.diagnostic: dict[str, Any] = diagnostic
+        self.binding_constraint: str = diagnostic.get("binding_constraint", "spec")
         super().__init__(_json(diagnostic))
 
 
@@ -71,15 +73,14 @@ class Subject:
     bounds: tuple[tuple[float, float, float], tuple[float, float, float]]
 
     def __post_init__(self):
-        if len(self.bounds) != 2:
-            raise ValueError("subject bounds must contain minimum and maximum")
+        _reject_if(len(self.bounds) != 2, "subject bounds must contain minimum and maximum")
         bounds = tuple(_numbers(p, 3, "subject corner") for p in self.bounds)
         if any(bounds[1][i] <= bounds[0][i] for i in range(3)):
             raise ValueError("subject bounds need positive extent in all three axes")
         object.__setattr__(self, "bounds", bounds)
 
     @classmethod
-    def point(cls, position, *, diameter: float):
+    def point(cls, position: Sequence[float], *, diameter: float) -> Subject:
         p = _numbers(position, 3, "subject point")
         diameter = _number(diameter, "diameter")
         if not math.isfinite(diameter) or diameter <= 0:
@@ -87,7 +88,7 @@ class Subject:
         return cls((tuple(v - diameter / 2 for v in p), tuple(v + diameter / 2 for v in p)))
 
     @classmethod
-    def from_lon_lat_height(cls, position, *, to_world: Callable, diameter: float):
+    def from_lon_lat_height(cls, position: Sequence[float], *, to_world: Callable, diameter: float) -> Subject:
         """Transform a declared geographic point; diameter is in world units."""
         p = _numbers(position, 3, "lon/lat/height")
         if not -180 <= p[0] <= 180 or not -90 <= p[1] <= 90:
@@ -95,10 +96,9 @@ class Subject:
         return cls.point(to_world(*p), diameter=diameter)
 
     @classmethod
-    def from_lon_lat_bounds(cls, bounds, *, to_world: Callable):
+    def from_lon_lat_bounds(cls, bounds: Sequence[Sequence[float]], *, to_world: Callable) -> Subject:
         """Enclose all eight transformed geographic AABB corners in world space."""
-        if len(bounds) != 2:
-            raise ValueError("geographic bounds require minimum and maximum")
+        _reject_if(len(bounds) != 2, "geographic bounds require minimum and maximum")
         lower, upper = (_numbers(p, 3, "geographic corner") for p in bounds)
         if any(a >= b for a, b in zip(lower, upper)):
             raise ValueError("geographic bounds must be ordered with positive extent")
@@ -123,8 +123,7 @@ class FramingSpec:
         band = _numbers(self.size_frac_band, 2, "size fraction band")
         if not (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1):
             raise ValueError("screen region must be an ordered unit rectangle")
-        if not 0 < band[0] < band[1] <= 1:
-            raise ValueError("size fraction band must be inside (0,1]")
+        _reject_if(not 0 < band[0] < band[1] <= 1, "size fraction band must be inside (0,1]")
         object.__setattr__(self, "region", region)
         object.__setattr__(self, "size_frac_band", band)
         for key in ("headroom", "fov_deg", "aspect"):
@@ -151,8 +150,7 @@ class Shot:
     max_refine_passes: int = TerrainClearance().max_refine_passes
 
     def __post_init__(self):
-        if self.kind not in ("reveal", "orbit", "flyover", "dolly"):
-            raise ValueError("unknown shot kind")
+        _reject_if(self.kind not in ("reveal", "orbit", "flyover", "dolly"), "unknown shot kind")
         if not isinstance(self.subject, Subject) or not isinstance(self.framing, FramingSpec):
             raise TypeError("shot requires Subject and FramingSpec")
         for key in ("duration_s", "clearance", "max_speed", "max_jerk"):
@@ -205,6 +203,9 @@ class ShotPlan:
     shots: tuple[Shot, ...]
     _artifact: str | None = None
 
+    if TYPE_CHECKING:
+        def __init__(self, shots: Sequence[Shot]) -> None: ...
+
     def __post_init__(self):
         shots = tuple(self.shots)
         if not shots or not all(isinstance(s, Shot) for s in shots):
@@ -212,16 +213,16 @@ class ShotPlan:
         object.__setattr__(self, "shots", shots)
 
     @property
-    def validation(self):
+    def validation(self) -> list[dict[str, Any]]:
         return [] if self._artifact is None else [s["validation"] for s in json.loads(self._artifact)["compiled"]]
 
     @property
-    def orbit_adjustments(self):
+    def orbit_adjustments(self) -> list[dict[str, Any] | None]:
         """Requested and effective orbit inputs, including exact joined starts."""
         return [] if self._artifact is None else [s.get("orbit_adjustments") for s in json.loads(self._artifact)["compiled"]]
 
     @property
-    def keyframes_json(self):
+    def keyframes_json(self) -> str:
         if self._artifact is None:
             raise CinemaNativeUnavailable("plan has not been solved and validated")
         return _json(json.loads(self._artifact)["keyframes"])
@@ -233,11 +234,11 @@ class ShotPlan:
         animation.replace_keyframes([CameraKeyframe(k["time"], k["phi"], k["theta"], k["radius"], k["fov"], target=tuple(k["target"])) for k in records])
         return animation
 
-    def to_json(self):
+    def to_json(self) -> str:
         return self._artifact or _json({"schema": "forge3d.shotplan/1", "shots": [asdict(s) for s in self.shots], "compiled": None, "keyframes": None, "terrain_sha256": None, "certificate_links": []})
 
     @classmethod
-    def from_json(cls, text: str):
+    def from_json(cls, text: str) -> ShotPlan:
         data = json.loads(text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"invalid {value}")))
         if set(data) != {"schema", "shots", "compiled", "keyframes", "terrain_sha256", "certificate_links"} or data["schema"] != "forge3d.shotplan/1":
             raise ValueError("unsupported shot plan schema")
@@ -266,13 +267,12 @@ class ShotPlan:
         data["shots"] = [asdict(s) for s in shots]
         return cls(tuple(shots), _json(data))
 
-    def validate(self, source: TerrainScatterSource):
+    def validate(self, source: TerrainScatterSource) -> list[dict[str, Any]]:
         if self._artifact is None:
             raise CinemaNativeUnavailable("unsolved shot plan")
         args, digest = _terrain(source)
         data = json.loads(self._artifact)
-        if digest != data["terrain_sha256"]:
-            raise ValueError("terrain differs from the compiled plan")
+        _reject_if(digest != data["terrain_sha256"], "terrain differs from the compiled plan")
         offset = 0.0
         reports = []
         for shot, compiled in zip(self.shots, data["compiled"]):
@@ -280,14 +280,13 @@ class ShotPlan:
             offset += shot.duration_s
         return reports
 
-    def link_certificate(self, path, *, pubkey, frame_time: float):
+    def link_certificate(self, path: str | PathLike[str], *, pubkey: bytes | str | PathLike[str], frame_time: float) -> ShotPlan:
         """Link an existing verified render certificate; never signs or rewrites it."""
         from .certificate import verify, payload_sha256
         frame_time = _number(frame_time, "frame_time")
         if self._artifact is None or not 0 <= frame_time <= sum(s.duration_s for s in self.shots):
             raise ValueError("certificate requires a solved plan and an in-range frame time")
-        if not verify(path, pubkey):
-            raise ValueError("render certificate verification failed")
+        _reject_if(not verify(path, pubkey), "render certificate verification failed")
         certificate = json.loads(Path(path).read_text(encoding="utf-8"))
         data = json.loads(self._artifact)
         # This is an artifact association, not a signature over this shot plan.

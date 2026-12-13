@@ -1,18 +1,18 @@
 //! P3.1-P3.2: COG HeightReader implementation.
 
-use super::cache::CogTileCache;
+use crate::core::error::error_string;
+use super::cache::{CogTileCache, CogTileCacheKey};
 use super::error::CogError;
 use super::ifd_parser::{
-    parse_cog_header, CogHeader, COMPRESSION_DEFLATE, COMPRESSION_DEFLATE_ALT, COMPRESSION_F3DZ,
+    parse_cog_header, CogHeader, IfdEntry, COMPRESSION_DEFLATE, COMPRESSION_DEFLATE_ALT, COMPRESSION_F3DZ,
     COMPRESSION_LZW, COMPRESSION_NONE, SAMPLE_FORMAT_FLOAT, SAMPLE_FORMAT_INT, SAMPLE_FORMAT_UINT,
     TIFF_PREDICTOR_HORIZONTAL, TIFF_PREDICTOR_NONE,
 };
 use super::range_reader::RangeReader;
-use crate::terrain::page_table::{HeightRead, HeightReader};
-use crate::terrain::tiling::TileBounds;
+use crate::terrain::{page_table::{HeightRead, HeightReader}, tiling::TileBounds};
+use crate::util::{bytes_at, decode_chunks};
 use glam::Vec2;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// COG-based height reader implementing the HeightReader trait.
 pub struct CogHeightReader {
@@ -35,11 +35,8 @@ pub struct HeightTileRequest {
 fn local_file_url_path(url: &str) -> String {
     let raw = url.strip_prefix("file://").unwrap_or(url);
     #[cfg(windows)]
-    let raw = if raw.as_bytes().get(2) == Some(&b':') && raw.starts_with('/') {
-        &raw[1..]
-    } else {
-        raw
-    };
+    let raw = select_value!(raw.as_bytes().get(2) == Some(&b':') && raw.starts_with('/') =>
+        &raw[1..]; otherwise raw);
     raw.to_string()
 }
 
@@ -98,17 +95,14 @@ fn validate_planetary_geography(
             let (model_x, model_y) = georef.pixel_to_model(pixel_x, pixel_y)?;
             let (lon, lat) =
                 crate::gis::crs::transform_point(model_x, model_y, &source, &wgs84).map_err(
-                    |error| {
-                        CogError::InvalidIfd(format!(
-                            "COG georeference cannot map to WGS84: {error}"
-                        ))
-                    },
+                    format_error!(block error => CogError::InvalidIfd;
+                        "COG georeference cannot map to WGS84: {error}"
+                    ),
                 )?;
-            if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
-                return Err(CogError::InvalidIfd(
+            reject_if!(!lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) =>
+                CogError::InvalidIfd(
                     "COG georeference produced invalid planetary longitude/latitude".to_string(),
                 ));
-            }
             min_lon = min_lon.min(lon);
             min_lat = min_lat.min(lat);
             max_lon = max_lon.max(lon);
@@ -121,9 +115,7 @@ fn validate_planetary_geography(
 /// A stored height sample is usable when it is finite, within any physical
 /// planetary elevation, and not the dataset's GDAL_NODATA sentinel.
 fn is_valid_height_sample(height: f32, nodata: Option<f64>) -> bool {
-    if !height.is_finite() || height.abs() >= 1.0e6 {
-        return false;
-    }
+    return_if!(!height.is_finite() || height.abs() >= 1.0e6 => false);
     match nodata {
         Some(sentinel) if sentinel.is_nan() => true,
         Some(sentinel) => f64::from(height) != sentinel && height != sentinel as f32,
@@ -157,11 +149,9 @@ impl CogHeightReader {
                     &self.wgs84_crs,
                     &self.source_crs,
                 )
-                .map_err(|error| {
-                    CogError::InvalidIfd(format!(
-                        "global height tile cannot transform into source CRS: {error}"
-                    ))
-                })?;
+                .map_err(format_error!(block error => CogError::InvalidIfd;
+                    "global height tile cannot transform into source CRS: {error}"
+                ))?;
                 let (pixel_x, pixel_y) = georef.model_to_pixel(model_x, model_y)?;
                 min_px = min_px.min(pixel_x);
                 min_py = min_py.min(pixel_y);
@@ -179,11 +169,8 @@ impl CogHeightReader {
             max_px.min(f64::from(full.width)),
             max_py.min(f64::from(full.height)),
         );
-        if clipped.0 >= clipped.2 || clipped.1 >= clipped.3 {
-            Ok(None)
-        } else {
-            Ok(Some(clipped))
-        }
+        select_value!(clipped.0 >= clipped.2 || clipped.1 >= clipped.3 =>
+            Ok(None); otherwise Ok(Some(clipped)))
     }
 
     /// Create a new COG height reader from a URL.
@@ -198,48 +185,7 @@ impl CogHeightReader {
         cache_dir: Option<PathBuf>,
         range_cache_budget_mb: u32,
     ) -> Result<Self, CogError> {
-        let range_cache_budget_bytes = range_cache_budget_mb as u64 * 1024 * 1024;
-        let reader = if url.starts_with("file://") {
-            let path = local_file_url_path(url);
-            RangeReader::new_local_with_cache_options(
-                &path,
-                range_cache_budget_bytes,
-                cache_dir,
-                range_cache_budget_bytes,
-            )?
-        } else {
-            RangeReader::new_with_cache_options(
-                url,
-                range_cache_budget_bytes,
-                cache_dir,
-                range_cache_budget_bytes,
-            )
-            .await?
-        };
-
-        let reader = Arc::new(reader);
-        let header = parse_cog_header(&reader).await?;
-        let (planetary_bounds, source_crs, wgs84_crs) = validate_planetary_geography(&header)?;
-        let cache = Arc::new(CogTileCache::new(cache_size_mb));
-
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("forge3d-cog-reader-io")
-                .enable_all()
-                .build()
-                .map_err(|error| CogError::HttpError(error.to_string()))?,
-        );
-
-        Ok(Self {
-            reader,
-            header,
-            cache,
-            runtime,
-            planetary_bounds,
-            source_crs,
-            wgs84_crs,
-        })
+        Self::open(url, cache_size_mb, cache_dir, range_cache_budget_mb, None).await
     }
 
     /// Create with an existing tokio runtime handle.
@@ -260,6 +206,23 @@ impl CogHeightReader {
         cache_dir: Option<PathBuf>,
         range_cache_budget_mb: u32,
     ) -> Result<Self, CogError> {
+        Self::open(
+            url,
+            cache_size_mb,
+            cache_dir,
+            range_cache_budget_mb,
+            Some(runtime),
+        )
+        .await
+    }
+
+    async fn open(
+        url: &str,
+        cache_size_mb: u32,
+        cache_dir: Option<PathBuf>,
+        range_cache_budget_mb: u32,
+        runtime: Option<Arc<tokio::runtime::Runtime>>,
+    ) -> Result<Self, CogError> {
         let range_cache_budget_bytes = range_cache_budget_mb as u64 * 1024 * 1024;
         let reader = if url.starts_with("file://") {
             let path = local_file_url_path(url);
@@ -284,6 +247,16 @@ impl CogHeightReader {
         let (planetary_bounds, source_crs, wgs84_crs) = validate_planetary_geography(&header)?;
         let cache = Arc::new(CogTileCache::new(cache_size_mb));
 
+        let runtime = value_or!(
+            runtime, runtime => Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("forge3d-cog-reader-io")
+                    .enable_all()
+                    .build()
+                    .map_err(|error| CogError::HttpError(error.to_string()))?,
+            ),
+        );
         Ok(Self {
             reader,
             header,
@@ -325,71 +298,11 @@ impl CogHeightReader {
         let ifd = self.header.select_ifd_for_lod(lod)?;
 
         let cache_key = (ifd.overview_level, tile_x, tile_y);
-        if let Some(cached) = self.cache.get(&cache_key) {
-            return Ok(cached);
-        }
+        apply_if!(let Some(cached) = self.cache.get(&cache_key) => return Ok(cached));
 
-        let tile_idx = ifd
-            .tile_index(tile_x, tile_y)
-            .ok_or(CogError::TileNotFound {
-                x: tile_x,
-                y: tile_y,
-                lod,
-            })?;
-
-        if tile_idx >= ifd.tile_offsets.len() || tile_idx >= ifd.tile_byte_counts.len() {
-            return Err(CogError::TileNotFound {
-                x: tile_x,
-                y: tile_y,
-                lod,
-            });
-        }
-
-        let offset = ifd.tile_offsets[tile_idx];
-        let byte_count = ifd.tile_byte_counts[tile_idx];
-
-        let reader = self.reader.clone();
-        let compression = ifd.compression;
-        let bits_per_sample = ifd.bits_per_sample;
-        let sample_format = ifd.sample_format;
-        let predictor = ifd.predictor;
-        let tile_width = ifd.tile_width;
-        let tile_height = ifd.tile_height;
-
-        let heights = self.runtime.block_on(async move {
-            let compressed = reader.read_range(offset, byte_count).await?;
-            if compression == COMPRESSION_F3DZ
-                && (bits_per_sample != 32 || sample_format != SAMPLE_FORMAT_FLOAT)
-            {
-                return Err(CogError::InvalidIfd(
-                    "F3DZ TIFF tiles require 32-bit floating-point sample metadata".into(),
-                ));
-            }
-            let decompressed =
-                decompress_tile(&compressed, compression, Some((tile_width, tile_height)))?;
-            decode_heights(
-                &decompressed,
-                bits_per_sample,
-                sample_format,
-                tile_width,
-                tile_height,
-                if compression == COMPRESSION_F3DZ {
-                    TIFF_PREDICTOR_NONE
-                } else {
-                    predictor
-                },
-            )
-        })?;
-
-        let tile_size = (tile_width as usize)
-            .checked_mul(tile_height as usize)
-            .ok_or_else(|| CogError::InvalidIfd("tile element count overflow".into()))?;
-        let memory_bytes = tile_size
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| CogError::InvalidIfd("tile byte size overflow".into()))?;
-        self.cache.insert(cache_key, heights.clone(), memory_bytes);
-
-        Ok(heights)
+        let range = tile_range(ifd, tile_x, tile_y, lod)?;
+        let heights = self.runtime.block_on(self.read_tile_data(ifd, range))?;
+        self.cache_decoded_tile(ifd, cache_key, heights)
     }
 
     /// Read tile async.
@@ -402,55 +315,33 @@ impl CogHeightReader {
         let ifd = self.header.select_ifd_for_lod(lod)?;
 
         let cache_key = (ifd.overview_level, tile_x, tile_y);
-        if let Some(cached) = self.cache.get(&cache_key) {
-            return Ok(cached);
-        }
+        apply_if!(let Some(cached) = self.cache.get(&cache_key) => return Ok(cached));
 
-        let tile_idx = ifd
-            .tile_index(tile_x, tile_y)
-            .ok_or(CogError::TileNotFound {
-                x: tile_x,
-                y: tile_y,
-                lod,
-            })?;
+        let range = tile_range(ifd, tile_x, tile_y, lod)?;
+        let heights = self.read_tile_data(ifd, range).await?;
+        self.cache_decoded_tile(ifd, cache_key, heights)
+    }
 
-        if tile_idx >= ifd.tile_offsets.len() || tile_idx >= ifd.tile_byte_counts.len() {
-            return Err(CogError::TileNotFound {
-                x: tile_x,
-                y: tile_y,
-                lod,
-            });
-        }
-
-        let offset = ifd.tile_offsets[tile_idx];
-        let byte_count = ifd.tile_byte_counts[tile_idx];
-
+    async fn read_tile_data(
+        &self,
+        ifd: &IfdEntry,
+        (offset, byte_count): (u64, u64),
+    ) -> Result<Vec<f32>, CogError> {
         let compressed = self.reader.read_range(offset, byte_count).await?;
-        if ifd.compression == COMPRESSION_F3DZ
-            && (ifd.bits_per_sample != 32 || ifd.sample_format != SAMPLE_FORMAT_FLOAT)
-        {
-            return Err(CogError::InvalidIfd(
+        reject_if!(ifd.compression == COMPRESSION_F3DZ
+            && (ifd.bits_per_sample != 32 || ifd.sample_format != SAMPLE_FORMAT_FLOAT) =>
+            CogError::InvalidIfd(
                 "F3DZ TIFF tiles require 32-bit floating-point sample metadata".into(),
             ));
-        }
-        let decompressed = decompress_tile(
-            &compressed,
-            ifd.compression,
-            Some((ifd.tile_width, ifd.tile_height)),
-        )?;
-        let heights = decode_heights(
-            &decompressed,
-            ifd.bits_per_sample,
-            ifd.sample_format,
-            ifd.tile_width,
-            ifd.tile_height,
-            if ifd.compression == COMPRESSION_F3DZ {
-                TIFF_PREDICTOR_NONE
-            } else {
-                ifd.predictor
-            },
-        )?;
+        decode_tile_data(ifd, &compressed)
+    }
 
+    fn cache_decoded_tile(
+        &self,
+        ifd: &IfdEntry,
+        cache_key: CogTileCacheKey,
+        heights: Vec<f32>,
+    ) -> Result<Vec<f32>, CogError> {
         let tile_size = (ifd.tile_width as usize)
             .checked_mul(ifd.tile_height as usize)
             .ok_or_else(|| CogError::InvalidIfd("tile element count overflow".into()))?;
@@ -491,11 +382,8 @@ impl CogHeightReader {
         &self,
         request: HeightTileRequest,
     ) -> Result<HeightRead, CogError> {
-        if request.output_width == 0 || request.output_height == 0 {
-            return Err(CogError::InvalidIfd(
-                "height tile output dimensions must be non-zero".to_string(),
-            ));
-        }
+        reject_if!(request.output_width == 0 || request.output_height == 0 =>
+            CogError::InvalidIfd("height tile output dimensions must be non-zero".to_string()));
         let tile_bounds = crate::terrain::planetary_tiles::global_tile_lonlat_bounds(
             request.tile_id,
         )
@@ -517,14 +405,13 @@ impl CogHeightReader {
                 coverage: vec![0; output_len],
             });
         }
-        let Some((full_x0, full_y0, full_x1, full_y1)) =
-            self.full_resolution_pixel_bounds(covered_bounds)?
-        else {
-            return Ok(HeightRead {
-                heights: vec![0.0; output_len],
-                coverage: vec![0; output_len],
-            });
-        };
+        let_or! {
+            Some((full_x0, full_y0, full_x1, full_y1)) = self.full_resolution_pixel_bounds(covered_bounds)? =>
+                return Ok(HeightRead {
+                    heights: vec![0.0; output_len],
+                    coverage: vec![0; output_len],
+                }),
+        }
         let full = self
             .header
             .full_resolution()
@@ -575,26 +462,24 @@ impl CogHeightReader {
         let tile_y0 = y0 / ifd.tile_height;
         let tile_x1 = (x1 - 1) / ifd.tile_width;
         let tile_y1 = (y1 - 1) / ifd.tile_height;
-        for physical_y in tile_y0..=tile_y1 {
-            for physical_x in tile_x0..=tile_x1 {
-                let physical = self
-                    .read_physical_tile_async(ifd.overview_level, physical_x, physical_y)
-                    .await?;
-                let physical_origin_x = physical_x * ifd.tile_width;
-                let physical_origin_y = physical_y * ifd.tile_height;
-                let copy_x0 = x0.max(physical_origin_x);
-                let copy_y0 = y0.max(physical_origin_y);
-                let copy_x1 = x1.min((physical_origin_x + ifd.tile_width).min(ifd.width));
-                let copy_y1 = y1.min((physical_origin_y + ifd.tile_height).min(ifd.height));
-                for image_y in copy_y0..copy_y1 {
-                    let source_y = image_y - physical_origin_y;
-                    let destination_y = image_y - y0;
-                    for image_x in copy_x0..copy_x1 {
-                        let source_x = image_x - physical_origin_x;
-                        let destination_x = image_x - x0;
-                        window[(destination_y * window_width + destination_x) as usize] = physical
-                            [(source_y * ifd.tile_width + source_x) as usize];
-                    }
+        for (physical_y, physical_x) in crate::util::grid_indices(tile_y0..=tile_y1, tile_x0..=tile_x1) {
+            let physical = self
+                .read_physical_tile_async(ifd.overview_level, physical_x, physical_y)
+                .await?;
+            let physical_origin_x = physical_x * ifd.tile_width;
+            let physical_origin_y = physical_y * ifd.tile_height;
+            let copy_x0 = x0.max(physical_origin_x);
+            let copy_y0 = y0.max(physical_origin_y);
+            let copy_x1 = x1.min((physical_origin_x + ifd.tile_width).min(ifd.width));
+            let copy_y1 = y1.min((physical_origin_y + ifd.tile_height).min(ifd.height));
+            for image_y in copy_y0..copy_y1 {
+                let source_y = image_y - physical_origin_y;
+                let destination_y = image_y - y0;
+                for image_x in copy_x0..copy_x1 {
+                    let source_x = image_x - physical_origin_x;
+                    let destination_x = image_x - x0;
+                    window[(destination_y * window_width + destination_x) as usize] = physical
+                        [(source_y * ifd.tile_width + source_x) as usize];
                 }
             }
         }
@@ -602,25 +487,18 @@ impl CogHeightReader {
         let mut output = vec![0.0f32; output_len];
         let mut coverage = vec![0u8; output_len];
         for output_y in 0..request.output_height {
-            let y_fraction = if request.output_height > 1 {
-                f64::from(output_y) / f64::from(request.output_height - 1)
-            } else {
-                0.5
-            };
+            let y_fraction = select_value!(request.output_height > 1 =>
+                f64::from(output_y) / f64::from(request.output_height - 1); otherwise 0.5);
             let lat = tile_bounds.3 - y_fraction * (tile_bounds.3 - tile_bounds.1);
             for output_x in 0..request.output_width {
-                let x_fraction = if request.output_width > 1 {
-                    f64::from(output_x) / f64::from(request.output_width - 1)
-                } else {
-                    0.5
-                };
+                let x_fraction = select_value!(request.output_width > 1 =>
+                    f64::from(output_x) / f64::from(request.output_width - 1); otherwise 0.5);
                 let lon = tile_bounds.0 + x_fraction * (tile_bounds.2 - tile_bounds.0);
-                if lon < self.planetary_bounds.0
-                    || lon > self.planetary_bounds.2
-                    || lat < self.planetary_bounds.1
-                    || lat > self.planetary_bounds.3
-                {
-                    continue;
+                continue_if! {
+                    lon < self.planetary_bounds.0
+                        || lon > self.planetary_bounds.2
+                        || lat < self.planetary_bounds.1
+                        || lat > self.planetary_bounds.3,
                 }
                 let (model_x, model_y) = crate::gis::crs::transform_point(
                     lon,
@@ -628,20 +506,17 @@ impl CogHeightReader {
                     &self.wgs84_crs,
                     &self.source_crs,
                 )
-                .map_err(|error| {
-                    CogError::InvalidIfd(format!(
-                        "global height sample cannot transform into source CRS: {error}"
-                    ))
-                })?;
+                .map_err(format_error!(block error => CogError::InvalidIfd;
+                    "global height sample cannot transform into source CRS: {error}"
+                ))?;
                 let (full_pixel_x, full_pixel_y) = georef.model_to_pixel(model_x, model_y)?;
-                if !full_pixel_x.is_finite()
-                    || !full_pixel_y.is_finite()
-                    || full_pixel_x < -1.0e-6
-                    || full_pixel_y < -1.0e-6
-                    || full_pixel_x > f64::from(full.width) + 1.0e-6
-                    || full_pixel_y > f64::from(full.height) + 1.0e-6
-                {
-                    continue;
+                continue_if! {
+                    !full_pixel_x.is_finite()
+                        || !full_pixel_y.is_finite()
+                        || full_pixel_x < -1.0e-6
+                        || full_pixel_y < -1.0e-6
+                        || full_pixel_x > f64::from(full.width) + 1.0e-6
+                        || full_pixel_y > f64::from(full.height) + 1.0e-6,
                 }
                 let image_x = sample_index(full_pixel_x, scale_x, ifd.width);
                 let image_y = sample_index(full_pixel_y, scale_y, ifd.height);
@@ -679,9 +554,7 @@ impl CogHeightReader {
                             weight += sample_weight;
                         }
                     }
-                    if weight < 0.5 {
-                        continue;
-                    }
+                    continue_if!(weight < 0.5);
                     sum / weight
                 };
                 output[(output_y * request.output_width + output_x) as usize] = height;
@@ -703,40 +576,12 @@ impl CogHeightReader {
         let ifd = self
             .header
             .overview(overview_level)
-            .ok_or_else(|| CogError::InvalidIfd(format!("missing IFD {overview_level}")))?
-            .clone();
+            .ok_or_else(|| CogError::InvalidIfd(format!("missing IFD {overview_level}")))?;
         let cache_key = (overview_level, tile_x, tile_y);
-        if let Some(cached) = self.cache.get(&cache_key) {
-            return Ok(cached);
-        }
-        let index = ifd
-            .tile_index(tile_x, tile_y)
-            .ok_or(CogError::TileNotFound {
-                x: tile_x,
-                y: tile_y,
-                lod: overview_level,
-            })?;
-        let compressed = self
-            .reader
-            .read_range(ifd.tile_offsets[index], ifd.tile_byte_counts[index])
-            .await?;
-        let decompressed = decompress_tile(
-            &compressed,
-            ifd.compression,
-            Some((ifd.tile_width, ifd.tile_height)),
-        )?;
-        let heights = decode_heights(
-            &decompressed,
-            ifd.bits_per_sample,
-            ifd.sample_format,
-            ifd.tile_width,
-            ifd.tile_height,
-            if ifd.compression == COMPRESSION_F3DZ {
-                TIFF_PREDICTOR_NONE
-            } else {
-                ifd.predictor
-            },
-        )?;
+        apply_if!(let Some(cached) = self.cache.get(&cache_key) => return Ok(cached));
+        let (offset, byte_count) = tile_range(ifd, tile_x, tile_y, overview_level)?;
+        let compressed = self.reader.read_range(offset, byte_count).await?;
+        let heights = decode_tile_data(ifd, &compressed)?;
         self.cache.insert(
             cache_key,
             heights.clone(),
@@ -760,13 +605,9 @@ impl HeightReader for CogHeightReader {
             tile_id,
             output_width: width,
             output_height: height,
-            })
-            .map_err(|error| error.to_string())?;
-        if heights.len() == (width * height) as usize {
-            Ok(heights)
-        } else {
-            Ok(resample_tile(&heights, width, height))
-        }
+            }).map_err(error_string)?;
+        select_value!(heights.len() == (width * height) as usize =>
+            Ok(heights); otherwise Ok(resample_tile(&heights, width, height)))
     }
 
     fn read_covered_result(
@@ -782,9 +623,37 @@ impl HeightReader for CogHeightReader {
                 tile_id,
                 output_width: width,
                 output_height: height,
-            }))
-            .map_err(|error| error.to_string())
+            })).map_err(error_string)
     }
+}
+
+fn tile_range(ifd: &IfdEntry, tile_x: u32, tile_y: u32, lod: u32) -> Result<(u64, u64), CogError> {
+    let index = ifd
+        .tile_index(tile_x, tile_y)
+        .filter(|&i| i < ifd.tile_offsets.len() && i < ifd.tile_byte_counts.len())
+        .ok_or(CogError::TileNotFound {
+            x: tile_x,
+            y: tile_y,
+            lod,
+        })?;
+    Ok((ifd.tile_offsets[index], ifd.tile_byte_counts[index]))
+}
+
+fn decode_tile_data(ifd: &IfdEntry, compressed: &[u8]) -> Result<Vec<f32>, CogError> {
+    let decompressed = decompress_tile(
+        compressed,
+        ifd.compression,
+        Some((ifd.tile_width, ifd.tile_height)),
+    )?;
+    decode_heights(
+        &decompressed,
+        ifd.bits_per_sample,
+        ifd.sample_format,
+        ifd.tile_width,
+        ifd.tile_height,
+        select_value!(ifd.compression == COMPRESSION_F3DZ =>
+            TIFF_PREDICTOR_NONE; otherwise ifd.predictor),
+    )
 }
 
 fn decompress_tile(
@@ -810,17 +679,14 @@ fn decompress_tile(
             let decoded = crate::codec::f3dz::decode_dem(data, None)
                 .map_err(|error| CogError::DecompressionError(error.to_string()))?;
             if let Some((width, height)) = expected_dimensions {
-                if decoded.width != width || decoded.height != height {
-                    return Err(CogError::DecompressionError(format!(
+                reject_if!(decoded.width != width || decoded.height != height =>
+                    CogError::DecompressionError(format!(
                         "F3DZ grid {}x{} does not match TIFF tile {}x{}",
                         decoded.width, decoded.height, width, height
                     )));
-                }
             }
             let mut bytes = Vec::with_capacity(decoded.values.len() * 4);
-            for value in decoded.values {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
+            extend_slices!(bytes, for value in decoded.values => &value.to_le_bytes());
             Ok(bytes)
         }
         other => Err(CogError::UnsupportedCompression(other)),
@@ -841,16 +707,10 @@ fn decompress_lzw(data: &[u8]) -> Result<Vec<u8>, CogError> {
     let mut prev_code: Option<u16> = None;
 
     while let Some(code) = bit_reader.read_bits(code_size) {
-        if code == EOI_CODE {
-            break;
-        }
+        break_if!(code == EOI_CODE);
 
-        if code == CLEAR_CODE {
-            table.truncate(258);
-            code_size = 9;
-            prev_code = None;
-            continue;
-        }
+        exit_if!(code == CLEAR_CODE =>
+            table.truncate(258), code_size = 9, prev_code = None; continue);
 
         let entry = if (code as usize) < table.len() {
             table[code as usize].clone()
@@ -881,9 +741,7 @@ fn decompress_lzw(data: &[u8]) -> Result<Vec<u8>, CogError> {
                 table.push(new_entry);
 
                 // TIFF LZW uses EarlyChange=1: increase the width one entry early.
-                if table.len() == (1 << code_size) - 1 && code_size < 12 {
-                    code_size += 1;
-                }
+                apply_if!(table.len() == (1 << code_size) - 1 && code_size < 12 => code_size += 1)
             }
         }
 
@@ -913,9 +771,7 @@ impl<'a> LzwBitReader<'a> {
         let mut bits_read = 0u8;
 
         while bits_read < count {
-            if self.byte_pos >= self.data.len() {
-                return None;
-            }
+            return_if!(self.byte_pos >= self.data.len() => None);
 
             let bits_available = 8 - self.bit_pos;
             let bits_needed = count - bits_read;
@@ -929,10 +785,7 @@ impl<'a> LzwBitReader<'a> {
             bits_read += bits_to_read;
             self.bit_pos += bits_to_read;
 
-            if self.bit_pos >= 8 {
-                self.bit_pos = 0;
-                self.byte_pos += 1;
-            }
+            apply_if!(all self.bit_pos >= 8; self.bit_pos = 0, self.byte_pos += 1);
         }
 
         Some(result as u16)
@@ -955,70 +808,42 @@ fn decode_heights(
     let data = apply_predictor(data, predictor, bytes_per_sample, tile_width, tile_height)?;
     let data = data.as_slice();
 
+    let samples = |dtype: &str| {
+        let needed = pixel_count
+            .checked_mul(bytes_per_sample)
+            .ok_or_else(|| CogError::InvalidIfd(format!("{dtype} tile byte size overflow")))?;
+        if data.len() < needed {
+            let detail = select_value! {
+                dtype == "f32" => format!("Data too short: {} < {}", data.len(), needed);
+                otherwise format!("Data too short for {dtype}"),
+            };
+            return Err(CogError::InvalidIfd(detail));
+        }
+        Ok(&data[..needed])
+    };
+
     match (bits_per_sample, sample_format) {
         (32, SAMPLE_FORMAT_FLOAT) => {
-            let needed = pixel_count
-                .checked_mul(4)
-                .ok_or_else(|| CogError::InvalidIfd("f32 tile byte size overflow".into()))?;
-            if data.len() < needed {
-                return Err(CogError::InvalidIfd(format!(
-                    "Data too short: {} < {}",
-                    data.len(),
-                    needed
-                )));
-            }
-            for i in 0..pixel_count {
-                heights.push(f32::from_le_bytes(read_le_bytes4(data, i * 4)));
-            }
+            heights.extend(decode_chunks(samples("f32")?, f32::from_le_bytes));
         }
         (64, SAMPLE_FORMAT_FLOAT) => {
-            if data.len()
-                < pixel_count
-                    .checked_mul(8)
-                    .ok_or_else(|| CogError::InvalidIfd("f64 tile byte size overflow".into()))?
-            {
-                return Err(CogError::InvalidIfd("Data too short for f64".into()));
-            }
+            samples("f64")?;
             for i in 0..pixel_count {
                 heights.push(f64::from_le_bytes(read_le_bytes8(data, i * 8)) as f32);
             }
         }
         (16, SAMPLE_FORMAT_UINT) => {
-            if data.len()
-                < pixel_count
-                    .checked_mul(2)
-                    .ok_or_else(|| CogError::InvalidIfd("u16 tile byte size overflow".into()))?
-            {
-                return Err(CogError::InvalidIfd("Data too short for u16".into()));
-            }
-            for i in 0..pixel_count {
-                let val = u16::from_le_bytes(read_le_bytes2(data, i * 2));
+            for val in decode_chunks(samples("u16")?, u16::from_le_bytes) {
                 heights.push(val as f32);
             }
         }
         (16, SAMPLE_FORMAT_INT) => {
-            if data.len()
-                < pixel_count
-                    .checked_mul(2)
-                    .ok_or_else(|| CogError::InvalidIfd("i16 tile byte size overflow".into()))?
-            {
-                return Err(CogError::InvalidIfd("Data too short for i16".into()));
-            }
-            for i in 0..pixel_count {
-                let val = i16::from_le_bytes(read_le_bytes2(data, i * 2));
+            for val in decode_chunks(samples("i16")?, i16::from_le_bytes) {
                 heights.push(val as f32);
             }
         }
         (32, SAMPLE_FORMAT_INT) => {
-            if data.len()
-                < pixel_count
-                    .checked_mul(4)
-                    .ok_or_else(|| CogError::InvalidIfd("i32 tile byte size overflow".into()))?
-            {
-                return Err(CogError::InvalidIfd("Data too short for i32".into()));
-            }
-            for i in 0..pixel_count {
-                let val = i32::from_le_bytes(read_le_bytes4(data, i * 4));
+            for val in decode_chunks(samples("i32")?, i32::from_le_bytes) {
                 heights.push(val as f32);
             }
         }
@@ -1035,27 +860,21 @@ fn decode_heights(
         }
     }
 
-    while heights.len() < pixel_count {
-        heights.push(0.0);
-    }
+    heights.resize(pixel_count, 0.0);
 
     Ok(heights)
 }
 
 fn resample_tile(src: &[f32], dst_width: u32, dst_height: u32) -> Vec<f32> {
     let src_side = (src.len() as f32).sqrt() as u32;
-    if src_side == 0 {
-        return vec![0.0f32; (dst_width * dst_height) as usize];
-    }
+    return_if!(src_side == 0 => vec![0.0f32; (dst_width * dst_height) as usize]);
 
     let mut dst = Vec::with_capacity((dst_width * dst_height) as usize);
-    for y in 0..dst_height {
-        for x in 0..dst_width {
-            let src_x = (x as f32 / dst_width as f32 * src_side as f32) as u32;
-            let src_y = (y as f32 / dst_height as f32 * src_side as f32) as u32;
-            let src_idx = (src_y.min(src_side - 1) * src_side + src_x.min(src_side - 1)) as usize;
-            dst.push(src.get(src_idx).copied().unwrap_or(0.0));
-        }
+    for (y, x) in crate::util::grid_indices(0..dst_height, 0..dst_width) {
+        let src_x = (x as f32 / dst_width as f32 * src_side as f32) as u32;
+        let src_y = (y as f32 / dst_height as f32 * src_side as f32) as u32;
+        let src_idx = (src_y.min(src_side - 1) * src_side + src_x.min(src_side - 1)) as usize;
+        dst.push(src.get(src_idx).copied().unwrap_or(0.0));
     }
     dst
 }
@@ -1067,20 +886,12 @@ fn apply_predictor(
     tile_width: u32,
     tile_height: u32,
 ) -> Result<Vec<u8>, CogError> {
-    if predictor == TIFF_PREDICTOR_NONE {
-        return Ok(data.to_vec());
-    }
-    if predictor != TIFF_PREDICTOR_HORIZONTAL {
-        return Err(CogError::InvalidIfd(format!(
-            "Unsupported TIFF predictor: {}",
-            predictor
-        )));
-    }
-    if !matches!(bytes_per_sample, 1 | 2 | 4 | 8) {
-        return Err(CogError::InvalidIfd(format!(
-            "Unsupported predictor sample width: {}",
-            bytes_per_sample
-        )));
+    return_if!(predictor == TIFF_PREDICTOR_NONE => Ok(data.to_vec()));
+    reject_if! {
+        via CogError::InvalidIfd;
+        predictor != TIFF_PREDICTOR_HORIZONTAL => format!("Unsupported TIFF predictor: {}", predictor),
+        !matches!(bytes_per_sample, 1 | 2 | 4 | 8) =>
+            format!("Unsupported predictor sample width: {}", bytes_per_sample),
     }
 
     let row_bytes = (tile_width as usize)
@@ -1089,13 +900,8 @@ fn apply_predictor(
     let needed = row_bytes
         .checked_mul(tile_height as usize)
         .ok_or_else(|| CogError::InvalidIfd("predictor payload size overflow".into()))?;
-    if data.len() < needed {
-        return Err(CogError::InvalidIfd(format!(
-            "Data too short for predictor: {} < {}",
-            data.len(),
-            needed
-        )));
-    }
+    reject_if!(data.len() < needed =>
+        CogError::InvalidIfd(format!("Data too short for predictor: {} < {}", data.len(), needed)));
 
     let mut out = data.to_vec();
     for row in 0..tile_height as usize {
@@ -1106,13 +912,13 @@ fn apply_predictor(
             match bytes_per_sample {
                 1 => out[cur] = out[cur].wrapping_add(out[prev]),
                 2 => {
-                    let a = u16::from_le_bytes(read_le_bytes2(&out, prev));
-                    let b = u16::from_le_bytes(read_le_bytes2(&out, cur));
+                    let a = u16::from_le_bytes(bytes_at(&out, prev));
+                    let b = u16::from_le_bytes(bytes_at(&out, cur));
                     out[cur..cur + 2].copy_from_slice(&b.wrapping_add(a).to_le_bytes());
                 }
                 4 => {
-                    let a = u32::from_le_bytes(read_le_bytes4(&out, prev));
-                    let b = u32::from_le_bytes(read_le_bytes4(&out, cur));
+                    let a = u32::from_le_bytes(bytes_at(&out, prev));
+                    let b = u32::from_le_bytes(bytes_at(&out, cur));
                     out[cur..cur + 4].copy_from_slice(&b.wrapping_add(a).to_le_bytes());
                 }
                 8 => {
@@ -1127,30 +933,8 @@ fn apply_predictor(
     Ok(out)
 }
 
-fn read_le_bytes2(data: &[u8], offset: usize) -> [u8; 2] {
-    [data[offset], data[offset + 1]]
-}
-
-fn read_le_bytes4(data: &[u8], offset: usize) -> [u8; 4] {
-    [
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ]
-}
-
 fn read_le_bytes8(data: &[u8], offset: usize) -> [u8; 8] {
-    [
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-        data[offset + 4],
-        data[offset + 5],
-        data[offset + 6],
-        data[offset + 7],
-    ]
+    bytes_at(data, offset)
 }
 
 #[cfg(test)]

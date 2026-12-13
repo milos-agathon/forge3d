@@ -1,5 +1,6 @@
 //! Fail-closed CPU F3DZ decoder.
 
+use crate::core::error::OrError as _;
 use super::format::{parse_prefix, validate_pages, ValidatedPage};
 use super::predict::{
     decode_residual_tokens, denormalize_residual_tokens, reconstruct_values,
@@ -21,17 +22,15 @@ pub struct DecodedDem {
 pub fn decode_dem(data: &[u8], demanded_epsilon: Option<f32>) -> F3dzResult<DecodedDem> {
     let (header, entries) = parse_prefix(data)?;
     if let Some(demanded) = demanded_epsilon {
-        if demanded.to_bits() != header.epsilon.to_bits() {
-            return Err(F3dzError::EpsilonMismatch {
+        reject_if!(demanded.to_bits() != header.epsilon.to_bits() =>
+            F3dzError::EpsilonMismatch {
                 requested_bits: demanded.to_bits(),
                 stream_bits: header.epsilon.to_bits(),
             });
-        }
     }
     let pages = validate_pages(data, &header, entries)?;
-    let output_len = (header.width as usize)
-        .checked_mul(header.height as usize)
-        .ok_or_else(|| F3dzError::InvalidHeader("DEM element count overflow".to_string()))?;
+    let output_len = (header.width as usize).checked_mul(header.height as usize)
+        .or_message(F3dzError::InvalidHeader, "DEM element count overflow")?;
     let mut values = vec![f32::NAN; output_len];
     for (page_index, validated) in pages.iter().enumerate() {
         let entry = &validated.entry;
@@ -42,15 +41,14 @@ pub fn decode_dem(data: &[u8], demanded_epsilon: Option<f32>) -> F3dzResult<Deco
                     reason: error.to_string(),
                 }
             })?;
-        if page.nan_count != entry.nan_count {
-            return Err(F3dzError::CorruptPage {
+        reject_if!(page.nan_count != entry.nan_count =>
+            F3dzError::CorruptPage {
                 page: page_index,
                 reason: format!(
                     "payload nodata count {} disagrees with page index {}",
                     page.nan_count, entry.nan_count
                 ),
             });
-        }
         copy_page(
             &page.values,
             &mut values,
@@ -62,21 +60,18 @@ pub fn decode_dem(data: &[u8], demanded_epsilon: Option<f32>) -> F3dzResult<Deco
         );
     }
     let base_quality = header.base_only();
-    if base_quality {
-        crate::core::degradation::record_degradation(
-            "base_quality",
-            "f3dz_unrefined_pages",
-            "terrain heights were decoded from the progressive base layer at a declared 4*epsilon bound",
-        );
-    }
+    apply_if!(base_quality => crate::core::degradation::record_degradation(
+        "base_quality",
+        "f3dz_unrefined_pages",
+        "terrain heights were decoded from the progressive base layer at a declared 4*epsilon bound",
+    ));
     crate::core::certificate::record_f3dz_pages(header.epsilon, header.page_count, base_quality);
-    Ok(DecodedDem {
-        width: header.width,
-        height: header.height,
-        epsilon: header.epsilon,
-        height_datum: header.height_datum,
-        base_quality,
-        values,
+    Ok(record_fields! { DecodedDem;
+        (from header; width, height, epsilon, height_datum)
+        (fields
+            base_quality,
+            values,
+        )
     })
 }
 
@@ -93,18 +88,15 @@ fn decode_page(
     let width = usize::from(page.entry.width);
     let sample_count = page.entry.sample_count as usize;
     let predictor_id = page.entry.predictor_id;
-    let plane = page.plane;
-    let base_scale = page.base_scale;
-    let enhancement_scale = page.enhancement_scale;
+    bind_fields!(page; plane, base_scale, enhancement_scale);
     let base_tokens = decode_token_layer(page.base_layer, sample_count)?;
     let base_tokens = denormalize_residual_tokens(&base_tokens, base_scale)?;
     let base_quantized = decode_residual_tokens(&base_tokens, width, predictor_id, plane, None)?;
-    if base_quantized.len() != sample_count {
-        return Err(F3dzError::InvalidArgument(format!(
+    reject_if!(base_quantized.len() != sample_count =>
+        F3dzError::InvalidArgument(format!(
             "base predictor decoded {} samples, expected {sample_count}",
             base_quantized.len()
         )));
-    }
     let quantized = if progressive && !base_only {
         let enhancement_tokens = decode_token_layer(page.enhancement_layer, sample_count)?;
         let enhancement_tokens =
@@ -116,12 +108,11 @@ fn decode_page(
             PlaneModel::default(),
             Some(&base_quantized),
         )?;
-        if decoded.len() != sample_count {
-            return Err(F3dzError::InvalidArgument(format!(
+        reject_if!(decoded.len() != sample_count =>
+            F3dzError::InvalidArgument(format!(
                 "enhancement predictor decoded {} samples, expected {sample_count}",
                 decoded.len()
             )));
-        }
         decoded
     } else {
         base_quantized
@@ -134,32 +125,23 @@ fn decode_page(
         nan_count,
         values: reconstruct_values(
             &quantized,
-            if base_only {
-                page.base_step
-            } else {
-                page.fine_step
-            },
+            select_value!(base_only => page.base_step; otherwise page.fine_step),
         ),
     })
 }
 
 fn decode_token_layer(data: &[u8], sample_count: usize) -> F3dzResult<Vec<u32>> {
     let (layer, consumed) = RansEncoded::from_bytes(data)?;
-    if consumed != data.len() {
-        return Err(F3dzError::InvalidArgument(
-            "rANS layer contains trailing bytes".to_string(),
-        ));
-    }
+    reject_if!(consumed != data.len() =>
+        F3dzError::argument("rANS layer contains trailing bytes"));
     let decoded = layer.decode()?;
-    let maximum_bytes = sample_count
-        .checked_mul(5)
-        .ok_or_else(|| F3dzError::InvalidArgument("page escape bytes overflow".to_string()))?;
-    if !(1..=maximum_bytes).contains(&decoded.len()) {
-        return Err(F3dzError::InvalidArgument(format!(
+    let maximum_bytes = sample_count.checked_mul(5)
+        .or_message(F3dzError::InvalidArgument, "page escape bytes overflow")?;
+    reject_if!(!(1..=maximum_bytes).contains(&decoded.len()) =>
+        F3dzError::InvalidArgument(format!(
             "rANS decoded {} bytes, expected 1..={maximum_bytes}",
             decoded.len(),
         )));
-    }
     unpack_residual_tokens(&decoded, sample_count)
 }
 

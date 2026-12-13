@@ -49,11 +49,7 @@ impl Aabb {
     }
 
     pub fn centroid(self) -> [f32; 3] {
-        [
-            0.5 * (self.min[0] + self.max[0]),
-            0.5 * (self.min[1] + self.max[1]),
-            0.5 * (self.min[2] + self.max[2]),
-        ]
+        [0, 1, 2].map(|i| 0.5 * (self.min[i] + self.max[i]))
     }
 
     pub fn is_valid(self) -> bool {
@@ -71,24 +67,16 @@ impl Aabb {
         for axis in 0..3 {
             let d = dir[axis];
             let inv = if d.abs() < 1e-12 {
-                if d < 0.0 {
-                    -1e12
-                } else {
-                    1e12
-                }
+                select_value!(d < 0.0 => -1e12; otherwise 1e12)
             } else {
                 1.0 / d
             };
             let mut t0 = (self.min[axis] - origin[axis]) * inv;
             let mut t1 = (self.max[axis] - origin[axis]) * inv;
-            if t0 > t1 {
-                std::mem::swap(&mut t0, &mut t1);
-            }
+            apply_if!(t0 > t1 => std::mem::swap(&mut t0, &mut t1));
             enter = enter.max(t0);
             exit = exit.min(t1);
-            if enter > exit {
-                return None;
-            }
+            return_if!(enter > exit => None);
         }
         Some((enter, exit))
     }
@@ -149,17 +137,10 @@ impl Bvh {
     pub fn depth(&self) -> u32 {
         fn walk(nodes: &[FusionBvhNode], index: usize) -> u32 {
             let node = &nodes[index];
-            if node.is_leaf() {
-                1
-            } else {
-                1 + walk(nodes, node.a as usize).max(walk(nodes, node.b as usize))
-            }
+            select_value!(node.is_leaf() =>
+                1; otherwise 1 + walk(nodes, node.a as usize).max(walk(nodes, node.b as usize)))
         }
-        if self.nodes.is_empty() {
-            0
-        } else {
-            walk(&self.nodes, 0)
-        }
+        select_value!(self.nodes.is_empty() => 0; otherwise walk(&self.nodes, 0))
     }
 }
 
@@ -221,12 +202,8 @@ impl Builder<'_> {
 /// Build a balanced BVH over `boxes` with at most `leaf_size` primitives per
 /// leaf. Leaves reference contiguous runs of the returned permutation.
 pub fn build_bvh(boxes: &[Aabb], leaf_size: usize) -> Bvh {
-    if boxes.is_empty() {
-        return Bvh {
-            nodes: Vec::new(),
-            order: Vec::new(),
-        };
-    }
+    return_if!(boxes.is_empty() =>
+        Bvh { nodes: Vec::new(), order: Vec::new() });
     let mut builder = Builder {
         boxes,
         centroids: boxes.iter().map(|b| b.centroid()).collect(),

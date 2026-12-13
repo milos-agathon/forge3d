@@ -3,8 +3,12 @@
 //! Performs per-tile frustum culling and LOD selection on the GPU using
 //! a compute shader, outputting a compact list of visible tiles.
 
+use crate::core::gpu_types::{DeviceSetup as _, dispatch_single_group};
 use crate::core::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_buffer_init};
+use crate::core::resource_tracker::{
+    tracked_create_buffer_from_bytes, tracked_create_unmapped_buffer, tracked_readback_buffer,
+    StorageBufferUsage,
+};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4, Vec4Swizzles};
 
@@ -17,36 +21,24 @@ pub enum GpuLodEncodeError {
     TileCountMismatch { expected: usize, actual: usize },
 }
 
-/// Configuration for GPU LOD selection.
-#[derive(Debug, Clone)]
-pub struct GpuLodConfig {
-    /// Target pixel error budget.
-    pub pixel_error_budget: f32,
-    /// Viewport width in pixels.
-    pub viewport_width: u32,
-    /// Viewport height in pixels.
-    pub viewport_height: u32,
-    /// Camera field of view in radians.
-    pub fov_y: f32,
-    /// Maximum LOD level.
-    pub max_lod: u32,
-    /// Terrain width in world units.
-    pub terrain_width: f32,
-    /// Tile size in world units.
-    pub tile_size: f32,
-}
-
-impl Default for GpuLodConfig {
-    fn default() -> Self {
-        Self {
-            pixel_error_budget: 2.0,
-            viewport_width: 1920,
-            viewport_height: 1080,
-            fov_y: std::f32::consts::FRAC_PI_4,
-            max_lod: 4,
-            terrain_width: 10000.0,
-            tile_size: 256.0,
-        }
+settings_with_defaults! {
+    /// Configuration for GPU LOD selection.
+    #[derive(Debug, Clone)]
+    pub struct GpuLodConfig {
+        /// Target pixel error budget.
+        pub pixel_error_budget: f32 = 2.0,
+        /// Viewport width in pixels.
+        pub viewport_width: u32 = 1920,
+        /// Viewport height in pixels.
+        pub viewport_height: u32 = 1080,
+        /// Camera field of view in radians.
+        pub fov_y: f32 = std::f32::consts::FRAC_PI_4,
+        /// Maximum LOD level.
+        pub max_lod: u32 = 4,
+        /// Terrain width in world units.
+        pub terrain_width: f32 = 10000.0,
+        /// Tile size in world units.
+        pub tile_size: f32 = 256.0,
     }
 }
 
@@ -82,21 +74,19 @@ fn horizon_visible(
     tile_angular_radius: f32,
     planet: PlanetLodParams,
 ) -> bool {
-    if !planet.radius.is_finite()
-        || planet.radius <= 0.0
-        || !planet.altitude.is_finite()
-        || !planet.camera_up.is_finite()
-    {
-        return true;
+    return_if! {
+        !planet.radius.is_finite()
+            || planet.radius <= 0.0
+            || !planet.altitude.is_finite()
+            || !planet.camera_up.is_finite() => true,
     }
     let camera_up = planet.camera_up.normalize_or_zero();
     let center_from_planet =
         tile_center_relative + camera_up * (planet.radius + planet.altitude.max(0.0));
-    if camera_up == Vec3::ZERO
-        || !center_from_planet.is_finite()
-        || center_from_planet.length_squared() == 0.0
-    {
-        return true;
+    return_if! {
+        camera_up == Vec3::ZERO
+            || !center_from_planet.is_finite()
+            || center_from_planet.length_squared() == 0.0 => true,
     }
 
     let tangent_cos = (planet.radius / (planet.radius + planet.altitude.max(0.0))).clamp(0.0, 1.0);
@@ -136,9 +126,7 @@ fn globe_frustum_visible(
     for plane in frustum.to_array() {
         let p = [0, 1, 2].map(|axis| if plane[axis] >= 0.0 { hi[axis] } else { lo[axis] });
         let dot = plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2];
-        if dot + plane[3] < 0.0 {
-            return false;
-        }
+        return_if!(dot + plane[3] < 0.0 => false);
     }
     true
 }
@@ -241,8 +229,7 @@ impl TileInfo {
     }
 
     pub fn with_height_bounds(mut self, height_min: f32, height_max: f32) -> Self {
-        self.height_min = height_min;
-        self.height_max = height_max;
+        assign_fields!(self; locals => height_min, height_max);
         self
     }
 
@@ -362,11 +349,7 @@ impl ClipmapDrawInstance {
     }
 
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &Self::ATTRIBUTES,
-        }
+        crate::core::gpu_types::descriptor::instance_layout::<Self>(&Self::ATTRIBUTES)
     }
 }
 
@@ -426,11 +409,7 @@ impl FrustumPlanes {
 fn normalize_plane(plane: Vec4) -> Vec4 {
     let normal = plane.xyz();
     let normal_len = normal.length();
-    if normal_len > 0.0 {
-        plane / normal_len
-    } else {
-        plane
-    }
+    select_value!(normal_len > 0.0 => plane / normal_len; otherwise plane)
 }
 
 /// GPU LOD selector using compute shaders.
@@ -443,102 +422,28 @@ pub struct GpuLodSelector {
 impl GpuLodSelector {
     /// Create a new GPU LOD selector.
     pub fn new(device: &wgpu::Device, config: GpuLodConfig) -> Self {
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "clipmap_lod_select",
-            &crate::shader_sources::clipmap_lod_select(),
+        use crate::core::gpu_types::layout;
+        let shader = device.registered_shader(
+            "clipmap_lod_select", &crate::shader_sources::clipmap_lod_select(),
         );
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lod_select_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = device.bind_group_layout("lod_select_bind_group_layout", &[
+            layout::compute::uniform(0),
+            layout::compute::storage(1, true),
+            layout::compute::storage(2, false),
+            layout::compute::storage(3, false),
+            layout::compute::storage(4, true),
+            layout::compute::storage(5, false),
+            layout::compute::storage(6, false),
+        ]);
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lod_select_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("lod_select_pipeline_layout", &[&bind_group_layout]);
 
-        let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("lod_select_pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "cs_main",
-            },
+        let pipeline = device.compute_entry(
+            "lod_select_pipeline",
+            &pipeline_layout,
+            &shader,
+            "cs_main",
         );
 
         Self {
@@ -556,11 +461,10 @@ impl GpuLodSelector {
         draw_templates: &[IndirectDrawTemplate],
     ) -> RenderResult<GpuLodDrawResources> {
         let variant_count = self.config.max_lod + 1;
-        if tiles.is_empty() || draw_templates.len() != tiles.len() * variant_count as usize {
-            return Err(crate::core::error::RenderError::render(
+        reject_if!(tiles.is_empty() || draw_templates.len() != tiles.len() * variant_count as usize =>
+            crate::core::error::RenderError::render(
                 "GPU LOD selection requires every tile to have every LOD draw template",
             ));
-        }
 
         let params = LodSelectParams::new(
             Mat4::IDENTITY,
@@ -574,139 +478,64 @@ impl GpuLodSelector {
             true,
             None,
         );
-        let params_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("lod_params_buffer"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let params_buffer = device.tracked_updatable_uniform("lod_params_buffer", &params)?;
 
-        let input_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("lod_input_tiles"),
-                contents: bytemuck::cast_slice(tiles),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
-        let template_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("lod_draw_templates"),
-                contents: bytemuck::cast_slice(draw_templates),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
+        let input_buffer = StorageBufferUsage::COPY_DST
+            .initialize(device, "lod_input_tiles", bytemuck::cast_slice(tiles))?;
+        let template_buffer = StorageBufferUsage::NO_COPY
+            .initialize(device, "lod_draw_templates", bytemuck::cast_slice(draw_templates))?;
 
-        let output_buffer = tracked_create_buffer(
+        let output_buffer = StorageBufferUsage::COPY_SRC.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("lod_output_tiles"),
-                size: (tiles.len() * std::mem::size_of::<TileInfo>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
+            "lod_output_tiles",
+            (tiles.len() * std::mem::size_of::<TileInfo>()) as u64,
         )?;
-        let indirect_buffer = tracked_create_buffer(
+        let indirect_buffer = tracked_create_unmapped_buffer(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.clipmap.indirect_args"),
-                size: (tiles.len() * std::mem::size_of::<DrawIndexedIndirectArgs>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE
+            "terrain.clipmap.indirect_args",
+            (tiles.len() * std::mem::size_of::<DrawIndexedIndirectArgs>()) as u64,
+            wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
         )?;
-        let instance_buffer = tracked_create_buffer(
+        let instance_buffer = tracked_create_unmapped_buffer(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.clipmap.draw_instances"),
-                size: (tiles.len() * std::mem::size_of::<ClipmapDrawInstance>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE
+            "terrain.clipmap.draw_instances",
+            (tiles.len() * std::mem::size_of::<ClipmapDrawInstance>()) as u64,
+            wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
         )?;
 
-        let header = OutputHeader {
-            visible_count: 0,
-            total_triangles: 0,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        let header_buffer = tracked_create_buffer_init(
+        let header = record_fields!(OutputHeader; (value 0;
+            visible_count, total_triangles, _pad0, _pad1,
+        ));
+        let header_buffer = tracked_create_buffer_from_bytes(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("lod_output_header"),
-                contents: bytemuck::bytes_of(&header),
-                usage: wgpu::BufferUsages::STORAGE
+            "lod_output_header",
+            bytemuck::bytes_of(&header),
+            wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
-            },
         )?;
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lod_select_bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: input_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: header_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: template_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: indirect_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = device.bind_buffers("lod_select_bind_group", &self.bind_group_layout, [
+            (0, &params_buffer),
+            (1, &input_buffer),
+            (2, &output_buffer),
+            (3, &header_buffer),
+            (4, &template_buffer),
+            (5, &indirect_buffer),
+            (6, &instance_buffer),
+        ]);
         let selection_readback_size = std::mem::size_of::<OutputHeader>() as u64
             + tiles.len() as u64 * std::mem::size_of::<TileInfo>() as u64;
         let selection_readbacks = [
-            tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("lod_selection_readback_0"),
-                    size: selection_readback_size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
-            )?,
-            tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("lod_selection_readback_1"),
-                    size: selection_readback_size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
-            )?,
+            tracked_readback_buffer(device, "lod_selection_readback_0", selection_readback_size)?,
+            tracked_readback_buffer(device, "lod_selection_readback_1", selection_readback_size)?,
         ];
 
         Ok(GpuLodDrawResources {
@@ -795,12 +624,8 @@ impl GpuLodSelector {
         frustum_culling: bool,
     ) -> Result<bool, GpuLodEncodeError> {
         let expected = resources.max_draw_count as usize;
-        if camera_relative_tiles.len() != expected {
-            return Err(GpuLodEncodeError::TileCountMismatch {
-                expected,
-                actual: camera_relative_tiles.len(),
-            });
-        }
+        reject_if!(camera_relative_tiles.len() != expected =>
+            GpuLodEncodeError::TileCountMismatch { expected, actual: camera_relative_tiles.len() });
         let planet = PlanetLodParams::from_globe(frame)?;
         let _ = self.encode_indirect_in_space(
             queue,
@@ -837,12 +662,8 @@ impl GpuLodSelector {
         GpuLodEncodeError,
     > {
         let expected = resources.max_draw_count as usize;
-        if camera_relative_tiles.len() != expected {
-            return Err(GpuLodEncodeError::TileCountMismatch {
-                expected,
-                actual: camera_relative_tiles.len(),
-            });
-        }
+        reject_if!(camera_relative_tiles.len() != expected =>
+            GpuLodEncodeError::TileCountMismatch { expected, actual: camera_relative_tiles.len() });
         let planet = PlanetLodParams::from_globe(frame)?;
         Ok(self.encode_indirect_in_space(
             queue,
@@ -874,6 +695,7 @@ impl GpuLodSelector {
         planet: Option<PlanetLodParams>,
         provenance: Option<LodSelectionProvenance>,
     ) -> Option<SelectionReadbackTicket> {
+        use crate::core::gpu_types::descriptor;
         let frustum = FrustumPlanes::from_view_proj(view_proj);
         let params = LodSelectParams::new(
             view_proj,
@@ -906,13 +728,8 @@ impl GpuLodSelector {
         encoder.clear_buffer(&resources.instance_buffer, 0, None);
         crate::core::shader_registry::record_shader_use("clipmap_lod_select");
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lod_select_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &resources.bind_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("lod_select_pass"));
+            dispatch_single_group(&mut pass, &self.pipeline, &resources.bind_group, [1, 1, 1]);
         }
         provenance.and_then(|provenance| resources.stage_selection_readback(encoder, provenance))
     }
@@ -1002,11 +819,8 @@ fn cpu_lod_select_in_space(
         let bounds_max = Vec2::from(tile.bounds_max);
         let center = (bounds_min + bounds_max) * 0.5;
 
-        let (height_min, height_max) = if tile.height_min <= tile.height_max {
-            (tile.height_min, tile.height_max)
-        } else {
-            height_bounds
-        };
+        let (height_min, height_max) = select_value!(tile.height_min <= tile.height_max =>
+            (tile.height_min, tile.height_max); otherwise height_bounds);
         let mut selected_tile = if let Some(planet) = planet {
             let decided = planetary_tile_decision(tile, config, planet);
             if decided.visible == 0
@@ -1017,10 +831,8 @@ fn cpu_lod_select_in_space(
             }
             decided
         } else {
-            if !frustum_test_aabb(bounds_min, bounds_max, height_min, height_max, &frustum) {
-                culled_count += 1;
-                continue;
-            }
+            exit_if!(!frustum_test_aabb(bounds_min, bounds_max, height_min, height_max, &frustum) =>
+                culled_count += 1; continue);
             // Calculate distance and select LOD
             let distance = camera_pos_2d.distance(center);
             TileInfo {
@@ -1054,36 +866,15 @@ fn frustum_test_aabb(
     height_max: f32,
     frustum: &FrustumPlanes,
 ) -> bool {
-    let planes = [
-        frustum.left,
-        frustum.right,
-        frustum.bottom,
-        frustum.top,
-        frustum.near,
-        frustum.far,
-    ];
+    let planes = field_values!(frustum; left, right, bottom, top, near, far);
 
     for plane in planes {
         let positive = Vec3::new(
-            if plane.x >= 0.0 {
-                bounds_max.x
-            } else {
-                bounds_min.x
-            },
-            if plane.y >= 0.0 {
-                bounds_max.y
-            } else {
-                bounds_min.y
-            },
-            if plane.z >= 0.0 {
-                height_max
-            } else {
-                height_min
-            },
+            select_value!(plane.x >= 0.0 => bounds_max.x; otherwise bounds_min.x),
+            select_value!(plane.y >= 0.0 => bounds_max.y; otherwise bounds_min.y),
+            select_value!(plane.z >= 0.0 => height_max; otherwise height_min),
         );
-        if plane.xyz().dot(positive) + plane.w < 0.0 {
-            return false;
-        }
+        return_if!(plane.xyz().dot(positive) + plane.w < 0.0 => false);
     }
     true
 }
@@ -1095,9 +886,7 @@ fn select_lod_cpu(distance: f32, config: &GpuLodConfig) -> u32 {
 
     for lod in (0..=config.max_lod).rev() {
         let error = config.tile_size * (1 << lod) as f32 * pixels_per_unit;
-        if error <= config.pixel_error_budget {
-            return lod;
-        }
+        return_if!(error <= config.pixel_error_budget => lod);
     }
 
     0

@@ -64,6 +64,30 @@ class CsgOperation(Enum):
     SMOOTH_SUBTRACTION = 5
 
 
+def _float_tuple(values):
+    return tuple(float(value) for value in values)
+
+
+# Native builder argument order and conversion for each Python record.
+_NATIVE_PRIMITIVES = (
+    (SdfPrimitiveType.SPHERE, "add_sphere", True, (("radius", float),)),
+    (SdfPrimitiveType.BOX, "add_box", True, (("extents", _float_tuple),)),
+    (SdfPrimitiveType.CYLINDER, "add_cylinder", True, (("radius", float), ("height", float))),
+    (SdfPrimitiveType.PLANE, "add_plane", False, (("normal", _float_tuple), ("distance", float))),
+    (SdfPrimitiveType.TORUS, "add_torus", True, (("major_radius", float), ("minor_radius", float))),
+    (SdfPrimitiveType.CAPSULE, "add_capsule", False,
+     (("point_a", _float_tuple), ("point_b", _float_tuple), ("radius", float))),
+)
+_NATIVE_OPERATIONS = (
+    (CsgOperation.UNION, "union", False),
+    (CsgOperation.INTERSECTION, "intersect", False),
+    (CsgOperation.SUBTRACTION, "subtract", False),
+    (CsgOperation.SMOOTH_UNION, "smooth_union", True),
+    (CsgOperation.SMOOTH_INTERSECTION, "smooth_intersection", True),
+    (CsgOperation.SMOOTH_SUBTRACTION, "smooth_subtraction", True),
+)
+
+
 class TraversalMode(Enum):
     """Hybrid traversal modes"""
     HYBRID = 0      # Both SDF and mesh
@@ -521,43 +545,15 @@ class HybridRenderer:
         node_handles: Dict[int, int] = {}
 
         for index, primitive in enumerate(scene.primitives):
-            center = tuple(float(value) for value in primitive.center)
+            center = _float_tuple(primitive.center)
             material_id = int(primitive.material_id)
-            if primitive.primitive_type == SdfPrimitiveType.SPHERE:
-                node = builder.add_sphere(center, float(primitive.params['radius']), material_id)
-            elif primitive.primitive_type == SdfPrimitiveType.BOX:
-                node = builder.add_box(
-                    center,
-                    tuple(float(value) for value in primitive.params['extents']),
-                    material_id,
-                )
-            elif primitive.primitive_type == SdfPrimitiveType.CYLINDER:
-                node = builder.add_cylinder(
-                    center,
-                    float(primitive.params['radius']),
-                    float(primitive.params['height']),
-                    material_id,
-                )
-            elif primitive.primitive_type == SdfPrimitiveType.PLANE:
-                node = builder.add_plane(
-                    tuple(float(value) for value in primitive.params['normal']),
-                    float(primitive.params['distance']),
-                    material_id,
-                )
-            elif primitive.primitive_type == SdfPrimitiveType.TORUS:
-                node = builder.add_torus(
-                    center,
-                    float(primitive.params['major_radius']),
-                    float(primitive.params['minor_radius']),
-                    material_id,
-                )
-            elif primitive.primitive_type == SdfPrimitiveType.CAPSULE:
-                node = builder.add_capsule(
-                    tuple(float(value) for value in primitive.params['point_a']),
-                    tuple(float(value) for value in primitive.params['point_b']),
-                    float(primitive.params['radius']),
-                    material_id,
-                )
+            for kind, method, uses_center, parameters in _NATIVE_PRIMITIVES:
+                if primitive.primitive_type == kind:
+                    create = getattr(builder, method)
+                    prefix = (center,) if uses_center else ()
+                    args = [convert(primitive.params[name]) for name, convert in parameters]
+                    node = create(*prefix, *args, material_id)
+                    break
             else:
                 raise ValueError(f"unsupported SDF primitive: {primitive.primitive_type!r}")
             node_handles[index] = int(node)
@@ -571,33 +567,21 @@ class HybridRenderer:
                 raise ValueError(f"CSG operation references unknown node {exc.args[0]}") from exc
             material_id = int(operation['material_id'])
             kind = operation['operation']
-            if kind == CsgOperation.UNION:
-                node = builder.union(left, right, material_id)
-            elif kind == CsgOperation.INTERSECTION:
-                node = builder.intersect(left, right, material_id)
-            elif kind == CsgOperation.SUBTRACTION:
-                node = builder.subtract(left, right, material_id)
-            elif kind == CsgOperation.SMOOTH_UNION:
-                node = builder.smooth_union(
-                    left, right, float(operation['smoothing']), material_id
-                )
-            elif kind == CsgOperation.SMOOTH_INTERSECTION:
-                node = builder.smooth_intersection(
-                    left, right, float(operation['smoothing']), material_id
-                )
-            elif kind == CsgOperation.SMOOTH_SUBTRACTION:
-                node = builder.smooth_subtraction(
-                    left, right, float(operation['smoothing']), material_id
-                )
+            for operation_kind, method, smooth in _NATIVE_OPERATIONS:
+                if kind == operation_kind:
+                    combine = getattr(builder, method)
+                    extra = (float(operation['smoothing']),) if smooth else ()
+                    node = combine(left, right, *extra, material_id)
+                    break
             else:
                 raise ValueError(f"unsupported CSG operation: {kind!r}")
             node_handles[primitive_count + index] = int(node)
 
         native_scene = builder.build()
         camera = {
-            "origin": tuple(float(value) for value in self.camera_origin),
-            "target": tuple(float(value) for value in self.camera_target),
-            "up": tuple(float(value) for value in self.camera_up),
+            "origin": _float_tuple(self.camera_origin),
+            "target": _float_tuple(self.camera_target),
+            "up": _float_tuple(self.camera_up),
             "fov_degrees": float(self.fov_degrees),
         }
         try:

@@ -2,7 +2,7 @@
 // Terrain elevation and slope queries from depth buffer
 // Part of Plan 2: Standard - GPU Ray Picking + Hover Support
 
-use super::ray::{invert_matrix, Ray};
+use super::ray::{normalize_up as normalize, transform_point, invert_matrix, Ray};
 
 /// Result of a terrain query
 #[derive(Debug, Clone, Copy)]
@@ -61,45 +61,34 @@ impl TerrainQueryResult {
     }
 }
 
-/// Configuration for terrain queries
-#[derive(Debug, Clone)]
-pub struct TerrainQueryConfig {
-    /// Terrain width in world units
-    pub terrain_width: f32,
-    /// Terrain height in world units (elevation range)
-    pub terrain_height: f32,
-    /// Minimum elevation
-    pub min_elevation: f32,
-    /// Maximum elevation
-    pub max_elevation: f32,
-    /// Z-scale factor
-    pub z_scale: f32,
-}
-
-impl Default for TerrainQueryConfig {
-    fn default() -> Self {
-        Self {
-            terrain_width: 1000.0,
-            terrain_height: 100.0,
-            min_elevation: 0.0,
-            max_elevation: 100.0,
-            z_scale: 1.0,
-        }
+settings_with_defaults! {
+    /// Configuration for terrain queries
+    #[derive(Debug, Clone)]
+    pub struct TerrainQueryConfig {
+        /// Terrain width in world units
+        pub terrain_width: f32 = 1000.0,
+        /// Terrain height in world units (elevation range)
+        pub terrain_height: f32 = 100.0,
+        /// Minimum elevation
+        pub min_elevation: f32 = 0.0,
+        /// Maximum elevation
+        pub max_elevation: f32 = 100.0,
+        /// Z-scale factor
+        pub z_scale: f32 = 1.0,
     }
 }
 
-/// Terrain query engine for elevation and slope queries
-#[derive(Debug)]
-pub struct TerrainQueryEngine {
-    config: TerrainQueryConfig,
+crate::core::record_with_constructor! {
+    /// Terrain query engine for elevation and slope queries
+    #[derive(Debug)]
+    pub struct TerrainQueryEngine {
+        config: TerrainQueryConfig,
+    }
+    /// Create a new terrain query engine
+    pub fn new(fields);
 }
 
 impl TerrainQueryEngine {
-    /// Create a new terrain query engine
-    pub fn new(config: TerrainQueryConfig) -> Self {
-        Self { config }
-    }
-
     /// Update terrain configuration
     pub fn set_config(&mut self, config: TerrainQueryConfig) {
         self.config = config;
@@ -187,14 +176,13 @@ impl TerrainQueryEngine {
             let p = ray.point_at(t);
 
             // Check if point is within terrain bounds
-            if p[0] < 0.0
-                || p[0] > self.config.terrain_width
-                || p[2] < 0.0
-                || p[2] > self.config.terrain_width
-            {
-                t += step;
-                continue;
-            }
+            exit_if!(
+                p[0] < 0.0
+                    || p[0] > self.config.terrain_width
+                    || p[2] < 0.0
+                    || p[2] > self.config.terrain_width => t += step;
+                continue,
+            );
 
             // Sample heightfield at this position
             let u = (p[0] / self.config.terrain_width).clamp(0.0, 1.0);
@@ -204,10 +192,7 @@ impl TerrainQueryEngine {
             let hz = (v * (heightmap_height - 1) as f32) as u32;
             let idx = (hz * heightmap_width + hx) as usize;
 
-            if idx >= heightmap.len() {
-                t += step;
-                continue;
-            }
+            exit_if!(idx >= heightmap.len() => t += step; continue);
 
             let terrain_height = heightmap[idx] * self.config.z_scale;
             let ray_height = p[1];
@@ -276,17 +261,11 @@ impl TerrainQueryEngine {
             let hz = (v * (heightmap_height - 1) as f32) as u32;
             let idx = (hz * heightmap_width + hx) as usize;
 
-            if idx >= heightmap.len() {
-                break;
-            }
+            break_if!(idx >= heightmap.len());
 
             let terrain_height = heightmap[idx] * self.config.z_scale;
 
-            if p[1] > terrain_height {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+            apply_if!(p[1] > terrain_height => lo = mid; otherwise hi = mid);
         }
 
         (lo + hi) * 0.5
@@ -307,11 +286,7 @@ impl TerrainQueryEngine {
             let hx = (uu * (width - 1) as f32) as u32;
             let hz = (vv * (height - 1) as f32) as u32;
             let idx = (hz * width + hx) as usize;
-            if idx < heightmap.len() {
-                heightmap[idx]
-            } else {
-                0.0
-            }
+            select_value!(idx < heightmap.len() => heightmap[idx]; otherwise 0.0)
         };
 
         let delta = 1.0 / width as f32;
@@ -336,49 +311,11 @@ impl TerrainQueryEngine {
             0.0
         } else {
             let mut a = normal[0].atan2(-normal[2]).to_degrees();
-            if a < 0.0 {
-                a += 360.0;
-            }
+            apply_if!(a < 0.0 => a += 360.0);
             a
         };
 
         (slope, aspect)
-    }
-}
-
-/// Transform a point by a 4x4 matrix with perspective divide
-fn transform_point(point: [f32; 4], matrix: [[f32; 4]; 4]) -> [f32; 3] {
-    let x = matrix[0][0] * point[0]
-        + matrix[1][0] * point[1]
-        + matrix[2][0] * point[2]
-        + matrix[3][0] * point[3];
-    let y = matrix[0][1] * point[0]
-        + matrix[1][1] * point[1]
-        + matrix[2][1] * point[2]
-        + matrix[3][1] * point[3];
-    let z = matrix[0][2] * point[0]
-        + matrix[1][2] * point[1]
-        + matrix[2][2] * point[2]
-        + matrix[3][2] * point[3];
-    let w = matrix[0][3] * point[0]
-        + matrix[1][3] * point[1]
-        + matrix[2][3] * point[2]
-        + matrix[3][3] * point[3];
-
-    if w.abs() < 1e-10 {
-        [x, y, z]
-    } else {
-        [x / w, y / w, z / w]
-    }
-}
-
-/// Normalize a 3D vector
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len < 1e-10 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
     }
 }
 

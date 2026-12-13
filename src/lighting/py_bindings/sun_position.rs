@@ -2,12 +2,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 #[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "SunPosition")]
+#[pyclass(get_all, module = "forge3d._forge3d", name = "SunPosition")]
 #[derive(Clone)]
 pub struct PySunPosition {
-    #[pyo3(get)]
     pub azimuth: f64,
-    #[pyo3(get)]
     pub elevation: f64,
 }
 
@@ -39,9 +37,8 @@ impl PySunPosition {
     /// result directly to `LightingPreset(sun_direction=...)`; no axis
     /// negation is needed, unlike `to_direction()`.
     fn to_scene_direction(&self) -> (f32, f32, f32) {
-        let pos = super::super::ephemeris::SunPosition {
-            azimuth: self.azimuth,
-            elevation: self.elevation,
+        let pos = record_fields! { super::super::ephemeris::SunPosition;
+            (from self; azimuth, elevation)
         };
         let d = pos.to_scene_direction();
         (d[0], d[1], d[2])
@@ -59,9 +56,8 @@ pub fn sun_position(latitude: f64, longitude: f64, datetime_utc: &str) -> PyResu
     let pos = super::super::ephemeris::sun_position_from_iso(latitude, longitude, datetime_utc)
         .map_err(PyValueError::new_err)?;
 
-    Ok(PySunPosition {
-        azimuth: pos.azimuth,
-        elevation: pos.elevation,
+    Ok(record_fields! { PySunPosition;
+        (from pos; azimuth, elevation)
     })
 }
 
@@ -82,8 +78,7 @@ pub fn sun_position_utc(
         latitude, longitude, year, month, day, hour, minute, second,
     );
 
-    PySunPosition {
-        azimuth: pos.azimuth,
-        elevation: pos.elevation,
+    record_fields! { PySunPosition;
+        (from pos; azimuth, elevation)
     }
 }

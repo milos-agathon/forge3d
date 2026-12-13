@@ -155,22 +155,15 @@ impl DeviceCaps {
     pub fn to_py_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let dict = PyDict::new_bound(py);
 
-        dict.set_item("backend", &self.backend)?;
-        dict.set_item("adapter_name", &self.adapter_name)?;
-        dict.set_item("device_name", &self.device_name)?;
-        dict.set_item("max_texture_dimension_2d", self.max_texture_dimension_2d)?;
-        dict.set_item("max_buffer_size", self.max_buffer_size)?;
-        dict.set_item("msaa_supported", self.msaa_supported)?;
-        dict.set_item("max_samples", self.max_samples)?;
+        set_dict_fields!(dict, ref self; backend, adapter_name, device_name);
+        set_dict_fields!(dict, self;
+            max_texture_dimension_2d, max_buffer_size, msaa_supported, max_samples
+        );
         dict.set_item("device_type", &self.device_type)?;
-        dict.set_item("descriptor_indexing", self.descriptor_indexing)?;
-        dict.set_item("max_texture_array_layers", self.max_texture_array_layers)?;
-        dict.set_item("max_sampler_array_size", self.max_sampler_array_size)?;
-        dict.set_item(
-            "vertex_shader_array_support",
-            self.vertex_shader_array_support,
-        )?;
-        dict.set_item("float32_filterable", self.float32_filterable)?;
+        set_dict_fields!(dict, self;
+            descriptor_indexing, max_texture_array_layers, max_sampler_array_size,
+            vertex_shader_array_support, float32_filterable
+        );
 
         Ok(dict.into())
     }

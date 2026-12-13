@@ -13,14 +13,21 @@ from __future__ import annotations
 import re
 import socket
 import subprocess
-import threading
-import time
 from typing import Any, Dict, Optional, Tuple
 
 from ._viewer_binary import find_viewer_binary as _resolve_viewer_binary
 from ._viewer_transport import forget_connection as _forget_connection
 from ._viewer_transport import send_command as _transport_command
+from ._viewer_transport import start_viewer as _start_viewer, terminate_viewer as _terminate_viewer
 from .viewer_contract import (
+    _CALLOUT_OPTIONS,
+    _LABEL_STYLE_OPTIONS,
+    _LINE_LABEL_OPTIONS,
+    _POINT_LABEL_OPTIONS,
+    _atlas_fields,
+    _label_options,
+    _pick_command,
+    _review_layer_visibility_command,
     vector_overlay_vertices as _vector_overlay_vertices,
     world_position as _world_position,
 )
@@ -89,47 +96,8 @@ def launch_viewer(
     binary = find_viewer_binary()
     
     cmd = [binary, "--ipc-port", "0", "--size", f"{width}x{height}"]
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    
-    # Wait for READY message
-    port = None
-    start = time.time()
-    
-    while time.time() - start < timeout:
-        if process.poll() is not None:
-            raise RuntimeError("Viewer exited unexpectedly")
-        
-        line = process.stdout.readline()
-        if line:
-            if print_output:
-                print(f"  {line.rstrip()}")
-            match = _READY_PATTERN.search(line)
-            if match:
-                port = int(match.group(1))
-                break
-    
-    if port is None:
-        process.terminate()
-        raise RuntimeError(f"Timeout waiting for viewer after {timeout}s")
-    
-    # Start background thread to keep draining stdout so the viewer doesn't block
-    def _drain_stdout():
-        try:
-            for line in process.stdout:
-                if print_output:
-                    print(f"  {line.rstrip()}")
-        except Exception:
-            pass
+    process, port, _ = _start_viewer(cmd, timeout, _READY_PATTERN, print_output=print_output)
 
-    thread = threading.Thread(target=_drain_stdout, daemon=True)
-    thread.start()
-    
     # Connect socket
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.connect(("127.0.0.1", port))
@@ -162,17 +130,15 @@ def close_viewer(
     finally:
         _forget_connection(sock)
     
-    try:
-        process.terminate()
-        process.wait(timeout=timeout)
-    except Exception:
-        try:
-            process.kill()
-        except Exception:
-            pass
+    _terminate_viewer(process, timeout)
 
 
 # === LABEL API ===
+
+def _options(**fields: Any) -> Dict[str, Any]:
+    """Omit unspecified fields so the viewer applies its own defaults."""
+    return {key: value for key, value in fields.items() if value is not None}
+
 
 def add_label(
     sock: socket.socket,
@@ -215,38 +181,12 @@ def add_label(
     Returns:
         Response dict with 'ok' and optionally 'id' of the created label
     """
-    cmd: Dict[str, Any] = {
+    cmd = {
         "cmd": "add_label",
         "text": text,
         "world_pos": _world_position(world_pos, name="world_pos"),
+        **_label_options(locals(), _POINT_LABEL_OPTIONS, raw=True),
     }
-    if size is not None:
-        cmd["size"] = size
-    if color is not None:
-        cmd["color"] = list(color)
-    if halo_color is not None:
-        cmd["halo_color"] = list(halo_color)
-    if halo_width is not None:
-        cmd["halo_width"] = halo_width
-    if priority is not None:
-        cmd["priority"] = priority
-    if min_zoom is not None:
-        cmd["min_zoom"] = min_zoom
-    if max_zoom is not None:
-        cmd["max_zoom"] = max_zoom
-    if offset is not None:
-        cmd["offset"] = list(offset)
-    if rotation is not None:
-        cmd["rotation"] = rotation
-    if underline is not None:
-        cmd["underline"] = underline
-    if small_caps is not None:
-        cmd["small_caps"] = small_caps
-    if leader is not None:
-        cmd["leader"] = leader
-    if horizon_fade_angle is not None:
-        cmd["horizon_fade_angle"] = horizon_fade_angle
-    
     return send_ipc(sock, cmd)
 
 
@@ -303,11 +243,7 @@ def load_label_atlas(
     Returns:
         Response dict with 'ok' status
     """
-    return send_ipc(sock, {
-        "cmd": "load_label_atlas",
-        "atlas_png_path": atlas_png_path,
-        "metrics_json_path": metrics_json_path,
-    })
+    return send_ipc(sock, {"cmd": "load_label_atlas", **_atlas_fields(atlas_png_path, metrics_json_path)})
 
 
 def add_line_label(
@@ -343,30 +279,15 @@ def add_line_label(
     Returns:
         Response dict with 'ok' and optionally 'id' of the created label
     """
-    cmd: Dict[str, Any] = {
+    cmd = {
         "cmd": "add_line_label",
         "text": text,
         "polyline": [_world_position(p, name="polyline point") for p in polyline],
+        **_label_options(locals(), _LABEL_STYLE_OPTIONS, raw=True),
     }
-    if size is not None:
-        cmd["size"] = size
-    if color is not None:
-        cmd["color"] = list(color)
-    if halo_color is not None:
-        cmd["halo_color"] = list(halo_color)
-    if halo_width is not None:
-        cmd["halo_width"] = halo_width
-    if priority is not None:
-        cmd["priority"] = priority
     if placement:
         cmd["placement"] = placement
-    if repeat_distance is not None:
-        cmd["repeat_distance"] = repeat_distance
-    if min_zoom is not None:
-        cmd["min_zoom"] = min_zoom
-    if max_zoom is not None:
-        cmd["max_zoom"] = max_zoom
-    
+    cmd.update(_label_options(locals(), _LINE_LABEL_OPTIONS, raw=True))
     return send_ipc(sock, cmd)
 
 
@@ -430,25 +351,14 @@ def add_curved_label(
     Returns:
         Response dict with 'ok' and optionally 'id' of the created label
     """
-    cmd: Dict[str, Any] = {
+    cmd = {
         "cmd": "add_curved_label",
         "text": text,
         "polyline": [_world_position(p, name="polyline point") for p in polyline],
+        **_label_options(locals(), _LABEL_STYLE_OPTIONS, raw=True),
+        **_options(tracking=tracking),
+        "center_on_path": center_on_path,
     }
-    if size is not None:
-        cmd["size"] = size
-    if color is not None:
-        cmd["color"] = list(color)
-    if halo_color is not None:
-        cmd["halo_color"] = list(halo_color)
-    if halo_width is not None:
-        cmd["halo_width"] = halo_width
-    if priority is not None:
-        cmd["priority"] = priority
-    if tracking is not None:
-        cmd["tracking"] = tracking
-    cmd["center_on_path"] = center_on_path
-    
     return send_ipc(sock, cmd)
 
 
@@ -486,27 +396,13 @@ def add_callout(
     Returns:
         Response dict with 'ok' and optionally 'id' of the created callout
     """
-    cmd: Dict[str, Any] = {
+    cmd = {
         "cmd": "add_callout",
         "text": text,
         "anchor": _world_position(anchor, name="anchor"),
         "offset": list(offset),
+        **_label_options(locals(), _CALLOUT_OPTIONS, raw=True),
     }
-    if background_color is not None:
-        cmd["background_color"] = list(background_color)
-    if border_color is not None:
-        cmd["border_color"] = list(border_color)
-    if border_width is not None:
-        cmd["border_width"] = border_width
-    if corner_radius is not None:
-        cmd["corner_radius"] = corner_radius
-    if padding is not None:
-        cmd["padding"] = padding
-    if text_size is not None:
-        cmd["text_size"] = text_size
-    if text_color is not None:
-        cmd["text_color"] = list(text_color)
-    
     return send_ipc(sock, cmd)
 
 
@@ -542,17 +438,8 @@ def set_label_typography(
     Returns:
         Response dict with 'ok' status
     """
-    cmd: Dict[str, Any] = {"cmd": "set_label_typography"}
-    if tracking is not None:
-        cmd["tracking"] = tracking
-    if kerning is not None:
-        cmd["kerning"] = kerning
-    if line_height is not None:
-        cmd["line_height"] = line_height
-    if word_spacing is not None:
-        cmd["word_spacing"] = word_spacing
-    
-    return send_ipc(sock, cmd)
+    options = _options(tracking=tracking, kerning=kerning, line_height=line_height, word_spacing=word_spacing)
+    return send_ipc(sock, {"cmd": "set_label_typography", **options})
 
 
 def set_declutter_algorithm(
@@ -572,16 +459,8 @@ def set_declutter_algorithm(
     Returns:
         Response dict with 'ok' status
     """
-    cmd: Dict[str, Any] = {
-        "cmd": "set_declutter_algorithm",
-        "algorithm": algorithm,
-    }
-    if seed is not None:
-        cmd["seed"] = seed
-    if max_iterations is not None:
-        cmd["max_iterations"] = max_iterations
-    
-    return send_ipc(sock, cmd)
+    options = _options(seed=seed, max_iterations=max_iterations)
+    return send_ipc(sock, {"cmd": "set_declutter_algorithm", "algorithm": algorithm, **options})
 
 
 # === VECTOR OVERLAY API ===
@@ -654,16 +533,7 @@ def pick_at(
     ctrl: bool = False,
 ) -> Dict[str, Any]:
     """Execute a screen pick against the frozen rendered frame."""
-    return send_ipc(
-        sock,
-        {
-            "cmd": "pick_at",
-            "x": int(x),
-            "y": int(y),
-            "shift": bool(shift),
-            "ctrl": bool(ctrl),
-        },
-    )
+    return send_ipc(sock, _pick_command(x, y, shift=shift, ctrl=ctrl))
 
 def update_labels(sock: socket.socket) -> Dict[str, Any]:
     """Update labels against the current frozen frame camera and anchor."""
@@ -754,14 +624,7 @@ def set_review_layer_visible(
     visible: bool,
 ) -> Dict[str, Any]:
     """Apply a manual review-layer visibility override."""
-    return send_ipc(
-        sock,
-        {
-            "cmd": "set_review_layer_visible",
-            "layer_id": str(layer_id),
-            "visible": bool(visible),
-        },
-    )
+    return send_ipc(sock, _review_layer_visibility_command(layer_id, visible))
 
 
 # === BUNDLE API ===
@@ -882,14 +745,8 @@ def set_taa_params(
     Returns:
         Response dict with 'ok' status
     """
-    cmd: Dict[str, Any] = {"cmd": "set_taa_params"}
-    if history_weight is not None:
-        cmd["history_weight"] = history_weight
-    if jitter_scale is not None:
-        cmd["jitter_scale"] = jitter_scale
-    if enable_jitter is not None:
-        cmd["enable_jitter"] = enable_jitter
-    return send_ipc(sock, cmd)
+    options = _options(history_weight=history_weight, jitter_scale=jitter_scale, enable_jitter=enable_jitter)
+    return send_ipc(sock, {"cmd": "set_taa_params", **options})
 
 
 def set_terrain_pbr(
@@ -942,30 +799,16 @@ def set_terrain_pbr(
         sky: Dict of sky settings
         debug_mode: Debug visualization mode
     """
-    cmd: Dict[str, Any] = {"cmd": "set_terrain_pbr"}
-    if enabled is not None: cmd["enabled"] = enabled
-    if hdr_path is not None: cmd["hdr_path"] = hdr_path
-    if ibl_intensity is not None: cmd["ibl_intensity"] = ibl_intensity
-    if hdr_rotate_deg is not None: cmd["hdr_rotate_deg"] = hdr_rotate_deg
-    if shadow_technique is not None: cmd["shadow_technique"] = shadow_technique
-    if shadow_map_res is not None: cmd["shadow_map_res"] = shadow_map_res
-    if exposure is not None: cmd["exposure"] = exposure
-    if msaa is not None: cmd["msaa"] = msaa
-    if normal_strength is not None: cmd["normal_strength"] = normal_strength
-    if height_ao is not None: cmd["height_ao"] = height_ao
-    if sun_visibility is not None: cmd["sun_visibility"] = sun_visibility
-    if materials is not None: cmd["materials"] = materials
-    if vector_overlay is not None: cmd["vector_overlay"] = vector_overlay
-    if tonemap is not None: cmd["tonemap"] = tonemap
-    if lens_effects is not None: cmd["lens_effects"] = lens_effects
-    if dof is not None: cmd["dof"] = dof
-    if motion_blur is not None: cmd["motion_blur"] = motion_blur
-    if volumetrics is not None: cmd["volumetrics"] = volumetrics
-    if denoise is not None: cmd["denoise"] = denoise
-    if sky is not None: cmd["sky"] = sky
-    if debug_mode is not None: cmd["debug_mode"] = debug_mode
-    
-    return send_ipc(sock, cmd)
+    options = _options(
+        enabled=enabled, hdr_path=hdr_path, ibl_intensity=ibl_intensity,
+        hdr_rotate_deg=hdr_rotate_deg, shadow_technique=shadow_technique,
+        shadow_map_res=shadow_map_res, exposure=exposure, msaa=msaa,
+        normal_strength=normal_strength, height_ao=height_ao, sun_visibility=sun_visibility,
+        materials=materials, vector_overlay=vector_overlay, tonemap=tonemap,
+        lens_effects=lens_effects, dof=dof, motion_blur=motion_blur,
+        volumetrics=volumetrics, denoise=denoise, sky=sky, debug_mode=debug_mode,
+    )
+    return send_ipc(sock, {"cmd": "set_terrain_pbr", **options})
 
 
 def get_terrain_volumetrics_report(sock: socket.socket) -> Dict[str, Any]:

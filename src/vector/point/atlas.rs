@@ -1,5 +1,4 @@
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::{error::RenderError, resource_tracker::TrackedTexture};
 
 /// H21: Texture atlas configuration
 #[derive(Debug)]
@@ -23,68 +22,10 @@ impl TextureAtlas {
         tile_size: u32,
         data: &[u8],
     ) -> Result<Self, RenderError> {
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("vf.Vector.Point.TextureAtlas"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4), // RGBA8
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("vf.Vector.Point.AtlasSampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
-        let tiles_per_row = width / tile_size;
-
-        Ok(Self {
-            texture,
-            view,
-            sampler,
-            width,
-            height,
-            tile_size,
-            tiles_per_row,
-        })
+        let atlas = super::types::TextureAtlas::new(device, queue, width, height, tile_size, data)?;
+        Ok(record_fields!(Self; (from atlas;
+            texture, view, sampler, width, height, tile_size, tiles_per_row,
+        )))
     }
 
     /// Get UV coordinates for a tile index

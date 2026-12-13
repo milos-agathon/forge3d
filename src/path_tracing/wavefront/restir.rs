@@ -1,3 +1,4 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
 
 impl WavefrontScheduler {
@@ -24,20 +25,10 @@ impl WavefrontScheduler {
     }
 
     fn create_restir_spatial_bind_group(&self) -> Result<BindGroup, Box<dyn std::error::Error>> {
-        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("restir-spatial-bind-group"),
-            layout: &self.pipelines.restir_spatial_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.restir_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.restir_out.as_entire_binding(),
-                },
-            ],
-        }))
+        Ok(self.device.bind_buffers(
+            "restir-spatial-bind-group", &self.pipelines.restir_spatial_bind_group_layout,
+            [(0, &self.restir_prev), (1, &self.restir_out)],
+        ))
     }
 
     pub fn init_restir_scene_spatial_bind_group(
@@ -45,28 +36,15 @@ impl WavefrontScheduler {
         area_lights: &Buffer,
         directional_lights: &Buffer,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("restir-scene-spatial-bind-group"),
-            layout: &self.pipelines.restir_scene_spatial_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: area_lights.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: directional_lights.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.restir_gbuffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: self.restir_gbuffer_pos.as_entire_binding(),
-                },
+        let bg = self.device.bind_buffers(
+            "restir-scene-spatial-bind-group", &self.pipelines.restir_scene_spatial_bind_group_layout,
+            [
+                (4, area_lights),
+                (5, directional_lights),
+                (10, &self.restir_gbuffer),
+                (11, &self.restir_gbuffer_pos),
             ],
-        });
+        );
         self.restir_scene_spatial_bind_group = Some(bg);
         Ok(())
     }
@@ -77,12 +55,10 @@ impl WavefrontScheduler {
         uniforms_buffer: &Buffer,
         _scene_bind_group: &BindGroup,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::gpu_types::descriptor;
         let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
         let spatial_bind_group = self.create_restir_spatial_bind_group()?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("restir-spatial-pass"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("restir-spatial-pass"));
         pass.set_pipeline(&self.pipelines.restir_spatial);
         pass.set_bind_group(0, &uniforms_bind_group, &[]);
         if let Some(ref scene_spatial_bg) = self.restir_scene_spatial_bind_group {
@@ -104,12 +80,11 @@ impl WavefrontScheduler {
         uniforms_buffer: &Buffer,
         scene_bind_group: &BindGroup,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::gpu_types::descriptor;
         let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
         let temporal_bind_group = self.create_restir_temporal_bind_group()?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("restir-temporal-pass"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("restir-temporal-pass"));
         pass.set_pipeline(&self.pipelines.restir_temporal);
         pass.set_bind_group(0, &uniforms_bind_group, &[]);
         pass.set_bind_group(1, scene_bind_group, &[]);
@@ -121,49 +96,23 @@ impl WavefrontScheduler {
     }
 
     fn create_restir_bind_group(&self) -> Result<BindGroup, Box<dyn std::error::Error>> {
-        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("restir-bind-group"),
-            layout: &self.pipelines.restir_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.restir_reservoirs.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.restir_light_samples.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.restir_alias_entries.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.restir_light_probs.as_entire_binding(),
-                },
-            ],
-        }))
+        Ok(self.device.bind_buffers("restir-bind-group", &self.pipelines.restir_bind_group_layout, [
+            (0, &self.restir_reservoirs),
+            (1, &self.restir_light_samples),
+            (2, &self.restir_alias_entries),
+            (3, &self.restir_light_probs),
+        ]))
     }
 
     fn create_restir_temporal_bind_group(&self) -> Result<BindGroup, Box<dyn std::error::Error>> {
-        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("restir-temporal-bind-group"),
-            layout: &self.pipelines.restir_temporal_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.restir_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.restir_reservoirs.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.restir_out.as_entire_binding(),
-                },
+        Ok(self.device.bind_buffers(
+            "restir-temporal-bind-group", &self.pipelines.restir_temporal_bind_group_layout,
+            [
+                (0, &self.restir_prev),
+                (1, &self.restir_reservoirs),
+                (2, &self.restir_out),
             ],
-        }))
+        ))
     }
 
     pub(super) fn dispatch_restir_init(
@@ -172,12 +121,10 @@ impl WavefrontScheduler {
         uniforms_buffer: &Buffer,
         scene_bind_group: &BindGroup,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::gpu_types::descriptor;
         let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
         let restir_bind_group = self.create_restir_bind_group()?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("restir-init-pass"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("restir-init-pass"));
         pass.set_pipeline(&self.pipelines.restir_init);
         pass.set_bind_group(0, &uniforms_bind_group, &[]);
         pass.set_bind_group(1, scene_bind_group, &[]);

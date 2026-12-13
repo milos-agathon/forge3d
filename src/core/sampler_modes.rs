@@ -3,8 +3,7 @@
 //! Provides systematic creation of sampler configurations for all combinations
 //! of address modes, filters, and mipmap filters.
 
-use super::error::{RenderError, RenderResult};
-use super::gpu::try_ctx;
+use super::{error::{RenderError, RenderResult}, gpu::try_ctx};
 use std::collections::HashMap;
 
 /// Address mode options for texture sampling
@@ -19,20 +18,14 @@ pub enum AddressMode {
 }
 
 impl AddressMode {
-    pub fn to_wgpu(self) -> wgpu::AddressMode {
-        match self {
-            AddressMode::Clamp => wgpu::AddressMode::ClampToEdge,
-            AddressMode::Repeat => wgpu::AddressMode::Repeat,
-            AddressMode::Mirror => wgpu::AddressMode::MirrorRepeat,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            AddressMode::Clamp => "clamp",
-            AddressMode::Repeat => "repeat",
-            AddressMode::Mirror => "mirror",
-        }
+    enum_properties! {
+        [Clamp, Repeat, Mirror];
+        pub fn to_wgpu(self) -> wgpu::AddressMode = [
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::Repeat,
+            wgpu::AddressMode::MirrorRepeat,
+        ];
+        pub fn name(self) -> &'static str = ["clamp", "repeat", "mirror"];
     }
 
     pub fn all() -> [AddressMode; 3] {
@@ -50,18 +43,13 @@ pub enum FilterMode {
 }
 
 impl FilterMode {
-    pub fn to_wgpu(self) -> wgpu::FilterMode {
-        match self {
-            FilterMode::Nearest => wgpu::FilterMode::Nearest,
-            FilterMode::Linear => wgpu::FilterMode::Linear,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            FilterMode::Nearest => "nearest",
-            FilterMode::Linear => "linear",
-        }
+    enum_properties! {
+        [Nearest, Linear];
+        pub fn to_wgpu(self) -> wgpu::FilterMode = [
+            wgpu::FilterMode::Nearest,
+            wgpu::FilterMode::Linear,
+        ];
+        pub fn name(self) -> &'static str = ["nearest", "linear"];
     }
 
     pub fn all() -> [FilterMode; 2] {
@@ -253,19 +241,15 @@ impl SamplerModeMatrix {
         self.by_name.get(name).map(|&idx| &self.configs[idx])
     }
 
-    /// Get configuration by index
-    pub fn get_config_by_index(&self, index: usize) -> Option<&SamplerConfig> {
-        self.configs.get(index)
-    }
+    delegate_methods! {
+        /// Get configuration by index
+        pub fn get_config_by_index(&self, index: usize) -> Option<&SamplerConfig> => configs.get;
 
-    /// Number of configurations in the matrix
-    pub fn len(&self) -> usize {
-        self.configs.len()
-    }
+        /// Number of configurations in the matrix
+        pub fn len(&self) -> usize => configs.len;
 
-    /// Check if matrix is empty
-    pub fn is_empty(&self) -> bool {
-        self.configs.is_empty()
+        /// Check if matrix is empty
+        pub fn is_empty(&self) -> bool => configs.is_empty;
     }
 
     /// List all configuration names
@@ -275,10 +259,7 @@ impl SamplerModeMatrix {
 
     /// Create samplers for all configurations
     pub fn create_all_samplers(&self) -> RenderResult<Vec<wgpu::Sampler>> {
-        self.configs
-            .iter()
-            .map(|config| config.create_sampler())
-            .collect()
+        crate::util::map_collect(self.configs.iter(), |config| config.create_sampler())
     }
 }
 
@@ -328,22 +309,12 @@ impl SamplerPolicy {
 
     /// Create a sampler for terrain height maps
     pub fn heightmap() -> SamplerConfig {
-        SamplerConfig::new(
-            AddressMode::Clamp,
-            FilterMode::Linear,
-            FilterMode::Linear,
-            FilterMode::Nearest,
-        )
+        Self::ui()
     }
 
     /// Create a sampler for normal maps
     pub fn normal_map() -> SamplerConfig {
-        SamplerConfig::new(
-            AddressMode::Repeat,
-            FilterMode::Linear,
-            FilterMode::Linear,
-            FilterMode::Linear,
-        )
+        Self::tiled()
     }
 }
 
@@ -354,12 +325,10 @@ impl SamplerConfig {
     pub fn parse(desc: &str) -> RenderResult<Self> {
         let parts: Vec<&str> = desc.split('_').collect();
 
-        if parts.len() != 4 {
-            return Err(RenderError::upload(format!(
-                "Invalid sampler description '{}', expected format: address_mag_min_mip",
-                desc
+        reject_if!(parts.len() != 4 =>
+            RenderError::upload(format!(
+                "Invalid sampler description '{desc}', expected format: address_mag_min_mip"
             )));
-        }
 
         let address = match parts[0] {
             "clamp" => AddressMode::Clamp,

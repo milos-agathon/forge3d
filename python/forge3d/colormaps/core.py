@@ -1,18 +1,15 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
+from .._rgba_composite import convert_rgb as _convert_rgb
 
 # --- Color space helpers (sRGB <-> linear) ---
-def _srgb_to_linear(c: np.ndarray) -> np.ndarray:
-    a = 0.055
-    return np.where(c <= 0.04045, c / 12.92, ((c + a) / (1 + a)) ** 2.4)
-
 def _hex_to_rgba_linear(hex_s: str, alpha: float = 1.0) -> np.ndarray:
     hex_s = hex_s.lstrip("#")
     r = int(hex_s[0:2], 16) / 255.0
     g = int(hex_s[2:4], 16) / 255.0
     b = int(hex_s[4:6], 16) / 255.0
-    rgb_lin = _srgb_to_linear(np.array([r, g, b], dtype=np.float32))
+    rgb_lin = _convert_rgb(np.array([r, g, b], dtype=np.float32), "srgb", "linear")
     return np.array([*rgb_lin, alpha], dtype=np.float32)
 
 def _interp_stops(stops, n: int) -> np.ndarray:
@@ -27,7 +24,7 @@ def _interp_stops(stops, n: int) -> np.ndarray:
             c = np.array(c, dtype=np.float32)
             if c.size == 3:
                 c = np.concatenate([c, [1.0]], axis=0)
-            cols.append(_srgb_to_linear(c[:3]).tolist() + [float(c[3])])
+            cols.append(_convert_rgb(c[:3], "srgb", "linear").tolist() + [float(c[3])])
     cols = np.array(cols, dtype=np.float32)  # (k,4)
     x = np.linspace(0.0, 1.0, n, dtype=np.float32)
     rgba = np.column_stack([np.interp(x, xs, cols[:, i]) for i in range(4)]).astype(np.float32)

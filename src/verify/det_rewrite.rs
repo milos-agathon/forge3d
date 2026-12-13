@@ -59,16 +59,23 @@ mod instrument {
         Text(String),
     }
 
+    impl Operand {
+        fn as_text<'a>(&'a self, source: &'a str) -> &'a str {
+            match self {
+                Self::Span(start, end) => &source[*start..*end],
+                Self::Text(text) => text,
+            }
+        }
+    }
+
     #[derive(Debug)]
     enum Payload {
         /// `name(<rewritten inner>)`
         Wrap(&'static str),
-        /// `name(<arg0>, <arg1>)`
-        Call { name: String, args: Vec<Operand> },
-        /// `<lhs> = name(<arg0>, <arg1>)` — a compound-assign (`x /= y`)
-        /// whose divide span covers the whole statement.
-        Store {
-            lhs: String,
+        /// A generated call. For compound assignment the divide span covers
+        /// the whole statement, so the call also needs an assignment target.
+        Call {
+            lhs: Option<String>,
             name: String,
             args: Vec<Operand>,
         },
@@ -429,8 +436,8 @@ mod instrument {
             h: Handle<Expression>,
         ) -> Result<String, String> {
             match operand_text(module, function, source, h)? {
-                Operand::Span(s, e) => Ok(source[s..e].to_string()),
-                Operand::Text(t) => Ok(t),
+                Operand::Text(text) => Ok(text),
+                span => Ok(span.as_text(source).to_owned()),
             }
         }
 
@@ -533,47 +540,28 @@ mod instrument {
                 let k = lanes(function_info[h].ty.inner_with(&module.types));
                 let lk = lanes(expr_info(left));
                 let rk = lanes(expr_info(right));
-                let splat = |op: Operand, n: usize| -> Operand {
-                    match op {
-                        Operand::Span(s, e) => {
-                            Operand::Text(format!("vec{n}<f32>({})", &source[s..e]))
-                        }
-                        Operand::Text(t) => Operand::Text(format!("vec{n}<f32>({t})")),
-                    }
+                let divide_operand = |handle, operand_lanes| {
+                    let operand = operand_text(module, function, source, handle)?;
+                    Ok::<_, String>(if operand_lanes == 1 && k > 1 {
+                        Operand::Text(format!("vec{k}<f32>({})", operand.as_text(source)))
+                    } else {
+                        operand
+                    })
                 };
-                let lop = if lk == 1 && k > 1 {
-                    splat(operand_text(module, function, source, left)?, k)
-                } else {
-                    operand_text(module, function, source, left)?
-                };
-                let rop = if rk == 1 && k > 1 {
-                    splat(operand_text(module, function, source, right)?, k)
-                } else {
-                    operand_text(module, function, source, right)?
-                };
+                let lop = divide_operand(left, lk)?;
+                let rop = divide_operand(right, rk)?;
                 let (s, e) = span(h).map_err(|e| format!("divide site: {e}"))?;
                 // `x /= y` lowers to a store of a divide whose naga span
                 // covers the whole statement. A bare `det_div(x, y)` there
                 // would discard the result; emit an explicit assignment.
-                if source[s..e].contains("/=") {
-                    let lhs = match &lop {
-                        Operand::Span(ls, le) => source[*ls..*le].to_string(),
-                        Operand::Text(t) => t.clone(),
-                    };
-                    return Ok(AsmEdit {
-                        start: s,
-                        end: e,
-                        payload: Payload::Store {
-                            lhs,
-                            name: div_name(k).to_string(),
-                            args: vec![lop, rop],
-                        },
-                    });
-                }
+                let lhs = source[s..e]
+                    .contains("/=")
+                    .then(|| lop.as_text(source).to_owned());
                 Ok(AsmEdit {
                     start: s,
                     end: e,
                     payload: Payload::Call {
+                        lhs,
                         name: div_name(k).to_string(),
                         args: vec![lop, rop],
                     },
@@ -620,6 +608,7 @@ mod instrument {
                     start: s,
                     end: e,
                     payload: Payload::Call {
+                        lhs: None,
                         name,
                         args: vec![lop, rop],
                     },
@@ -767,25 +756,13 @@ mod instrument {
             Payload::Wrap(name) => format!("{name}({})", &source[e.start..e.end]),
             Payload::Name(name) => name.clone(),
             Payload::Insert(text) => text.clone(),
-            Payload::Call { name, args } => {
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| match a {
-                        Operand::Span(s, e2) => source[*s..*e2].to_string(),
-                        Operand::Text(t) => t.clone(),
-                    })
-                    .collect();
-                format!("{name}({})", rendered.join(", "))
-            }
-            Payload::Store { lhs, name, args } => {
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| match a {
-                        Operand::Span(s, e2) => source[*s..*e2].to_string(),
-                        Operand::Text(t) => t.clone(),
-                    })
-                    .collect();
-                format!("{lhs} = {name}({})", rendered.join(", "))
+            Payload::Call { lhs, name, args } => {
+                let args: Vec<_> = args.iter().map(|operand| operand.as_text(source)).collect();
+                let call = format!("{name}({})", args.join(", "));
+                match lhs {
+                    Some(lhs) => format!("{lhs} = {call}"),
+                    None => call,
+                }
             }
         }
     }

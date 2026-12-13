@@ -2,9 +2,7 @@
 
 use std::f64::consts::PI;
 
-use crate::gis::crs;
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::raster_write::CrsSpec;
+use crate::gis::{crs, error::{GisError, GisResult}, raster_write::CrsSpec};
 use crate::gis::types::{RasterBounds, RasterWarning};
 
 const WEB_MERCATOR_RADIUS: f64 = 6_378_137.0;
@@ -34,11 +32,9 @@ pub(crate) fn slippy_tiles(
     zoom: i64,
     crs_spec: &CrsSpec,
 ) -> GisResult<SlippyTileIndex> {
-    if !(0..=24).contains(&zoom) {
-        return Err(GisError::InvalidArgument(
-            "invalid_argument: zoom must be an integer in 0..24".to_string(),
-        ));
-    }
+    reject_if!(
+        !(0..=24).contains(&zoom) => GisError::invalid_argument("zoom must be an integer in 0..24")
+    );
     let zoom = zoom as u8;
     let mut warnings = Vec::new();
     let mut bounds_wgs84 = to_wgs84(bounds, crs_spec)?;
@@ -62,10 +58,9 @@ pub(crate) fn slippy_tiles(
     let intervals = if antimeridian_split {
         vec![(bounds_wgs84.left, 180.0), (-180.0, bounds_wgs84.right)]
     } else {
-        if bounds_wgs84.left >= bounds_wgs84.right || bounds_wgs84.bottom >= bounds_wgs84.top {
-            return Err(GisError::InvalidBounds(
-                "invalid_bounds: bounds must be ordered as (left, bottom, right, top)".to_string(),
-            ));
+        reject_if! {
+            bounds_wgs84.left >= bounds_wgs84.right || bounds_wgs84.bottom >= bounds_wgs84.top =>
+                GisError::invalid_bounds("bounds must be ordered as (left, bottom, right, top)"),
         }
         vec![(bounds_wgs84.left, bounds_wgs84.right)]
     };
@@ -77,25 +72,19 @@ pub(crate) fn slippy_tiles(
     for (left, right) in intervals {
         let x_min = lon_to_tile_x(left, zoom);
         let x_max = lon_to_tile_x(right, zoom);
-        for x in x_min..=x_max {
-            for y in y_min..=y_max {
-                let x = x % n;
-                let y = y.min(n - 1);
-                let bounds_wgs84 = tile_bounds_wgs84(x, y, zoom);
-                let bounds_web_mercator = tile_bounds_web_mercator(bounds_wgs84);
-                if !tiles
-                    .iter()
-                    .any(|tile: &SlippyTile| tile.x == x && tile.y == y)
-                {
-                    tiles.push(SlippyTile {
-                        z: zoom,
-                        x,
-                        y,
-                        bounds_wgs84,
-                        bounds_web_mercator,
-                    });
-                }
-            }
+        for (x, y) in crate::util::grid_indices(x_min..=x_max, y_min..=y_max) {
+            let x = x % n;
+            let y = y.min(n - 1);
+            let bounds_wgs84 = tile_bounds_wgs84(x, y, zoom);
+            let bounds_web_mercator = tile_bounds_web_mercator(bounds_wgs84);
+            apply_if!(!tiles.iter().any(|tile: &SlippyTile| tile.x == x && tile.y == y) =>
+                tiles.push(SlippyTile {
+                    z: zoom,
+                    x,
+                    y,
+                    bounds_wgs84,
+                    bounds_web_mercator,
+                }));
         }
     }
     tiles.sort_by_key(|tile| (tile.z, tile.x, tile.y));
@@ -116,24 +105,23 @@ fn to_wgs84(bounds: RasterBounds, crs_spec: &CrsSpec) -> GisResult<RasterBounds>
             let dst = CrsSpec::from_string("EPSG:4326".to_string())?;
             crs::transform_bounds(bounds, crs_spec, &dst)
         }
-        _ => Err(GisError::BackendUnavailable(
-            "backend_unavailable: proj feature required to transform tile bounds CRS".to_string(),
+        _ => Err(GisError::backend_unavailable(
+            "proj feature required to transform tile bounds CRS",
         )),
     }
 }
 
 fn validate_latitude(bounds: RasterBounds) -> GisResult<()> {
-    if !bounds.left.is_finite()
-        || !bounds.right.is_finite()
-        || !bounds.bottom.is_finite()
-        || !bounds.top.is_finite()
-        || bounds.bottom < -90.0
-        || bounds.top > 90.0
-        || bounds.bottom >= bounds.top
-    {
-        return Err(GisError::InvalidBounds(
-            "invalid_bounds: latitude must be finite and within [-90, 90]".to_string(),
-        ));
+    reject_if! {
+        !bounds.left.is_finite()
+            || !bounds.right.is_finite()
+            || !bounds.bottom.is_finite()
+            || !bounds.top.is_finite()
+            || bounds.bottom < -90.0
+            || bounds.top > 90.0
+            || bounds.bottom >= bounds.top => GisError::invalid_bounds(
+            "latitude must be finite and within [-90, 90]",
+        ),
     }
     Ok(())
 }
@@ -193,14 +181,10 @@ pub use py::slippy_tile_index_py;
 #[cfg(feature = "extension-module")]
 mod py {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyDictMethods, PyList};
-    use pyo3::IntoPy;
+    use pyo3::{types::{PyDict, PyDictMethods, PyList}, IntoPy};
 
-    use crate::gis::affine::validate_bounds_tuple;
-    use crate::gis::error::GisError;
-    use crate::gis::py_json::warnings_to_py;
-    use crate::gis::raster_write::CrsSpec;
-    use crate::gis::tiles::{slippy_tiles, SlippyTile};
+    use crate::gis::{affine::validate_bounds_tuple, error::GisError, py_json::warnings_to_py};
+    use crate::gis::{raster_write::CrsSpec, tiles::{slippy_tiles, SlippyTile}};
 
     #[pyfunction(name = "slippy_tile_index", signature = (bounds, zoom, crs = "EPSG:4326"))]
     pub fn slippy_tile_index_py(
@@ -224,16 +208,11 @@ mod py {
                         Err(err)
                     }
                 })?;
-        if bounds.left == bounds.right {
-            return Err(GisError::InvalidBounds(
-                "invalid_bounds: longitude interval must have non-zero width".to_string(),
-            )
-            .into());
-        }
+        reject_if!(bounds.left == bounds.right =>
+            GisError::invalid_bounds("longitude interval must have non-zero width").into());
         let result = slippy_tiles(bounds, zoom, &crs_spec)?;
         let dict = PyDict::new_bound(py);
-        dict.set_item("zoom", result.zoom)?;
-        dict.set_item("crs", result.crs)?;
+        set_dict_fields!(dict, result; zoom, crs);
         dict.set_item("bounds_wgs84", result.bounds_wgs84.tuple())?;
         dict.set_item("antimeridian_split", result.antimeridian_split)?;
         dict.set_item("tile_count", result.tiles.len())?;
@@ -247,9 +226,7 @@ mod py {
             .iter()
             .map(|tile| {
                 let dict = PyDict::new_bound(py);
-                dict.set_item("z", tile.z)?;
-                dict.set_item("x", tile.x)?;
-                dict.set_item("y", tile.y)?;
+                set_dict_fields!(dict, tile; z, x, y);
                 dict.set_item("bounds_wgs84", tile.bounds_wgs84.tuple())?;
                 dict.set_item("bounds_web_mercator", tile.bounds_web_mercator.tuple())?;
                 Ok(dict.into_py(py))

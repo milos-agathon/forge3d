@@ -1,4 +1,29 @@
 use super::*;
+use numpy::PyUntypedArrayMethods;
+
+fn height_samples<'a>(
+    heights: &'a numpy::PyReadonlyArray1<'_, f32>,
+    width: u32,
+    height: u32,
+) -> PyResult<&'a [f32]> {
+    // Validate input array
+    reject_if!(!heights.is_c_contiguous() => pyo3::exceptions::PyRuntimeError::new_err(
+        "Heights array must be C-contiguous. Use np.ascontiguousarray().",
+    ));
+
+    let heights_slice = heights.as_slice()?;
+    let expected_len = (width * height) as usize;
+
+    reject_if!(heights_slice.len() != expected_len =>
+        pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "Heights array length {} does not match dimensions {}x{}={}",
+            heights_slice.len(),
+            width,
+            height,
+            expected_len
+        )));
+    Ok(heights_slice)
+}
 
 #[pymethods]
 impl TerrainSpike {
@@ -22,11 +47,7 @@ impl TerrainSpike {
         use crate::terrain::lod::{screen_space_error, LodConfig};
         use glam::Vec3;
 
-        let tiling_system = self.tiling_system.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Tiling system not enabled. Call enable_tiling() first.",
-            )
-        })?;
+        let tiling_system = require_tiling(self.tiling_system.as_ref())?;
 
         let tile_id = TileId::new(tile_lod, tile_x, tile_y);
         let root_bounds = &tiling_system.root_bounds;
@@ -77,11 +98,7 @@ impl TerrainSpike {
         use crate::terrain::lod::{select_lod_for_tile, LodConfig};
         use glam::Vec3;
 
-        let tiling_system = self.tiling_system.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Tiling system not enabled. Call enable_tiling() first.",
-            )
-        })?;
+        let tiling_system = require_tiling(self.tiling_system.as_ref())?;
 
         let base_tile_id = TileId::new(base_tile_lod, base_tile_x, base_tile_y);
         let root_bounds = &tiling_system.root_bounds;
@@ -134,10 +151,8 @@ impl TerrainSpike {
             .map(|(lod, x, y)| TileId::new(lod, x, y))
             .collect();
 
-        let lod: Vec<TileId> = lod_tiles
-            .into_iter()
-            .map(|(lod, x, y)| TileId::new(lod, x, y))
-            .collect();
+        let lod: Vec<TileId> =
+            crate::util::map_collect(lod_tiles.into_iter(), |(lod, x, y)| TileId::new(lod, x, y));
 
         let base_triangles = base_triangles_per_tile.unwrap_or(1000);
         let reduction = calculate_triangle_reduction(&full_res, &lod, base_triangles);
@@ -160,27 +175,8 @@ impl TerrainSpike {
         pyo3::Bound<'py, numpy::PyArray1<f32>>,
     )> {
         use crate::terrain::analysis::slope_aspect_compute;
-        use numpy::PyUntypedArrayMethods;
 
-        // Validate input array
-        if !heights.is_c_contiguous() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Heights array must be C-contiguous. Use np.ascontiguousarray().",
-            ));
-        }
-
-        let heights_slice = heights.as_slice()?;
-        let expected_len = (width * height) as usize;
-
-        if heights_slice.len() != expected_len {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Heights array length {} does not match dimensions {}x{}={}",
-                heights_slice.len(),
-                width,
-                height,
-                expected_len
-            )));
-        }
+        let heights_slice = height_samples(&heights, width, height)?;
 
         let dx = dx.unwrap_or(1.0);
         let dy = dy.unwrap_or(1.0);
@@ -221,33 +217,11 @@ impl TerrainSpike {
         levels: Vec<f32>,
     ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
         use crate::terrain::analysis::contour_extract;
-        use numpy::PyUntypedArrayMethods;
 
-        // Validate input array
-        if !heights.is_c_contiguous() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Heights array must be C-contiguous. Use np.ascontiguousarray().",
-            ));
-        }
+        let heights_slice = height_samples(&heights, width, height)?;
 
-        let heights_slice = heights.as_slice()?;
-        let expected_len = (width * height) as usize;
-
-        if heights_slice.len() != expected_len {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Heights array length {} does not match dimensions {}x{}={}",
-                heights_slice.len(),
-                width,
-                height,
-                expected_len
-            )));
-        }
-
-        if levels.is_empty() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "At least one contour level must be specified",
-            ));
-        }
+        reject_if!(levels.is_empty() =>
+            pyo3::exceptions::PyRuntimeError::new_err("At least one contour level must be specified"));
 
         let dx = dx.unwrap_or(1.0);
         let dy = dy.unwrap_or(1.0);
@@ -265,8 +239,7 @@ impl TerrainSpike {
 
         // Build Python result dictionary
         let dict = pyo3::types::PyDict::new_bound(py);
-        dict.set_item("polyline_count", result.polyline_count)?;
-        dict.set_item("total_points", result.total_points)?;
+        set_dict_fields!(dict, result; polyline_count, total_points);
 
         // Convert polylines to Python format
         let polylines_list = pyo3::types::PyList::empty_bound(py);
@@ -275,23 +248,15 @@ impl TerrainSpike {
             polyline_dict.set_item("level", polyline.level)?;
 
             // Convert points to NumPy array (Nx2)
-            let points_flat: Vec<f32> = polyline
-                .points
-                .iter()
-                .flat_map(|(x, y)| vec![*x, *y])
-                .collect();
+            let points_flat: Vec<f32> = polyline.points.iter().flat_map(|&(x, y)| [x, y]).collect();
 
-            if !points_flat.is_empty() {
-                let points_arr =
-                    ndarray::Array2::from_shape_vec((polyline.points.len(), 2), points_flat)
-                        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-
-                polyline_dict.set_item("points", points_arr.into_pyarray_bound(py))?;
+            let points = if points_flat.is_empty() {
+                ndarray::Array2::<f32>::zeros((0, 2))
             } else {
-                // Empty points array (0x2)
-                let empty_arr = ndarray::Array2::<f32>::zeros((0, 2));
-                polyline_dict.set_item("points", empty_arr.into_pyarray_bound(py))?;
-            }
+                ndarray::Array2::from_shape_vec((polyline.points.len(), 2), points_flat)
+                    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?
+            };
+            polyline_dict.set_item("points", points.into_pyarray_bound(py))?;
 
             polylines_list.append(polyline_dict)?;
         }

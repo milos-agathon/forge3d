@@ -8,13 +8,10 @@ pub(super) fn parse_render_command(line: &str) -> Option<Vec<ViewerCmd>> {
 }
 
 fn parse_snapshot_command(line: &str) -> Option<Vec<ViewerCmd>> {
-    if !(line.starts_with(":snap")
+    return_if!(!(line.starts_with(":snap")
         || line.starts_with("snap")
         || line.starts_with(":snapshot")
-        || line.starts_with("snapshot"))
-    {
-        return None;
-    }
+        || line.starts_with("snapshot")) => None);
 
     let mut tokens = line.split_whitespace();
     let _ = tokens.next();
@@ -25,13 +22,12 @@ fn parse_snapshot_command(line: &str) -> Option<Vec<ViewerCmd>> {
             .split_once('x')
             .or_else(|| size_str.split_once('X'))
         {
-            if let (Ok(width), Ok(height)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+            apply_if!(let (Ok(width), Ok(height)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) =>
                 return Some(vec![ViewerCmd::SnapshotWithSize {
                     path: path.unwrap_or_else(|| "snapshot.png".to_string()),
                     width: Some(width),
                     height: Some(height),
-                }]);
-            }
+                }]));
         }
     }
 
@@ -39,9 +35,7 @@ fn parse_snapshot_command(line: &str) -> Option<Vec<ViewerCmd>> {
 }
 
 fn parse_p5_command(line: &str) -> Option<Vec<ViewerCmd>> {
-    if !(line.starts_with(":p5") || line.starts_with("p5 ")) {
-        return None;
-    }
+    return_if!(!(line.starts_with(":p5") || line.starts_with("p5 ")) => None);
 
     let sub = line.split_whitespace().nth(1).unwrap_or("");
     Some(match sub {
@@ -63,45 +57,25 @@ fn parse_p5_command(line: &str) -> Option<Vec<ViewerCmd>> {
 }
 
 fn parse_asset_command(line: &str) -> Option<Vec<ViewerCmd>> {
-    if line.starts_with(":obj") || line.starts_with("obj ") {
-        if let Some(path) = line.split_whitespace().nth(1) {
-            return Some(vec![ViewerCmd::LoadObj(path.to_string())]);
-        }
-        return Some(vec![]);
-    }
-    if line.starts_with(":gltf") || line.starts_with("gltf ") {
-        if let Some(path) = line.split_whitespace().nth(1) {
-            return Some(vec![ViewerCmd::LoadGltf(path.to_string())]);
-        }
-        return Some(vec![]);
-    }
+    argument_commands!(line, path;
+        "obj" => Some(ViewerCmd::LoadObj(path.to_string()));
+        "gltf" => Some(ViewerCmd::LoadGltf(path.to_string()));
+    );
     None
 }
 
 fn parse_visualization_command(line: &str) -> Option<Vec<ViewerCmd>> {
-    if line.starts_with(":viz-depth-max") || line.starts_with("viz-depth-max ") {
-        if let Some(val) = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<f32>().ok())
-        {
-            return Some(vec![ViewerCmd::SetVizDepthMax(val)]);
-        }
-        return Some(vec![]);
-    }
+    argument_commands!(line, arg;
+        "viz-depth-max" => arg.parse().ok().map(ViewerCmd::SetVizDepthMax);
+    );
 
-    if !(line.starts_with(":viz") || line.starts_with("viz ")) {
-        return None;
-    }
+    return_if!(!(line.starts_with(":viz") || line.starts_with("viz ")) => None);
 
     let toks: Vec<&str> = line.trim_start_matches(':').split_whitespace().collect();
     if toks.len() >= 2 && toks[0] == "viz" && toks[1] == "gi" {
-        if toks.len() == 2 {
-            return Some(vec![ViewerCmd::QueryGiViz]);
-        }
-        if let Some(mode) = parse_gi_viz_mode_token(toks[2]) {
-            return Some(vec![ViewerCmd::SetGiViz(mode)]);
-        }
+        return_if!(toks.len() == 2 => Some(vec![ViewerCmd::QueryGiViz]));
+        apply_if!(let Some(mode) = parse_gi_viz_mode_token(toks[2]) =>
+            return Some(vec![ViewerCmd::SetGiViz(mode)]));
         println!(
             "Unknown :viz gi mode '{}', expected one of none|composite|ao|ssgi|ssr",
             toks[2]
@@ -109,9 +83,7 @@ fn parse_visualization_command(line: &str) -> Option<Vec<ViewerCmd>> {
         return Some(vec![]);
     }
 
-    if toks.len() >= 2 {
-        return Some(vec![ViewerCmd::SetViz(toks[1].to_string())]);
-    }
+    return_if!(toks.len() >= 2 => Some(vec![ViewerCmd::SetViz(toks[1].to_string())]));
 
     Some(vec![])
 }

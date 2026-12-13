@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Iterable, Mapping,
 import numpy as np
 import time as _time
 
+from ._checks import reject_if as _reject_if
 from .certificate import _emit_current_render_certificate, _render_capture
 from .certificate import emit_render_certificate as emit_render_certificate
 from .denoise import atrous_denoise
@@ -270,8 +271,6 @@ class PathTracer:
         report_cache_bypass(cache, "path_tracing.render_rgba")
         synthetic_ok = bool(kwargs.pop("synthetic_ok", False))
         _require_synthetic_ok(synthetic_ok, "PathTracer.render_rgba")
-        def _finish(arr: np.ndarray) -> np.ndarray:
-            return arr
 
         # New-style call with explicit (w,h, ...)
         if len(args) >= 2 and isinstance(args[0], (int, np.integer)) and isinstance(args[1], (int, np.integer)):
@@ -352,7 +351,7 @@ class PathTracer:
             rgba = np.empty((height, width, 4), dtype=np.uint8)
             rgba[..., :3] = (np.clip(rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
             rgba[..., 3] = 255
-            return _finish(rgba)
+            return rgba
 
         # Backward-compatible path using internal size
         width, height = self._width, self._height
@@ -374,20 +373,14 @@ class PathTracer:
             rgba = np.empty((height, width, 4), dtype=np.uint8)
             rgba[..., :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
             rgba[..., 3] = 255
-            return _finish(rgba)
+            return rgba
 
         # Tiled path
         out = np.empty((height, width, 4), dtype=np.uint8)
         out[..., 3] = 255
         for (tx, ty, tw, th) in iter_tiles(width, height, tile):
-            ys = np.linspace(ty / height, (ty + th - 1) / height, th, dtype=np.float32)[:, None]
-            xs = np.linspace(tx / width, (tx + tw - 1) / width, tw, dtype=np.float32)[None, :]
-            base = np.clip(0.25 + 0.75 * 0.5 * (xs + ys), 0.0, 1.0)
-            rgb = np.stack([base, base, base], axis=-1)
-            ripple = 0.05 * np.sin(12.0 * xs + 0.7) * np.cos(9.0 * ys + 0.3)
-            rgb = np.clip(rgb + ripple[..., None], 0.0, 1.0)
-            out[ty : ty + th, tx : tx + tw, :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
-        return _finish(out)
+            _paint_synthetic_tile(out, width, height, tx, ty, tw, th)
+        return out
 
     # A19: derive a cache key from inputs; best-effort stable representation.
     def _make_cache_key(
@@ -473,13 +466,7 @@ class PathTracer:
         _ = np.random.default_rng(self._seed + spp)
 
         for i, (tx, ty, tw, th) in enumerate(tiles):
-            ys = np.linspace(ty / height, (ty + th - 1) / height, th, dtype=np.float32)[:, None]
-            xs = np.linspace(tx / width, (tx + tw - 1) / width, tw, dtype=np.float32)[None, :]
-            base = np.clip(0.25 + 0.75 * 0.5 * (xs + ys), 0.0, 1.0)
-            rgb = np.stack([base, base, base], axis=-1)
-            ripple = 0.05 * np.sin(12.0 * xs + 0.7) * np.cos(9.0 * ys + 0.3)
-            rgb = np.clip(rgb + ripple[..., None], 0.0, 1.0)
-            out[ty : ty + th, tx : tx + tw, :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
+            _paint_synthetic_tile(out, width, height, tx, ty, tw, th)
 
             now = time_source()
             should_emit = (i == 0) or ((now - last_cb_t) >= min_dt) or (i + 1 == total)
@@ -498,6 +485,16 @@ class PathTracer:
                     break
 
         return out
+
+
+def _paint_synthetic_tile(out: np.ndarray, width, height, tx, ty, tw, th) -> None:
+    ys = np.linspace(ty / height, (ty + th - 1) / height, th, dtype=np.float32)[:, None]
+    xs = np.linspace(tx / width, (tx + tw - 1) / width, tw, dtype=np.float32)[None, :]
+    base = np.clip(0.25 + 0.75 * 0.5 * (xs + ys), 0.0, 1.0)
+    rgb = np.stack([base, base, base], axis=-1)
+    ripple = 0.05 * np.sin(12.0 * xs + 0.7) * np.cos(9.0 * ys + 0.3)
+    rgb = np.clip(rgb + ripple[..., None], 0.0, 1.0)
+    out[ty : ty + th, tx : tx + tw, :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
 
 
 def create_path_tracer(width: int, height: int, *, max_bounces: int = 1, seed: int = 1) -> PathTracer:
@@ -565,11 +562,14 @@ def render_aovs(
         ], axis=-1).astype(np.float32)
         out["albedo"] = rgb
 
-    if "normal" in req:
+    # The normal and bent AOVs start from the same synthetic normal field.
+    if "normal" in req or "bent" in req:
         nx = (2.0 * base - 1.0).astype(np.float32)
         ny = (2.0 * (1.0 - base) - 1.0).astype(np.float32)
         nz = np.sqrt(np.clip(1.0 - np.clip(nx * nx + ny * ny, 0.0, 1.0), 0.0, 1.0)).astype(np.float32)
-        out["normal"] = np.stack([nx, ny, nz], axis=-1)
+        normal = np.stack([nx, ny, nz], axis=-1)
+        if "normal" in req:
+            out["normal"] = normal
 
     if "depth" in req:
         depth = (1.0 - base).astype(np.float32)
@@ -602,12 +602,6 @@ def render_aovs(
         if "ao" in req:
             out["ao"] = ao
         if "bent" in req:
-            # Start from a synthetic normal field similar to the 'normal' AOV
-            nx = (2.0 * base - 1.0).astype(np.float32)
-            ny = (2.0 * (1.0 - base) - 1.0).astype(np.float32)
-            nz = np.sqrt(np.clip(1.0 - np.clip(nx * nx + ny * ny, 0.0, 1.0), 0.0, 1.0)).astype(np.float32)
-            n = np.stack([nx, ny, nz], axis=-1)
-
             # Build a steer direction in the XY plane using noise; normalize safely
             steer_xy = np.stack([noise, -noise], axis=-1).astype(np.float32)
             steer_norm = np.linalg.norm(steer_xy, axis=-1, keepdims=True)
@@ -618,7 +612,7 @@ def render_aovs(
             # Mix toward the XY direction by an amount proportional to AO (higher AO => more bending)
             # Reduce the z component accordingly to guarantee lower cos to +Z when AO is high.
             w = np.clip(0.5 * ao[..., None], 0.0, 0.5).astype(np.float32)
-            bent = (1.0 - w) * n + w * d
+            bent = (1.0 - w) * normal + w * d
             # Re-normalize to unit length
             norm = np.linalg.norm(bent, axis=-1, keepdims=True)
             norm = np.maximum(norm, 1e-6)
@@ -854,8 +848,7 @@ def build_bvh(triangles=None, use_gpu=True, seed=None, *args, **kwargs) -> BvhHa
     # Validate primitive format
     if triangles:
         for _i, tri in enumerate(triangles):
-            if not isinstance(tri, (list, tuple, np.ndarray)):
-                raise ValueError("Invalid primitive format")
+            _reject_if(not isinstance(tri, (list, tuple, np.ndarray)), "Invalid primitive format")
             if len(tri) != 9 and len(tri) != 3:  # Support both flat and vertex format
                 raise ValueError("Invalid primitive format")
 
@@ -864,8 +857,7 @@ def build_bvh(triangles=None, use_gpu=True, seed=None, *args, **kwargs) -> BvhHa
 def refit_bvh(bvh_handle, new_triangles, *args, **kwargs) -> None:
     """Refit BVH (fallback implementation)."""
     del args, kwargs
-    if not isinstance(bvh_handle, BvhHandle):
-        raise ValueError("First argument must be a BvhHandle")
+    _reject_if(not isinstance(bvh_handle, BvhHandle), "First argument must be a BvhHandle")
 
     # Check triangle count mismatch
     if new_triangles is None:
@@ -874,8 +866,7 @@ def refit_bvh(bvh_handle, new_triangles, *args, **kwargs) -> None:
     original_count = bvh_handle.triangle_count
     new_count = len(new_triangles)
 
-    if original_count != new_count:
-        raise ValueError("Primitive count mismatch")
+    _reject_if(original_count != new_count, "Primitive count mismatch")
 
 class TracerEngine:
     """Tracer engine enumeration."""
@@ -887,20 +878,6 @@ class TracerEngine:
 def _fresnel_schlick(cos_theta: float, f0: float) -> float:
     """Fresnel-Schlick approximation."""
     return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0)
-
-def _smith_g1(cos_theta: float, alpha: float) -> float:
-    """Smith G1 masking/shadowing function."""
-    cos_theta2 = cos_theta * cos_theta
-    tan_theta2 = (1.0 - cos_theta2) / cos_theta2
-    return 2.0 / (1.0 + np.sqrt(1.0 + alpha * alpha * tan_theta2))
-
-def _ggx_distribution(cos_theta_h: float, alpha: float) -> float:
-    """GGX/Trowbridge-Reitz normal distribution function."""
-    alpha2 = alpha * alpha
-    cos_theta_h2 = cos_theta_h * cos_theta_h
-    denom = cos_theta_h2 * (alpha2 - 1.0) + 1.0
-    return alpha2 / (np.pi * denom * denom)
-
 
 def hybrid_render_terrain_reference(
     heightmap: "np.ndarray",
@@ -1144,10 +1121,8 @@ def hybrid_render_terrain_reference(
                 f"albedo_map must have shape {(*dem.shape, 4)} (RGBA) or "
                 f"{(*dem.shape, 3)} (RGB), got {material.shape}"
             )
-        if not np.isfinite(material).all():
-            raise ValueError("albedo_map contains non-finite samples")
-        if np.any(material[..., :3] < 0.0):
-            raise ValueError("albedo_map RGB must be non-negative")
+        _reject_if(not np.isfinite(material).all(), "albedo_map contains non-finite samples")
+        _reject_if(np.any(material[..., :3] < 0.0), "albedo_map RGB must be non-negative")
         if material.shape[2] == 4 and np.any(
             (material[..., 3] < 0.0) | (material[..., 3] > 1.0)
         ):
@@ -1309,12 +1284,10 @@ def render_registered_terrain(
     if drape is not None:
         albedo_map, drape_grid = drape
         require_compatible_registration(drape_grid.registration, grid.registration)
-        if not grid.same_as(drape_grid):
-            raise ValueError("drape must share the exact terrain grid")
+        _reject_if(not grid.same_as(drape_grid), "drape must share the exact terrain grid")
     origin_x, origin_y = grid.transform * (grid.width * 0.5, grid.height * 0.5)
     east, north = (origin_x, origin_y) if centre is None else centre
-    if not np.isfinite([east, north]).all():
-        raise ValueError("output centre must be finite")
+    _reject_if(not np.isfinite([east, north]).all(), "output centre must be finite")
     x, z = east - origin_x, origin_y - north
     exaggeration = float(render_options.get("exaggeration", 1.0))
     camera_y = float(max(np.max(heightmap), 0)) * exaggeration + max(width, height) * pixel_size
@@ -1448,8 +1421,7 @@ def render_terrain_poster(
                 "albedo_map terrain dimensions must match heightmap: "
                 f"expected {dem.shape}, got {material.shape[:2]}"
             )
-        if not np.isfinite(material).all():
-            raise ValueError("albedo_map contains non-finite samples")
+        _reject_if(not np.isfinite(material).all(), "albedo_map contains non-finite samples")
         if np.any(material[..., :3] < 0.0) or np.any(
             (material[..., 3] < 0.0) | (material[..., 3] > 1.0)
         ):

@@ -1,7 +1,7 @@
 //! P3.3: TIFF physical-tile cache with atomic LRU/accounting state.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use crate::terrain::tiling::touch_lru;
+use std::{collections::{HashMap, VecDeque}, hash::Hash, sync::{Mutex, MutexGuard}};
 
 /// Stable physical identity: (IFD/overview index, physical tile x, tile y).
 pub type CogTileCacheKey = (u32, u32, u32);
@@ -19,21 +19,101 @@ pub struct CogCacheStats {
     pub disk_cache_budget_bytes: u64,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum ExistingEntry {
+    Keep,
+    Replace,
+}
+
+pub(super) struct ByteBudgetLru<K, V> {
+    entries: HashMap<K, V>,
+    /// Least recent at the front. Every key occurs exactly once.
+    lru: VecDeque<K>,
+    used_bytes: u64,
+    budget_bytes: u64,
+}
+
+impl<K: Copy + Eq + Hash, V> ByteBudgetLru<K, V> {
+    pub(super) fn new(budget_bytes: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            used_bytes: 0,
+            budget_bytes,
+        }
+    }
+
+    pub(super) fn get(&mut self, key: &K) -> Option<&V> {
+        let value = self.entries.get(key)?;
+        touch_lru(&mut self.lru, *key);
+        Some(value)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: K,
+        value: V,
+        existing: ExistingEntry,
+        bytes: impl Fn(&V) -> u64,
+    ) -> Option<u64> {
+        let incoming = bytes(&value);
+        return_if!(incoming > self.budget_bytes => None);
+        if existing == ExistingEntry::Keep {
+            return_if!(self.get(&key).is_some() => None);
+        } else if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(bytes(&old));
+            self.lru.retain(|candidate| *candidate != key);
+        }
+
+        let mut evictions = 0;
+        while self.used_bytes.saturating_add(incoming) > self.budget_bytes {
+            let victim = self.lru.pop_front()?;
+            if let Some(old) = self.entries.remove(&victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(bytes(&old));
+                evictions += 1;
+            }
+        }
+        self.entries.insert(key, value);
+        self.lru.push_back(key);
+        self.used_bytes = self.used_bytes.saturating_add(incoming);
+        Some(evictions)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.used_bytes = 0;
+    }
+
+    field_getters! {
+        pub(super) fn used_bytes(&self) -> u64 = used_bytes;
+        pub(super) fn budget_bytes(&self) -> u64 = budget_bytes;
+    }
+}
+
 struct CacheEntry {
     data: Vec<f32>,
     memory_bytes: usize,
 }
 
-#[derive(Default)]
 struct CacheState {
-    entries: HashMap<CogTileCacheKey, CacheEntry>,
-    /// Least recent at the front. Every key occurs exactly once.
-    lru: VecDeque<CogTileCacheKey>,
-    used_bytes: u64,
+    cache: ByteBudgetLru<CogTileCacheKey, CacheEntry>,
     high_water_bytes: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
+}
+
+impl CacheState {
+    fn new(budget_bytes: u64) -> Self {
+        Self {
+            cache: ByteBudgetLru::new(budget_bytes),
+            high_water_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
 }
 
 pub struct CogTileCache {
@@ -43,68 +123,45 @@ pub struct CogTileCache {
 
 impl CogTileCache {
     pub fn new(budget_mb: u32) -> Self {
+        let memory_budget_bytes = u64::from(budget_mb) * 1024 * 1024;
         Self {
-            state: Mutex::new(CacheState::default()),
-            memory_budget_bytes: u64::from(budget_mb) * 1024 * 1024,
+            state: Mutex::new(CacheState::new(memory_budget_bytes)),
+            memory_budget_bytes,
         }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn get(&self, key: &CogTileCacheKey) -> Option<Vec<f32>> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let data = match state.entries.get(key) {
-            Some(entry) => entry.data.clone(),
-            None => {
-                state.misses += 1;
-                return None;
-            }
-        };
-        state.hits += 1;
-        state.lru.retain(|candidate| candidate != key);
-        state.lru.push_back(*key);
-        Some(data)
+        let mut state = self.lock_state();
+        let data = state.cache.get(key).map(|entry| entry.data.clone());
+        apply_if!(data.is_some() => state.hits += 1; otherwise state.misses += 1);
+        data
     }
 
     pub fn insert(&self, key: CogTileCacheKey, data: Vec<f32>, memory_bytes: usize) {
-        let incoming = memory_bytes as u64;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if incoming > self.memory_budget_bytes {
-            return;
+        let mut state = self.lock_state();
+        let entry = CacheEntry { data, memory_bytes };
+        let bytes = |entry: &CacheEntry| entry.memory_bytes as u64;
+        if let Some(evictions) = state.cache.insert(key, entry, ExistingEntry::Keep, bytes) {
+            state.evictions += evictions;
+            state.high_water_bytes = state.high_water_bytes.max(state.cache.used_bytes);
+            debug_assert_eq!(
+                state.cache.used_bytes,
+                state.cache.entries.values().map(bytes).sum::<u64>()
+            );
         }
-        if state.entries.contains_key(&key) {
-            state.lru.retain(|candidate| candidate != &key);
-            state.lru.push_back(key);
-            return;
-        }
-        while state.used_bytes.saturating_add(incoming) > self.memory_budget_bytes {
-            let Some(victim) = state.lru.pop_front() else {
-                return;
-            };
-            if let Some(evicted) = state.entries.remove(&victim) {
-                state.used_bytes = state.used_bytes.saturating_sub(evicted.memory_bytes as u64);
-                state.evictions += 1;
-            }
-        }
-        state.entries.insert(key, CacheEntry { data, memory_bytes });
-        state.lru.push_back(key);
-        state.used_bytes += incoming;
-        state.high_water_bytes = state.high_water_bytes.max(state.used_bytes);
-        debug_assert_eq!(
-            state.used_bytes,
-            state
-                .entries
-                .values()
-                .map(|entry| entry.memory_bytes as u64)
-                .sum::<u64>()
-        );
     }
 
     pub fn stats(&self) -> CogCacheStats {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self.lock_state();
         CogCacheStats {
             hits: state.hits,
             misses: state.misses,
             evictions: state.evictions,
-            memory_used_bytes: state.used_bytes,
+            memory_used_bytes: state.cache.used_bytes,
             memory_budget_bytes: self.memory_budget_bytes,
             byte_cache_used_bytes: 0,
             byte_cache_budget_bytes: 0,
@@ -114,21 +171,15 @@ impl CogTileCache {
     }
 
     pub fn high_water_bytes(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .high_water_bytes
+        self.lock_state().high_water_bytes
     }
 
     pub fn clear(&self) {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = CacheState::default();
+        *self.lock_state() = CacheState::new(self.memory_budget_bytes);
     }
 
     pub fn memory_used(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .used_bytes
+        self.lock_state().cache.used_bytes
     }
 
     pub fn memory_budget(&self) -> u64 {
@@ -136,11 +187,7 @@ impl CogTileCache {
     }
 
     pub fn tile_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entries
-            .len()
+        self.lock_state().cache.entries.len()
     }
 }
 

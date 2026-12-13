@@ -1,7 +1,12 @@
 use super::*;
-use crate::core::color_composite::LinearPremultiplied;
-use crate::core::overlays::OverlayRenderer;
+use crate::core::gpu_types::RenderPassExt as _;
+use crate::core::{color_composite::LinearPremultiplied, overlays::OverlayRenderer};
 use numpy::PyUntypedArrayMethods;
+
+enum RgbaInput<F, B> {
+    Float(F),
+    Byte(B),
+}
 
 pub(super) enum OverlayBatch {
     Image {
@@ -35,9 +40,7 @@ pub(super) fn prepare(
     depth: &wgpu::TextureView,
     surface_kind: Option<&Arc<wgpu::TextureView>>,
 ) -> Result<Vec<OverlayBatch>> {
-    let Some(payload) = payload.filter(|value| !value.is_none()) else {
-        return Ok(Vec::new());
-    };
+    let_or!(Some(payload) = payload.filter(|value| !value.is_none()) => return Ok(Vec::new()));
     let mut result = Vec::new();
     let mut declared_mode = None;
     let (_, _, projection) = super::camera_matrices(params);
@@ -45,43 +48,34 @@ pub(super) fn prepare(
         let item = item?;
         let rgba_object = item.get_item("rgba")?;
         let linear_light = linear_light_flag(&item)?;
-        let float_rgba = if linear_light {
-            rgba_object.extract::<numpy::PyReadonlyArray3<f32>>().ok()
-        } else {
-            None
+        let input = match linear_light
+            .then(|| rgba_object.extract::<numpy::PyReadonlyArray3<f32>>().ok())
+            .flatten()
+        {
+            Some(rgba) => RgbaInput::Float(rgba),
+            None => RgbaInput::Byte(rgba_object.extract::<numpy::PyReadonlyArray3<u8>>()?),
         };
-        let byte_rgba = float_rgba
-            .is_none()
-            .then(|| rgba_object.extract::<numpy::PyReadonlyArray3<u8>>())
-            .transpose()?;
-        let require_byte_rgba = || {
-            byte_rgba
-                .as_ref()
-                .ok_or_else(|| anyhow!("byte cartography input is unavailable"))
-        };
-        let shape = match &float_rgba {
-            Some(rgba) => rgba.shape(),
-            None => require_byte_rgba()?.shape(),
+        let shape = match &input {
+            RgbaInput::Float(rgba) => rgba.shape(),
+            RgbaInput::Byte(rgba) => rgba.shape(),
         };
         let (height, width) = (shape[0] as u32, shape[1] as u32);
-        if shape[2] != 4
-            || width == 0
-            || height == 0
-            || width > scene.device.limits().max_texture_dimension_2d
-            || height > scene.device.limits().max_texture_dimension_2d
-        {
-            return Err(anyhow!(
+        reject_if! {
+            shape[2] != 4
+                || width == 0
+                || height == 0
+                || width > scene.device.limits().max_texture_dimension_2d
+                || height > scene.device.limits().max_texture_dimension_2d => anyhow!(
                 "cartographic input must be a device-sized RGBA image"
-            ));
+            ),
         }
         let depth_test = item.get_item("depth_test")?.extract::<bool>()?;
-        if declared_mode
-            .replace(linear_light)
-            .is_some_and(|mode| mode != linear_light)
-        {
-            return Err(anyhow!(
+        reject_if! {
+            declared_mode
+                .replace(linear_light)
+                .is_some_and(|mode| mode != linear_light) => anyhow!(
                 "cartographic batches must have one compositing mode"
-            ));
+            ),
         }
         let draped = item
             .get_item("terrain_draped")
@@ -89,88 +83,61 @@ pub(super) fn prepare(
             .map(|value| value.extract::<bool>())
             .transpose()?
             .unwrap_or(false);
-        if draped && surface_kind.is_none() {
-            return Err(anyhow!(
-                "terrain drapes require shared surface classification"
-            ));
-        }
-        let float_pixels = if let Some(rgba) = &float_rgba {
-            let pixels = rgba.as_slice()?;
-            if pixels.chunks_exact(4).any(|pixel| {
-                !(0.0..=1.0).contains(&pixel[3])
-                    || !pixel[..3]
-                        .iter()
-                        .all(|channel| (0.0..=pixel[3]).contains(channel))
-            }) {
-                return Err(anyhow!(
-                    "float cartography must contain normalized premultiplied RGBA"
-                ));
+        reject_if!(draped && surface_kind.is_none() =>
+            anyhow!("terrain drapes require shared surface classification"));
+        let upload_image =
+            |format, data: &[u8], bytes| upload(scene, width, height, format, data, bytes);
+        let pixels = match &input {
+            RgbaInput::Byte(rgba) => RgbaInput::Byte(rgba),
+            RgbaInput::Float(rgba) => {
+                let pixels = rgba.as_slice()?;
+                reject_if!(
+                    pixels.chunks_exact(4).any(|pixel| {
+                            !(0.0..=1.0).contains(&pixel[3])
+                                || !pixel[..3]
+                                    .iter()
+                                    .all(|channel| (0.0..=pixel[3]).contains(channel))
+                        }) =>
+                        anyhow!("float cartography must contain normalized premultiplied RGBA"),
+                );
+                // A raster pass would resample this framebuffer-sized source through RGBA16F.
+                if !depth_test && !draped && (width, height) == params.size_px {
+                    let texture = upload_image(
+                        wgpu::TextureFormat::Rgba32Float,
+                        bytemuck::cast_slice(pixels),
+                        16,
+                    )?;
+                    let view = texture.create_view(&Default::default());
+                    result.push(OverlayBatch::Image {
+                        _texture: texture,
+                        view,
+                    });
+                    continue;
+                }
+                RgbaInput::Float(pixels)
             }
-            Some(pixels)
-        } else {
-            None
         };
-        // These sources already occupy the output pixel grid. A render pass
-        // would resample them and round coverage through the RGBA16F target.
-        if let Some(pixels) =
-            float_pixels.filter(|_| !depth_test && !draped && (width, height) == params.size_px)
-        {
-            let texture = upload(
-                scene,
-                width,
-                height,
-                wgpu::TextureFormat::Rgba32Float,
-                bytemuck::cast_slice(pixels),
-                16,
-            )?;
-            let view = texture.create_view(&Default::default());
-            result.push(OverlayBatch::Image {
-                _texture: texture,
-                view,
-            });
-            continue;
-        }
-        let target = if linear_light {
-            super::cartography::SOURCE_FORMAT
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
+        let target = super::cartography::source_format(linear_light);
         let mut renderer = OverlayRenderer::new_shared_depth(&scene.device, target, linear_light)?;
-        if let Some(view) = surface_kind {
-            renderer.shared_surface_kind = Some(Arc::clone(view));
-        }
-        let texture = if linear_light {
-            let premultiplied: Vec<_> = if let Some(pixels) = float_pixels {
-                pixels
-                    .chunks_exact(4)
-                    .map(|pixel| {
-                        LinearPremultiplied([pixel[0], pixel[1], pixel[2], pixel[3]]).rgba16f_bits()
-                    })
-                    .collect()
-            } else {
-                require_byte_rgba()?
-                    .as_slice()?
-                    .chunks_exact(4)
-                    .map(|pixel| LinearPremultiplied::from_srgb8(pixel).rgba16f_bits())
-                    .collect()
-            };
-            upload(
-                scene,
-                width,
-                height,
-                wgpu::TextureFormat::Rgba16Float,
-                bytemuck::cast_slice(&premultiplied),
-                8,
-            )?
-        } else {
-            upload(
-                scene,
-                width,
-                height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                require_byte_rgba()?.as_slice()?,
-                4,
-            )?
+        apply_if!(let Some(view) = surface_kind =>
+            renderer.shared_surface_kind = Some(Arc::clone(view)));
+        let texture = match pixels {
+            RgbaInput::Byte(rgba) if !linear_light => upload_image(target, rgba.as_slice()?, 4)?,
+            source => {
+                let premultiplied: Vec<_> = match source {
+                    RgbaInput::Float(pixels) => {
+                        crate::util::map_collect(pixels.chunks_exact(4), |p| {
+                            LinearPremultiplied([p[0], p[1], p[2], p[3]]).rgba16f_bits()
+                        })
+                    }
+                    RgbaInput::Byte(rgba) => {
+                        crate::util::map_collect(rgba.as_slice()?.chunks_exact(4), |p| {
+                            LinearPremultiplied::from_srgb8(p).rgba16f_bits()
+                        })
+                    }
+                };
+                upload_image(target, bytemuck::cast_slice(&premultiplied), 8)?
+            }
         };
         let view = texture.create_view(&Default::default());
         renderer.overlay_tex = Some(texture);
@@ -178,20 +145,16 @@ pub(super) fn prepare(
         let authored_depth = if depth_test {
             let depth_object = item.get_item("depth")?;
             let depth = depth_object.extract::<numpy::PyReadonlyArray2<f32>>()?;
-            if depth.shape() != &shape[..2]
-                || !depth
-                    .as_array()
-                    .iter()
-                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            {
-                return Err(anyhow!(
+            reject_if! {
+                depth.shape() != &shape[..2]
+                    || !depth
+                        .as_array()
+                        .iter()
+                        .all(|v| v.is_finite() && (0.0..=1.0).contains(v)) => anyhow!(
                     "cartographic depth must match coverage and contain normalized finite depth"
-                ));
+                ),
             }
-            Some(upload(
-                scene,
-                width,
-                height,
+            Some(upload_image(
                 wgpu::TextureFormat::R32Float,
                 bytemuck::cast_slice(depth.as_slice()?),
                 4,
@@ -227,42 +190,14 @@ fn upload(
     data: &[u8],
     bytes: u32,
 ) -> Result<TrackedTexture> {
-    let texture = tracked_create_texture(
-        &scene.device,
-        &wgpu::TextureDescriptor {
-            label: Some("concordia.cartography.input"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+    let texture = scene.device.tracked_sampled_upload(
+        "concordia.cartography.input",
+        [width, height],
+        format,
     )?;
-    scene.queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width * bytes),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    scene
+        .queue
+        .write_image_2d(&texture, data, width * bytes, width, height);
     Ok(texture)
 }
 
@@ -272,9 +207,7 @@ pub(super) fn composite(
     cartography: &mut super::cartography::Cartography,
     overlays: &[OverlayBatch],
 ) -> Result<()> {
-    let Some(first) = overlays.first() else {
-        return Ok(());
-    };
+    let_or!(Some(first) = overlays.first() => return Ok(()));
     if first.linear_light() {
         for overlay in overlays {
             match overlay {
@@ -312,20 +245,7 @@ fn draw<'a>(
     overlays: impl IntoIterator<Item = &'a OverlayRenderer>,
     load: wgpu::LoadOp<wgpu::Color>,
 ) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("concordia.cartography.draw"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
+    let mut pass = encoder.single_color_pass("concordia.cartography.draw", view, load);
     for renderer in overlays {
         crate::core::shader_registry::record_shader_use(if renderer.linear_light {
             "concordia.overlays.linear.shader"

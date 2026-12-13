@@ -5,44 +5,39 @@ mod layouts;
 mod pipelines;
 pub(super) mod resources;
 
-struct ConstructorLayouts {
-    trace_bind_group_layout: BindGroupLayout,
-    shade_bind_group_layout: BindGroupLayout,
-    fallback_bind_group_layout: BindGroupLayout,
-    temporal_bind_group_layout: BindGroupLayout,
-    composite_bind_group_layout: BindGroupLayout,
+pub(super) struct ConstructorLayouts {
+    pub(super) trace_bind_group_layout: BindGroupLayout,
+    pub(super) shade_bind_group_layout: BindGroupLayout,
+    pub(super) fallback_bind_group_layout: BindGroupLayout,
+    pub(super) temporal_bind_group_layout: BindGroupLayout,
+    pub(super) composite_bind_group_layout: BindGroupLayout,
 }
 
-struct ConstructorPipelines {
-    trace_pipeline: ComputePipeline,
-    shade_pipeline: ComputePipeline,
-    fallback_pipeline: ComputePipeline,
-    temporal_pipeline: ComputePipeline,
-    composite_pipeline: ComputePipeline,
+pub(super) struct ConstructorPipelines {
+    pub(super) trace_pipeline: ComputePipeline,
+    pub(super) shade_pipeline: ComputePipeline,
+    pub(super) fallback_pipeline: ComputePipeline,
+    pub(super) temporal_pipeline: ComputePipeline,
+    pub(super) composite_pipeline: ComputePipeline,
 }
 
-struct ConstructorBuffers {
-    settings_buffer: TrackedBuffer,
-    camera_buffer: TrackedBuffer,
-    counters_buffer: TrackedBuffer,
-    counters_readback: TrackedBuffer,
-    composite_params: TrackedBuffer,
-    temporal_params: TrackedBuffer,
+pub(super) struct ConstructorBuffers {
+    pub(super) settings_buffer: TrackedBuffer,
+    pub(super) camera_buffer: TrackedBuffer,
+    pub(super) counters_buffer: TrackedBuffer,
+    pub(super) counters_readback: TrackedBuffer,
+    pub(super) composite_params: TrackedBuffer,
+    pub(super) temporal_params: TrackedBuffer,
 }
 
 pub(super) struct ViewportTextures {
-    pub(super) ssr_spec_texture: TrackedTexture,
-    pub(super) ssr_spec_view: TextureView,
+    pub(super) specular: EffectTexture,
     pub(super) ssr_final_texture: TrackedTexture,
     pub(super) ssr_final_view: TextureView,
-    pub(super) ssr_history_texture: TrackedTexture,
-    pub(super) ssr_history_view: TextureView,
-    pub(super) ssr_filtered_texture: TrackedTexture,
-    pub(super) ssr_filtered_view: TextureView,
-    pub(super) ssr_hit_texture: TrackedTexture,
-    pub(super) ssr_hit_view: TextureView,
-    pub(super) ssr_composited_texture: TrackedTexture,
-    pub(super) ssr_composited_view: TextureView,
+    pub(super) history: EffectTexture,
+    pub(super) filtered: EffectTexture,
+    pub(super) hit: EffectTexture,
+    pub(super) composited: EffectTexture,
 }
 
 pub(super) struct ConstructorResources {
@@ -66,31 +61,16 @@ impl SsrRenderer {
         Ok(Self {
             concordia_projection: false,
             settings,
-            settings_buffer: buffers.settings_buffer,
-            camera_buffer: buffers.camera_buffer,
-            trace_pipeline: pipelines.trace_pipeline,
-            trace_bind_group_layout: layouts.trace_bind_group_layout,
-            shade_pipeline: pipelines.shade_pipeline,
-            shade_bind_group_layout: layouts.shade_bind_group_layout,
-            fallback_pipeline: pipelines.fallback_pipeline,
-            fallback_bind_group_layout: layouts.fallback_bind_group_layout,
-            temporal_pipeline: pipelines.temporal_pipeline,
-            temporal_bind_group_layout: layouts.temporal_bind_group_layout,
-            composite_pipeline: pipelines.composite_pipeline,
-            composite_bind_group_layout: layouts.composite_bind_group_layout,
-            composite_params: buffers.composite_params,
-            _ssr_spec_texture: textures.viewport.ssr_spec_texture,
-            ssr_spec_view: textures.viewport.ssr_spec_view,
+            buffers,
+            pipelines,
+            layouts,
+            specular: textures.viewport.specular,
             _ssr_final_texture: textures.viewport.ssr_final_texture,
             ssr_final_view: textures.viewport.ssr_final_view,
-            ssr_history_texture: textures.viewport.ssr_history_texture,
-            ssr_history_view: textures.viewport.ssr_history_view,
-            ssr_filtered_texture: textures.viewport.ssr_filtered_texture,
-            ssr_filtered_view: textures.viewport.ssr_filtered_view,
-            ssr_hit_texture: textures.viewport.ssr_hit_texture,
-            ssr_hit_view: textures.viewport.ssr_hit_view,
-            _ssr_composited_texture: textures.viewport.ssr_composited_texture,
-            ssr_composited_view: textures.viewport.ssr_composited_view,
+            history: textures.viewport.history,
+            filtered: textures.viewport.filtered,
+            hit: textures.viewport.hit,
+            composited: textures.viewport.composited,
             scene_color_override: None,
             _env_texture: textures.env_texture,
             env_view: textures.env_view,
@@ -98,9 +78,6 @@ impl SsrRenderer {
             linear_sampler: textures.linear_sampler,
             width,
             height,
-            counters_buffer: buffers.counters_buffer,
-            counters_readback: buffers.counters_readback,
-            temporal_params: buffers.temporal_params,
             history_state: crate::core::temporal_history::TemporalHistoryState::invalid(),
             last_trace_ms: 0.0,
             last_shade_ms: 0.0,

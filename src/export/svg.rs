@@ -7,33 +7,22 @@ use crate::vector::api::{PolygonDef, PolylineDef, VectorStyle};
 
 use super::projection::{project_2d_to_screen, Bounds2D};
 
-/// Configuration options for SVG export.
-#[derive(Debug, Clone)]
-pub struct SvgExportConfig {
-    /// Decimal precision for coordinate values (default: 2).
-    pub precision: u8,
-    /// Optional background color (RGBA).
-    pub background: Option<[f32; 4]>,
-    /// Whether to include XML declaration (default: true).
-    pub xml_declaration: bool,
-    /// Whether to include a viewBox attribute (default: true).
-    pub include_viewbox: bool,
-    /// Stroke line cap style (default: "round").
-    pub stroke_linecap: String,
-    /// Stroke line join style (default: "round").
-    pub stroke_linejoin: String,
-}
-
-impl Default for SvgExportConfig {
-    fn default() -> Self {
-        Self {
-            precision: 2,
-            background: None,
-            xml_declaration: true,
-            include_viewbox: true,
-            stroke_linecap: "round".to_string(),
-            stroke_linejoin: "round".to_string(),
-        }
+settings_with_defaults! {
+    /// Configuration options for SVG export.
+    #[derive(Debug, Clone)]
+    pub struct SvgExportConfig {
+        /// Decimal precision for coordinate values (default: 2).
+        pub precision: u8 = 2,
+        /// Optional background color (RGBA).
+        pub background: Option<[f32; 4]> = None,
+        /// Whether to include XML declaration (default: true).
+        pub xml_declaration: bool = true,
+        /// Whether to include a viewBox attribute (default: true).
+        pub include_viewbox: bool = true,
+        /// Stroke line cap style (default: "round").
+        pub stroke_linecap: String = "round".to_string(),
+        /// Stroke line join style (default: "round").
+        pub stroke_linejoin: String = "round".to_string(),
     }
 }
 
@@ -57,32 +46,29 @@ impl SvgExportConfig {
     }
 }
 
-/// Convert RGBA color (0..1) to CSS hex color string (#RRGGBB).
-fn color_to_hex(c: [f32; 4]) -> String {
-    format!(
-        "#{:02x}{:02x}{:02x}",
-        (c[0].clamp(0.0, 1.0) * 255.0) as u8,
-        (c[1].clamp(0.0, 1.0) * 255.0) as u8,
-        (c[2].clamp(0.0, 1.0) * 255.0) as u8
-    )
+fn rgb_bytes([r, g, b, _]: [f32; 4]) -> [u8; 3] {
+    [r, g, b].map(|channel| (channel.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// Convert RGBA color (0..1) to CSS rgba() string.
-fn color_to_rgba(c: [f32; 4]) -> String {
+/// Convert RGBA color (0..1) to CSS hex color string (#RRGGBB).
+fn color_to_hex(c: [f32; 4]) -> String {
+    let [r, g, b] = rgb_bytes(c);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Convert RGBA color (0..1) to CSS rgba(), using hex for fully opaque colors.
+pub(super) fn color_to_rgba(c: [f32; 4]) -> String {
     let a = c[3].clamp(0.0, 1.0);
     if (a - 1.0).abs() < 0.001 {
-        // Fully opaque, use hex
         color_to_hex(c)
     } else {
-        let r = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
-        let g = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
-        let b = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
-        format!("rgba({},{},{},{:.2})", r, g, b, a)
+        let [r, g, b] = rgb_bytes(c);
+        format!("rgba({r},{g},{b},{a:.2})")
     }
 }
 
 /// Format a coordinate with specified precision.
-fn format_coord(value: f32, precision: u8) -> String {
+pub(super) fn format_coord(value: f32, precision: u8) -> String {
     format!("{:.prec$}", value, prec = precision as usize)
 }
 
@@ -92,11 +78,9 @@ fn style_attributes(style: &VectorStyle, config: &SvgExportConfig, is_polygon: b
 
     if is_polygon {
         // Fill for polygons
-        if style.fill_color[3] > 0.001 {
+        apply_if!(style.fill_color[3] > 0.001 =>
             attrs.push(format!("fill=\"{}\"", color_to_rgba(style.fill_color)));
-        } else {
-            attrs.push("fill=\"none\"".to_string());
-        }
+            otherwise attrs.push("fill=\"none\"".to_string()));
     } else {
         // No fill for polylines
         attrs.push("fill=\"none\"".to_string());
@@ -118,6 +102,79 @@ fn style_attributes(style: &VectorStyle, config: &SvgExportConfig, is_polygon: b
     }
 
     attrs.join(" ")
+}
+
+fn begin_vector_svg(
+    polygon_count: usize,
+    polyline_count: usize,
+    width: u32,
+    height: u32,
+    config: &SvgExportConfig,
+) -> String {
+    let mut svg = String::with_capacity(1024 * polygon_count + 256 * polyline_count + 512);
+
+    // XML declaration
+    apply_if!(config.xml_declaration => svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+
+    // SVG root element
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"{}>\n",
+        if config.include_viewbox {
+            format!(" viewBox=\"0 0 {} {}\"", width, height)
+        } else {
+            format!(" width=\"{}\" height=\"{}\"", width, height)
+        }
+    ));
+
+    // Background rectangle
+    apply_if!(let Some(bg) = config.background =>
+        svg.push_str(&format!(
+            "  <rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
+            width,
+            height,
+            color_to_rgba(bg)
+        )));
+
+    svg
+}
+
+fn point_pair(x: f32, y: f32, precision: u8) -> String {
+    format!(
+        "{},{}",
+        format_coord(x, precision),
+        format_coord(y, precision)
+    )
+}
+
+fn push_points_element(
+    svg: &mut String,
+    vertices: impl Iterator<Item = (f32, f32)>,
+    style: &VectorStyle,
+    config: &SvgExportConfig,
+    is_polygon: bool,
+) {
+    let element = if is_polygon { "polygon" } else { "polyline" };
+    let points = crate::util::map_vec(vertices, |(x, y)| point_pair(x, y, config.precision))
+        .join(" ");
+    let attributes = style_attributes(style, config, is_polygon);
+    svg.push_str(&format!(
+        "  <{element} points=\"{points}\" {attributes}/>\n"
+    ));
+}
+
+/// Write one input ring as a move, consecutive lines, and a close.
+fn push_closed_ring(
+    path: &mut String,
+    vertices: impl Iterator<Item = (f32, f32)>,
+    precision: u8,
+    follows_another_ring: bool,
+) {
+    let move_to = if follows_another_ring { " M" } else { "M" };
+    for (index, (x, y)) in vertices.enumerate() {
+        path.push_str(if index == 0 { move_to } else { " L" });
+        path.push_str(&point_pair(x, y, precision));
+    }
+    path.push_str(" Z");
 }
 
 /// Generate SVG from vector geometry.
@@ -154,136 +211,35 @@ pub fn vectors_to_svg(
     config: &SvgExportConfig,
 ) -> String {
     let viewport = (width, height);
-    let precision = config.precision;
+    let project = |point| project_2d_to_screen(point, bounds, viewport);
+    let mut svg = begin_vector_svg(polygons.len(), polylines.len(), width, height, config);
 
-    let mut svg = String::with_capacity(1024 * polygons.len() + 256 * polylines.len() + 512);
-
-    // XML declaration
-    if config.xml_declaration {
-        svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    }
-
-    // SVG root element
-    svg.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\"{}>\n",
-        if config.include_viewbox {
-            format!(" viewBox=\"0 0 {} {}\"", width, height)
-        } else {
-            format!(" width=\"{}\" height=\"{}\"", width, height)
-        }
-    ));
-
-    // Background rectangle
-    if let Some(bg) = config.background {
-        svg.push_str(&format!(
-            "  <rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
-            width,
-            height,
-            color_to_rgba(bg)
-        ));
-    }
-
-    // Polygons
     for polygon in polygons {
-        // Project exterior ring
-        let exterior_points: String = polygon
-            .exterior
-            .iter()
-            .map(|p| {
-                let (x, y) = project_2d_to_screen(*p, bounds, viewport);
-                format!(
-                    "{},{}",
-                    format_coord(x, precision),
-                    format_coord(y, precision)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
+        let exterior = polygon.exterior.iter().copied().map(project);
         if polygon.holes.is_empty() {
-            // Simple polygon without holes
-            svg.push_str(&format!(
-                "  <polygon points=\"{}\" {}/>\n",
-                exterior_points,
-                style_attributes(&polygon.style, config, true)
-            ));
+            push_points_element(&mut svg, exterior, &polygon.style, config, true);
         } else {
-            // Polygon with holes - use path element with fill-rule
-            let mut d = String::new();
-
-            // Exterior ring (as move-to + line-to + close)
-            for (i, p) in polygon.exterior.iter().enumerate() {
-                let (x, y) = project_2d_to_screen(*p, bounds, viewport);
-                if i == 0 {
-                    d.push_str(&format!(
-                        "M{},{}",
-                        format_coord(x, precision),
-                        format_coord(y, precision)
-                    ));
-                } else {
-                    d.push_str(&format!(
-                        " L{},{}",
-                        format_coord(x, precision),
-                        format_coord(y, precision)
-                    ));
-                }
-            }
-            d.push_str(" Z");
-
-            // Holes (in reverse winding for evenodd fill rule)
+            // Retain input ring order and use the evenodd rule to identify holes.
+            let mut path = String::new();
+            push_closed_ring(&mut path, exterior, config.precision, false);
             for hole in &polygon.holes {
-                for (i, p) in hole.iter().enumerate() {
-                    let (x, y) = project_2d_to_screen(*p, bounds, viewport);
-                    if i == 0 {
-                        d.push_str(&format!(
-                            " M{},{}",
-                            format_coord(x, precision),
-                            format_coord(y, precision)
-                        ));
-                    } else {
-                        d.push_str(&format!(
-                            " L{},{}",
-                            format_coord(x, precision),
-                            format_coord(y, precision)
-                        ));
-                    }
-                }
-                d.push_str(" Z");
+                let vertices = hole.iter().copied().map(project);
+                push_closed_ring(&mut path, vertices, config.precision, true);
             }
-
             svg.push_str(&format!(
                 "  <path d=\"{}\" fill-rule=\"evenodd\" {}/>\n",
-                d,
+                path,
                 style_attributes(&polygon.style, config, true)
             ));
         }
     }
 
-    // Polylines
     for polyline in polylines {
-        let points: String = polyline
-            .path
-            .iter()
-            .map(|p| {
-                let (x, y) = project_2d_to_screen(*p, bounds, viewport);
-                format!(
-                    "{},{}",
-                    format_coord(x, precision),
-                    format_coord(y, precision)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        svg.push_str(&format!(
-            "  <polyline points=\"{}\" {}/>\n",
-            points,
-            style_attributes(&polyline.style, config, false)
-        ));
+        let vertices = polyline.path.iter().copied().map(project);
+        push_points_element(&mut svg, vertices, &polyline.style, config, false);
     }
 
     svg.push_str("</svg>");
-
     svg
 }
 
@@ -297,79 +253,19 @@ pub fn vectors_to_svg_screen_coords(
     height: u32,
     config: &SvgExportConfig,
 ) -> String {
-    let precision = config.precision;
-
-    let mut svg = String::with_capacity(1024 * polygons.len() + 256 * polylines.len() + 512);
-
-    // XML declaration
-    if config.xml_declaration {
-        svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    }
-
-    // SVG root element
-    svg.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\"{}>\n",
-        if config.include_viewbox {
-            format!(" viewBox=\"0 0 {} {}\"", width, height)
-        } else {
-            format!(" width=\"{}\" height=\"{}\"", width, height)
+    let mut svg = begin_vector_svg(polygons.len(), polylines.len(), width, height, config);
+    for (is_polygon, features) in [(true, polygons), (false, polylines)] {
+        for (vertices, style) in features {
+            push_points_element(
+                &mut svg,
+                vertices.iter().copied(),
+                style,
+                config,
+                is_polygon,
+            );
         }
-    ));
-
-    // Background
-    if let Some(bg) = config.background {
-        svg.push_str(&format!(
-            "  <rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{}\"/>\n",
-            width,
-            height,
-            color_to_rgba(bg)
-        ));
     }
-
-    // Polygons
-    for (vertices, style) in polygons {
-        let points: String = vertices
-            .iter()
-            .map(|(x, y)| {
-                format!(
-                    "{},{}",
-                    format_coord(*x, precision),
-                    format_coord(*y, precision)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        svg.push_str(&format!(
-            "  <polygon points=\"{}\" {}/>\n",
-            points,
-            style_attributes(style, config, true)
-        ));
-    }
-
-    // Polylines
-    for (vertices, style) in polylines {
-        let points: String = vertices
-            .iter()
-            .map(|(x, y)| {
-                format!(
-                    "{},{}",
-                    format_coord(*x, precision),
-                    format_coord(*y, precision)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        svg.push_str(&format!(
-            "  <polyline points=\"{}\" {}/>\n",
-            points,
-            style_attributes(style, config, false)
-        ));
-    }
-
     svg.push_str("</svg>");
-
     svg
 }
 

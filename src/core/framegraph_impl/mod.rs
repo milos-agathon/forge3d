@@ -3,15 +3,17 @@
 //! This module provides a framegraph system for automatic resource lifetime management,
 //! transient resource aliasing, and barrier insertion between render passes.
 
+use crate::core::error::OrError as _;
 pub mod barriers;
 pub mod types;
 
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _};
 use super::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer, TrackedTexture};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use barriers::BarrierPlanner;
+use wgpu::{Device, Queue};
 pub use types::{
     FrameGraphMetrics, PassDesc, PassHandle, PassInfo, PassType, ResourceBarrier, ResourceDesc,
     ResourceHandle, ResourceInfo, ResourceType,
@@ -93,36 +95,29 @@ impl PassBuilder {
     }
 }
 
-/// Main framegraph for managing render passes and resources
-#[derive(Debug)]
-pub struct FrameGraph {
-    /// All resources in the graph
-    resources: BTreeMap<ResourceHandle, ResourceInfo>,
-    /// All passes in the graph  
-    passes: BTreeMap<PassHandle, PassInfo>,
-    /// Next resource ID to assign
-    next_resource_id: usize,
-    /// Next pass ID to assign
-    next_pass_id: usize,
-    /// Barrier planner for automatic transitions
-    barrier_planner: BarrierPlanner,
-    /// Execution metrics
-    metrics: FrameGraphMetrics,
+crate::core::record_with_constructor! {
+    /// Main framegraph for managing render passes and resources
+    #[derive(Debug)]
+    pub struct FrameGraph {
+        /// All resources in the graph
+        resources: BTreeMap<ResourceHandle, ResourceInfo> = BTreeMap::new(),
+        #[doc = " All passes in the graph  "]
+        passes: BTreeMap<PassHandle, PassInfo> = BTreeMap::new(),
+        /// Next resource ID to assign
+        next_resource_id: usize = 0,
+        /// Next pass ID to assign
+        next_pass_id: usize = 0,
+        /// Barrier planner for automatic transitions
+        barrier_planner: BarrierPlanner = BarrierPlanner::new(),
+        /// Execution metrics
+        metrics: FrameGraphMetrics = FrameGraphMetrics::default(),
+    }
+
+    /// Create a new framegraph
+    pub fn new();
 }
 
 impl FrameGraph {
-    /// Create a new framegraph
-    pub fn new() -> Self {
-        Self {
-            resources: BTreeMap::new(),
-            passes: BTreeMap::new(),
-            next_resource_id: 0,
-            next_pass_id: 0,
-            barrier_planner: BarrierPlanner::new(),
-            metrics: FrameGraphMetrics::default(),
-        }
-    }
-
     /// Add a resource to the framegraph
     pub fn add_resource(&mut self, desc: ResourceDesc) -> ResourceHandle {
         let handle = ResourceHandle(self.next_resource_id);
@@ -155,51 +150,29 @@ impl FrameGraph {
 
         let mut builder = PassBuilder::new(name.to_string(), pass_type);
         setup(&mut builder)?;
-        if builder.desc.pipeline_descriptor_bytes.is_empty() {
-            return Err(RenderError::render(format!(
-                "framegraph pass {name:?} omitted its pipeline descriptor"
-            )));
-        }
-        if builder
-            .desc
-            .cache_disabled_reason
-            .as_ref()
-            .is_some_and(|reason| reason.trim().is_empty())
-        {
-            return Err(RenderError::render(format!(
-                "framegraph pass {name:?} has an empty cache-disabled reason"
-            )));
-        }
-        if builder.desc.materialize_on_demand && builder.desc.cache_disabled_reason.is_none() {
-            return Err(RenderError::render(format!(
-                "framegraph pass {name:?} is materialized on demand but still cacheable"
-            )));
-        }
-        if self
-            .passes
-            .values()
-            .any(|pass| pass.desc.name == builder.desc.name)
-        {
-            return Err(RenderError::render(format!(
-                "duplicate framegraph pass label {name:?}"
-            )));
+        reject_if! {
+            via RenderError::render;
+            builder.desc.pipeline_descriptor_bytes.is_empty() =>
+                format!("framegraph pass {name:?} omitted its pipeline descriptor"),
+            builder.desc.cache_disabled_reason.as_ref().is_some_and(|reason| reason.trim().is_empty()) =>
+                format!("framegraph pass {name:?} has an empty cache-disabled reason"),
+            builder.desc.materialize_on_demand && builder.desc.cache_disabled_reason.is_none() =>
+                format!("framegraph pass {name:?} is materialized on demand but still cacheable"),
+            self.passes.values().any(|pass| pass.desc.name == builder.desc.name) =>
+                format!("duplicate framegraph pass label {name:?}"),
         }
 
         // Update resource usage information
         for &resource_handle in &builder.desc.reads {
             if let Some(resource_info) = self.resources.get_mut(&resource_handle) {
-                if resource_info.first_use.is_none() {
-                    resource_info.first_use = Some(handle);
-                }
+                apply_if!(resource_info.first_use.is_none() => resource_info.first_use = Some(handle));
                 resource_info.last_use = Some(handle);
             }
         }
 
         for &resource_handle in &builder.desc.writes {
             if let Some(resource_info) = self.resources.get_mut(&resource_handle) {
-                if resource_info.first_use.is_none() {
-                    resource_info.first_use = Some(handle);
-                }
+                apply_if!(resource_info.first_use.is_none() => resource_info.first_use = Some(handle));
                 resource_info.last_use = Some(handle);
             }
         }
@@ -259,8 +232,7 @@ impl FrameGraph {
     pub fn reset(&mut self) {
         self.resources.clear();
         self.passes.clear();
-        self.next_resource_id = 0;
-        self.next_pass_id = 0;
+        assign_fields!(self; value 0 => next_resource_id, next_pass_id);
         self.metrics = FrameGraphMetrics::default();
     }
 
@@ -277,21 +249,17 @@ impl FrameGraph {
 
         for &pass_a in &pass_handles {
             for &pass_b in &pass_handles {
-                if pass_a == pass_b {
-                    continue;
-                }
+                continue_if!(pass_a == pass_b);
 
                 if self.has_dependency(pass_a, pass_b)? {
                     // pass_a depends on pass_b
                     if let Some(info_a) = self.passes.get_mut(&pass_a) {
-                        if !info_a.dependencies.contains(&pass_b) {
-                            info_a.dependencies.push(pass_b);
-                        }
+                        apply_if!(!info_a.dependencies.contains(&pass_b) =>
+                            info_a.dependencies.push(pass_b));
                     }
                     if let Some(info_b) = self.passes.get_mut(&pass_b) {
-                        if !info_b.dependents.contains(&pass_a) {
-                            info_b.dependents.push(pass_a);
-                        }
+                        apply_if!(!info_b.dependents.contains(&pass_a) =>
+                            info_b.dependents.push(pass_a));
                     }
                 }
             }
@@ -307,20 +275,12 @@ impl FrameGraph {
 
     /// Check if pass_a depends on pass_b
     fn has_dependency(&self, pass_a: PassHandle, pass_b: PassHandle) -> RenderResult<bool> {
-        let info_a = self
-            .passes
-            .get(&pass_a)
-            .ok_or_else(|| RenderError::render("Invalid pass handle A"))?;
-        let info_b = self
-            .passes
-            .get(&pass_b)
-            .ok_or_else(|| RenderError::render("Invalid pass handle B"))?;
+        let info_a = self.passes.get(&pass_a).or_render_error("Invalid pass handle A")?;
+        let info_b = self.passes.get(&pass_b).or_render_error("Invalid pass handle B")?;
 
         // Check if pass_a reads something that pass_b writes
         for &read_resource in &info_a.desc.reads {
-            if info_b.desc.writes.contains(&read_resource) {
-                return Ok(true);
-            }
+            return_if!(info_b.desc.writes.contains(&read_resource) => Ok(true));
         }
 
         // Check if pass_a writes something that pass_b reads (reverse dependency)
@@ -342,9 +302,7 @@ impl FrameGraph {
 
         for &resource_a in &resource_handles {
             for &resource_b in &resource_handles {
-                if resource_a >= resource_b {
-                    continue;
-                } // Avoid double-checking
+                continue_if!(resource_a >= resource_b); // Avoid double-checking
 
                 if self.can_alias_resources(resource_a, resource_b)? {
                     // Alias resource_b with resource_a
@@ -379,26 +337,16 @@ impl FrameGraph {
         resource_a: ResourceHandle,
         resource_b: ResourceHandle,
     ) -> RenderResult<bool> {
-        let info_a = self
-            .resources
-            .get(&resource_a)
-            .ok_or_else(|| RenderError::render("Invalid resource handle A"))?;
-        let info_b = self
-            .resources
-            .get(&resource_b)
-            .ok_or_else(|| RenderError::render("Invalid resource handle B"))?;
+        let info_a = self.resources.get(&resource_a).or_render_error("Invalid resource handle A")?;
+        let info_b = self.resources.get(&resource_b).or_render_error("Invalid resource handle B")?;
 
         // Can only alias transient resources of the same type
-        if !info_a.is_transient || !info_b.is_transient {
-            return Ok(false);
-        }
+        return_if! {
+            !info_a.is_transient || !info_b.is_transient => Ok(false),
 
-        if !info_a.desc.can_alias || !info_b.desc.can_alias {
-            return Ok(false);
-        }
+            !info_a.desc.can_alias || !info_b.desc.can_alias => Ok(false),
 
-        if info_a.desc.resource_type != info_b.desc.resource_type {
-            return Ok(false);
+            info_a.desc.resource_type != info_b.desc.resource_type => Ok(false),
         }
 
         // Check lifetime overlap
@@ -418,11 +366,10 @@ impl FrameGraph {
     /// alone would only stabilize insertion handles; label ordering makes the
     /// plan invariant when independent declarations are presented shuffled.
     fn topological_sort(&self) -> RenderResult<Vec<PassHandle>> {
-        let mut indegree: BTreeMap<PassHandle, usize> = self
-            .passes
-            .iter()
-            .map(|(handle, info)| (*handle, info.dependencies.len()))
-            .collect();
+        let mut indegree: BTreeMap<PassHandle, usize> = crate::util::map_collect(
+            self.passes.iter(),
+            |(handle, info)| (*handle, info.dependencies.len()),
+        );
         let mut ready: BTreeSet<(String, usize)> = self
             .passes
             .iter()
@@ -445,14 +392,12 @@ impl FrameGraph {
             for dependent in dependents {
                 let count = indegree.get_mut(&dependent).expect("dependent is declared");
                 *count -= 1;
-                if *count == 0 {
-                    ready.insert((self.passes[&dependent].desc.name.clone(), dependent.0));
-                }
+                apply_if!(*count == 0 =>
+                    ready.insert((self.passes[&dependent].desc.name.clone(), dependent.0)));
             }
         }
-        if result.len() != self.passes.len() {
-            return Err(RenderError::render("Circular dependency in framegraph"));
-        }
+        reject_if!(result.len() != self.passes.len() =>
+            RenderError::render("Circular dependency in framegraph"));
         Ok(result)
     }
 
@@ -474,10 +419,9 @@ impl FrameGraph {
     /// diagnostics without exposing insertion-dependent handles.
     pub fn execution_labels(&mut self) -> RenderResult<Vec<String>> {
         let (plan, _) = self.get_execution_plan()?;
-        Ok(plan
-            .into_iter()
-            .filter_map(|handle| self.passes.get(&handle).map(|info| info.desc.name.clone()))
-            .collect())
+        Ok(crate::util::filter_map_collect(plan.into_iter(), |handle| {
+            self.passes.get(&handle).map(|info| info.desc.name.clone())
+        }))
     }
 
     pub fn pass_info(&self, handle: PassHandle) -> Option<&PassInfo> {
@@ -729,27 +673,21 @@ mod tests {
     }
 }
 
-impl Default for FrameGraph {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(FrameGraph => new());
 
-/// The sole production construction path for an offline framegraph.
-///
-/// Diagnostics read the most recently compiled renderer report; they never
-/// instantiate a synthetic graph.
-pub struct RendererGraphBuilder {
-    graph: FrameGraph,
+crate::core::record_with_constructor! {
+    /// The sole production construction path for an offline framegraph.
+    ///
+    /// Diagnostics read the most recently compiled renderer report; they never
+    /// instantiate a synthetic graph.
+    pub struct RendererGraphBuilder {
+        graph: FrameGraph = FrameGraph::new(),
+    }
+
+    pub fn new();
 }
 
 impl RendererGraphBuilder {
-    pub fn new() -> Self {
-        Self {
-            graph: FrameGraph::new(),
-        }
-    }
-
     pub fn add_resource(&mut self, desc: ResourceDesc) -> ResourceHandle {
         self.graph.add_resource(desc)
     }
@@ -769,30 +707,23 @@ impl RendererGraphBuilder {
     pub fn compile(mut self) -> RenderResult<RendererGraphPlan> {
         self.graph.compile()?;
         let (handles, barriers) = self.graph.get_execution_plan()?;
-        let labels = handles
-            .iter()
-            .filter_map(|handle| {
-                self.graph
-                    .pass_info(*handle)
-                    .map(|info| info.desc.name.clone())
-            })
-            .collect::<Vec<_>>();
-        let passes = handles
-            .iter()
-            .filter_map(|handle| {
+        let labels = crate::util::filter_map_collect::<_, _, Vec<_>>(handles.iter(), |handle| {
+            self.graph
+                .pass_info(*handle)
+                .map(|info| info.desc.name.clone())
+        });
+        let passes =
+            crate::util::filter_map_collect::<_, _, BTreeMap<_, _>>(handles.iter(), |handle| {
                 self.graph
                     .pass_info(*handle)
                     .map(|info| (info.desc.name.clone(), info.desc.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let pass_handles = handles
-            .iter()
-            .filter_map(|handle| {
+            });
+        let pass_handles =
+            crate::util::filter_map_collect::<_, _, BTreeMap<_, _>>(handles.iter(), |handle| {
                 self.graph
                     .pass_info(*handle)
                     .map(|info| (info.desc.name.clone(), *handle))
-            })
-            .collect::<BTreeMap<_, _>>();
+            });
         let plan = RendererGraphPlan {
             labels,
             passes,
@@ -807,11 +738,7 @@ impl RendererGraphBuilder {
     }
 }
 
-impl Default for RendererGraphBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(RendererGraphBuilder => new());
 
 /// Compiled real-resource declaration plan shared by offline renderer paths.
 #[derive(Clone, Debug)]
@@ -847,11 +774,10 @@ impl RendererGraphPlan {
                 "renderer executed undeclared pass {label:?} after graph completion"
             ))
         })?;
-        if expected != label {
-            return Err(RenderError::render(format!(
+        reject_if!(expected != label =>
+            RenderError::render(format!(
                 "renderer pass order mismatch: expected {expected:?}, got {label:?}"
             )));
-        }
         self.next_pass += 1;
         Ok(())
     }
@@ -895,13 +821,8 @@ impl RendererGraphPlan {
     }
 
     pub fn barriers_before(&self, label: &str) -> Vec<&ResourceBarrier> {
-        let Some(handle) = self.pass_handles.get(label).copied() else {
-            return Vec::new();
-        };
-        self.barriers
-            .iter()
-            .filter(|barrier| barrier.before_pass == handle)
-            .collect()
+        let_or!(Some(handle) = self.pass_handles.get(label).copied() => return Vec::new());
+        crate::util::filter_collect(self.barriers.iter(), |barrier| barrier.before_pass == handle)
     }
 
     pub fn finish(mut self) -> RenderResult<()> {
@@ -912,13 +833,12 @@ impl RendererGraphPlan {
         {
             self.next_pass += 1;
         }
-        if self.next_pass != self.labels.len() {
-            return Err(RenderError::render(format!(
+        reject_if!(self.next_pass != self.labels.len() =>
+            RenderError::render(format!(
                 "renderer stopped after {} of {} compiled passes",
                 self.next_pass,
                 self.labels.len()
             )));
-        }
         Ok(())
     }
 
@@ -927,11 +847,7 @@ impl RendererGraphPlan {
     /// and holds shared ownership of each tracked GPU resource bound to the
     /// graph. Renderer callbacks can encode commands only through a
     /// [`RendererPassContext`].
-    pub fn begin_execution(
-        self,
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-    ) -> RendererGraphExecution {
+    pub fn begin_execution(self, device: Arc<Device>, queue: Arc<Queue>) -> RendererGraphExecution {
         RendererGraphExecution {
             plan: self,
             device,
@@ -964,28 +880,19 @@ pub struct RendererPassContext<'a> {
 }
 
 impl<'a> RendererPassContext<'a> {
-    pub fn label(&self) -> &str {
-        self.label
-    }
+    field_getters! {
+        pub fn label(&self) -> &str = label;
 
-    pub fn barriers(&self) -> &[ResourceBarrier] {
-        self.barriers
-    }
+        pub fn barriers(&self) -> &[ResourceBarrier] = barriers;
 
-    pub fn device(&self) -> &wgpu::Device {
-        self.device
-    }
+        pub fn device(&self) -> &wgpu::Device = device;
 
-    pub fn queue(&self) -> &wgpu::Queue {
-        self.queue
+        pub fn queue(&self) -> &wgpu::Queue = queue;
     }
 
     pub fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
         self.encoder.get_or_insert_with(|| {
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some(self.label),
-                })
+            labeled_encoder(self.device, self.label)
         })
     }
 
@@ -1074,12 +981,11 @@ impl RendererGraphExecution {
             resource.desc.resource_type,
             ResourceType::StorageBuffer | ResourceType::UniformBuffer
         );
-        if declared_buffer != buffer {
-            return Err(RenderError::render(format!(
+        reject_if!(declared_buffer != buffer =>
+            RenderError::render(format!(
                 "graph resource {:?} type mismatch for {:?}",
                 resource.desc.name, handle
             )));
-        }
         Ok(())
     }
 
@@ -1154,6 +1060,7 @@ impl RendererGraphExecution {
         bytes_per_pixel: u32,
         aspect: wgpu::TextureAspect,
     ) -> RenderResult<Vec<u8>> {
+        use crate::core::gpu_types::descriptor;
         let texture = match self.resources.get(&handle) {
             Some(RendererGraphResource::Texture(texture)) => texture,
             _ => {
@@ -1162,58 +1069,27 @@ impl RendererGraphExecution {
                 )))
             }
         };
-        let tight_row = width
-            .checked_mul(bytes_per_pixel)
-            .ok_or_else(|| RenderError::render("graph texture row size overflow"))?;
+        let tight_row = width.checked_mul(bytes_per_pixel)
+            .or_render_error("graph texture row size overflow")?;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_row = tight_row.div_ceil(alignment) * alignment;
         let buffer_size = (padded_row as u64)
             .checked_mul(height as u64)
             .and_then(|value| value.checked_mul(layers as u64))
             .ok_or_else(|| RenderError::render("graph texture readback size overflow"))?;
-        let staging = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("framegraph.texture.readback"),
-                size: buffer_size.max(1),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("framegraph.texture.readback"),
-            });
+        let staging =
+            self.device.as_ref().tracked_readback("framegraph.texture.readback", buffer_size.max(1))?;
+        let mut encoder = labeled_encoder(&self.device, "framegraph.texture.readback");
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture: texture.inner(),
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &staging,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
+            descriptor::image_copy_aspect(texture.inner(), aspect),
+            descriptor::image_copy_buffer(&staging, padded_row, height),
+            crate::core::texture_layout::extent_3d(width, height, layers),
         );
         self.queue.submit(Some(encoder.finish()));
         self.submitted_command_buffers += 1;
         crate::core::gpu::wait_for_device_idle(&self.device);
         let slice = staging.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        let receiver = crate::core::gpu::map_read_channel(&slice);
         crate::core::gpu::wait_for_device_idle(&self.device);
         receiver
             .recv()
@@ -1245,6 +1121,7 @@ impl RendererGraphExecution {
         bytes_per_pixel: u32,
         aspect: wgpu::TextureAspect,
     ) -> RenderResult<()> {
+        use crate::core::gpu_types::descriptor;
         let texture = match self.resources.get(&handle) {
             Some(RendererGraphResource::Texture(texture)) => texture,
             _ => {
@@ -1253,37 +1130,22 @@ impl RendererGraphExecution {
                 )))
             }
         };
-        let row = width
-            .checked_mul(bytes_per_pixel)
-            .ok_or_else(|| RenderError::render("graph texture row size overflow"))?;
+        let row = width.checked_mul(bytes_per_pixel)
+            .or_render_error("graph texture row size overflow")?;
         let expected = (row as usize)
             .checked_mul(height as usize)
             .and_then(|value| value.checked_mul(layers as usize))
             .ok_or_else(|| RenderError::render("graph texture restore size overflow"))?;
-        if bytes.len() != expected {
-            return Err(RenderError::render(format!(
+        reject_if!(bytes.len() != expected =>
+            RenderError::render(format!(
                 "graph texture restore length mismatch: expected {expected}, got {}",
                 bytes.len()
             )));
-        }
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: texture.inner(),
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect,
-            },
+            descriptor::image_copy_aspect(texture.inner(), aspect),
             bytes,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
+            descriptor::image_data_layout(row, height),
+            crate::core::texture_layout::extent_3d(width, height, layers),
         );
         Ok(())
     }
@@ -1329,14 +1191,13 @@ fn record_renderer_graph(plan: &RendererGraphPlan) {
         .filter(|(_, pass)| pass.cache_disabled_reason.is_some())
         .map(|(label, _)| label.clone())
         .collect();
-    if let Ok(mut slot) = renderer_report_slot().lock() {
+    apply_if!(let Ok(mut slot) = renderer_report_slot().lock() =>
         *slot = RendererGraphReport {
             labels: plan.labels.clone(),
             metrics: plan.metrics.clone(),
             barrier_count: plan.barriers.len(),
             cache_disabled_passes,
-        };
-    }
+        });
 }
 
 pub fn last_renderer_graph_report() -> RendererGraphReport {

@@ -1,15 +1,36 @@
 use super::draw::RenderTargets;
 use super::*;
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _, RenderPassExt as _};
 use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedTexture,
+    tracked_create_texture, tracked_texture_2d, tracked_uniform_buffer, TrackedTexture,
 };
+use crate::core::{error::OrError as _, gpu_types::draw_fullscreen};
 use crate::terrain::render_params;
+use crate::terrain::renderer::bind_groups::TerrainDrawBindings;
 
 const TERRAIN_AOV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const AOV_ALBEDO_BIT: u8 = 1 << 0;
 pub(super) const AOV_NORMAL_BIT: u8 = 1 << 1;
 pub(super) const AOV_DEPTH_BIT: u8 = 1 << 2;
 pub(super) const AOV_ALL_BITS: u8 = AOV_ALBEDO_BIT | AOV_NORMAL_BIT | AOV_DEPTH_BIT;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AovPipelineKey {
+    pub(super) sample_count: u32,
+    pub(super) color_format: wgpu::TextureFormat,
+    /// Selects the albedo, normal and depth attachments independently.
+    pub(super) output_mask: u8,
+    /// VERITAS source-id target, which uses a single-sample R32Uint attachment.
+    pub(super) include_source_id: bool,
+    /// Selects the indexed clipmap vertex stream instead of the procedural grid.
+    pub(super) clipmap_geometry: bool,
+    pub(super) categorical_history: bool,
+}
+
+pub(super) struct CachedAovPipeline {
+    key: AovPipelineKey,
+    pipeline: wgpu::RenderPipeline,
+}
 
 pub(super) fn ordered_aov_main_passes(
     graph: &crate::core::framegraph_impl::RendererGraphPlan,
@@ -37,11 +58,8 @@ pub(super) fn observe_aov_shadow_transition(
     observed: &mut bool,
 ) -> Result<()> {
     *observed |= barriers.iter().any(|barrier| barrier.resource == shadow);
-    if label == "terrain.forward_aov" && !*observed {
-        return Err(anyhow!(
-            "terrain.forward_aov lost its compiled shadow transition"
-        ));
-    }
+    reject_if!(label == "terrain.forward_aov" && !*observed =>
+        anyhow!("terrain.forward_aov lost its compiled shadow transition"));
     Ok(())
 }
 
@@ -56,20 +74,12 @@ fn requested_aov_output_mask(settings: &render_params::AovSettingsNative) -> u8 
 }
 
 fn requested_media_aovs(settings: &render_params::AovSettingsNative) -> [bool; 4] {
-    [
-        settings.transmittance,
-        settings.in_scatter,
-        settings.cloud_shadow,
-        settings.optical_depth,
-    ]
+    field_values!(settings; transmittance, in_scatter, cloud_shadow, optical_depth)
 }
 
 fn ensure_media_aov_capture_supported(selection: [bool; 4], media_enabled: bool) -> Result<()> {
-    if selection.into_iter().any(|selected| selected) && !media_enabled {
-        return Err(anyhow!(
-            "media AOV capture requires TerrainRenderParams.media to be attached"
-        ));
-    }
+    reject_if!(selection.into_iter().any(|selected| selected) && !media_enabled =>
+        anyhow!("media AOV capture requires TerrainRenderParams.media to be attached"));
     Ok(())
 }
 
@@ -78,11 +88,7 @@ fn resolved_media_capture_dimensions(
     output: (u32, u32),
     needs_scaling: bool,
 ) -> (u32, u32) {
-    if needs_scaling {
-        output
-    } else {
-        internal
-    }
+    select_value!(needs_scaling => output; otherwise internal)
 }
 
 #[cfg(test)]
@@ -285,20 +291,28 @@ impl TerrainAovTargets {
     pub(super) fn required_albedo(&self) -> Result<&AovAttachmentTarget> {
         self.albedo
             .as_ref()
-            .ok_or_else(|| anyhow!("offline AOV graph requires the albedo attachment"))
+            .or_failure("offline AOV graph requires the albedo attachment")
     }
 
     pub(super) fn required_normal(&self) -> Result<&AovAttachmentTarget> {
         self.normal
             .as_ref()
-            .ok_or_else(|| anyhow!("offline AOV graph requires the normal attachment"))
+            .or_failure("offline AOV graph requires the normal attachment")
     }
 
     pub(super) fn required_depth(&self) -> Result<&AovAttachmentTarget> {
         self.depth
             .as_ref()
-            .ok_or_else(|| anyhow!("offline AOV graph requires the depth attachment"))
+            .or_failure("offline AOV graph requires the depth attachment")
     }
+}
+
+pub(super) enum AovPass<'a> {
+    Capture {
+        history_view: Option<&'a wgpu::TextureView>,
+        primary_depth_preinitialized: bool,
+    },
+    Offline(&'a wgpu::RenderPipeline),
 }
 
 fn aov_color_attachment(target: &AovAttachmentTarget) -> wgpu::RenderPassColorAttachment<'_> {
@@ -327,151 +341,36 @@ impl TerrainScene {
         targets: &RenderTargets,
     ) -> Result<TrackedTexture> {
         let size = targets._depth_texture.size();
-        let texture = tracked_create_texture(
-            self.device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.visibility.depth"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        let texture = self.device.as_ref().tracked_transfer_texture(
+            "terrain.visibility.depth",
+            (size, wgpu::TextureDimension::D2),
+            wgpu::TextureFormat::Depth32Float,
         )?;
         encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
-                texture: &targets._depth_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
+            crate::core::gpu_types::descriptor::image_copy_aspect(
+                &targets._depth_texture,
+                wgpu::TextureAspect::DepthOnly,
+            ),
+            crate::core::gpu_types::descriptor::image_copy_aspect(
+                &texture,
+                wgpu::TextureAspect::DepthOnly,
+            ),
             size,
         );
         Ok(texture)
     }
-    fn ensure_aov_pipeline_sample_count(
-        &self,
-        effective_msaa: u32,
-        color_format: wgpu::TextureFormat,
-        output_mask: u8,
-        include_source_id: bool,
-        clipmap_geometry: bool,
-        categorical_history: bool,
-    ) -> Result<()> {
-        let mut aov_pipeline = self
-            .aov_pipeline
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV pipeline mutex poisoned"))?;
-        let mut sample_count = self
-            .aov_pipeline_sample_count
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV sample count mutex poisoned"))?;
-        let mut cached_color_format = self
-            .aov_pipeline_color_format
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV color-format mutex poisoned"))?;
-        let mut cached_output_mask = self
-            .aov_pipeline_output_mask
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV output-mask mutex poisoned"))?;
-        let mut source_id_flag = self
-            .aov_pipeline_source_id
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV source-id flag mutex poisoned"))?;
-        let mut clipmap_flag = self
-            .aov_pipeline_clipmap
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV clipmap flag mutex poisoned"))?;
-        let mut history_flag = self
-            .aov_pipeline_categorical_history
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV categorical history flag mutex poisoned"))?;
+    fn ensure_aov_pipeline(&self, key: AovPipelineKey) -> Result<()> {
+        let mut cache = lock_scene_resource!(self, aov_pipeline)?;
+        return_if!(cache.as_ref().is_some_and(|cached| cached.key == key) => Ok(()));
 
-        if aov_pipeline.is_none()
-            || *sample_count != effective_msaa
-            || *cached_color_format != color_format
-            || *cached_output_mask != output_mask
-            || *source_id_flag != include_source_id
-            || *clipmap_flag != clipmap_geometry
-            || *history_flag != categorical_history
-        {
-            let light_buffer = self
-                .light_buffer
-                .lock()
-                .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
-            *aov_pipeline = Some(Self::create_aov_render_pipeline(
-                self.device.as_ref(),
-                &self.bind_group_layout,
-                light_buffer.bind_group_layout(),
-                &self.ibl_bind_group_layout,
-                &self.shadow_bind_group_layout,
-                &self.fog_bind_group_layout,
-                &self.water_reflection_bind_group_layout,
-                &self.material_layer_bind_group_layout,
-                color_format,
-                effective_msaa,
-                output_mask,
-                include_source_id,
-                clipmap_geometry,
-                categorical_history,
-            )?);
-            *sample_count = effective_msaa;
-            *cached_color_format = color_format;
-            *cached_output_mask = output_mask;
-            *source_id_flag = include_source_id;
-            *clipmap_flag = clipmap_geometry;
-            *history_flag = categorical_history;
-        }
-
-        Ok(())
-    }
-
-    /// VERITAS: single-sample R32Uint source-id attachment. Registry/ledger
-    /// accounting is owned by the `TrackedTexture` RAII wrapper (freed when
-    /// the owning `AovFrame` drops the texture).
-    fn create_identity_attachment_target(
-        &self,
-        width: u32,
-        height: u32,
-        label: &str,
-        sampleable: bool,
-    ) -> Result<AovAttachmentTarget> {
-        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        if sampleable {
-            usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-        }
-        let internal_texture = tracked_create_texture(
+        let light_buffer = self.lock_light_buffer()?;
+        let pipeline = Self::create_aov_render_pipeline(
             self.device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Uint,
-                usage,
-                view_formats: &[],
-            },
+            self.terrain_layouts(light_buffer.bind_group_layout()),
+            key,
         )?;
-        let internal_view = internal_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(AovAttachmentTarget {
-            internal_texture,
-            internal_view,
-            _msaa_texture: None,
-            msaa_view: None,
-        })
+        *cache = Some(CachedAovPipeline { key, pipeline });
+        Ok(())
     }
 
     fn create_aov_attachment_target(
@@ -480,52 +379,32 @@ impl TerrainScene {
         width: u32,
         height: u32,
         sample_count: u32,
+        format: wgpu::TextureFormat,
+        sampleable: bool,
     ) -> Result<AovAttachmentTarget> {
-        let internal_texture = tracked_create_texture(
-            self.device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TERRAIN_AOV_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        )?;
-        let internal_view = internal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        use crate::core::gpu_types::extent_2d;
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        apply_if!(sampleable => usage |= wgpu::TextureUsages::TEXTURE_BINDING);
+        let internal_texture =
+            tracked_texture_2d(self.device.as_ref(), label, width, height, format, usage)?;
+        let internal_view = internal_texture.default_view();
 
-        let msaa_texture = if sample_count > 1 {
-            Some(tracked_create_texture(
+        let msaa_texture = option_if!(
+            sample_count > 1 => tracked_create_texture(
                 self.device.as_ref(),
                 &wgpu::TextureDescriptor {
                     label: Some(&format!("{label}.msaa")),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
+                    size: extent_2d(width, height),
                     mip_level_count: 1,
                     sample_count,
                     dimension: wgpu::TextureDimension::D2,
-                    format: TERRAIN_AOV_FORMAT,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                 },
-            )?)
-        } else {
-            None
-        };
-        let msaa_view = msaa_texture
-            .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            )?,
+        );
+        let msaa_view = msaa_texture.as_ref().map(|texture| texture.default_view());
 
         Ok(AovAttachmentTarget {
             internal_texture,
@@ -544,40 +423,37 @@ impl TerrainScene {
         identity_label: Option<&str>,
         categorical_history: bool,
     ) -> Result<TerrainAovTargets> {
+        let attachment = |bit, label| {
+            (output_mask & bit != 0)
+                .then(|| {
+                    self.create_aov_attachment_target(
+                        label,
+                        width,
+                        height,
+                        sample_count,
+                        TERRAIN_AOV_FORMAT,
+                        true,
+                    )
+                })
+                .transpose()
+        };
         Ok(TerrainAovTargets {
-            albedo: (output_mask & AOV_ALBEDO_BIT != 0)
-                .then(|| {
-                    self.create_aov_attachment_target(
-                        "terrain.aov.albedo",
-                        width,
-                        height,
-                        sample_count,
-                    )
-                })
-                .transpose()?,
-            normal: (output_mask & AOV_NORMAL_BIT != 0)
-                .then(|| {
-                    self.create_aov_attachment_target(
-                        "terrain.aov.normal",
-                        width,
-                        height,
-                        sample_count,
-                    )
-                })
-                .transpose()?,
-            depth: (output_mask & AOV_DEPTH_BIT != 0)
-                .then(|| {
-                    self.create_aov_attachment_target(
-                        "terrain.aov.depth",
-                        width,
-                        height,
-                        sample_count,
-                    )
-                })
-                .transpose()?,
+            albedo: attachment(AOV_ALBEDO_BIT, "terrain.aov.albedo")?,
+            normal: attachment(AOV_NORMAL_BIT, "terrain.aov.normal")?,
+            depth: attachment(AOV_DEPTH_BIT, "terrain.aov.depth")?,
+            // VERITAS: single-sample R32Uint source-id attachment. Registry/ledger
+            // accounting is owned by the `TrackedTexture` RAII wrapper (freed when
+            // the owning `AovFrame` drops the texture).
             identity: identity_label
                 .map(|label| {
-                    self.create_identity_attachment_target(width, height, label, categorical_history)
+                    self.create_aov_attachment_target(
+                        label,
+                        width,
+                        height,
+                        1,
+                        wgpu::TextureFormat::R32Uint,
+                        categorical_history,
+                    )
                 })
                 .transpose()?,
         })
@@ -590,127 +466,134 @@ impl TerrainScene {
         params: &crate::terrain::render_params::TerrainRenderParams,
         render_targets: &RenderTargets,
         aov_targets: &TerrainAovTargets,
-        bind_group: &wgpu::BindGroup,
-        ibl_bind_group: &wgpu::BindGroup,
-        shadow_bind_group: &wgpu::BindGroup,
-        fog_bind_group: &wgpu::BindGroup,
-        water_reflection_bind_group: &wgpu::BindGroup,
-        material_layer_bind_group: &wgpu::BindGroup,
-        history_view: Option<&wgpu::TextureView>,
+        bindings: &TerrainDrawBindings,
         preserve_background: bool,
-        primary_depth_preinitialized: bool,
+        mode: AovPass<'_>,
     ) -> Result<()> {
-        let aov_pipeline_guard = self
-            .aov_pipeline
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer AOV pipeline mutex poisoned"))?;
-        let pipeline = aov_pipeline_guard
-            .as_ref()
-            .ok_or_else(|| anyhow!("terrain AOV pipeline not initialized"))?;
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
+
+        let offline = matches!(mode, AovPass::Offline(_));
+        let cached_pipeline;
+        let (pipeline, history_view, primary_depth_preinitialized) = match mode {
+            AovPass::Capture {
+                history_view,
+                primary_depth_preinitialized,
+            } => {
+                cached_pipeline = lock_scene_resource!(self, aov_pipeline)?;
+                let cached = cached_pipeline
+                    .as_ref()
+                    .or_failure("terrain AOV pipeline not initialized")?;
+                (&cached.pipeline, history_view, primary_depth_preinitialized)
+            }
+            // The offline background may come from an AETHER color copy.
+            // That copy leaves depth untouched, so the terrain draw clears it.
+            AovPass::Offline(pipeline) => (pipeline, None, false),
+        };
         let history_bind_group = history_view.map(|view| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("terrain.categorical_history"),
-                layout: &pipeline.get_bind_group_layout(7),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                }],
-            })
+            self.device.bind_group(
+                "terrain.categorical_history",
+                &pipeline.get_bind_group_layout(7),
+                &[crate::core::gpu_types::binding::texture(0, view)],
+            )
         });
 
-        let color_view = render_targets
-            .msaa_view
-            .as_ref()
-            .unwrap_or(&render_targets.internal_view);
-        let resolve_target = if render_targets.msaa_view.is_some() {
-            Some(&render_targets.internal_view)
-        } else {
-            None
-        };
-
-        let light_buffer_guard = self
-            .light_buffer
-            .lock()
-            .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
+        let light_buffer_guard = self.lock_light_buffer()?;
         let light_bind_group = light_buffer_guard
             .bind_group()
             .expect("LightBuffer should always provide a bind group");
 
-        let mut color_attachments = vec![
-            Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: if preserve_background || primary_depth_preinitialized {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.1,
-                            g: 0.1,
-                            b: 0.15,
-                            a: 1.0,
-                        })
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            }),
-            aov_targets.albedo.as_ref().map(aov_color_attachment),
-            aov_targets.normal.as_ref().map(aov_color_attachment),
-            aov_targets.depth.as_ref().map(aov_color_attachment),
-        ];
+        let (albedo, normal, depth) = if offline {
+            (
+                Some(aov_targets.required_albedo()?),
+                Some(aov_targets.required_normal()?),
+                Some(aov_targets.required_depth()?),
+            )
+        } else {
+            (
+                aov_targets.albedo.as_ref(),
+                aov_targets.normal.as_ref(),
+                aov_targets.depth.as_ref(),
+            )
+        };
         // Zero is reserved for pixels where the terrain supplied no identity.
-        if let Some(identity) = aov_targets.identity.as_ref() {
-            color_attachments.push(Some(wgpu::RenderPassColorAttachment {
-                view: &identity.internal_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            }));
-        }
+        let identity = aov_targets
+            .identity
+            .as_ref()
+            .filter(|_| !offline)
+            .map(|id| {
+                color_attachment(
+                    &id.internal_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                )
+            });
+        let attachment_count = 4 + usize::from(identity.is_some());
+        let color_attachments = [
+            Some(
+                render_targets
+                    .terrain_color_attachment(preserve_background || primary_depth_preinitialized),
+            ),
+            albedo.map(aov_color_attachment),
+            normal.map(aov_color_attachment),
+            depth.map(aov_color_attachment),
+            identity,
+        ];
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.render_pass.aov"),
-                color_attachments: &color_attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &render_targets.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: aov_depth_load_op(primary_depth_preinitialized),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut pass = encoder.render_pass(
+                select_value!(offline =>
+                    "terrain.offline.render_pass.aov"; otherwise "terrain.render_pass.aov"),
+                &color_attachments[..attachment_count],
+                Some(depth_attachment(
+                    &render_targets.depth_view,
+                    aov_depth_load_op(primary_depth_preinitialized),
+                )),
+            );
 
             crate::core::shader_registry::record_shader_use(
                 AOV_SHADER_LABELS[usize::from(history_view.is_some())],
             );
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.set_bind_group(1, light_bind_group, &[]);
-            pass.set_bind_group(2, ibl_bind_group, &[]);
-            pass.set_bind_group(3, shadow_bind_group, &[]);
-            pass.set_bind_group(4, fog_bind_group, &[]);
-            pass.set_bind_group(5, water_reflection_bind_group, &[]);
-            pass.set_bind_group(6, material_layer_bind_group, &[]);
-            if let Some(group) = &history_bind_group {
-                pass.set_bind_group(7, group, &[]);
-            }
+            bindings.bind(&mut pass, light_bind_group);
+            apply_if!(let Some(group) = &history_bind_group => pass.set_bind_group(7, group, &[]));
 
             if params.culling == "hzb_two_phase" {
-                crate::core::degradation::record_degradation(
-                    "rendering_fallback",
-                    "terrain_hzb_two_phase_aov",
-                    "AOV rendering uses the direct clipmap path; two-phase HZB applies to the beauty pass",
-                );
+                let (key, message) = if offline {
+                    (
+                        "terrain_hzb_two_phase_offline_aov",
+                        "offline AOV rendering uses the direct clipmap path; two-phase HZB applies to the beauty pass",
+                    )
+                } else {
+                    (
+                        "terrain_hzb_two_phase_aov",
+                        "AOV rendering uses the direct clipmap path; two-phase HZB applies to the beauty pass",
+                    )
+                };
+                crate::core::degradation::record_degradation("rendering_fallback", key, message);
             }
             self.geometry_provider()?.draw(&mut pass);
         }
 
+        Ok(())
+    }
+
+    pub(super) fn encode_terrain_media_post_pass(
+        &self,
+        stage: &str,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &RenderTargets,
+    ) -> Result<()> {
+        match stage {
+            "nephele.media.integrate" => {
+                self.encode_attached_realtime_media_integrate(encoder, &targets.depth_view)?;
+            }
+            "nephele.media.composite" => {
+                self.encode_attached_realtime_media_composite(encoder, &targets.internal_view)?;
+            }
+            "nephele.media.history.commit" => {
+                self.commit_attached_realtime_media_history(encoder, &targets._depth_texture)?;
+            }
+            _ => return Err(anyhow!("unexpected terrain media post-pass {stage}")),
+        }
         Ok(())
     }
 
@@ -726,96 +609,39 @@ impl TerrainScene {
         renormalize_normals: bool,
         label: &str,
     ) -> Result<TrackedTexture> {
-        if !needs_scaling {
-            return Ok(internal_texture);
-        }
+        use crate::core::gpu_types::{binding, color_attachment};
+        return_if!(!needs_scaling => Ok(internal_texture));
 
-        let output_texture = tracked_create_texture(
-            self.device.as_ref(),
-            &wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: out_width,
-                    height: out_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TERRAIN_AOV_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let output_texture = self.device.as_ref().tracked_sampled_readback_target(
+            label,
+            [out_width, out_height],
+            TERRAIN_AOV_FORMAT,
         )?;
-        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let output_view = output_texture.default_view();
 
-        let blit_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain.aov.blit.sampler"),
-            // Framebuffer edges cannot wrap like repeating material textures.
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(Self::map_filter_mode(
-                sampling.mag_filter,
-            )),
-            min_filter: crate::core::gpu::deterministic_filter_mode(Self::map_filter_mode(
-                sampling.min_filter,
-            )),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(Self::map_filter_mode(
-                sampling.mip_filter,
-            )),
-            anisotropy_clamp: if crate::core::gpu::deterministic_mode() {
-                1
-            } else {
-                sampling.anisotropy as u16
-            },
-            ..Default::default()
-        });
-        let blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.aov.blit.bind_group"),
-            layout: &self.blit_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&internal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&blit_sampler),
-                },
-            ],
-        });
-        let blit_pipeline = if renormalize_normals {
-            &self.normal_blit_pipeline
-        } else {
-            &self.aov_blit_pipeline
-        };
+        let blit_sampler = self.blit_sampler(sampling, "terrain.aov.blit.sampler");
+        let blit_bind_group = self.device.bind_group(
+            "terrain.aov.blit.bind_group",
+            &self.blit_bind_group_layout,
+            &binding::texture_sampler(&internal_view, &blit_sampler),
+        );
+        let blit_pipeline = select_value!(renormalize_normals =>
+            &self.normal_blit_pipeline; otherwise &self.aov_blit_pipeline);
 
         {
-            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.aov.blit_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut blit_pass = encoder.color_pass(
+                "terrain.aov.blit_pass",
+                &[Some(color_attachment(
+                    &output_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                ))],
+            );
             crate::core::shader_registry::record_shader_use(if renormalize_normals {
                 "terrain.blit.normal.shader"
             } else {
                 "terrain.blit.shader"
             });
-            blit_pass.set_pipeline(blit_pipeline);
-            blit_pass.set_bind_group(0, &blit_bind_group, &[]);
-            blit_pass.draw(0..3, 0..1);
+            draw_fullscreen(&mut blit_pass, blit_pipeline, &blit_bind_group);
         }
 
         Ok(output_texture)
@@ -839,7 +665,7 @@ impl TerrainScene {
                     (out_width, out_height),
                     needs_scaling,
                 );
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let view = texture.default_view();
                 let resolved = self.resolve_aux_output(
                     encoder,
                     sampling,
@@ -915,6 +741,7 @@ impl TerrainScene {
         time_seconds: f32,
         acceptance_no_medium_presentation: bool,
     ) -> Result<(crate::Frame, crate::AovFrame)> {
+        use crate::core::gpu_types::color_attachment;
         ensure_aov_shading_supported(&params.shading)?;
         let (certificate_capture, _allocation_scope) =
             self.begin_certificate_capture("terrain.render_internal_with_aov");
@@ -922,17 +749,11 @@ impl TerrainScene {
         let shadows_enabled = self.ensure_shadow_atlas(&decoded.shadow)?.is_some();
         let media_graph = self.realtime_media_graph_config(params.size_px)?;
         let media_enabled = media_graph.enabled;
-        if acceptance_no_medium_presentation && media_enabled {
-            return Err(anyhow!(
-                "NEPHELE no-medium acceptance presentation requires detached media transport"
-            ));
-        }
+        reject_if!(acceptance_no_medium_presentation && media_enabled =>
+            anyhow!("NEPHELE no-medium acceptance presentation requires detached media transport"));
         let presentation_enabled = media_enabled || acceptance_no_medium_presentation;
-        let media_aov_selection = if acceptance_no_medium_presentation {
-            [false; 4]
-        } else {
-            requested_media_aovs(&decoded.aov)
-        };
+        let media_aov_selection = select_value!(acceptance_no_medium_presentation =>
+            [false; 4]; otherwise requested_media_aovs(&decoded.aov));
         ensure_media_aov_capture_supported(media_aov_selection, media_enabled)?;
         let (height_height, height_width) = heightmap.as_array().dim();
         let mut declaration_uniforms = Vec::new();
@@ -975,57 +796,26 @@ impl TerrainScene {
         let mut timing = self.take_render_timing();
         let height_inputs = graph.execute_with_barriers("terrain.prepare", |_barriers| {
             self.prepare_frame_lighting(decoded)?;
-            let inputs = self.upload_height_inputs(heightmap, water_mask, params)?;
-            self.prepare_geometry(
-                params,
-                &inputs.heightmap_data,
-                (inputs.width, inputs.height),
-                inputs.terrain_data_hash,
-            )?;
-            Ok::<_, anyhow::Error>(inputs)
+            self.prepare_height_inputs(heightmap, water_mask, params)
         })?;
-        let probe_world_span = if is_mesh_camera_mode(&params.camera_mode) {
-            params.terrain_span.max(1e-3)
-        } else {
-            1.0
-        };
-        super::probes::prepare_probes(
-            self,
-            &decoded.probes,
-            probe_world_span,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            params.z_scale,
-            height_inputs.terrain_data_hash,
-        )?;
-        super::probes::prepare_reflection_probes(
-            self,
-            &decoded.reflection_probes,
+        let probe_world_span = select_value!(is_mesh_camera_mode(&params.camera_mode) =>
+            params.terrain_span.max(1e-3); otherwise 1.0);
+        let materials = self.prepare_frame_materials(
             material_set,
             env_maps,
             params,
             decoded,
+            &height_inputs,
             probe_world_span,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            params.z_scale,
-            height_inputs.terrain_data_hash,
-        )?;
-        let materials = self.prepare_material_context_with_mode(
-            material_set,
-            params,
-            decoded,
             presentation_enabled,
             None,
         )?;
         if media_enabled {
             self.prepare_realtime_media_terrain_trace(
-                &params.camera_mode,
+                params,
                 &height_inputs.heightmap_data,
                 (height_inputs.width, height_inputs.height),
                 height_inputs.terrain_data_hash,
-                params.terrain_span,
-                params.z_scale,
                 materials.terrain_trace_albedo,
             )?;
         }
@@ -1039,55 +829,25 @@ impl TerrainScene {
         super::runtime_contract::record_observation(
             "terrain.render_internal_with_aov",
             &uniforms,
-            &materials.shading_uniforms,
-            &materials.overlay_binding.uniform,
-            &height_inputs.heightmap_data,
-            height_inputs.width,
-            height_inputs.height,
-            &super::water_reflection::WaterReflectionUniforms::disabled()
-                .with_optics(&params.water_optics),
-            height_inputs.water_mask_max,
+            &materials,
+            &height_inputs,
+            params,
         )
         .map_err(anyhow::Error::msg)?;
-        let uniform_buffer = tracked_create_buffer_init(
+        let uniform_buffer = tracked_uniform_buffer(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.uniform_buffer"),
-                contents: bytemuck::cast_slice(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
+            "terrain.uniform_buffer",
+            bytemuck::cast_slice(&uniforms),
         )?;
 
         let ibl_bind_group = self.prepare_ibl_bind_group(env_maps)?;
-        let lut_texture_uploaded = if params.height_curve_mode.as_str() == "lut" {
-            params
-                .height_curve_lut
-                .as_ref()
-                .map(|lut| self.upload_height_curve_lut(lut.as_ref().as_slice()))
-                .transpose()?
-        } else {
-            None
-        };
-        let height_curve_view = lut_texture_uploaded
-            .as_ref()
-            .map(|(texture, _)| texture.create_view(&wgpu::TextureViewDescriptor::default()))
-            .unwrap_or_else(|| {
-                self._height_curve_identity_texture
-                    .create_view(&wgpu::TextureViewDescriptor::default())
-            });
-
+        let lut_texture_uploaded = self.prepare_height_curve(params)?;
+        let height_curve_view = self.height_curve_view(lut_texture_uploaded.as_ref());
         let requested_msaa = params.msaa_samples.max(1);
         let render_format =
             super::draw::terrain_internal_color_format(presentation_enabled, self.color_format);
-        let effective_msaa = select_effective_msaa(requested_msaa, render_format, &self.adapter);
-        if effective_msaa != requested_msaa {
-            log::warn!(
-                "MSAA: requested {} not supported for {:?}; using {}",
-                requested_msaa,
-                render_format,
-                effective_msaa
-            );
-        }
+        let effective_msaa =
+            select_effective_msaa(requested_msaa, render_format, &self.adapter, module_path!());
 
         // R32Uint cannot be multisample-resolved or rescaled without losing
         // exact attribution to the pixel, irrespective of the slot's owner.
@@ -1095,65 +855,58 @@ impl TerrainScene {
         let want_source_id = decoded.aov.enabled && decoded.aov.source_id;
         let want_class_id = materials.has_categorical();
         let history = materials.overlay_binding.lut.as_ref().and_then(|lut| {
-            Some((lut.content_hash, lut.categorical.as_ref()?.history.as_ref()?))
+            Some((
+                lut.content_hash,
+                lut.categorical.as_ref()?.history.as_ref()?,
+            ))
         });
-        if want_source_id && want_class_id {
-            return Err(anyhow!("categorical class IDs and VT source IDs cannot share a frame"));
-        }
-        let identity_label = if want_class_id {
-            Some("terrain.aov.class_id")
-        } else if want_source_id {
-            Some("terrain.aov.source_id")
-        } else {
-            None
+        reject_if!(want_source_id && want_class_id =>
+            anyhow!("categorical class IDs and VT source IDs cannot share a frame"));
+        let identity_label = select_value! {
+            want_class_id => Some("terrain.aov.class_id"),
+            want_source_id => Some("terrain.aov.source_id");
+            otherwise None,
         };
         let want_building_id = decoded.aov.enabled && decoded.aov.building_id;
-        if want_building_id && effective_msaa > 1 {
-            return Err(anyhow!(
-                "building identity requires single-sample native reference rendering"
-            ));
-        }
-        if let Some(label) = identity_label.filter(|_| effective_msaa > 1) {
-            return Err(anyhow!(
-                "{label} capture requires msaa_samples=1 (R32Uint targets cannot be multisample-resolved); got {effective_msaa}"
-            ));
-        }
+        reject_if!(want_building_id && effective_msaa > 1 =>
+            anyhow!("building identity requires single-sample native reference rendering"));
+        apply_if!(let Some(label) = identity_label.filter(|_| effective_msaa > 1) => return Err(anyhow!(
+            "{label} capture requires msaa_samples=1 (R32Uint targets cannot be multisample-resolved); got {effective_msaa}"
+        )));
 
         let needs_clipmap = is_clipmap_camera_mode(&params.camera_mode);
         self.ensure_pipeline_sample_count(effective_msaa, needs_clipmap, render_format)?;
-        self.ensure_aov_pipeline_sample_count(
-            effective_msaa,
-            render_format,
-            aov_output_mask,
-            identity_label.is_some(),
-            needs_clipmap,
-            history.is_some(),
-        )?;
+        self.ensure_aov_pipeline(AovPipelineKey {
+            sample_count: effective_msaa,
+            color_format: render_format,
+            output_mask: aov_output_mask,
+            include_source_id: identity_label.is_some(),
+            clipmap_geometry: needs_clipmap,
+            categorical_history: history.is_some(),
+        })?;
         let render_targets = if presentation_enabled {
             self.create_realtime_media_render_targets(params)?
         } else {
             self.create_render_targets(params, requested_msaa, effective_msaa)?
         };
-        if want_building_id && render_targets.needs_scaling {
-            return Err(anyhow!(
-                "building identity requires an unscaled native reference"
-            ));
-        }
+        reject_if!(want_building_id && render_targets.needs_scaling =>
+            anyhow!("building identity requires an unscaled native reference"));
         let building_ids = want_building_id
             .then(|| {
-                self.create_identity_attachment_target(
+                self.create_aov_attachment_target(
+                    "terrain.aov.building_id",
                     render_targets.internal_width,
                     render_targets.internal_height,
-                    "terrain.aov.building_id",
+                    1,
+                    wgpu::TextureFormat::R32Uint,
                     false,
                 )
             })
             .transpose()?;
-        if let Some(label) = identity_label.filter(|_| render_targets.needs_scaling) {
-            return Err(anyhow!(
-                "{label} capture requires render_scale=1.0 (per-pixel attribution cannot be resampled)"
-            ));
-        }
+        apply_if!(let Some(label) = identity_label.filter(|_| render_targets.needs_scaling) =>
+        return Err(anyhow!(
+            "{label} capture requires render_scale=1.0 (per-pixel attribution cannot be resampled)"
+        )));
         let aov_targets = self.create_aov_render_targets(
             render_targets.internal_width,
             render_targets.internal_height,
@@ -1168,19 +921,12 @@ impl TerrainScene {
                 texture.width() == render_targets.internal_width
                     && texture.height() == render_targets.internal_height
             })
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            .map(|texture| texture.default_view());
         let history_view = history.map(|_| {
-            previous_view.unwrap_or_else(|| {
-                self._categorical_fallback_texture
-                    .create_view(&wgpu::TextureViewDescriptor::default())
-            })
+            previous_view.unwrap_or_else(|| self._categorical_fallback_texture.default_view())
         });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("terrain.encoder.aov"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "terrain.encoder.aov");
         let vt_scope = ts_begin(&mut timing, &mut encoder, "terrain.material_vt");
         let material_vt_ready = self.prepare_material_vt_frame(
             &mut encoder,
@@ -1192,40 +938,22 @@ impl TerrainScene {
         )?;
         ts_end(&mut timing, &mut encoder, vt_scope, 0);
 
-        let ao_scope = ts_begin(&mut timing, &mut encoder, "terrain.height_ao");
-        let height_ao_computed = self.compute_height_ao_pass(
+        let (height_ao_computed, sun_vis_computed) = self.encode_heightfield_lighting(
             &mut encoder,
-            &height_inputs.heightmap_view,
-            render_targets.internal_width,
-            render_targets.internal_height,
-            height_inputs.width,
-            height_inputs.height,
+            &mut timing,
+            &height_inputs,
+            &render_targets,
             params,
             decoded,
         )?;
-        ts_end(&mut timing, &mut encoder, ao_scope, 0);
 
-        let sun_vis_scope = ts_begin(&mut timing, &mut encoder, "terrain.sun_visibility");
-        let sun_vis_computed = self.compute_sun_visibility_pass(
-            &mut encoder,
-            &height_inputs.heightmap_view,
-            render_targets.internal_width,
-            render_targets.internal_height,
-            height_inputs.width,
-            height_inputs.height,
-            params,
-            decoded,
-        )?;
-        ts_end(&mut timing, &mut encoder, sun_vis_scope, 0);
-
-        if media_enabled {
+        apply_if!(media_enabled =>
             graph.execute_with_barriers("nephele.media.cloudlight", |_barriers| {
                 let scope=ts_begin(&mut timing,&mut encoder,"nephele.media.cloudlight");
                 self.encode_attached_surface_cloudlight(&mut encoder, params, &decoded, env_maps)?;
                 ts_end(&mut timing,&mut encoder,scope,0);
                 Ok::<(), crate::core::error::RenderError>(())
-            })?;
-        }
+            })?);
         let shadow_setup = graph.execute_with_barriers("terrain.shadow", |_barriers| {
             let shadow_scope = if shadows_enabled {
                 ts_begin(&mut timing, &mut encoder, "terrain.shadow")
@@ -1252,11 +980,8 @@ impl TerrainScene {
         // Keep sky/atmosphere/water aligned with the camera matrices already
         // uploaded to the main terrain pass; ShadowSetup owns cascade state.
         let (camera_eye, camera_view, camera_proj) = Self::build_camera_matrices(params);
-        let camera_height = if is_zup_camera_mode(&params.camera_mode) {
-            camera_eye.z
-        } else {
-            camera_eye.y
-        };
+        let camera_height = select_value!(is_zup_camera_mode(&params.camera_mode) =>
+            camera_eye.z; otherwise camera_eye.y);
         let sky_scope = ts_begin(&mut timing, &mut encoder, "terrain.sky");
         let sky_texture = self.render_sky_texture(
             &mut encoder,
@@ -1270,40 +995,17 @@ impl TerrainScene {
             render_targets.internal_height,
         )?;
         ts_end(&mut timing, &mut encoder, sky_scope, 0);
-        let sky_view = sky_texture
-            .as_ref()
-            .map(|sky| &sky.view)
-            .unwrap_or(&self.sky_fallback_view);
-        let atmosphere_scattering_view = sky_texture
-            .as_ref()
-            .and_then(|sky| sky.scattering_view.as_ref())
-            .unwrap_or(&self.atmosphere_scattering_fallback_view);
         let pass_bind_groups = self.create_terrain_pass_bind_groups(
             &uniform_buffer,
-            &height_inputs.heightmap_view,
+            &height_inputs,
             &params.camera_mode,
-            materials.material_view(),
-            materials.material_sampler(),
-            materials.material_normal_view(),
-            materials.material_roughness_view(),
-            materials.material_mask_view(),
-            materials.material_albedo_view(),
-            materials.material_map_sampler(),
-            &materials.shading_buffer,
-            materials.colormap_view(),
-            materials.colormap_sampler(),
-            materials.categorical_view(),
-            &materials.overlay_buffer,
-            materials.detail_normal_view.as_ref(),
+            &materials,
             &height_curve_view,
-            height_inputs.water_mask_view_uploaded.as_ref(),
-            sky_view,
-            atmosphere_scattering_view,
+            sky_texture.as_ref(),
             height_ao_computed,
             sun_vis_computed,
             decoded,
-            shadow_setup.height_min,
-            shadow_setup.height_exag,
+            &shadow_setup,
             camera_height,
             material_vt_ready,
         )?;
@@ -1311,62 +1013,34 @@ impl TerrainScene {
             &mut encoder,
             params,
             decoded,
-            render_targets.internal_width,
-            render_targets.internal_height,
+            &render_targets,
             camera_eye,
             camera_view,
             camera_proj,
-            &height_inputs.heightmap_view,
-            (height_inputs.width, height_inputs.height),
-            materials.material_view(),
-            materials.material_sampler(),
-            &materials.shading_buffer,
-            materials.colormap_view(),
-            materials.colormap_sampler(),
-            materials.categorical_view(),
-            &materials.overlay_buffer,
-            materials.detail_normal_view.as_ref(),
+            &height_inputs,
+            &materials,
             &height_curve_view,
-            height_inputs.water_mask_view_uploaded.as_ref(),
             height_ao_computed,
             sun_vis_computed,
             &ibl_bind_group,
             shadow_bind_group,
-            &pass_bind_groups.fog,
-            &pass_bind_groups.material_layer,
+            &pass_bind_groups,
         )?;
 
         if media_enabled {
             self.queue.submit(Some(encoder.finish()));
             crate::core::gpu::wait_for_device_idle(&self.device);
-            encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("terrain.encoder.aov.depth-preinitialize"),
-                });
+            encoder = labeled_encoder(&self.device, "terrain.encoder.aov.depth-preinitialize");
             {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("terrain.aov.depth-preinitialize"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &render_targets.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let _pass = encoder.depth_pass(
+                    "terrain.aov.depth-preinitialize",
+                    &render_targets.depth_view,
+                    wgpu::LoadOp::Clear(1.0),
+                );
             }
             self.queue.submit(Some(encoder.finish()));
             crate::core::gpu::wait_for_device_idle(&self.device);
-            encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("terrain.encoder.aov.background-preinitialize"),
-                });
+            encoder = labeled_encoder(&self.device, "terrain.encoder.aov.background-preinitialize");
         }
 
         let uniform_environment_background = sky_texture.is_none()
@@ -1382,34 +1056,18 @@ impl TerrainScene {
             self.blit_background_texture(&mut encoder, &render_targets, &sky.view, sky.linear_hdr)?;
             ts_end(&mut timing, &mut encoder, bg_scope, 1);
         } else if media_enabled && !uniform_environment_background {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.aov.background-preinitialize"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &render_targets.internal_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.1,
-                            g: 0.1,
-                            b: 0.15,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let _pass = encoder.color_pass(
+                "terrain.aov.background-preinitialize",
+                &[Some(color_attachment(
+                    &render_targets.internal_view,
+                    wgpu::LoadOp::Clear(RenderTargets::BACKGROUND_COLOR),
+                ))],
+            );
         }
         if media_enabled {
             self.queue.submit(Some(encoder.finish()));
             crate::core::gpu::wait_for_device_idle(&self.device);
-            encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("terrain.encoder.aov.forward-draw"),
-                });
+            encoder = labeled_encoder(&self.device, "terrain.encoder.aov.forward-draw");
         }
 
         let mut shadow_transition_observed = false;
@@ -1418,9 +1076,12 @@ impl TerrainScene {
                 "terrain.forward_aov" => {
                     graph.execute_with_barriers("terrain.forward_aov", |barriers| {
                         observe_aov_shadow_transition(
-                            &label, barriers, graph_shadow, &mut shadow_transition_observed,
+                            &label,
+                            barriers,
+                            graph_shadow,
+                            &mut shadow_transition_observed,
                         )?;
-                        if !self.realtime_media_directional_enabled()? {
+                        apply_if!(!self.realtime_media_directional_enabled()? =>
                             self.prepare_realtime_media_radiance_provider(
                                 &mut encoder,
                                 sky_texture.as_ref(),
@@ -1428,23 +1089,23 @@ impl TerrainScene {
                                 env_maps.hdr_image().map(AsRef::as_ref),
                                 env_maps.intensity.max(0.0),
                                 media::ibl_mean_radiance(env_maps),
-                            )?;
-                        }
+                            )?);
                         let main_scope = ts_begin(&mut timing, &mut encoder, "terrain.main");
                         self.run_main_pass_with_aov(
                             &mut encoder,
                             params,
                             &render_targets,
                             &aov_targets,
-                            &pass_bind_groups.main,
-                            &ibl_bind_group,
-                            shadow_bind_group,
-                            &pass_bind_groups.fog,
-                            &water_reflection_bind_group,
-                            &pass_bind_groups.material_layer,
-                            history_view.as_ref(),
+                            &pass_bind_groups.draw_bindings(
+                                &ibl_bind_group,
+                                shadow_bind_group,
+                                &water_reflection_bind_group,
+                            ),
                             sky_texture.is_some() || uniform_environment_background,
-                            media_enabled,
+                            AovPass::Capture {
+                                history_view: history_view.as_ref(),
+                                primary_depth_preinitialized: media_enabled,
+                            },
                         )?;
                         ts_end(&mut timing, &mut encoder, main_scope, 1);
                         Ok::<_, anyhow::Error>(())
@@ -1456,54 +1117,31 @@ impl TerrainScene {
                         // making render-attachment writes visible to media sampling.
                         self.queue.submit(Some(encoder.finish()));
                         crate::core::gpu::wait_for_device_idle(&self.device);
-                        encoder = self
-                            .device
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("terrain.encoder.aov.media"),
-                            });
+                        encoder = labeled_encoder(&self.device, "terrain.encoder.aov.media");
                     }
                 }
                 "nephele.media.inject" => {
                     graph.execute_with_barriers("nephele.media.inject", |barriers| {
                         observe_aov_shadow_transition(
-                            &label, barriers, graph_shadow, &mut shadow_transition_observed,
+                            &label,
+                            barriers,
+                            graph_shadow,
+                            &mut shadow_transition_observed,
                         )?;
                         self.encode_attached_realtime_media_inject_for_terrain(
                             &mut encoder,
                             params,
                             decoded,
-                        )?
-                        .ok_or_else(|| anyhow!("media graph executed without attached resources"))?;
-                        Ok::<_, anyhow::Error>(())
-                    })?;
-                }
-                "nephele.media.integrate" => {
-                    graph.execute_with_barriers("nephele.media.integrate", |_barriers| {
-                        // Forward declares the authoritative depth write as the same
-                        // sampled-texture usage consumed here, so no transition is
-                        // required. Compiled dependency/order validation is the guard.
-                        self.encode_attached_realtime_media_integrate(
-                            &mut encoder,
-                            &render_targets.depth_view,
-                        )?;
-                        Ok::<_, anyhow::Error>(())
-                    })?;
-                }
-                "nephele.media.composite" => {
-                    graph.execute_with_barriers("nephele.media.composite", |_barriers| {
-                        self.encode_attached_realtime_media_composite(
-                            &mut encoder,
-                            &render_targets.internal_view,
                         )
                     })?;
                 }
-                "nephele.media.history.commit" => {
-                    graph.execute_with_barriers("nephele.media.history.commit", |_barriers| {
-                        self.commit_attached_realtime_media_history(
-                            &mut encoder,
-                            &render_targets._depth_texture,
-                        )?;
-                        Ok::<_, anyhow::Error>(())
+                stage @ ("nephele.media.integrate"
+                | "nephele.media.composite"
+                | "nephele.media.history.commit") => {
+                    // Integrate reads the authoritative depth without a separate
+                    // transition. The compiled dependency guards execution order.
+                    graph.execute_with_barriers(stage, |_barriers| {
+                        self.encode_terrain_media_post_pass(stage, &mut encoder, &render_targets)
                     })?;
                 }
                 _ => return Err(anyhow!("unexpected AOV main pass {label}")),
@@ -1517,19 +1155,13 @@ impl TerrainScene {
             self.queue.submit(Some(encoder.finish()));
             crate::core::gpu::wait_for_device_idle(&self.device);
             media_tonemap_input = Some(self.realtime_media_composite_view()?);
-            encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("terrain.encoder.aov.media-resolve"),
-                });
+            encoder = labeled_encoder(&self.device, "terrain.encoder.aov.media-resolve");
         }
 
-        let terrain_visibility =
-            if render_targets.sample_count == 1 && !render_targets.needs_scaling {
-                Some(self.capture_visibility_depth(&mut encoder, &render_targets)?)
-            } else {
-                None
-            };
+        let terrain_visibility = option_if!(
+            render_targets.sample_count == 1 && !render_targets.needs_scaling =>
+                self.capture_visibility_depth(&mut encoder, &render_targets)?,
+        );
 
         #[cfg(feature = "enable-gpu-instancing")]
         {
@@ -1569,17 +1201,14 @@ impl TerrainScene {
             normal_texture,
             depth_texture,
         ) = graph.execute_with_barriers("terrain.resolve_aov", |barriers| {
-            if barriers.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "terrain.resolve_aov lost its compiled beauty transition"
-                ));
-            }
+            reject_if!(barriers.is_empty() =>
+                anyhow::anyhow!("terrain.resolve_aov lost its compiled beauty transition"));
             let resolve_scope = ts_begin(&mut timing, &mut encoder, "terrain.resolve");
             let (final_texture, final_width, final_height) = if presentation_enabled {
                 let presentation_input = if media_enabled {
                     media_tonemap_input
                         .as_ref()
-                        .ok_or_else(|| anyhow!("media tonemap input was not materialized"))?
+                        .or_failure("media tonemap input was not materialized")?
                 } else {
                     &render_targets.internal_view
                 };
@@ -1594,64 +1223,32 @@ impl TerrainScene {
                 self.resolve_output(&mut encoder, params, decoded, &render_targets)?
             };
             if presentation_enabled {
-                let next = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("terrain.encoder.aov.resolve-aux"),
-                    });
+                let next = labeled_encoder(&self.device, "terrain.encoder.aov.resolve-aux");
                 let tonemap = std::mem::replace(&mut encoder, next);
                 self.queue.submit(Some(tonemap.finish()));
                 crate::core::gpu::wait_for_device_idle(&self.device);
             }
 
-            let albedo_texture = aov_targets
-                .albedo
-                .map(|target| {
-                    self.resolve_aux_output(
-                        &mut encoder,
-                        &decoded.sampling,
-                        target.internal_texture,
-                        target.internal_view,
-                        final_width,
-                        final_height,
-                        needs_scaling,
-                        false,
-                        "terrain.aov.albedo.resolved",
-                    )
-                })
-                .transpose()?;
-            let normal_texture = aov_targets
-                .normal
-                .map(|target| {
-                    self.resolve_aux_output(
-                        &mut encoder,
-                        &decoded.sampling,
-                        target.internal_texture,
-                        target.internal_view,
-                        final_width,
-                        final_height,
-                        needs_scaling,
-                        true,
-                        "terrain.aov.normal.resolved",
-                    )
-                })
-                .transpose()?;
-            let depth_texture = aov_targets
-                .depth
-                .map(|target| {
-                    self.resolve_aux_output(
-                        &mut encoder,
-                        &decoded.sampling,
-                        target.internal_texture,
-                        target.internal_view,
-                        final_width,
-                        final_height,
-                        needs_scaling,
-                        false,
-                        "terrain.aov.depth.resolved",
-                    )
-                })
-                .transpose()?;
+            let mut resolve = |target: Option<AovAttachmentTarget>, normal, label| {
+                target
+                    .map(|target| {
+                        self.resolve_aux_output(
+                            &mut encoder,
+                            &decoded.sampling,
+                            target.internal_texture,
+                            target.internal_view,
+                            final_width,
+                            final_height,
+                            needs_scaling,
+                            normal,
+                            label,
+                        )
+                    })
+                    .transpose()
+            };
+            let albedo_texture = resolve(aov_targets.albedo, false, "terrain.aov.albedo.resolved")?;
+            let normal_texture = resolve(aov_targets.normal, true, "terrain.aov.normal.resolved")?;
+            let depth_texture = resolve(aov_targets.depth, false, "terrain.aov.depth.resolved")?;
             ts_end(
                 &mut timing,
                 &mut encoder,
@@ -1671,56 +1268,41 @@ impl TerrainScene {
         let captured_media_aovs = if media_aov_selection.into_iter().any(|selected| selected) {
             self.copy_realtime_media_capture_textures(media_aov_selection)?
         } else {
-            super::media::RealtimeMediaCaptureTextures {
-                transmittance: None,
-                in_scatter: None,
-                cloud_shadow: None,
-                optical_depth: None,
-            }
+            record_fields!(super::media::RealtimeMediaCaptureTextures; (value None;
+                transmittance, in_scatter, cloud_shadow, optical_depth,
+            ))
+        };
+        let mut resolve_media = |texture, label| {
+            self.resolve_media_capture_texture(
+                &mut encoder,
+                &decoded.sampling,
+                texture,
+                final_width,
+                final_height,
+                needs_scaling,
+                label,
+            )
         };
         let media_aovs = super::media::RealtimeMediaCaptureTextures {
-            transmittance: self.resolve_media_capture_texture(
-                &mut encoder,
-                &decoded.sampling,
+            transmittance: resolve_media(
                 captured_media_aovs.transmittance,
-                final_width,
-                final_height,
-                needs_scaling,
                 "terrain.aov.transmittance.resolved",
             )?,
-            in_scatter: self.resolve_media_capture_texture(
-                &mut encoder,
-                &decoded.sampling,
+            in_scatter: resolve_media(
                 captured_media_aovs.in_scatter,
-                final_width,
-                final_height,
-                needs_scaling,
                 "terrain.aov.in_scatter.resolved",
             )?,
-            cloud_shadow: self.resolve_media_capture_texture(
-                &mut encoder,
-                &decoded.sampling,
+            cloud_shadow: resolve_media(
                 captured_media_aovs.cloud_shadow,
-                final_width,
-                final_height,
-                needs_scaling,
                 "terrain.aov.cloud_shadow.resolved",
             )?,
-            optical_depth: self.resolve_media_capture_texture(
-                &mut encoder,
-                &decoded.sampling,
+            optical_depth: resolve_media(
                 captured_media_aovs.optical_depth,
-                final_width,
-                final_height,
-                needs_scaling,
                 "terrain.aov.optical_depth.resolved",
             )?,
         };
-        if let Some(t) = timing.as_mut() {
-            t.submit(encoder);
-        } else {
-            self.queue.submit(Some(encoder.finish()));
-        }
+        apply_if!(let Some(t) = timing.as_mut() =>
+            t.submit(encoder); otherwise self.queue.submit(Some(encoder.finish())));
         graph.finish()?;
         self.finish_material_vt_frame()?;
 
@@ -1728,11 +1310,9 @@ impl TerrainScene {
         self.store_render_timing(timing);
         self.finish_certificate_capture(certificate_capture)?;
 
-        let media_diagnostics_json = if media_enabled {
-            Some(serde_json::to_string(&self.realtime_media_diagnostics()?)?)
-        } else {
-            None
-        };
+        let media_diagnostics_json = option_if!(
+            media_enabled => serde_json::to_string(&self.realtime_media_diagnostics()?)?,
+        );
 
         let aov_frame = crate::AovFrame::new(
             self.device.clone(),
@@ -1822,11 +1402,7 @@ impl TerrainScene {
 }
 
 fn aov_depth_load_op(preinitialized: bool) -> wgpu::LoadOp<f32> {
-    if preinitialized {
-        wgpu::LoadOp::Load
-    } else {
-        wgpu::LoadOp::Clear(1.0)
-    }
+    select_value!(preinitialized => wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(1.0))
 }
 
 #[cfg(test)]

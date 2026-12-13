@@ -14,6 +14,7 @@ documented public surface.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from inspect import Parameter as _Parameter, signature as _signature
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -34,6 +35,16 @@ def _native_inverse(name: str):
             "built, or was built without the 'enable-inverse-pt' Cargo feature"
         )
     return fn
+
+
+def _inverse_camera(cam: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    cam = dict(cam or {})
+    cam.setdefault("origin", (0.0, 50.0, 120.0))
+    cam.setdefault("look_at", (0.0, 0.0, 0.0))
+    cam.setdefault("up", (0.0, 1.0, 0.0))
+    cam.setdefault("fov_y", 45.0)
+    cam.setdefault("exposure", 1.0)
+    return cam
 
 
 @dataclass
@@ -160,12 +171,7 @@ def recover_scene(
     width = int(width or target.shape[1])
     height = int(height or target.shape[0])
 
-    cam = dict(cam or {})
-    cam.setdefault("origin", (0.0, 50.0, 120.0))
-    cam.setdefault("look_at", (0.0, 0.0, 0.0))
-    cam.setdefault("up", (0.0, 1.0, 0.0))
-    cam.setdefault("fov_y", 45.0)
-    cam.setdefault("exposure", 1.0)
+    cam = _inverse_camera(cam)
 
     if init_albedo is not None and not isinstance(init_albedo, tuple):
         init_albedo = np.ascontiguousarray(init_albedo, dtype=np.float32)
@@ -179,36 +185,8 @@ def recover_scene(
     if env_map is not None:
         env_map = np.ascontiguousarray(env_map, dtype=np.float32)
 
-    out = fn(
-        target,
-        dem,
-        width,
-        height,
-        cam,
-        spacing=spacing,
-        exaggeration=exaggeration,
-        init_albedo=init_albedo,
-        sun_azimuth_deg=sun_azimuth_deg,
-        sun_elevation_deg=sun_elevation_deg,
-        sun_intensity=sun_intensity,
-        turbidity=turbidity,
-        sun_color=sun_color,
-        env_map=env_map,
-        env_intensity=env_intensity,
-        iters=iters,
-        spp=spp,
-        frames=frames,
-        tile_size=tile_size,
-        seed=seed,
-        lr_albedo=lr_albedo,
-        lr_sun=lr_sun,
-        lr_turbidity=lr_turbidity,
-        early_stop_tol=early_stop_tol,
-        early_stop_patience=early_stop_patience,
-        spatial_reuse=spatial_reuse,
-        edge_term=edge_term,
-        score_correction=score_correction,
-    )
+    arguments = locals()
+    out = fn(target, dem, width, height, cam, **{name: arguments[name] for name in _RECOVERY_OPTIONS})
     albedo_delta_e2000_median = None
     if reference_albedo is not None:
         # AEQUITAS contract: score with the canonical CIEDE2000 in the
@@ -271,33 +249,24 @@ def render_primal(
     if env_map is not None:
         env_map = np.ascontiguousarray(env_map, dtype=np.float32)
 
-    cam = dict(cam or {})
-    cam.setdefault("origin", (0.0, 50.0, 120.0))
-    cam.setdefault("look_at", (0.0, 0.0, 0.0))
-    cam.setdefault("up", (0.0, 1.0, 0.0))
-    cam.setdefault("fov_y", 45.0)
-    cam.setdefault("exposure", 1.0)
+    cam = _inverse_camera(cam)
 
-    out = fn(
-        dem,
-        width,
-        height,
-        cam,
-        albedo,
-        spacing=spacing,
-        exaggeration=exaggeration,
-        sun_azimuth_deg=sun_azimuth_deg,
-        sun_elevation_deg=sun_elevation_deg,
-        sun_intensity=sun_intensity,
-        turbidity=turbidity,
-        sun_color=sun_color,
-        env_map=env_map,
-        env_intensity=env_intensity,
-        spp=spp,
-        frames=frames,
-        seed=seed,
-    )
+    arguments = locals()
+    out = fn(dem, width, height, cam, albedo, **{name: arguments[name] for name in _PRIMAL_OPTIONS})
     return out["rgba"]
+
+
+def _native_option_names(wrapper):
+    """Keep the signature order for keyword-only options read by the native call."""
+    host_only = {"cam", "width", "height", "reference_albedo"}
+    return tuple(
+        name for name, parameter in _signature(wrapper).parameters.items()
+        if parameter.kind == _Parameter.KEYWORD_ONLY and name not in host_only
+    )
+
+
+_RECOVERY_OPTIONS = _native_option_names(recover_scene)
+_PRIMAL_OPTIONS = _native_option_names(render_primal)
 
 
 __all__ = [

@@ -5,34 +5,30 @@
 //! triple-buffering (N=3) strategies.
 
 use super::error::RenderError;
-use crate::core::memory_tracker::ResourceRegistry;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device, Queue};
+use crate::core::{memory_tracker::ResourceRegistry, error::RenderResult};
+use crate::core::resource_tracker::{tracked_create_unmapped_buffer, TrackedBuffer};
+use wgpu::{Buffer, BufferUsages, Device, Queue};
 
-/// Configuration for double-buffering strategy
-#[derive(Debug, Clone, Copy)]
-pub struct DoubleBufferConfig {
-    /// Buffer size in bytes
-    pub size: u64,
-    /// Buffer usage flags
-    pub usage: BufferUsages,
-    /// Number of buffers (2 for double-buffering, 3 for triple-buffering)
-    pub buffer_count: u32,
-    /// Enable validation and metrics tracking
-    pub enable_metrics: bool,
+crate::core::record_with_constructor! {
+    /// Configuration for double-buffering strategy
+    #[derive(Debug, Clone, Copy)]
+    pub struct DoubleBufferConfig {
+        /// Buffer size in bytes
+        pub size: u64,
+    }
+    => defaults {
+        /// Buffer usage flags
+        pub usage: BufferUsages = BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        /// Number of buffers (2 for double-buffering, 3 for triple-buffering)
+        pub buffer_count: u32 = 2,
+        /// Enable validation and metrics tracking
+        pub enable_metrics: bool = false,
+    }
+    /// Create standard config for uniform buffers
+    pub fn uniform(fields);
 }
 
 impl DoubleBufferConfig {
-    /// Create standard config for uniform buffers
-    pub fn uniform(size: u64) -> Self {
-        Self {
-            size,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            buffer_count: 2,
-            enable_metrics: false,
-        }
-    }
-
     /// Create standard config for storage buffers  
     pub fn storage(size: u64) -> Self {
         Self {
@@ -95,36 +91,28 @@ impl DoubleBuffer {
         label_prefix: &str,
         _registry: Option<&ResourceRegistry>,
     ) -> Result<Self, RenderError> {
-        if config.buffer_count < 2 || config.buffer_count > 3 {
-            return Err(RenderError::Upload(format!(
+        reject_if!(config.buffer_count < 2 || config.buffer_count > 3 =>
+            RenderError::Upload(format!(
                 "Invalid buffer count: {}. Must be 2 or 3.",
                 config.buffer_count
             )));
-        }
 
         let mut buffers = Vec::with_capacity(config.buffer_count as usize);
         for i in 0..config.buffer_count {
             // `tracked_create_buffer` records each allocation in the global
             // registry + ledger (superseding the legacy `_registry` accounting,
             // which had no matching free on drop).
-            let buffer = tracked_create_buffer(
+            let buffer = tracked_create_unmapped_buffer(
                 device,
-                &BufferDescriptor {
-                    label: Some(&format!("{}_double_buffer_{}", label_prefix, i)),
-                    size: config.size,
-                    usage: config.usage,
-                    mapped_at_creation: false,
-                },
+                &format!("{}_double_buffer_{}", label_prefix, i),
+                config.size,
+                config.usage,
             )?;
 
             buffers.push(buffer);
         }
 
-        let metrics = if config.enable_metrics {
-            Some(DoubleBufferMetrics::default())
-        } else {
-            None
-        };
+        let metrics = option_if!(config.enable_metrics => DoubleBufferMetrics::default());
 
         Ok(Self {
             buffers,
@@ -173,20 +161,14 @@ impl DoubleBuffer {
     }
 
     /// Write data to the current write buffer
-    pub fn write_data(
-        &mut self,
-        queue: &Queue,
-        data: &[u8],
-        offset: u64,
-    ) -> Result<(), RenderError> {
-        if data.len() + offset as usize > self.config.size as usize {
-            return Err(RenderError::Upload(format!(
+    pub fn write_data(&mut self, queue: &Queue, data: &[u8], offset: u64) -> RenderResult<()> {
+        reject_if!(data.len() + offset as usize > self.config.size as usize =>
+            RenderError::Upload(format!(
                 "Write would exceed buffer size: {} + {} > {}",
                 offset,
                 data.len(),
                 self.config.size
             )));
-        }
 
         queue.write_buffer(&self.buffers[self.current_write], offset, data);
 
@@ -210,14 +192,12 @@ impl DoubleBuffer {
         self.write_data(queue, bytes, offset)
     }
 
-    /// Get buffer configuration
-    pub fn config(&self) -> DoubleBufferConfig {
-        self.config
-    }
+    field_getters! {
+        /// Get buffer configuration
+        pub fn config(&self) -> DoubleBufferConfig = config;
 
-    /// Get current frame count
-    pub fn frame_count(&self) -> u64 {
-        self.frame_count
+        /// Get current frame count
+        pub fn frame_count(&self) -> u64 = frame_count;
     }
 
     /// Get performance metrics (if enabled)
@@ -227,9 +207,8 @@ impl DoubleBuffer {
 
     /// Reset metrics counters
     pub fn reset_metrics(&mut self) {
-        if let Some(ref mut metrics) = self.metrics {
-            *metrics = DoubleBufferMetrics::default();
-        }
+        apply_if!(let Some(ref mut metrics) = self.metrics =>
+            *metrics = DoubleBufferMetrics::default());
     }
 
     /// Check if buffer might be in use by GPU
@@ -263,19 +242,17 @@ impl DoubleBuffer {
     }
 }
 
-/// Helper for managing multiple double-buffers
-pub struct DoubleBufferPool {
-    buffers: std::collections::HashMap<String, DoubleBuffer>,
+crate::core::record_with_constructor! {
+    /// Helper for managing multiple double-buffers
+    pub struct DoubleBufferPool {
+        buffers: std::collections::HashMap<String, DoubleBuffer> = std::collections::HashMap::new(),
+    }
+
+    /// Create a new pool
+    pub fn new();
 }
 
 impl DoubleBufferPool {
-    /// Create a new pool
-    pub fn new() -> Self {
-        Self {
-            buffers: std::collections::HashMap::new(),
-        }
-    }
-
     /// Add a double-buffer to the pool
     pub fn add_buffer(&mut self, name: String, buffer: DoubleBuffer) {
         self.buffers.insert(name, buffer);

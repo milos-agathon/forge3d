@@ -1,10 +1,6 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use crate::gis::error::{GisError, GisResult};
-
-#[cfg(feature = "extension-module")]
-use pyo3::types::PyDictMethods;
 
 pub const WARNING_MISSING_CRS: &str = "missing_crs";
 pub const WARNING_MISSING_TRANSFORM: &str = "missing_transform";
@@ -22,6 +18,22 @@ pub struct RasterWarning {
 }
 
 impl RasterWarning {
+    pub(super) fn rotated_or_sheared() -> Self {
+        Self::new(
+            WARNING_ROTATED_OR_SHEARED,
+            "transform contains rotation or shear terms",
+            Some("transform"),
+        )
+    }
+
+    pub(super) fn crs_assignment() -> Self {
+        Self::new(
+            WARNING_ASSIGNMENT_NOT_REPROJECTION,
+            "CRS assignment updates metadata only; coordinates and pixel values were not reprojected",
+            Some("crs"),
+        )
+    }
+
     pub fn new(
         code: &'static str,
         message: impl Into<String>,
@@ -35,56 +47,73 @@ impl RasterWarning {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RasterDType {
-    UInt8,
-    Int16,
-    UInt16,
-    Int32,
-    UInt32,
-    Float32,
-    Float64,
+pub(super) fn warnings_json(warnings: &[RasterWarning]) -> serde_json::Value {
+    serde_json::Value::Array(
+        crate::util::map_collect(warnings.iter(), |warning| {
+            serde_json::json!({
+                "code": warning.code,
+                "message": warning.message,
+                "field": warning.field,
+            })
+        }),
+    )
 }
 
-impl RasterDType {
-    pub fn name(self) -> &'static str {
-        match self {
-            RasterDType::UInt8 => "uint8",
-            RasterDType::Int16 => "int16",
-            RasterDType::UInt16 => "uint16",
-            RasterDType::Int32 => "int32",
-            RasterDType::UInt32 => "uint32",
-            RasterDType::Float32 => "float32",
-            RasterDType::Float64 => "float64",
+// The raster storage variant, NumPy type and TIFF sample tags describe the same samples.
+macro_rules! raster_sample_types {
+    ($declare:ident) => {
+        $declare! {
+            U8,  u8,  UInt8,   "uint8",    8, 1;
+            I16, i16, Int16,   "int16",   16, 2;
+            U16, u16, UInt16,  "uint16",  16, 1;
+            I32, i32, Int32,   "int32",   32, 2;
+            U32, u32, UInt32,  "uint32",  32, 1;
+            F32, f32, Float32, "float32", 32, 3;
+            F64, f64, Float64, "float64", 64, 3;
         }
-    }
-
-    pub fn is_float(self) -> bool {
-        matches!(self, RasterDType::Float32 | RasterDType::Float64)
-    }
-
-    pub fn nodata_fits(self, value: f64) -> bool {
-        if value.is_nan() {
-            return self.is_float();
-        }
-        if !value.is_finite() {
-            return false;
-        }
-        match self {
-            RasterDType::UInt8 => value.fract() == 0.0 && (0.0..=u8::MAX as f64).contains(&value),
-            RasterDType::Int16 => {
-                value.fract() == 0.0 && (i16::MIN as f64..=i16::MAX as f64).contains(&value)
-            }
-            RasterDType::UInt16 => value.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&value),
-            RasterDType::Int32 => {
-                value.fract() == 0.0 && (i32::MIN as f64..=i32::MAX as f64).contains(&value)
-            }
-            RasterDType::UInt32 => value.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&value),
-            RasterDType::Float32 => (-(f32::MAX as f64)..=f32::MAX as f64).contains(&value),
-            RasterDType::Float64 => true,
-        }
-    }
+    };
 }
+
+pub(super) use raster_sample_types;
+
+macro_rules! raster_dtypes {
+    ($($data:ident, $sample:ty, $kind:ident, $name:literal, $bits:literal, $format:literal;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum RasterDType { $($kind),+ }
+
+        impl RasterDType {
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$kind => $name),+ }
+            }
+
+            pub(super) fn from_name(name: &str) -> Option<Self> {
+                match name { $($name => Some(Self::$kind),)+ _ => None }
+            }
+
+            pub fn is_float(self) -> bool {
+                matches!(self, Self::Float32 | Self::Float64)
+            }
+
+            pub fn nodata_fits(self, value: f64) -> bool {
+                return_if!(value.is_nan() => self.is_float(), !value.is_finite() => false);
+                let limits = match self {
+                    $(Self::$kind => f64::from(<$sample>::MIN)..=f64::from(<$sample>::MAX),)+
+                };
+                (self.is_float() || value.fract() == 0.0) && limits.contains(&value)
+            }
+
+            pub(super) fn tiff_tags(self) -> (u16, u16) {
+                match self { $(Self::$kind => ($bits, $format)),+ }
+            }
+
+            pub(super) fn from_tiff_tags(bits: u16, format: u16) -> Option<Self> {
+                match (bits, format) { $(($bits, $format) => Some(Self::$kind),)+ _ => None }
+            }
+        }
+    };
+}
+
+raster_sample_types!(raster_dtypes);
 
 #[cfg_attr(
     feature = "extension-module",
@@ -102,11 +131,8 @@ pub struct AffineTransform {
 
 impl AffineTransform {
     pub fn new(coefficients: [f64; 6]) -> GisResult<Self> {
-        if coefficients.iter().any(|value| !value.is_finite()) {
-            return Err(GisError::InvalidTransform(
-                "transform coefficients must be finite".to_string(),
-            ));
-        }
+        reject_if!(coefficients.iter().any(|value| !value.is_finite()) =>
+            GisError::transform_message("transform coefficients must be finite"));
         let transform = Self {
             a: coefficients[0],
             b: coefficients[1],
@@ -116,11 +142,8 @@ impl AffineTransform {
             f: coefficients[5],
         };
         let resolution = transform.resolution();
-        if resolution.0 <= 0.0 || resolution.1 <= 0.0 {
-            return Err(GisError::InvalidTransform(
-                "transform must have positive pixel resolution".to_string(),
-            ));
-        }
+        reject_if!(resolution.0 <= 0.0 || resolution.1 <= 0.0 =>
+            GisError::transform_message("transform must have positive pixel resolution"));
         Ok(transform)
     }
 
@@ -144,28 +167,10 @@ impl AffineTransform {
             self.apply(0.0, height),
             self.apply(width, height),
         ];
-        let left = corners
-            .iter()
-            .map(|corner| corner.0)
-            .fold(f64::INFINITY, f64::min);
-        let right = corners
-            .iter()
-            .map(|corner| corner.0)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let bottom = corners
-            .iter()
-            .map(|corner| corner.1)
-            .fold(f64::INFINITY, f64::min);
-        let top = corners
-            .iter()
-            .map(|corner| corner.1)
-            .fold(f64::NEG_INFINITY, f64::max);
-        RasterBounds {
-            left,
-            bottom,
-            right,
-            top,
-        }
+        corners
+            .into_iter()
+            .map(RasterBounds::point)
+            .fold(RasterBounds::EMPTY, RasterBounds::union)
     }
 
     pub fn is_rotated_or_sheared(self) -> bool {
@@ -217,6 +222,36 @@ pub struct RasterBounds {
 }
 
 impl RasterBounds {
+    pub(super) const EMPTY: Self = Self {
+        left: f64::INFINITY,
+        bottom: f64::INFINITY,
+        right: f64::NEG_INFINITY,
+        top: f64::NEG_INFINITY,
+    };
+
+    pub(super) fn point((x, y): (f64, f64)) -> Self {
+        Self {
+            left: x,
+            bottom: y,
+            right: x,
+            top: y,
+        }
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            bottom: self.bottom.min(other.bottom),
+            right: self.right.max(other.right),
+            top: self.top.max(other.top),
+        }
+    }
+
+    pub(super) fn include_point(bounds: &mut Option<Self>, x: f64, y: f64) {
+        let point = Self::point((x, y));
+        *bounds = Some(bounds.map_or(point, |current| current.union(point)));
+    }
+
     pub fn tuple(self) -> (f64, f64, f64, f64) {
         (self.left, self.bottom, self.right, self.top)
     }
@@ -293,18 +328,10 @@ impl PixelRegistration {
         }
     }
 
-    pub(crate) fn geokey(self) -> u16 {
-        match self {
-            Self::Area => 1,
-            Self::Point => 2,
-        }
-    }
-
-    pub(crate) fn native_sample_offset(self) -> f64 {
-        match self {
-            Self::Area => 0.0,
-            Self::Point => 0.5,
-        }
+    enum_properties! {
+        [Area, Point];
+        pub(crate) fn geokey(self) -> u16 = [1, 2];
+        pub(crate) fn native_sample_offset(self) -> f64 = [0.0, 0.5];
     }
 
     /// Shift a native point affine to the corner lattice, or back on write.
@@ -314,9 +341,7 @@ impl PixelRegistration {
         shift: f64,
     ) -> GisResult<AffineTransform> {
         let offset = shift * self.native_sample_offset();
-        if offset == 0.0 {
-            return Ok(transform);
-        }
+        return_if!(offset == 0.0 => Ok(transform));
         let (x, y) = transform.apply(offset, offset);
         AffineTransform::new([
             transform.a, transform.b, x, transform.d, transform.e, y,
@@ -372,153 +397,43 @@ impl RasterInfo {
 }
 
 #[cfg(feature = "extension-module")]
-#[pyo3::pymethods]
-impl RasterInfo {
-    #[getter]
-    fn path(&self) -> String {
-        self.path.clone()
+crate::gis::py_json::metadata_accessors! {
+    RasterInfo
+    fields {
+        path: String => clone,
+        driver: String => clone,
+        width: u32,
+        height: u32,
+        band_count: u16,
+        dtype_per_band: Vec<String> => clone,
+        crs_wkt: Option<String> => clone,
+        crs_authority: Option<HashMap<String, String>> => clone,
+        transform: Option<(f64, f64, f64, f64, f64, f64)>,
+        bounds: Option<(f64, f64, f64, f64)>,
+        resolution: Option<(f64, f64)>,
+        nodata_per_band: Vec<Option<f64>> => clone,
+        block_size: Option<Vec<(u32, u32)>> => clone,
+        tiling: Option<String> => clone,
+        compression: Option<String> => clone,
+        is_georeferenced: bool,
+        registration: &'static str => name,
+        height_system: String => clone,
     }
+    methods {
+        #[getter]
+        fn warnings<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::PyObject> {
+            super::py_json::warnings_to_py(py, &self.warnings)
+        }
 
-    #[getter]
-    fn driver(&self) -> String {
-        self.driver.clone()
+        fn as_dict<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::PyObject> {
+            super::raster_info_to_py_dict(py, self)
+        }
+
+        fn __repr__(&self) -> String {
+            format!(
+                "RasterInfo(path={:?}, driver={:?}, width={}, height={}, band_count={})",
+                self.path, self.driver, self.width, self.height, self.band_count
+            )
+        }
     }
-
-    #[getter]
-    fn width(&self) -> u32 {
-        self.width
-    }
-
-    #[getter]
-    fn height(&self) -> u32 {
-        self.height
-    }
-
-    #[getter]
-    fn band_count(&self) -> u16 {
-        self.band_count
-    }
-
-    #[getter]
-    fn dtype_per_band(&self) -> Vec<String> {
-        self.dtype_per_band.clone()
-    }
-
-    #[getter]
-    fn crs_wkt(&self) -> Option<String> {
-        self.crs_wkt.clone()
-    }
-
-    #[getter]
-    fn crs_authority(&self) -> Option<HashMap<String, String>> {
-        self.crs_authority.clone()
-    }
-
-    #[getter]
-    fn transform(&self) -> Option<(f64, f64, f64, f64, f64, f64)> {
-        self.transform
-    }
-
-    #[getter]
-    fn bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        self.bounds
-    }
-
-    #[getter]
-    fn resolution(&self) -> Option<(f64, f64)> {
-        self.resolution
-    }
-
-    #[getter]
-    fn nodata_per_band(&self) -> Vec<Option<f64>> {
-        self.nodata_per_band.clone()
-    }
-
-    #[getter]
-    fn block_size(&self) -> Option<Vec<(u32, u32)>> {
-        self.block_size.clone()
-    }
-
-    #[getter]
-    fn tiling(&self) -> Option<String> {
-        self.tiling.clone()
-    }
-
-    #[getter]
-    fn compression(&self) -> Option<String> {
-        self.compression.clone()
-    }
-
-    #[getter]
-    fn is_georeferenced(&self) -> bool {
-        self.is_georeferenced
-    }
-
-    #[getter]
-    fn registration(&self) -> &'static str {
-        self.registration.name()
-    }
-
-    #[getter]
-    fn height_system(&self) -> String {
-        self.height_system.clone()
-    }
-
-    #[getter]
-    fn warnings<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::PyObject> {
-        warnings_to_py(py, &self.warnings)
-    }
-
-    fn as_dict<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::PyObject> {
-        use pyo3::types::PyDict;
-        use pyo3::IntoPy;
-
-        let dict = PyDict::new_bound(py);
-        dict.set_item("path", self.path.clone())?;
-        dict.set_item("driver", self.driver.clone())?;
-        dict.set_item("width", self.width)?;
-        dict.set_item("height", self.height)?;
-        dict.set_item("band_count", self.band_count)?;
-        dict.set_item("dtype_per_band", self.dtype_per_band.clone())?;
-        dict.set_item("crs_wkt", self.crs_wkt.clone())?;
-        dict.set_item("crs_authority", self.crs_authority.clone())?;
-        dict.set_item("transform", self.transform)?;
-        dict.set_item("bounds", self.bounds)?;
-        dict.set_item("resolution", self.resolution)?;
-        dict.set_item("nodata_per_band", self.nodata_per_band.clone())?;
-        dict.set_item("block_size", self.block_size.clone())?;
-        dict.set_item("tiling", self.tiling.clone())?;
-        dict.set_item("compression", self.compression.clone())?;
-        dict.set_item("is_georeferenced", self.is_georeferenced)?;
-        dict.set_item("registration", self.registration.name())?;
-        dict.set_item("height_system", self.height_system.clone())?;
-        dict.set_item("warnings", warnings_to_py(py, &self.warnings)?)?;
-        Ok(dict.into_py(py))
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "RasterInfo(path={:?}, driver={:?}, width={}, height={}, band_count={})",
-            self.path, self.driver, self.width, self.height, self.band_count
-        )
-    }
-}
-
-#[cfg(feature = "extension-module")]
-fn warnings_to_py(
-    py: pyo3::Python<'_>,
-    warnings: &[RasterWarning],
-) -> pyo3::PyResult<pyo3::PyObject> {
-    use pyo3::types::{PyDict, PyList};
-    use pyo3::IntoPy;
-
-    let mut items = Vec::with_capacity(warnings.len());
-    for warning in warnings {
-        let dict = PyDict::new_bound(py);
-        dict.set_item("code", warning.code.clone())?;
-        dict.set_item("message", warning.message.clone())?;
-        dict.set_item("field", warning.field.clone())?;
-        items.push(dict.into_py(py));
-    }
-    Ok(PyList::new_bound(py, items).into_py(py))
 }

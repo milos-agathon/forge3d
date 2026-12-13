@@ -157,6 +157,11 @@ impl TileData {
     }
 }
 
+pub(crate) fn touch_lru<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
+    order.retain(|candidate| candidate != &key);
+    order.push_back(key);
+}
+
 /// LRU cache for tile data with memory budget management
 pub struct TileCache {
     capacity: usize,
@@ -197,7 +202,7 @@ impl TileCache {
 
         // Evict oldest entries if at capacity
         while self.data.len() >= self.capacity && !self.access_order.is_empty() {
-            self.evict_oldest()?;
+            self.evict_oldest();
         }
 
         // Insert new tile (the aggregate registration already succeeded).
@@ -210,14 +215,9 @@ impl TileCache {
 
     /// Get a tile from the cache, updating access order
     pub fn get(&mut self, tile_id: &TileId) -> Option<&TileData> {
-        if self.data.contains_key(tile_id) {
-            // Move to back of queue (most recently used)
-            self.access_order.retain(|&id| id != *tile_id);
-            self.access_order.push_back(*tile_id);
-            self.data.get(tile_id)
-        } else {
-            None
-        }
+        let data = self.data.get(tile_id)?;
+        touch_lru(&mut self.access_order, *tile_id);
+        Some(data)
     }
 
     /// Check if a tile is in the cache without affecting access order
@@ -235,15 +235,15 @@ impl TileCache {
     }
 
     /// Evict the oldest (least recently used) tile
-    fn evict_oldest(&mut self) -> Result<(), String> {
-        if let Some(oldest_id) = self.access_order.pop_front() {
-            if let Some(old_data) = self.data.remove(&oldest_id) {
-                let tracker = global_tracker();
-                tracker.free_buffer_allocation(old_data.host_memory_size, true);
-                self.total_memory_usage -= old_data.host_memory_size;
-            }
+    fn evict_oldest(&mut self) {
+        if let Some(old_data) = self
+            .access_order
+            .pop_front()
+            .and_then(|id| self.data.remove(&id))
+        {
+            global_tracker().free_buffer_allocation(old_data.host_memory_size, true);
+            self.total_memory_usage -= old_data.host_memory_size;
         }
-        Ok(())
     }
 
     /// Clear all cached data

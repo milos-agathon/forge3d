@@ -1,15 +1,13 @@
 #![cfg(feature = "enable-gpu-instancing")]
 
+use crate::core::gpu_types::DeviceSetup as _;
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
 use glam::{Mat4, Vec3};
 
-use crate::core::resource_tracker::{
-    register_buffer, tracked_create_buffer, ResourceHandle, TrackedBuffer,
-};
-use crate::geometry::simplify_mesh;
-use crate::geometry::MeshBuffers;
+use crate::core::resource_tracker::{register_buffer, ResourceHandle, TrackedBuffer};
+use crate::geometry::{simplify_mesh, MeshBuffers};
 use crate::render::mesh_instanced::VertexPN;
 
 #[derive(Debug, Clone)]
@@ -70,19 +68,21 @@ impl TerrainScatterMemoryReport {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ScatterWindSettingsNative {
-    pub enabled: bool,
-    pub direction_deg: f32,
-    pub speed: f32,
-    pub amplitude: f32,
-    pub rigidity: f32,
-    pub bend_start: f32,
-    pub bend_extent: f32,
-    pub gust_strength: f32,
-    pub gust_frequency: f32,
-    pub fade_start: f32,
-    pub fade_end: f32,
+settings_with_defaults! {
+    #[derive(Clone, Debug)]
+    pub struct ScatterWindSettingsNative {
+        pub enabled: bool = false,
+        pub direction_deg: f32 = 0.0,
+        pub speed: f32 = 1.0,
+        pub amplitude: f32 = 0.0,
+        pub rigidity: f32 = 0.5,
+        pub bend_start: f32 = 0.0,
+        pub bend_extent: f32 = 1.0,
+        pub gust_strength: f32 = 0.0,
+        pub gust_frequency: f32 = 0.3,
+        pub fade_start: f32 = 0.0,
+        pub fade_end: f32 = 0.0,
+    }
 }
 
 impl ScatterWindSettingsNative {
@@ -111,52 +111,18 @@ impl ScatterWindSettingsNative {
         check_finite!(fade_start);
         check_finite!(fade_end);
 
-        if self.speed < 0.0 {
-            return Err(anyhow!("wind speed must be >= 0"));
-        }
-        if self.amplitude < 0.0 {
-            return Err(anyhow!("wind amplitude must be >= 0"));
-        }
-        if !(0.0..=1.0).contains(&self.rigidity) {
-            return Err(anyhow!("wind rigidity must be in [0, 1]"));
-        }
-        if !(0.0..=1.0).contains(&self.bend_start) {
-            return Err(anyhow!("wind bend_start must be in [0, 1]"));
-        }
-        if self.bend_extent <= 0.0 {
-            return Err(anyhow!("wind bend_extent must be > 0"));
-        }
-        if self.gust_strength < 0.0 {
-            return Err(anyhow!("wind gust_strength must be >= 0"));
-        }
-        if self.gust_frequency < 0.0 {
-            return Err(anyhow!("wind gust_frequency must be >= 0"));
-        }
-        if self.fade_start < 0.0 {
-            return Err(anyhow!("wind fade_start must be >= 0"));
-        }
-        if self.fade_end < 0.0 {
-            return Err(anyhow!("wind fade_end must be >= 0"));
+        reject_if! {
+            self.speed < 0.0 => anyhow!("wind speed must be >= 0"),
+            self.amplitude < 0.0 => anyhow!("wind amplitude must be >= 0"),
+            !(0.0..=1.0).contains(&self.rigidity) => anyhow!("wind rigidity must be in [0, 1]"),
+            !(0.0..=1.0).contains(&self.bend_start) => anyhow!("wind bend_start must be in [0, 1]"),
+            self.bend_extent <= 0.0 => anyhow!("wind bend_extent must be > 0"),
+            self.gust_strength < 0.0 => anyhow!("wind gust_strength must be >= 0"),
+            self.gust_frequency < 0.0 => anyhow!("wind gust_frequency must be >= 0"),
+            self.fade_start < 0.0 => anyhow!("wind fade_start must be >= 0"),
+            self.fade_end < 0.0 => anyhow!("wind fade_end must be >= 0"),
         }
         Ok(())
-    }
-}
-
-impl Default for ScatterWindSettingsNative {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            direction_deg: 0.0,
-            speed: 1.0,
-            amplitude: 0.0,
-            rigidity: 0.5,
-            bend_start: 0.0,
-            bend_extent: 1.0,
-            gust_strength: 0.0,
-            gust_frequency: 0.3,
-            fade_start: 0.0,
-            fade_end: 0.0,
-        }
     }
 }
 
@@ -178,9 +144,7 @@ pub fn compute_wind_uniforms(
     mesh_height_max: f32,
     instance_scale: f32,
 ) -> ScatterWindUniforms {
-    if !wind.enabled || wind.amplitude <= 0.0 {
-        return ScatterWindUniforms::default();
-    }
+    return_if!(!wind.enabled || wind.amplitude <= 0.0 => ScatterWindUniforms::default());
 
     let tau = std::f32::consts::TAU;
     let az = wind.direction_deg.to_radians();
@@ -253,20 +217,12 @@ struct HlodCache {
     total_buffer_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TerrainScatterBlendConfig {
-    pub enabled: bool,
-    pub bury_depth: f32,
-    pub fade_distance: f32,
-}
-
-impl Default for TerrainScatterBlendConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bury_depth: 0.75,
-            fade_distance: 2.5,
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct TerrainScatterBlendConfig {
+        pub enabled: bool = false,
+        pub bury_depth: f32 = 0.75,
+        pub fade_distance: f32 = 2.5,
     }
 }
 
@@ -281,22 +237,13 @@ impl TerrainScatterBlendConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TerrainScatterContactConfig {
-    pub enabled: bool,
-    pub distance: f32,
-    pub strength: f32,
-    pub vertical_weight: f32,
-}
-
-impl Default for TerrainScatterContactConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            distance: 3.0,
-            strength: 0.35,
-            vertical_weight: 0.65,
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct TerrainScatterContactConfig {
+        pub enabled: bool = false,
+        pub distance: f32 = 3.0,
+        pub strength: f32 = 0.35,
+        pub vertical_weight: f32 = 0.65,
     }
 }
 
@@ -344,11 +291,10 @@ impl TerrainScatterBatch {
         terrain_blend: TerrainScatterBlendConfig,
         terrain_contact: TerrainScatterContactConfig,
     ) -> Result<Self> {
-        if levels.is_empty() {
-            return Err(anyhow!("terrain scatter requires at least one LOD level"));
-        }
-        if transforms_rowmajor.is_empty() {
-            return Err(anyhow!("terrain scatter requires at least one transform"));
+        reject_if! {
+            levels.is_empty() => anyhow!("terrain scatter requires at least one LOD level"),
+            transforms_rowmajor.is_empty() =>
+                anyhow!("terrain scatter requires at least one transform"),
         }
         validate_level_specs(&levels)?;
         validate_transforms(transforms_rowmajor)?;
@@ -360,16 +306,13 @@ impl TerrainScatterBatch {
         let terrain_contact = validate_contact_config(terrain_contact)?;
 
         // Extract coarsest LOD mesh BEFORE consuming levels (for HLOD rebuild)
-        let hlod_source_mesh = if hlod_config.is_some() {
-            Some(levels.last().unwrap().mesh.clone())
-        } else {
-            None
-        };
+        let hlod_source_mesh = option_if!(
+            hlod_config.is_some() => levels.last().unwrap().mesh.clone(),
+        );
 
-        let gpu_levels = levels
-            .into_iter()
-            .map(|spec| build_gpu_level(device, queue, spec, wind.enabled))
-            .collect::<Result<Vec<_>>>()?;
+        let gpu_levels = crate::util::map_collect::<_, _, Result<Vec<_>>>(levels.into_iter(), |spec| {
+            build_gpu_level(device, queue, spec, wind.enabled)
+        })?;
         let level_count = gpu_levels.len();
 
         let positions = extract_positions(transforms_rowmajor);
@@ -417,9 +360,8 @@ impl TerrainScatterBatch {
         queue: &wgpu::Queue,
         transforms_rowmajor: &[[f32; 16]],
     ) -> Result<()> {
-        if transforms_rowmajor.is_empty() {
-            return Err(anyhow!("terrain scatter requires at least one transform"));
-        }
+        reject_if!(transforms_rowmajor.is_empty() =>
+            anyhow!("terrain scatter requires at least one transform"));
         validate_transforms(transforms_rowmajor)?;
 
         self.transforms_rowmajor.clear();
@@ -429,18 +371,15 @@ impl TerrainScatterBatch {
         self.last_stats = TerrainScatterBatchStats::default();
 
         // Rebuild HLOD cache when config+source mesh are present
-        if let (Some(ref config), Some(ref source_mesh)) =
-            (&self.hlod_config, &self.hlod_source_mesh)
-        {
-            self.hlod_cache = Some(build_hlod_cache(
-                device,
-                queue,
-                source_mesh,
-                transforms_rowmajor,
-                &self.positions,
-                config,
-            )?);
-        }
+        apply_if!(let (Some(ref config), Some(ref source_mesh)) =
+            (&self.hlod_config, &self.hlod_source_mesh) => self.hlod_cache = Some(build_hlod_cache(
+            device,
+            queue,
+            source_mesh,
+            transforms_rowmajor,
+            &self.positions,
+            config,
+        )?));
 
         Ok(())
     }
@@ -449,9 +388,8 @@ impl TerrainScatterBatch {
     /// frames only rewrite existing COPY_DST buffers.
     pub fn preallocate_instance_buffers(&mut self, device: &wgpu::Device) -> Result<()> {
         let capacity = self.transforms_rowmajor.len();
-        for buffer in &mut self.instance_buffers {
-            ensure_instance_capacity(device, buffer, capacity)?;
-        }
+        try_each!(buffer in &mut self.instance_buffers =>
+            ensure_instance_capacity(device, buffer, capacity));
         Ok(())
     }
 
@@ -486,10 +424,7 @@ impl TerrainScatterBatch {
     }
 
     pub fn hlod_active_clusters(&self, eye_contract: Vec3) -> Vec<usize> {
-        let cache = match &self.hlod_cache {
-            Some(c) => c,
-            None => return Vec::new(),
-        };
+        let cache = value_or!(&self.hlod_cache, c => return Vec::new());
         cache
             .clusters
             .iter()
@@ -541,14 +476,10 @@ impl TerrainScatterBatch {
 
         // Determine which HLOD clusters are active
         let cluster_active: Vec<bool> = if let Some(ref cache) = self.hlod_cache {
-            cache
-                .clusters
-                .iter()
-                .map(|cluster| {
-                    let dist = eye_contract.distance(cluster.center) - cluster.radius;
-                    dist > cache.hlod_distance && dist < self.max_draw_distance
-                })
-                .collect()
+            crate::util::map_collect(cache.clusters.iter(), |cluster| {
+                let dist = eye_contract.distance(cluster.center) - cluster.radius;
+                dist > cache.hlod_distance && dist < self.max_draw_distance
+            })
         } else {
             Vec::new()
         };
@@ -560,18 +491,13 @@ impl TerrainScatterBatch {
             .enumerate()
         {
             let dist = eye_contract.distance(Vec3::new(position[0], position[1], position[2]));
-            if dist > self.max_draw_distance {
-                continue;
-            }
+            continue_if!(dist > self.max_draw_distance);
 
             // Check if this instance is covered by an active HLOD cluster
             if let Some(ref cache) = self.hlod_cache {
                 if let Some(Some(cluster_idx)) = cache.instance_to_cluster.get(i) {
-                    if *cluster_idx < cluster_active.len() && cluster_active[*cluster_idx] {
-                        stats.hlod_covered_instances += 1;
-                        stats.visible_instances += 1;
-                        continue;
-                    }
+                    exit_if!(*cluster_idx < cluster_active.len() && cluster_active[*cluster_idx] =>
+                        stats.hlod_covered_instances += 1, stats.visible_instances += 1; continue)
                 }
             }
 
@@ -590,9 +516,7 @@ impl TerrainScatterBatch {
 
         let mut draws = Vec::new();
         for (level_index, transforms) in per_level.iter().enumerate() {
-            if transforms.is_empty() {
-                continue;
-            }
+            continue_if!(transforms.is_empty());
 
             ensure_instance_capacity(
                 device,
@@ -600,9 +524,8 @@ impl TerrainScatterBatch {
                 transforms.len(),
             )?;
             let packed = pack_instance_transforms(transforms, render_from_contract, instance_scale);
-            if let Some(instance_buffer) = self.instance_buffers[level_index].as_ref() {
-                queue.write_buffer(&instance_buffer.buffer, 0, bytemuck::cast_slice(&packed));
-            }
+            apply_if!(let Some(instance_buffer) = self.instance_buffers[level_index].as_ref() =>
+                queue.write_buffer(&instance_buffer.buffer, 0, bytemuck::cast_slice(&packed)));
 
             draws.push(PreparedScatterDraw {
                 level_index,
@@ -663,9 +586,7 @@ pub fn accumulate_frame_stats(
     batch_stats: &TerrainScatterBatchStats,
 ) {
     stats.batch_count += 1;
-    if batch_stats.visible_instances > 0 {
-        stats.rendered_batches += 1;
-    }
+    apply_if!(batch_stats.visible_instances > 0 => stats.rendered_batches += 1);
     stats.total_instances += batch_stats.total_instances;
     stats.visible_instances += batch_stats.visible_instances;
     stats.culled_instances += batch_stats.culled_instances;
@@ -673,11 +594,8 @@ pub fn accumulate_frame_stats(
     stats.hlod_covered_instances += batch_stats.hlod_covered_instances;
     stats.effective_draws += batch_stats.effective_draws;
 
-    if stats.lod_instance_counts.len() < batch_stats.lod_instance_counts.len() {
-        stats
-            .lod_instance_counts
-            .resize(batch_stats.lod_instance_counts.len(), 0);
-    }
+    apply_if!(stats.lod_instance_counts.len() < batch_stats.lod_instance_counts.len() =>
+        stats.lod_instance_counts.resize(batch_stats.lod_instance_counts.len(), 0));
 
     for (dst, src) in stats
         .lod_instance_counts
@@ -781,9 +699,7 @@ fn build_hlod_cache(
             }
 
             // Offset indices
-            for idx in &source_mesh.indices {
-                merged.indices.push(idx + vertex_offset);
-            }
+            push_each! { merged.indices, for idx in &source_mesh.indices => idx + vertex_offset }
 
             center_sum += Vec3::new(
                 positions[inst_idx][0],
@@ -812,19 +728,17 @@ fn build_hlod_cache(
             .map_err(|e| anyhow!("HLOD cluster simplification failed: {}", e.message()))?;
 
         // Upload to GPU
-        let vertices: Vec<VertexPN> = simplified
-            .positions
-            .iter()
-            .enumerate()
-            .map(|(index, position)| VertexPN {
+        let vertices: Vec<VertexPN> = crate::util::map_collect(
+            simplified.positions.iter().enumerate(),
+            |(index, position)| VertexPN {
                 position: *position,
                 normal: simplified
                     .normals
                     .get(index)
                     .copied()
                     .unwrap_or([0.0, 1.0, 0.0]),
-            })
-            .collect();
+            },
+        );
 
         let vertex_buffer_bytes = (vertices.len() * std::mem::size_of::<VertexPN>()) as u64;
         let index_buffer_bytes = (simplified.indices.len() * std::mem::size_of::<u32>()) as u64;
@@ -846,24 +760,10 @@ fn build_hlod_cache(
             wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         )?;
 
-        let vbuf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.scatter.hlod.vertex_buffer"),
-                size: vertex_buffer_bytes,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let ibuf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.scatter.hlod.index_buffer"),
-                size: index_buffer_bytes,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let vbuf =
+            device.tracked_vertex_upload("terrain.scatter.hlod.vertex_buffer", vertex_buffer_bytes)?;
+        let ibuf =
+            device.tracked_index_upload("terrain.scatter.hlod.index_buffer", index_buffer_bytes)?;
 
         queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&vertices));
         queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&simplified.indices));
@@ -913,23 +813,19 @@ fn validate_optional_distance(value: Option<f32>, label: &str) -> Result<Option<
 }
 
 fn validate_non_negative_finite(value: f32, label: &str) -> Result<f32> {
-    if !value.is_finite() || value < 0.0 {
-        return Err(anyhow!("{label} must be a non-negative finite float"));
-    }
+    reject_if!(!value.is_finite() || value < 0.0 =>
+        anyhow!("{label} must be a non-negative finite float"));
     Ok(value)
 }
 
 fn validate_positive_finite(value: f32, label: &str) -> Result<f32> {
-    if !value.is_finite() || value <= 0.0 {
-        return Err(anyhow!("{label} must be a positive finite float"));
-    }
+    reject_if!(!value.is_finite() || value <= 0.0 => anyhow!("{label} must be a positive finite float"));
     Ok(value)
 }
 
 fn validate_unit_interval(value: f32, label: &str) -> Result<f32> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(anyhow!("{label} must be in [0.0, 1.0]"));
-    }
+    reject_if!(!value.is_finite() || !(0.0..=1.0).contains(&value) =>
+        anyhow!("{label} must be in [0.0, 1.0]"));
     Ok(value)
 }
 
@@ -975,11 +871,8 @@ fn validate_level_specs(levels: &[TerrainScatterLevelSpec]) -> Result<()> {
             &format!("terrain scatter level {index} max_distance"),
         )? {
             Some(max_distance) => {
-                if max_distance <= previous_max_distance {
-                    return Err(anyhow!(
-                        "terrain scatter LOD max_distance values must be strictly increasing"
-                    ));
-                }
+                reject_if!(max_distance <= previous_max_distance =>
+                    anyhow!("terrain scatter LOD max_distance values must be strictly increasing"));
                 previous_max_distance = max_distance;
             }
             None if index != levels.len().saturating_sub(1) => {
@@ -994,23 +887,19 @@ fn validate_level_specs(levels: &[TerrainScatterLevelSpec]) -> Result<()> {
 }
 
 fn validate_transforms(transforms_rowmajor: &[[f32; 16]]) -> Result<()> {
-    if transforms_rowmajor
-        .iter()
-        .flat_map(|transform| transform.iter())
-        .any(|value| !value.is_finite())
-    {
-        return Err(anyhow!(
+    reject_if! {
+        transforms_rowmajor
+            .iter()
+            .flat_map(|transform| transform.iter())
+            .any(|value| !value.is_finite()) => anyhow!(
             "terrain scatter transforms must contain only finite values"
-        ));
+        ),
     }
     Ok(())
 }
 
 fn extract_positions(transforms_rowmajor: &[[f32; 16]]) -> Vec<[f32; 3]> {
-    transforms_rowmajor
-        .iter()
-        .map(|row| [row[3], row[7], row[11]])
-        .collect()
+    crate::util::map_collect(transforms_rowmajor.iter(), |row| [row[3], row[7], row[11]])
 }
 
 fn pack_instance_transforms(
@@ -1053,24 +942,18 @@ fn build_gpu_level(
     wind_enabled: bool,
 ) -> Result<GpuScatterLevel> {
     let mesh = spec.mesh;
-    if mesh.is_empty() {
-        return Err(anyhow!("terrain scatter mesh level is empty"));
-    }
-    if !mesh.normals.is_empty() && mesh.normals.len() != mesh.positions.len() {
-        return Err(anyhow!(
+    reject_if! {
+        mesh.is_empty() => anyhow!("terrain scatter mesh level is empty"),
+        !mesh.normals.is_empty() && mesh.normals.len() != mesh.positions.len() => anyhow!(
             "terrain scatter normals must match positions length when provided"
-        ));
+        ),
     }
 
-    let vertices = mesh
-        .positions
-        .iter()
-        .enumerate()
-        .map(|(index, position)| VertexPN {
+    let vertices =
+        crate::util::map_vec(mesh.positions.iter().enumerate(), |(index, position)| VertexPN {
             position: *position,
             normal: mesh.normals.get(index).copied().unwrap_or([0.0, 1.0, 0.0]),
-        })
-        .collect::<Vec<_>>();
+        });
 
     let (y_min, y_max) = vertices
         .iter()
@@ -1099,24 +982,8 @@ fn build_gpu_level(
         wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
     )?;
 
-    let vbuf = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("terrain.scatter.vertex_buffer"),
-            size: vertex_buffer_bytes,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
-    let ibuf = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("terrain.scatter.index_buffer"),
-            size: index_buffer_bytes,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
+    let vbuf = device.tracked_vertex_upload("terrain.scatter.vertex_buffer", vertex_buffer_bytes)?;
+    let ibuf = device.tracked_index_upload("terrain.scatter.index_buffer", index_buffer_bytes)?;
 
     queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&vertices));
     queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&mesh.indices));
@@ -1139,17 +1006,13 @@ fn ensure_instance_capacity(
     slot: &mut Option<ScatterInstanceBuffer>,
     count: usize,
 ) -> Result<()> {
-    if count == 0 {
-        return Ok(());
-    }
+    return_if!(count == 0 => Ok(()));
 
     let needs_new = slot
         .as_ref()
         .map(|buffer| buffer.capacity < count)
         .unwrap_or(true);
-    if !needs_new {
-        return Ok(());
-    }
+    return_if!(!needs_new => Ok(()));
 
     let capacity = count.next_power_of_two().max(64);
     let bytes = (capacity * 64) as u64;
@@ -1157,15 +1020,7 @@ fn ensure_instance_capacity(
         bytes,
         wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     )?;
-    let buffer = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("terrain.scatter.instance_buffer"),
-            size: bytes,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
+    let buffer = device.tracked_vertex_upload("terrain.scatter.instance_buffer", bytes)?;
     *slot = Some(ScatterInstanceBuffer {
         buffer,
         capacity,
@@ -1191,24 +1046,119 @@ fn select_level_index_from_distances(max_distances: &[f32], distance: f32) -> us
 }
 
 pub fn row_major_to_mat4(row_major: [f32; 16]) -> Mat4 {
-    Mat4::from_cols_array(&[
-        row_major[0],
-        row_major[4],
-        row_major[8],
-        row_major[12],
-        row_major[1],
-        row_major[5],
-        row_major[9],
-        row_major[13],
-        row_major[2],
-        row_major[6],
-        row_major[10],
-        row_major[14],
-        row_major[3],
-        row_major[7],
-        row_major[11],
-        row_major[15],
-    ])
+    Mat4::from_cols_array(&row_major).transpose()
+}
+
+/// Map scatter x/z to the horizontal footprint and y to centered elevation.
+#[cfg(feature = "extension-module")]
+pub(crate) fn scatter_render_transform(scale_xy: f32, span: f32, z_offset: f32) -> Mat4 {
+    use glam::Vec4;
+    let origin = -span * 0.5;
+    Mat4::from_cols(
+        Vec4::new(scale_xy, 0.0, 0.0, 0.0),
+        Vec4::Z,
+        Vec4::new(0.0, scale_xy, 0.0, 0.0),
+        Vec4::new(origin, origin, z_offset, 1.0),
+    )
+}
+
+/// Inputs shared by every scatter draw in a single render pass.
+#[cfg(feature = "enable-gpu-instancing")]
+pub(crate) struct ScatterDrawContext<'rp> {
+    pub device: &'rp wgpu::Device,
+    pub queue: &'rp wgpu::Queue,
+    pub renderer: &'rp crate::render::mesh_instanced::MeshInstancedRenderer,
+    pub hlod_instance_buffer: &'rp wgpu::Buffer,
+    pub shadow_bind_group: Option<&'rp wgpu::BindGroup>,
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub light_dir: [f32; 3],
+    pub light_intensity: f32,
+    pub eye_contract: Vec3,
+    pub render_from_contract: Mat4,
+    pub instance_scale: f32,
+    pub time_seconds: f32,
+}
+
+#[cfg(feature = "enable-gpu-instancing")]
+impl TerrainScatterBatch {
+    pub(crate) fn draw<'rp>(
+        &'rp mut self,
+        pass: &mut wgpu::RenderPass<'rp>,
+        ctx: &ScatterDrawContext<'rp>,
+        identity: [u32; 4],
+    ) -> Result<TerrainScatterBatchStats> {
+        let (stats, draws) = self.prepare_draws(
+            ctx.device,
+            ctx.queue,
+            ctx.eye_contract,
+            ctx.render_from_contract,
+            ctx.instance_scale,
+        )?;
+        let base_wind =
+            compute_wind_uniforms(&self.wind, ctx.time_seconds, 0.0, ctx.instance_scale);
+        let mut submit = |vertices: &'rp wgpu::Buffer,
+                          indices: &'rp wgpu::Buffer,
+                          instances: &'rp wgpu::Buffer,
+                          index_count,
+                          instance_count,
+                          wind: ScatterWindUniforms| {
+            ctx.renderer.draw_batch_params_with_identity(
+                ctx.device,
+                pass,
+                ctx.queue,
+                ctx.view,
+                ctx.proj,
+                self.color,
+                ctx.light_dir,
+                ctx.light_intensity,
+                wind.wind_phase,
+                wind.wind_vec_bounds,
+                wind.wind_bend_fade,
+                self.terrain_blend.uniform(),
+                self.terrain_contact.uniform(),
+                ctx.shadow_bind_group,
+                vertices,
+                indices,
+                instances,
+                index_count,
+                instance_count,
+                identity,
+            );
+        };
+
+        for draw in draws {
+            let level = draw.level_index;
+            if let Some(instances) = self.level_instbuf(level) {
+                let mut wind = base_wind;
+                wind.wind_vec_bounds[3] = self.level_mesh_height_max(level);
+                submit(
+                    self.level_vbuf(level),
+                    self.level_ibuf(level),
+                    instances,
+                    self.level_index_count(level),
+                    draw.instance_count,
+                    wind,
+                );
+            }
+        }
+
+        // Cluster geometry is baked into world space and uses one static instance.
+        for cluster in self.hlod_active_clusters(ctx.eye_contract) {
+            apply_if!(let (Some(vertices), Some(indices)) = (
+                self.hlod_cluster_vbuf(cluster),
+                self.hlod_cluster_ibuf(cluster),
+            ) => submit(
+                vertices,
+                indices,
+                ctx.hlod_instance_buffer,
+                self.hlod_cluster_index_count(cluster),
+                1,
+                ScatterWindUniforms::default(),
+            ));
+        }
+        Ok(stats)
+    }
 }
 
 #[cfg(test)]

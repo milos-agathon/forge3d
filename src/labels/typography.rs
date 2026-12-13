@@ -3,30 +3,20 @@
 //! Provides tracking (letter-spacing), kerning, and other
 //! typographic adjustments for atlas-style text rendering.
 
-/// Typography settings for text rendering.
-#[derive(Debug, Clone, Copy)]
-pub struct TypographySettings {
-    /// Letter-spacing adjustment as a multiple of font size (0.0 = normal).
-    pub tracking: f32,
-    /// Enable kerning adjustments from font metrics.
-    pub kerning: bool,
-    /// Line height as a multiple of font size (1.0 = single space).
-    pub line_height: f32,
-    /// Word spacing adjustment as a multiple of space width.
-    pub word_spacing: f32,
-    /// Baseline shift in pixels (positive = up).
-    pub baseline_shift: f32,
-}
-
-impl Default for TypographySettings {
-    fn default() -> Self {
-        Self {
-            tracking: 0.0,
-            kerning: true,
-            line_height: 1.2,
-            word_spacing: 1.0,
-            baseline_shift: 0.0,
-        }
+settings_with_defaults! {
+    /// Typography settings for text rendering.
+    #[derive(Debug, Clone, Copy)]
+    pub struct TypographySettings {
+        /// Letter-spacing adjustment as a multiple of font size (0.0 = normal).
+        pub tracking: f32 = 0.0,
+        /// Enable kerning adjustments from font metrics.
+        pub kerning: bool = true,
+        /// Line height as a multiple of font size (1.0 = single space).
+        pub line_height: f32 = 1.2,
+        /// Word spacing adjustment as a multiple of space width.
+        pub word_spacing: f32 = 1.0,
+        /// Baseline shift in pixels (positive = up).
+        pub baseline_shift: f32 = 0.0,
     }
 }
 
@@ -149,9 +139,7 @@ pub fn compute_advances_with_typography(
         let mut advance = base * font_size;
 
         // Apply word spacing for spaces
-        if ch == ' ' {
-            advance *= settings.word_spacing;
-        }
+        apply_if!(ch == ' ' => advance *= settings.word_spacing);
 
         // Apply tracking
         advance += settings.tracking * font_size;

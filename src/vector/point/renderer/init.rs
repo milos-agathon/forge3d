@@ -1,153 +1,67 @@
 use super::*;
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use crate::vector::line_pipeline::StripPass;
+use wgpu::{Device, TextureFormat};
 
 impl PointRenderer {
-    pub fn new(
-        device: &wgpu::Device,
-        target_format: wgpu::TextureFormat,
-    ) -> Result<Self, RenderError> {
+    pub fn new(device: &Device, target_format: TextureFormat) -> RenderResult<Self> {
+        use crate::core::gpu_types::layout;
         let shader = super::pipelines::create_shader(device);
 
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Point.Uniform"),
-                size: std::mem::size_of::<PointUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("vf.Vector.Point.BindGroupLayout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let uniform_buffer = crate::core::resource_tracker::tracked_empty_uniform_buffer::<
+            PointUniform,
+        >(device, "vf.Vector.Point.Uniform")?;
+        let bind_group_layout = device.bind_group_layout(
+            "vf.Vector.Point.BindGroupLayout",
+            &layout::uniform_fragment_texture_sampler(wgpu::ShaderStages::VERTEX_FRAGMENT),
+        );
 
-        let default_texture = crate::core::resource_tracker::tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("vf.Vector.Point.DefaultTexture"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let default_texture = device.tracked_sampled_texture(
+            "vf.Vector.Point.DefaultTexture", [1, 1], wgpu::TextureFormat::Rgba8UnormSrgb,
         )?;
-        let default_view = default_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let default_view = default_texture.default_view();
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vf.Vector.Point.BindGroup"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&default_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&default_sampler),
-                },
-            ],
-        });
+        let bind_group = device.bind_buffer_texture(
+            "vf.Vector.Point.BindGroup", &bind_group_layout,
+            &uniform_buffer, &default_view, &default_sampler,
+        );
 
-        let render_pipeline = super::pipelines::create_render_pipeline(
+        let render_pipeline = super::pipelines::create_point_pipeline(
             device,
             &shader,
-            target_format,
             &bind_group_layout,
-        );
-        let oit_pipeline =
-            super::pipelines::create_oit_pipeline(device, &shader, &bind_group_layout);
-
-        let pick_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("vf.Vector.Point.PickBindGroupLayout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-
-        let pick_uniform_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Point.PickUniform"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            StripPass::Color {
+                target_format,
+                sample_count: 1,
             },
-        )?;
-        let pick_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vf.Vector.Point.PickBindGroup"),
-            layout: &pick_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: pick_uniform_buffer.as_entire_binding(),
-                },
+        );
+        let oit_pipeline = super::pipelines::create_point_pipeline(
+            device,
+            &shader,
+            &bind_group_layout,
+            StripPass::Oit,
+        );
+
+        let pick_bind_group_layout = device.bind_group_layout(
+            "vf.Vector.Point.PickBindGroupLayout",
+            &[
+                layout::uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                layout::uniform(3, wgpu::ShaderStages::FRAGMENT),
             ],
-        });
-        let pick_pipeline =
-            super::pipelines::create_pick_pipeline(device, &shader, &pick_bind_group_layout);
+        );
+
+        let pick_uniform_buffer = device.tracked_uniform_upload("vf.Vector.Point.PickUniform", 16)?;
+        let pick_bind_group = device.bind_buffers(
+            "vf.Vector.Point.PickBindGroup", &pick_bind_group_layout,
+            [(0, &uniform_buffer), (3, &pick_uniform_buffer)],
+        );
+        let pick_pipeline = super::pipelines::create_point_pipeline(
+            device,
+            &shader,
+            &pick_bind_group_layout,
+            StripPass::Pick,
+        );
 
         Ok(Self {
             render_pipeline,

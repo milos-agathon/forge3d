@@ -9,50 +9,35 @@ use glam::Vec3;
 pub const LTC_LUT_SIZE: u32 = 64;
 pub const LTC_LUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
-/// Rectangular area light configuration
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct RectAreaLight {
-    /// Light position in world space
-    pub position: [f32; 3],
-    /// Light intensity
-    pub intensity: f32,
+settings_with_defaults! {
+    /// Rectangular area light configuration
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct RectAreaLight {
+        /// Light position in world space
+        pub position: [f32; 3] = [0.0, 5.0, 0.0],
+        /// Light intensity
+        pub intensity: f32 = 1.0,
 
-    /// Light right vector (half-width direction)
-    pub right: [f32; 3],
-    /// Light width (full width)
-    pub width: f32,
+        /// Light right vector (half-width direction)
+        pub right: [f32; 3] = [1.0, 0.0, 0.0],
+        /// Light width (full width)
+        pub width: f32 = 2.0,
 
-    /// Light up vector (half-height direction)
-    pub up: [f32; 3],
-    /// Light height (full height)
-    pub height: f32,
+        /// Light up vector (half-height direction)
+        pub up: [f32; 3] = [0.0, 0.0, 1.0],
+        /// Light height (full height)
+        pub height: f32 = 2.0,
 
-    /// Light color (RGB)
-    pub color: [f32; 3],
-    /// Light emission power
-    pub power: f32,
+        /// Light color (RGB)
+        pub color: [f32; 3] = [1.0, 1.0, 1.0],
+        /// Light emission power
+        pub power: f32 = 10.0,
 
-    /// Light normal (computed from right x up)
-    pub normal: [f32; 3],
-    /// Two-sided lighting flag
-    pub two_sided: f32,
-}
-
-impl Default for RectAreaLight {
-    fn default() -> Self {
-        Self {
-            position: [0.0, 5.0, 0.0],
-            intensity: 1.0,
-            right: [1.0, 0.0, 0.0],
-            width: 2.0,
-            up: [0.0, 0.0, 1.0],
-            height: 2.0,
-            color: [1.0, 1.0, 1.0],
-            power: 10.0,
-            normal: [0.0, -1.0, 0.0],
-            two_sided: 0.0,
-        }
+        /// Light normal (computed from right x up)
+        pub normal: [f32; 3] = [0.0, -1.0, 0.0],
+        /// Two-sided lighting flag
+        pub two_sided: f32 = 0.0,
     }
 }
 
@@ -114,58 +99,39 @@ impl RectAreaLight {
 
     /// Validate light parameters
     pub fn validate(&self) -> Result<(), String> {
-        if self.width <= 0.0 {
-            return Err("Light width must be positive".to_string());
-        }
-        if self.height <= 0.0 {
-            return Err("Light height must be positive".to_string());
-        }
-        if self.intensity <= 0.0 {
-            return Err("Light intensity must be positive".to_string());
+        reject_if! {
+            self.width <= 0.0 => "Light width must be positive".to_string(),
+            self.height <= 0.0 => "Light height must be positive".to_string(),
+            self.intensity <= 0.0 => "Light intensity must be positive".to_string(),
         }
 
         let right = Vec3::from(self.right);
         let up = Vec3::from(self.up);
         let cross = right.cross(up);
-        if cross.length() < 0.001 {
-            return Err("Right and up vectors cannot be parallel".to_string());
-        }
+        reject_if!(cross.length() < 0.001 => "Right and up vectors cannot be parallel".to_string());
 
         Ok(())
     }
 }
 
-/// LTC uniform data for GPU shaders
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct LTCUniforms {
-    /// Number of active rect area lights
-    pub light_count: u32,
-    /// LTC lookup texture size
-    pub lut_size: u32,
-    /// Global LTC intensity multiplier
-    pub global_intensity: f32,
-    /// Enable LTC approximation (vs. exact computation)
-    pub enable_ltc: f32,
+settings_with_defaults! {
+    /// LTC uniform data for GPU shaders
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct LTCUniforms {
+        /// Number of active rect area lights
+        pub light_count: u32 = 0,
+        /// LTC lookup texture size
+        pub lut_size: u32 = LTC_LUT_SIZE,
+        /// Global LTC intensity multiplier
+        pub global_intensity: f32 = 1.0,
+        /// Enable LTC approximation (vs. exact computation)
+        pub enable_ltc: f32 = 1.0,
 
-    /// Quality settings
-    pub sample_count: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-    pub _pad2: u32,
-}
-
-impl Default for LTCUniforms {
-    fn default() -> Self {
-        Self {
-            light_count: 0,
-            lut_size: LTC_LUT_SIZE,
-            global_intensity: 1.0,
-            enable_ltc: 1.0,
-            sample_count: 8,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        }
+        /// Quality settings
+        pub sample_count: u32 = 8,
+        pub _pad0: u32 = 0,
+        pub _pad1: u32 = 0,
+        pub _pad2: u32 = 0,
     }
 }

@@ -19,6 +19,7 @@ from enum import Enum
 import math
 import warnings
 
+from ._checks import reject_if as _reject_if
 from ._native import get_native_module
 
 
@@ -34,6 +35,18 @@ def _record_native_setter_unavailable(fn_name: str) -> None:
         )
     except Exception:
         pass
+
+
+def _call_native_lighting(module, name, invoke):
+    """Return whether the binding ran successfully and its unmodified result."""
+    binding = getattr(module, name, None)
+    if binding is not None:
+        try:
+            return True, invoke(binding)
+        except Exception as exc:
+            warnings.warn(f"forge3d.{name} failed: {exc}", stacklevel=2)
+    _record_native_setter_unavailable(name)
+    return False, None
 
 
 _PI = 3.14159265358979323846
@@ -74,18 +87,8 @@ def set_exposure_stops(stops: float) -> float:
     stops_f = float(stops)
     _EXPOSURE_STOPS = stops_f
     _EXPOSURE_SCALE = float(math.pow(2.0, stops_f))
-    setter = getattr(_forge3d, "set_exposure_scale", None) if _forge3d is not None else None
-    if setter is None:
-        # No native binding: the module-global scale is bookkeeping only and
-        # does not reach the renderer. Record the degradation instead of
-        # reporting silent success.
-        _record_native_setter_unavailable("set_exposure_scale")
-    else:
-        try:
-            setter(_EXPOSURE_SCALE)
-        except Exception as exc:  # pragma: no cover - optional binding
-            warnings.warn(f"forge3d.set_exposure_scale failed: {exc}")
-            _record_native_setter_unavailable("set_exposure_scale")
+    # The module-global scale is bookkeeping only when the native setter is unavailable.
+    _call_native_lighting(_forge3d, "set_exposure_scale", lambda setter: setter(_EXPOSURE_SCALE))
     return _EXPOSURE_SCALE
 
 
@@ -213,14 +216,10 @@ class RestirConfig:
 
     def __post_init__(self):
         """Validate configuration parameters."""
-        if self.initial_candidates <= 0:
-            raise ValueError("initial_candidates must be positive")
-        if self.spatial_radius <= 0.0:
-            raise ValueError("spatial_radius must be positive")
-        if not 0.0 <= self.depth_threshold <= 1.0:
-            raise ValueError("depth_threshold must be in [0, 1]")
-        if not 0.0 <= self.normal_threshold <= 1.0:
-            raise ValueError("normal_threshold must be in [0, 1]")
+        _reject_if(self.initial_candidates <= 0, "initial_candidates must be positive")
+        _reject_if(self.spatial_radius <= 0.0, "spatial_radius must be positive")
+        _reject_if(not 0.0 <= self.depth_threshold <= 1.0, "depth_threshold must be in [0, 1]")
+        _reject_if(not 0.0 <= self.normal_threshold <= 1.0, "normal_threshold must be in [0, 1]")
 
 
 class RestirDI:
@@ -431,8 +430,7 @@ class RestirDI:
         Returns:
             Variance reduction as a percentage (positive means ReSTIR has lower variance)
         """
-        if reference_image.shape != restir_image.shape:
-            raise ValueError("Images must have the same shape")
+        _reject_if(reference_image.shape != restir_image.shape, "Images must have the same shape")
 
         # Calculate variance for each image
         ref_var = np.var(reference_image)
@@ -555,12 +553,9 @@ class AreaLight:
 
     def __post_init__(self):
         """Validate parameters and compute energy factor."""
-        if self.radius <= 0.0:
-            raise ValueError("Radius must be positive")
-        if self.intensity <= 0.0:
-            raise ValueError("Intensity must be positive")
-        if not (0.0 <= self.softness <= 1.0):
-            raise ValueError("Softness must be in [0.0, 1.0]")
+        _reject_if(self.radius <= 0.0, "Radius must be positive")
+        _reject_if(self.intensity <= 0.0, "Intensity must be positive")
+        _reject_if(not (0.0 <= self.softness <= 1.0), "Softness must be in [0.0, 1.0]")
 
         # Normalize direction
         direction = np.array(self.direction, dtype=np.float32)
@@ -594,8 +589,7 @@ class AreaLight:
 
     def set_radius(self, radius: float) -> None:
         """Set penumbra control radius."""
-        if radius <= 0.0:
-            raise ValueError("Radius must be positive")
+        _reject_if(radius <= 0.0, "Radius must be positive")
         object.__setattr__(self, 'radius', radius)
         object.__setattr__(self, 'energy_factor', self._compute_energy_factor())
 
@@ -669,8 +663,7 @@ class AreaLightManager:
 
     def set_energy_target(self, target: float) -> None:
         """Set energy conservation target."""
-        if target <= 0.0:
-            raise ValueError("Energy target must be positive")
+        _reject_if(target <= 0.0, "Energy target must be positive")
         self._energy_target = target
 
 def create_area_light_test_scene() -> AreaLightManager:
@@ -737,47 +730,33 @@ class CsmQualityPreset(Enum):
 
 def create_csm_config(preset: CsmQualityPreset) -> CsmConfig:
     """Create CSM configuration from quality preset."""
-    configs = {
-        CsmQualityPreset.LOW: CsmConfig(
-            cascade_count=3,
-            shadow_map_size=1024,
-            pcf_kernel_size=1,  # No PCF
-            depth_bias=0.01,
-            slope_bias=0.02,
-            peter_panning_offset=0.002,
-            enable_evsm=False,
-            debug_mode=0
-        ),
-        CsmQualityPreset.MEDIUM: CsmConfig(
-            cascade_count=3,
-            shadow_map_size=2048,
-            pcf_kernel_size=3,  # 3x3 PCF
-            depth_bias=0.005,
-            slope_bias=0.01,
-            peter_panning_offset=0.001,
-            enable_evsm=False,
-            debug_mode=0
-        ),
-        CsmQualityPreset.HIGH: CsmConfig(
-            cascade_count=4,
-            shadow_map_size=4096,
-            pcf_kernel_size=5,  # 5x5 PCF
-            depth_bias=0.003,
-            slope_bias=0.005,
-            peter_panning_offset=0.0005,
-            enable_evsm=False,
-            debug_mode=0
-        ),
-        CsmQualityPreset.ULTRA: CsmConfig(
-            cascade_count=4,
-            shadow_map_size=4096,
-            pcf_kernel_size=7,  # Poisson disk PCF
-            depth_bias=0.002,
-            slope_bias=0.003,
-            peter_panning_offset=0.0003,
-            enable_evsm=True,
-            debug_mode=0
+
+    def config(
+        cascade_count: int,
+        shadow_map_size: int,
+        pcf_kernel_size: int,
+        depth_bias: float,
+        slope_bias: float,
+        peter_panning_offset: float,
+        enable_evsm: bool = False,
+    ) -> CsmConfig:
+        return CsmConfig(
+            cascade_count=cascade_count,
+            shadow_map_size=shadow_map_size,
+            pcf_kernel_size=pcf_kernel_size,
+            depth_bias=depth_bias,
+            slope_bias=slope_bias,
+            peter_panning_offset=peter_panning_offset,
+            enable_evsm=enable_evsm,
+            debug_mode=0,
         )
+
+    configs = {
+        CsmQualityPreset.LOW: config(3, 1024, 1, 0.01, 0.02, 0.002),  # No PCF
+        CsmQualityPreset.MEDIUM: config(3, 2048, 3, 0.005, 0.01, 0.001),  # 3x3 PCF
+        CsmQualityPreset.HIGH: config(4, 4096, 5, 0.003, 0.005, 0.0005),  # 5x5 PCF
+        # Poisson disk PCF
+        CsmQualityPreset.ULTRA: config(4, 4096, 7, 0.002, 0.003, 0.0003, enable_evsm=True),
     }
     return configs[preset]
 
@@ -798,14 +777,8 @@ class CsmController:
     def _sync_native_state(self) -> None:
         """Push the current configuration to the native module when available."""
         _forge3d = get_native_module()
-        if _forge3d is None:
-            _record_native_setter_unavailable("configure_csm")
-            return
-        sync = getattr(_forge3d, "configure_csm", None)
-        if sync is None:
-            _record_native_setter_unavailable("configure_csm")
-            return
-        try:
+
+        def configure(sync):
             sync(
                 int(self.config.cascade_count),
                 int(self.config.shadow_map_size),
@@ -817,9 +790,8 @@ class CsmController:
                 bool(self.config.enable_evsm),
                 int(self.config.debug_mode),
             )
-        except Exception as exc:  # pragma: no cover
-            warnings.warn(f"forge3d.configure_csm failed: {exc}")
-            _record_native_setter_unavailable("configure_csm")
+
+        _call_native_lighting(_forge3d, "configure_csm", configure)
 
     def set_quality_preset(self, preset: CsmQualityPreset) -> None:
         """Set CSM quality from preset."""
@@ -830,18 +802,7 @@ class CsmController:
         """Enable or disable shadow rendering."""
         _forge3d = get_native_module()
         self._enabled = enabled
-        if _forge3d is not None:
-            setter = getattr(_forge3d, "set_csm_enabled", None)
-            if setter is not None:
-                try:
-                    setter(enabled)
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.set_csm_enabled failed: {exc}")
-                    _record_native_setter_unavailable("set_csm_enabled")
-            else:
-                _record_native_setter_unavailable("set_csm_enabled")
-        else:
-            _record_native_setter_unavailable("set_csm_enabled")
+        _call_native_lighting(_forge3d, "set_csm_enabled", lambda setter: setter(enabled))
         self._sync_native_state()
 
     def set_light_direction(self, direction: Tuple[float, float, float]) -> None:
@@ -850,18 +811,10 @@ class CsmController:
         self._light_direction = np.array(direction, dtype=np.float32)
         self._light_direction /= np.linalg.norm(self._light_direction)
 
-        if _forge3d is not None:
-            setter = getattr(_forge3d, "set_csm_light_direction", None)
-            if setter is not None:
-                try:
-                    setter(tuple(self._light_direction))
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.set_csm_light_direction failed: {exc}")
-                    _record_native_setter_unavailable("set_csm_light_direction")
-            else:
-                _record_native_setter_unavailable("set_csm_light_direction")
-        else:
-            _record_native_setter_unavailable("set_csm_light_direction")
+        _call_native_lighting(
+            _forge3d, "set_csm_light_direction",
+            lambda setter: setter(tuple(self._light_direction)),
+        )
 
     def configure_pcf(self, kernel_size: int) -> None:
         """Configure PCF filtering quality."""
@@ -870,18 +823,7 @@ class CsmController:
             raise ValueError(f"PCF kernel size must be 1, 3, 5, or 7, got {kernel_size}")
         self.config.pcf_kernel_size = kernel_size
 
-        if _forge3d is not None:
-            setter = getattr(_forge3d, "set_csm_pcf_kernel", None)
-            if setter is not None:
-                try:
-                    setter(kernel_size)
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.set_csm_pcf_kernel failed: {exc}")
-                    _record_native_setter_unavailable("set_csm_pcf_kernel")
-            else:
-                _record_native_setter_unavailable("set_csm_pcf_kernel")
-        else:
-            _record_native_setter_unavailable("set_csm_pcf_kernel")
+        _call_native_lighting(_forge3d, "set_csm_pcf_kernel", lambda setter: setter(kernel_size))
         self._sync_native_state()
 
     def set_bias_parameters(self, depth_bias: float, slope_bias: float, peter_panning_offset: float) -> None:
@@ -891,18 +833,10 @@ class CsmController:
         self.config.slope_bias = slope_bias
         self.config.peter_panning_offset = peter_panning_offset
 
-        if _forge3d is not None:
-            setter = getattr(_forge3d, "set_csm_bias_params", None)
-            if setter is not None:
-                try:
-                    setter(depth_bias, slope_bias, peter_panning_offset)
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.set_csm_bias_params failed: {exc}")
-                    _record_native_setter_unavailable("set_csm_bias_params")
-            else:
-                _record_native_setter_unavailable("set_csm_bias_params")
-        else:
-            _record_native_setter_unavailable("set_csm_bias_params")
+        _call_native_lighting(
+            _forge3d, "set_csm_bias_params",
+            lambda setter: setter(depth_bias, slope_bias, peter_panning_offset),
+        )
         self._sync_native_state()
 
     def set_debug_mode(self, mode: int) -> None:
@@ -916,18 +850,7 @@ class CsmController:
             raise ValueError(f"Debug mode must be 0-2, got {mode}")
         self.config.debug_mode = mode
 
-        if _forge3d is not None:
-            setter = getattr(_forge3d, "set_csm_debug_mode", None)
-            if setter is not None:
-                try:
-                    setter(mode)
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.set_csm_debug_mode failed: {exc}")
-                    _record_native_setter_unavailable("set_csm_debug_mode")
-            else:
-                _record_native_setter_unavailable("set_csm_debug_mode")
-        else:
-            _record_native_setter_unavailable("set_csm_debug_mode")
+        _call_native_lighting(_forge3d, "set_csm_debug_mode", lambda setter: setter(mode))
         self._sync_native_state()
 
     def get_cascade_info(self) -> List[Tuple[float, float, float]]:
@@ -936,33 +859,25 @@ class CsmController:
         Returns:
             List of (near_dist, far_dist, texel_size) for each cascade
         """
-        _forge3d = get_native_module()
-        if _forge3d is not None:
-            getter = getattr(_forge3d, "get_csm_cascade_info", None)
-            if getter is not None:
-                try:
-                    return getter()
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.get_csm_cascade_info failed: {exc}")
+        available, info = _call_native_lighting(
+            get_native_module(), "get_csm_cascade_info", lambda getter: getter()
+        )
+        if available:
+            return info
 
         # Fallback: calculate expected splits
-        _record_native_setter_unavailable("get_csm_cascade_info")
         splits = calculate_cascade_splits(0.1, self.config.max_shadow_distance, self.config.cascade_count)
         return [(splits[i], splits[i+1], 1.0) for i in range(len(splits)-1)]
 
     def validate_peter_panning_prevention(self) -> bool:
         """Validate that peter-panning artifacts are prevented."""
-        _forge3d = get_native_module()
-        if _forge3d is not None:
-            validator = getattr(_forge3d, "validate_csm_peter_panning", None)
-            if validator is not None:
-                try:
-                    return validator()
-                except Exception as exc:  # pragma: no cover
-                    warnings.warn(f"forge3d.validate_csm_peter_panning failed: {exc}")
+        available, valid = _call_native_lighting(
+            get_native_module(), "validate_csm_peter_panning", lambda getter: getter()
+        )
+        if available:
+            return valid
 
         # Fallback validation
-        _record_native_setter_unavailable("validate_csm_peter_panning")
         return (self.config.peter_panning_offset > 0.0001 and
                 self.config.depth_bias > 0.0001)
 

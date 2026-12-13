@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from .dem_audit import _cell_runs, _surface
 from .preparation import PreparationError
 
@@ -122,8 +123,7 @@ def _selection(shape, region):
             mask[r, c:end] = True
     elif set(region) == {"bounds"}:
         c, r, end_c, end_r = region["bounds"]
-        if not (0 <= c < end_c <= w and 0 <= r < end_r <= h):
-            raise ValueError("repair bounds outside source grid")
+        _reject_if(not (0 <= c < end_c <= w and 0 <= r < end_r <= h), "repair bounds outside source grid")
         mask[r:end_r, c:end_c] = True
     elif set(region) == {"rings"}:
         from rasterio.features import geometry_mask
@@ -159,10 +159,7 @@ def _notch(z, selected, frequencies, axis):
     coeff, _, rank, _ = np.linalg.lstsq(
         design[keep] * weight[:, None], a.sum(axis=across)[keep] / weight, rcond=None
     )
-    if rank < design.shape[1]:
-        raise ValueError(
-            "insufficient valid lines to resolve the requested frequencies"
-        )
+    _reject_if(rank < design.shape[1], "insufficient valid lines to resolve the requested frequencies")
     correction = design[:, 2:] @ coeff[2:]
     return z - (correction[:, None] if axis == "row" else correction)
 
@@ -195,8 +192,7 @@ def _apply(dem, operation, region, parameters):
     if operation == "fill_missing":
         target &= ~valid
         if target.any():
-            if not valid.any():
-                raise ValueError("fill_missing requires a valid donor")
+            _reject_if(not valid.any(), "fill_missing requires a valid donor")
             try:
                 from scipy.ndimage import distance_transform_edt
             except ImportError as exc:

@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{RenderPassExt as _, color_attachment as gpu_color_attachment};
 use super::*;
 
 impl DualSourceOITRenderer {
@@ -6,6 +7,7 @@ impl DualSourceOITRenderer {
         encoder: &'a mut wgpu::CommandEncoder,
         depth_view: &'a wgpu::TextureView,
     ) -> Result<wgpu::RenderPass<'a>, String> {
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
         match self.get_operating_mode() {
             DualSourceOITMode::DualSource => {
                 let color_view = self
@@ -13,27 +15,14 @@ impl DualSourceOITRenderer {
                     .as_ref()
                     .ok_or("Dual-source color view not initialized")?;
 
-                Ok(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("DualSourceOIT.TransparencyPass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                }))
+                Ok(encoder.render_pass(
+                    "DualSourceOIT.TransparencyPass",
+                    &[Some(color_attachment(
+                        color_view,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ))],
+                    Some(depth_attachment(depth_view, wgpu::LoadOp::Load)),
+                ))
             }
             DualSourceOITMode::WBOITFallback => {
                 let color_view = self
@@ -45,42 +34,25 @@ impl DualSourceOITRenderer {
                     .as_ref()
                     .ok_or("WBOIT reveal view not initialized")?;
 
-                Ok(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("DualSourceOIT.WBOITFallbackPass"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: color_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: reveal_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 1.0,
-                                    g: 0.0,
-                                    b: 0.0,
-                                    a: 0.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
+                Ok(encoder.render_pass(
+                    "DualSourceOIT.WBOITFallbackPass",
+                    &[
+                        Some(color_attachment(
+                            color_view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        )),
+                        Some(gpu_color_attachment(
+                            reveal_view,
+                            wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 1.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 0.0,
+                            }),
+                        )),
                     ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                }))
+                    Some(depth_attachment(depth_view, wgpu::LoadOp::Load)),
+                ))
             }
             _ => Err("Dual-source OIT not enabled".to_string()),
         }
@@ -98,9 +70,8 @@ impl DualSourceOITRenderer {
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> Result<(), String> {
-        if self.width != width || self.height != height {
-            self.create_textures(device, width, height)?;
-        }
+        apply_if!(self.width != width || self.height != height =>
+            self.create_textures(device, width, height)?);
         Ok(())
     }
 }

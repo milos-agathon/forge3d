@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{DeviceSetup as _, labeled_encoder};
 use super::*;
 
 impl GpuBvhBuilder {
@@ -7,9 +8,8 @@ impl GpuBvhBuilder {
         world_aabb: &Aabb,
         prim_count: u32,
     ) -> Result<()> {
-        if prim_count == 0 {
-            return Ok(());
-        }
+        use crate::core::gpu_types::descriptor;
+        return_if!(prim_count == 0 => Ok(()));
         // Uniforms
         let uniforms = MortonUniforms {
             prim_count,
@@ -18,79 +18,40 @@ impl GpuBvhBuilder {
             _pad1: 0,
             world_min: world_aabb.min,
             _pad2: 0.0,
-            world_extent: [
-                (world_aabb.max[0] - world_aabb.min[0]).max(1e-6),
-                (world_aabb.max[1] - world_aabb.min[1]).max(1e-6),
-                (world_aabb.max[2] - world_aabb.min[2]).max(1e-6),
-            ],
+            world_extent: [0, 1, 2].map(|i| (world_aabb.max[i] - world_aabb.min[i]).max(1e-6)),
             _pad3: 0.0,
         };
-        let ubuf = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("lbvh-morton-uniforms"),
-                contents: cast_slice(&[uniforms]),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let ubuf = self.device.tracked_updatable_uniform("lbvh-morton-uniforms", &[uniforms])?;
 
         // Bind groups from pipeline layout
         let bgl0 = self.morton_pipeline.get_bind_group_layout(0);
         let bgl1 = self.morton_pipeline.get_bind_group_layout(1);
         let bgl2 = self.morton_pipeline.get_bind_group_layout(2);
 
-        let bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lbvh-morton-bg0"),
-            layout: &bgl0,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubuf.as_entire_binding(),
-            }],
-        });
-        let bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lbvh-morton-bg1"),
-            layout: &bgl1,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffers.centroids_buffer.as_entire_binding(),
-                },
+        let bg0 = self.bind_buffers("lbvh-morton-bg0", &bgl0, [(0, &ubuf)]);
+        let bg1 = self.bind_buffers(
+            "lbvh-morton-bg1",
+            &bgl1,
+            [
+                (0, &buffers.centroids_buffer),
                 // Read-only primitive index stream
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buffers.prim_indices_buffer.as_entire_binding(),
-                },
+                (1, &buffers.prim_indices_buffer),
             ],
-        });
-        let bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lbvh-morton-bg2"),
-            layout: &bgl2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffers.morton_codes_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buffers.sorted_indices_buffer.as_entire_binding(),
-                },
+        );
+        let bg2 = self.bind_buffers(
+            "lbvh-morton-bg2",
+            &bgl2,
+            [
+                (0, &buffers.morton_codes_buffer),
+                (1, &buffers.sorted_indices_buffer),
             ],
-        });
+        );
 
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lbvh-morton-enc"),
-            });
+        let mut enc = labeled_encoder(&self.device, "lbvh-morton-enc");
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lbvh-morton-pass"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("lbvh-morton-pass"));
             pass.set_pipeline(&self.morton_pipeline);
-            pass.set_bind_group(0, &bg0, &[]);
-            pass.set_bind_group(1, &bg1, &[]);
-            pass.set_bind_group(2, &bg2, &[]);
+            bind_groups!(pass; 0 => &bg0, 1 => &bg1, 2 => &bg2);
             let wg = ((prim_count + 255) / 256) as u32;
             pass.dispatch_workgroups(wg, 1, 1);
         }

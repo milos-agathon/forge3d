@@ -11,7 +11,7 @@ from ._native import get_native_module
 from .astro import _utc_components
 
 __all__ = ["set_observation"]
-_active_viewers = []
+_active_viewers: list[weakref.ReferenceType[Any]] = []
 _last_observation_command = None
 
 

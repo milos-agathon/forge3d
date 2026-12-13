@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Sequence
 
+from ._checks import reject_if as _reject_if
+
 if TYPE_CHECKING:
     from . import AtmosphereLutHandle
 
@@ -36,20 +38,15 @@ class AtmosphereSettings:
             value = float(getattr(self, name))
             if not math.isfinite(value):
                 raise ValueError(f"{name} must be finite")
-        if not 1.0 <= float(self.turbidity) <= 10.0:
-            raise ValueError("turbidity must be in [1.0, 10.0]")
-        if not 0.0 <= float(self.ozone_du) <= 600.0:
-            raise ValueError("ozone_du must be in [0.0, 600.0]")
-        if not 0.0 <= float(self.mie_g) <= 0.99:
-            raise ValueError("mie_g must be in [0.0, 0.99]")
-        if not 0.0 <= float(self.ground_albedo) <= 1.0:
-            raise ValueError("ground_albedo must be in [0.0, 1.0]")
+        _reject_if(not 1.0 <= float(self.turbidity) <= 10.0, "turbidity must be in [1.0, 10.0]")
+        _reject_if(not 0.0 <= float(self.ozone_du) <= 600.0, "ozone_du must be in [0.0, 600.0]")
+        _reject_if(not 0.0 <= float(self.mie_g) <= 0.99, "mie_g must be in [0.0, 0.99]")
+        _reject_if(not 0.0 <= float(self.ground_albedo) <= 1.0, "ground_albedo must be in [0.0, 1.0]")
         if isinstance(self.scattering_orders, bool) or not isinstance(
             self.scattering_orders, int
         ):
             raise TypeError("scattering_orders must be an integer")
-        if not 2 <= self.scattering_orders <= 8:
-            raise ValueError("scattering_orders must be in [2, 8]")
+        _reject_if(not 2 <= self.scattering_orders <= 8, "scattering_orders must be in [2, 8]")
 
     def native_kwargs(self) -> dict[str, float | int]:
         """Return the exact native parameter names used by AETHER entry points."""
@@ -126,8 +123,7 @@ def generate_environment(
     elevation = float(sun_elevation_deg)
     if not math.isfinite(elevation) or not -90.0 <= elevation <= 90.0:
         raise ValueError("sun_elevation_deg must be finite and in [-90.0, 90.0]")
-    if mode not in {"lut", "reference"}:
-        raise ValueError("mode must be 'lut' or 'reference'")
+    _reject_if(mode not in {"lut", "reference"}, "mode must be 'lut' or 'reference'")
     resolved = settings if settings is not None else AtmosphereSettings()
     if resolved.scattering_orders != 4:
         raise ValueError(

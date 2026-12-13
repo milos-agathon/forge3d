@@ -27,9 +27,7 @@ const PERCENTILE_HIGH: f32 = 0.99;
 pub fn min_max(data: &[f32], clamp: bool) -> (f32, f32) {
     assert!(!data.is_empty(), "heightmap slice empty");
 
-    if !clamp {
-        return compute_true_minmax(data);
-    }
+    return_if!(!clamp => compute_true_minmax(data));
 
     compute_percentile_range(data)
 }
@@ -38,12 +36,8 @@ pub fn min_max(data: &[f32], clamp: bool) -> (f32, f32) {
 fn compute_true_minmax(data: &[f32]) -> (f32, f32) {
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for &v in data {
-        if v < lo {
-            lo = v;
-        }
-        if v > hi {
-            hi = v;
-        }
+        apply_if!(v < lo => lo = v);
+        apply_if!(v > hi => hi = v)
     }
     (lo, hi)
 }

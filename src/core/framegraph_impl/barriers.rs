@@ -74,15 +74,13 @@ impl BarrierPlanner {
 
         for &resource_handle in &all_resources {
             if let Some(resource_info) = resources.get(&resource_handle) {
-                if let Some(barrier) = self.plan_resource_barrier(
+                apply_if!(let Some(barrier) = self.plan_resource_barrier(
                     resource_handle,
                     resource_info,
                     pass_info,
                     &pass_info.desc.reads,
                     &pass_info.desc.writes,
-                ) {
-                    barriers.push(barrier);
-                }
+                ) => barriers.push(barrier));
             }
         }
 
@@ -110,32 +108,28 @@ impl BarrierPlanner {
         // Check if we need a transition
         match (&current_usage, &required_usage) {
             (ResourceUsage::Texture(old), ResourceUsage::Texture(new)) => {
-                if old != new {
-                    Some(ResourceBarrier {
+                option_if!(
+                    old != new => ResourceBarrier {
                         resource: resource_handle,
                         barrier_type: BarrierType::TextureBarrier {
                             old_usage: *old,
                             new_usage: *new,
                         },
                         before_pass: pass_info.handle,
-                    })
-                } else {
-                    None
-                }
+                    },
+                )
             }
             (ResourceUsage::Buffer(old), ResourceUsage::Buffer(new)) => {
-                if old != new {
-                    Some(ResourceBarrier {
+                option_if!(
+                    old != new => ResourceBarrier {
                         resource: resource_handle,
                         barrier_type: BarrierType::BufferBarrier {
                             old_usage: *old,
                             new_usage: *new,
                         },
                         before_pass: pass_info.handle,
-                    })
-                } else {
-                    None
-                }
+                    },
+                )
             }
             (ResourceUsage::Unknown, _) => {
                 // First use, no barrier needed but we'll track state
@@ -164,26 +158,17 @@ impl BarrierPlanner {
         let is_written = writes.contains(&resource_handle);
 
         match resource_info.desc.resource_type {
-            ResourceType::ColorAttachment => {
-                if is_written {
-                    ResourceUsage::Texture(TextureUsages::RENDER_ATTACHMENT)
-                } else {
-                    ResourceUsage::Texture(TextureUsages::TEXTURE_BINDING)
-                }
-            }
-            ResourceType::DepthStencilAttachment => {
-                if is_written {
-                    ResourceUsage::Texture(TextureUsages::RENDER_ATTACHMENT)
-                } else {
-                    ResourceUsage::Texture(TextureUsages::TEXTURE_BINDING)
+            ResourceType::ColorAttachment | ResourceType::DepthStencilAttachment => {
+                select_value! {
+                    is_written => ResourceUsage::Texture(TextureUsages::RENDER_ATTACHMENT);
+                    otherwise ResourceUsage::Texture(TextureUsages::TEXTURE_BINDING),
                 }
             }
             ResourceType::SampledTexture => ResourceUsage::Texture(TextureUsages::TEXTURE_BINDING),
             ResourceType::StorageBuffer => {
-                if is_written {
-                    ResourceUsage::Buffer(BufferUsages::STORAGE)
-                } else {
-                    ResourceUsage::Buffer(BufferUsages::STORAGE)
+                select_value! {
+                    is_written => ResourceUsage::Buffer(BufferUsages::STORAGE);
+                    otherwise ResourceUsage::Buffer(BufferUsages::STORAGE),
                 }
             }
             ResourceType::UniformBuffer => ResourceUsage::Buffer(BufferUsages::UNIFORM),
@@ -214,8 +199,4 @@ impl BarrierPlanner {
     }
 }
 
-impl Default for BarrierPlanner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(BarrierPlanner => new());

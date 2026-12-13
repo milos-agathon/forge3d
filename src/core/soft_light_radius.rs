@@ -1,66 +1,44 @@
 // B12: Soft Light Radius (Raster) - Core Rust implementation
 // Provides soft light radius control with configurable falloff for raster lighting
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use crate::core::resource_tracker::TrackedBuffer;
 use bytemuck::{Pod, Zeroable};
 
 /// Light falloff modes for soft radius control
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SoftLightFalloffMode {
     Linear = 0,
+    #[default]
     Quadratic = 1,
     Cubic = 2,
     Exponential = 3,
 }
 
-impl Default for SoftLightFalloffMode {
-    fn default() -> Self {
-        Self::Quadratic
-    }
-}
+settings_with_defaults! {
+    /// Uniform data structure for soft light radius (matches WGSL layout exactly)
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct SoftLightRadiusUniforms {
+        // Light position and intensity (16 bytes)
+        pub light_position: [f32; 3] = [0.0, 10.0, 0.0],
+        pub light_intensity: f32 = 1.0,
 
-/// Uniform data structure for soft light radius (matches WGSL layout exactly)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct SoftLightRadiusUniforms {
-    // Light position and intensity (16 bytes)
-    pub light_position: [f32; 3],
-    pub light_intensity: f32,
+        // Radius parameters (16 bytes)
+        pub inner_radius: f32 = 5.0,     // Distance where light starts to falloff
+        pub outer_radius: f32 = 20.0,     // Distance where light reaches zero
+        pub falloff_exponent: f32 = 2.0, // Controls falloff curve steepness
+        pub edge_softness: f32 = 1.0,    // Additional softening factor for edges
 
-    // Radius parameters (16 bytes)
-    pub inner_radius: f32,     // Distance where light starts to falloff
-    pub outer_radius: f32,     // Distance where light reaches zero
-    pub falloff_exponent: f32, // Controls falloff curve steepness
-    pub edge_softness: f32,    // Additional softening factor for edges
+        // Color and control (16 bytes)
+        pub light_color: [f32; 3] = [1.0, 1.0, 1.0],
+        pub enabled: f32 = 1.0, // 0.0=disabled, 1.0=enabled
 
-    // Color and control (16 bytes)
-    pub light_color: [f32; 3],
-    pub enabled: f32, // 0.0=disabled, 1.0=enabled
-
-    // Quality and modes (16 bytes)
-    pub falloff_mode: u32,    // SoftLightFalloffMode as u32
-    pub shadow_softness: f32, // Softness for shadow edges
-    pub _pad0: f32,
-    pub _pad1: f32,
-}
-
-impl Default for SoftLightRadiusUniforms {
-    fn default() -> Self {
-        Self {
-            light_position: [0.0, 10.0, 0.0],
-            light_intensity: 1.0,
-            inner_radius: 5.0,
-            outer_radius: 20.0,
-            falloff_exponent: 2.0,
-            edge_softness: 1.0,
-            light_color: [1.0, 1.0, 1.0],
-            enabled: 1.0,
-            falloff_mode: SoftLightFalloffMode::Quadratic as u32,
-            shadow_softness: 0.5,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        }
+        // Quality and modes (16 bytes)
+        pub falloff_mode: u32 = SoftLightFalloffMode::Quadratic as u32,    // SoftLightFalloffMode as u32
+        pub shadow_softness: f32 = 0.5, // Softness for shadow edges
+        pub _pad0: f32 = 0.0,
+        pub _pad1: f32 = 0.0,
     }
 }
 
@@ -81,77 +59,34 @@ pub enum SoftLightPreset {
 
 impl SoftLightPreset {
     pub fn to_uniforms(self) -> SoftLightRadiusUniforms {
-        match self {
-            Self::Spotlight => SoftLightRadiusUniforms {
-                light_position: [0.0, 15.0, 0.0],
-                light_intensity: 2.0,
-                inner_radius: 2.0,
-                outer_radius: 15.0,
-                falloff_exponent: 4.0,
-                edge_softness: 0.2,
-                light_color: [1.0, 1.0, 0.9],
-                enabled: 1.0,
-                falloff_mode: SoftLightFalloffMode::Exponential as u32,
-                shadow_softness: 0.1,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            },
-            Self::AreaLight => SoftLightRadiusUniforms {
-                light_position: [0.0, 8.0, 0.0],
-                light_intensity: 1.5,
-                inner_radius: 8.0,
-                outer_radius: 25.0,
-                falloff_exponent: 1.5,
-                edge_softness: 3.0,
-                light_color: [1.0, 0.95, 0.9],
-                enabled: 1.0,
-                falloff_mode: SoftLightFalloffMode::Quadratic as u32,
-                shadow_softness: 0.8,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            },
-            Self::AmbientLight => SoftLightRadiusUniforms {
-                light_position: [0.0, 20.0, 0.0],
-                light_intensity: 0.8,
-                inner_radius: 15.0,
-                outer_radius: 50.0,
-                falloff_exponent: 1.0,
-                edge_softness: 5.0,
-                light_color: [0.9, 0.95, 1.0],
-                enabled: 1.0,
-                falloff_mode: SoftLightFalloffMode::Linear as u32,
-                shadow_softness: 1.0,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            },
-            Self::Candle => SoftLightRadiusUniforms {
-                light_position: [0.0, 2.0, 0.0],
-                light_intensity: 1.2,
-                inner_radius: 1.0,
-                outer_radius: 8.0,
-                falloff_exponent: 3.0,
-                edge_softness: 0.5,
-                light_color: [1.0, 0.7, 0.4],
-                enabled: 1.0,
-                falloff_mode: SoftLightFalloffMode::Cubic as u32,
-                shadow_softness: 0.3,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            },
-            Self::StreetLamp => SoftLightRadiusUniforms {
-                light_position: [0.0, 12.0, 0.0],
-                light_intensity: 1.8,
-                inner_radius: 5.0,
-                outer_radius: 30.0,
-                falloff_exponent: 2.5,
-                edge_softness: 2.0,
-                light_color: [1.0, 0.9, 0.7],
-                enabled: 1.0,
-                falloff_mode: SoftLightFalloffMode::Quadratic as u32,
-                shadow_softness: 0.6,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            },
+        repeat_calls! { match self;
+            using [record SoftLightRadiusUniforms;
+                fields (
+                    light_position, light_intensity, inner_radius, outer_radius, falloff_exponent,
+                    edge_softness, light_color, enabled, falloff_mode, shadow_softness,
+                )
+                after (_pad0: 0.0, _pad1: 0.0)
+            ];
+            Self::Spotlight => (
+                [0.0, 15.0, 0.0], 2.0, 2.0, 15.0, 4.0, 0.2, [1.0, 1.0, 0.9], 1.0,
+                SoftLightFalloffMode::Exponential as u32, 0.1,
+            ),
+            Self::AreaLight => (
+                [0.0, 8.0, 0.0], 1.5, 8.0, 25.0, 1.5, 3.0, [1.0, 0.95, 0.9], 1.0,
+                SoftLightFalloffMode::Quadratic as u32, 0.8,
+            ),
+            Self::AmbientLight => (
+                [0.0, 20.0, 0.0], 0.8, 15.0, 50.0, 1.0, 5.0, [0.9, 0.95, 1.0], 1.0,
+                SoftLightFalloffMode::Linear as u32, 1.0,
+            ),
+            Self::Candle => (
+                [0.0, 2.0, 0.0], 1.2, 1.0, 8.0, 3.0, 0.5, [1.0, 0.7, 0.4], 1.0,
+                SoftLightFalloffMode::Cubic as u32, 0.3,
+            ),
+            Self::StreetLamp => (
+                [0.0, 12.0, 0.0], 1.8, 5.0, 30.0, 2.5, 2.0, [1.0, 0.9, 0.7], 1.0,
+                SoftLightFalloffMode::Quadratic as u32, 0.6,
+            ),
         }
     }
 }
@@ -167,109 +102,33 @@ pub struct SoftLightRadiusRenderer {
 
 impl SoftLightRadiusRenderer {
     pub fn new(device: &wgpu::Device) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         // Load shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "soft_light_radius_shader",
-            include_str!("../shaders/soft_light_radius.wgsl"),
+        let shader = device.registered_shader(
+            "soft_light_radius_shader", include_str!("../shaders/soft_light_radius.wgsl"),
         );
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("soft_light_radius_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = device.bind_group_layout(
+            "soft_light_radius_bind_group_layout",
+            &layout::uniform_fragment_texture_sampler(wgpu::ShaderStages::FRAGMENT),
+        );
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("soft_light_radius_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout =
+            device.layout_for("soft_light_radius_pipeline_layout", &bind_group_layout);
 
         // Create render pipeline for single light
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("soft_light_radius_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+        let pipeline = descriptor::fullscreen_main(
+            device, "soft_light_radius_pipeline",
+            &pipeline_layout, &shader,
+            descriptor::additive_target(wgpu::TextureFormat::Rgba8UnormSrgb),
         );
 
         // Create uniforms buffer
         let uniforms = SoftLightRadiusUniforms::default();
-        let uniforms_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("soft_light_radius_uniforms"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniforms_buffer = device
+            .tracked_updatable_uniform("soft_light_radius_uniforms", &[uniforms])?;
 
         Ok(Self {
             pipeline,
@@ -280,19 +139,15 @@ impl SoftLightRadiusRenderer {
         })
     }
 
-    /// Set light position
-    pub fn set_light_position(&mut self, position: [f32; 3]) {
-        self.uniforms.light_position = position;
-    }
+    field_setters! {
+        /// Set light position
+        pub fn set_light_position(&mut self, position: [f32; 3]) => uniforms.light_position;
 
-    /// Set light intensity
-    pub fn set_light_intensity(&mut self, intensity: f32) {
-        self.uniforms.light_intensity = intensity;
-    }
+        /// Set light intensity
+        pub fn set_light_intensity(&mut self, intensity: f32) => uniforms.light_intensity;
 
-    /// Set light color
-    pub fn set_light_color(&mut self, color: [f32; 3]) {
-        self.uniforms.light_color = color;
+        /// Set light color
+        pub fn set_light_color(&mut self, color: [f32; 3]) => uniforms.light_color;
     }
 
     /// Set inner radius where light starts to falloff
@@ -337,11 +192,7 @@ impl SoftLightRadiusRenderer {
 
     /// Update uniforms buffer
     pub fn update_uniforms(&self, queue: &wgpu::Queue) {
-        queue.write_buffer(
-            &self.uniforms_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniforms_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     /// Create bind group with depth texture
@@ -351,24 +202,10 @@ impl SoftLightRadiusRenderer {
         depth_texture: &wgpu::TextureView,
         depth_sampler: &wgpu::Sampler,
     ) {
-        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("soft_light_radius_bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth_texture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(depth_sampler),
-                },
-            ],
-        }));
+        self.bind_group = Some(device.bind_buffer_texture(
+            "soft_light_radius_bind_group", &self.bind_group_layout,
+            &self.uniforms_buffer, depth_texture, depth_sampler,
+        ));
     }
 
     /// Render soft light radius effect
@@ -393,9 +230,7 @@ impl SoftLightRadiusRenderer {
 
     /// Check if point is within light influence
     pub fn affects_point(&self, point: [f32; 3]) -> bool {
-        let dx = point[0] - self.uniforms.light_position[0];
-        let dy = point[1] - self.uniforms.light_position[1];
-        let dz = point[2] - self.uniforms.light_position[2];
+        let [dx, dy, dz] = [0, 1, 2].map(|i| point[i] - self.uniforms.light_position[i]);
         let distance_sq = dx * dx + dy * dy + dz * dz;
         let range = self.effective_range();
         distance_sq <= range * range

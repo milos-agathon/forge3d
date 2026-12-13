@@ -1,5 +1,4 @@
-use crate::labels::shape::gsub::Glyph;
-use crate::labels::unicode::{joining_type, JoiningType};
+use crate::labels::{shape::gsub::Glyph, unicode::{joining_type, JoiningType}};
 use ttf_parser::Tag;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,41 +43,33 @@ fn joins_next(kind: JoiningType) -> bool {
 
 pub fn arabic_features(text: &str) -> Vec<Form> {
     let chars: Vec<char> = text.chars().collect();
-    chars
-        .iter()
-        .enumerate()
-        .map(|(index, &ch)| {
-            let kind = joining_type(ch);
-            if kind == JoiningType::Transparent {
-                return Form::None;
-            }
-            let previous = chars[..index]
-                .iter()
-                .rev()
-                .map(|ch| joining_type(*ch))
-                .find(|kind| *kind != JoiningType::Transparent);
-            let next = chars[index + 1..]
-                .iter()
-                .map(|ch| joining_type(*ch))
-                .find(|kind| *kind != JoiningType::Transparent);
-            let joins_before = previous.is_some_and(joins_next) && joins_previous(kind);
-            let joins_after = joins_next(kind) && next.is_some_and(joins_previous);
-            match (joins_before, joins_after) {
-                (true, true) => Form::Medial,
-                (true, false) => Form::Final,
-                (false, true) => Form::Initial,
-                (false, false) => Form::Isolated,
-            }
-        })
-        .collect()
+    crate::util::map_collect(chars.iter().enumerate(), |(index, &ch)| {
+        let kind = joining_type(ch);
+        return_if!(kind == JoiningType::Transparent => Form::None);
+        let previous = chars[..index]
+            .iter()
+            .rev()
+            .map(|ch| joining_type(*ch))
+            .find(|kind| *kind != JoiningType::Transparent);
+        let next = chars[index + 1..]
+            .iter()
+            .map(|ch| joining_type(*ch))
+            .find(|kind| *kind != JoiningType::Transparent);
+        let joins_before = previous.is_some_and(joins_next) && joins_previous(kind);
+        let joins_after = joins_next(kind) && next.is_some_and(joins_previous);
+        match (joins_before, joins_after) {
+            (true, true) => Form::Medial,
+            (true, false) => Form::Final,
+            (false, true) => Form::Initial,
+            (false, false) => Form::Isolated,
+        }
+    })
 }
 
 pub fn apply_feature_masks(text: &str, glyphs: &mut [Glyph]) {
     let forms = arabic_features(text);
     for ((cluster, _), form) in text.char_indices().zip(forms) {
-        let Some(feature) = form.feature() else {
-            continue;
-        };
+        let_or!(Some(feature) = form.feature() => continue);
         for glyph in glyphs
             .iter_mut()
             .filter(|glyph| glyph.cluster == cluster as u32)

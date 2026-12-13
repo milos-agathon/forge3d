@@ -3,6 +3,7 @@
 use super::level::{calculate_triangle_reduction, clipmap_generate};
 use super::vertex::ClipmapVertex;
 use super::ClipmapConfig;
+use crate::geometry::array_convert::write_rows;
 use glam::Vec2;
 use numpy::{PyArray1, PyArray2};
 use pyo3::exceptions::PyValueError;
@@ -27,15 +28,12 @@ impl PyClipmapConfig {
         morph_range: f32,
     ) -> PyResult<Self> {
         let center_resolution = center_resolution.unwrap_or(ring_resolution);
-        if ring_resolution == 0 || center_resolution == 0 {
-            return Err(PyValueError::new_err(
+        reject_if! {
+            via PyValueError::new_err;
+            ring_resolution == 0 || center_resolution == 0 =>
                 "ring_resolution and center_resolution must be positive",
-            ));
-        }
-        if !skirt_depth.is_finite() || !morph_range.is_finite() {
-            return Err(PyValueError::new_err(
+            !skirt_depth.is_finite() || !morph_range.is_finite() =>
                 "skirt_depth and morph_range must be finite",
-            ));
         }
         Ok(Self {
             inner: ClipmapConfig {
@@ -89,7 +87,9 @@ impl PyClipmapConfig {
 pub struct PyClipmapMesh {
     vertices: Vec<ClipmapVertex>,
     indices: Vec<u32>,
+    #[pyo3(get)]
     triangle_count: u32,
+    #[pyo3(get, name = "rings_count")]
     ring_count: u32,
     full_res_triangles: u32,
 }
@@ -107,11 +107,6 @@ impl PyClipmapMesh {
     }
 
     #[getter]
-    fn triangle_count(&self) -> u32 {
-        self.triangle_count
-    }
-
-    #[getter]
     fn triangle_reduction_percent(&self) -> f32 {
         if self.full_res_triangles == 0 {
             return 0.0;
@@ -121,39 +116,22 @@ impl PyClipmapMesh {
         (reduction * 100.0).max(0.0)
     }
 
-    #[getter]
-    fn rings_count(&self) -> u32 {
-        self.ring_count
-    }
-
     /// Get vertex positions as numpy array (N, 2).
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let data: Vec<Vec<f32>> = self
-            .vertices
-            .iter()
-            .map(|v| vec![v.position[0], v.position[1]])
-            .collect();
-        Ok(PyArray2::from_vec2_bound(py, &data)?)
+        write_rows(
+            py,
+            self.vertices.iter().map(|v| [v.position[0], v.position[1]]),
+        )
     }
 
     /// Get UV coordinates as numpy array (N, 2).
     fn uvs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let data: Vec<Vec<f32>> = self
-            .vertices
-            .iter()
-            .map(|v| vec![v.uv[0], v.uv[1]])
-            .collect();
-        Ok(PyArray2::from_vec2_bound(py, &data)?)
+        write_rows(py, self.vertices.iter().map(|v| v.uv))
     }
 
     /// Get morph data as numpy array (N, 2): [morph_weight, ring_index].
     fn morph_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let data: Vec<Vec<f32>> = self
-            .vertices
-            .iter()
-            .map(|v| vec![v.morph_data[0], v.morph_data[1]])
-            .collect();
-        Ok(PyArray2::from_vec2_bound(py, &data)?)
+        write_rows(py, self.vertices.iter().map(|v| v.morph_data))
     }
 
     /// Get indices as numpy array (M,).
@@ -179,13 +157,11 @@ pub fn clipmap_generate_py(
     center: (f32, f32),
     terrain_extent: f32,
 ) -> PyResult<PyClipmapMesh> {
-    if !center.0.is_finite() || !center.1.is_finite() {
-        return Err(PyValueError::new_err("clipmap center must be finite"));
-    }
-    if !terrain_extent.is_finite() || terrain_extent <= 0.0 {
-        return Err(PyValueError::new_err(
+    reject_if! {
+        via PyValueError::new_err;
+        !center.0.is_finite() || !center.1.is_finite() => "clipmap center must be finite",
+        !terrain_extent.is_finite() || terrain_extent <= 0.0 =>
             "terrain_extent must be finite and positive",
-        ));
     }
     let center_vec = Vec2::new(center.0, center.1);
     let mesh = clipmap_generate(&config.inner, center_vec, terrain_extent)

@@ -1,13 +1,9 @@
 use super::*;
+use crate::core::{resource_tracker::StorageBufferUsage, error::RenderResult};
 
 impl WavefrontScheduler {
-    pub fn upload_instances(
-        &mut self,
-        transforms: &[Mat4],
-    ) -> Result<(), crate::core::error::RenderError> {
-        if transforms.is_empty() {
-            return Ok(());
-        }
+    pub fn upload_instances(&mut self, transforms: &[Mat4]) -> RenderResult<()> {
+        return_if!(transforms.is_empty() => Ok(()));
         let mut inst: Vec<crate::accel::instancing::InstanceData> =
             Vec::with_capacity(transforms.len());
         for m in transforms {
@@ -23,13 +19,8 @@ impl WavefrontScheduler {
         self.upload_instances_data(&inst)
     }
 
-    pub fn upload_instances_with_meta(
-        &mut self,
-        items: &[(Mat4, u32, u32)],
-    ) -> Result<(), crate::core::error::RenderError> {
-        if items.is_empty() {
-            return Ok(());
-        }
+    pub fn upload_instances_with_meta(&mut self, items: &[(Mat4, u32, u32)]) -> RenderResult<()> {
+        return_if!(items.is_empty() => Ok(()));
         let mut inst: Vec<crate::accel::instancing::InstanceData> = Vec::with_capacity(items.len());
         for (m, blas_index, material_id) in items.iter().copied() {
             let inv = m.inverse();
@@ -48,17 +39,9 @@ impl WavefrontScheduler {
         &mut self,
         instances: &[crate::accel::instancing::InstanceData],
     ) -> Result<(), crate::core::error::RenderError> {
-        if instances.is_empty() {
-            return Ok(());
-        }
-        self.instances_buffer = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("instances-buffer"),
-                contents: bytemuck::cast_slice(instances),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        return_if!(instances.is_empty() => Ok(()));
+        self.instances_buffer = StorageBufferUsage::COPY_DST
+            .initialize(&self.device, "instances-buffer", bytemuck::cast_slice(instances))?;
         Ok(())
     }
 }

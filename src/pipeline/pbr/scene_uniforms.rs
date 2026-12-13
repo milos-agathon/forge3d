@@ -23,17 +23,11 @@ impl PbrSceneUniforms {
     }
 }
 
-impl Default for PbrSceneUniforms {
-    fn default() -> Self {
-        Self::from_matrices(Mat4::IDENTITY, Mat4::IDENTITY, Mat4::IDENTITY)
-    }
-}
+default_from_constructor!(
+    PbrSceneUniforms => from_matrices(Mat4::IDENTITY, Mat4::IDENTITY, Mat4::IDENTITY)
+);
 
 fn compute_normal_matrix(model: Mat4) -> Mat4 {
     let determinant = model.determinant();
-    if determinant.abs() < 1e-6 {
-        Mat4::IDENTITY
-    } else {
-        model.inverse().transpose()
-    }
+    select_value!(determinant.abs() < 1e-6 => Mat4::IDENTITY; otherwise model.inverse().transpose())
 }

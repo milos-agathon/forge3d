@@ -1,5 +1,5 @@
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::{gpu_types::{DeviceSetup as _, QueueUpload as _}, error::RenderError};
+use crate::core::resource_tracker::TrackedTexture;
 use bytemuck::{Pod, Zeroable};
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
@@ -39,7 +39,7 @@ pub struct PointUniform {
 }
 
 /// H20: Debug rendering mode flags
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DebugFlags {
     pub show_bounds: bool,    // Show point bounding boxes
     pub show_centers: bool,   // Show point centers as dots
@@ -47,32 +47,15 @@ pub struct DebugFlags {
     pub show_normals: bool,   // Show surface normals (if available)
 }
 
-impl Default for DebugFlags {
-    fn default() -> Self {
-        Self {
-            show_bounds: false,
-            show_centers: false,
-            color_by_depth: false,
-            show_normals: false,
-        }
-    }
-}
-
 impl DebugFlags {
     /// Convert debug flags to u32 bitfield for shader
     pub fn to_bitfield(&self) -> u32 {
         let mut flags = 0u32;
-        if self.show_bounds {
-            flags |= 1 << 0;
-        }
-        if self.show_centers {
-            flags |= 1 << 1;
-        }
-        if self.color_by_depth {
-            flags |= 1 << 2;
-        }
-        if self.show_normals {
-            flags |= 1 << 3;
+        apply_if! {
+            self.show_bounds => flags |= 1 << 0,
+            self.show_centers => flags |= 1 << 1,
+            self.color_by_depth => flags |= 1 << 2,
+            self.show_normals => flags |= 1 << 3,
         }
         flags
     }
@@ -100,56 +83,16 @@ impl TextureAtlas {
         tile_size: u32,
         data: &[u8],
     ) -> Result<Self, RenderError> {
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("vf.Vector.Point.TextureAtlas"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let texture = device.tracked_sampled_upload(
+            "vf.Vector.Point.TextureAtlas", [width, height], wgpu::TextureFormat::Rgba8UnormSrgb,
         )?;
 
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4), // RGBA8
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        // RGBA8
+        queue.write_image_2d(&texture, data, width * 4, width, height);
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.default_view();
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("vf.Vector.Point.AtlasSampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = device.linear_sampler("vf.Vector.Point.AtlasSampler", wgpu::FilterMode::Nearest);
 
         let tiles_per_row = width / tile_size;
 

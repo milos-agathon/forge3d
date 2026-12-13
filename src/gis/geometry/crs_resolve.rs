@@ -5,12 +5,9 @@
 
 use serde_json::Value;
 
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::raster_write::CrsSpec;
+use crate::gis::{error::{GisError, GisResult}, raster_write::CrsSpec};
 
-use super::math::unwrap_dateline;
-use super::measure::MeasureMode;
-use super::model::{Geometry, NormalizedInput};
+use super::{math::unwrap_dateline, measure::MeasureMode, model::{Geometry, NormalizedInput}};
 
 /// Shared EPSG classification for the geometry surface. EPSG:4326 =>
 /// geodesic/geographic WGS84 handling; a known projected CRS (EPSG-coded or a
@@ -26,9 +23,7 @@ fn classify_crs(spec: &CrsSpec, operation: &str) -> GisResult<MeasureMode> {
     // ProjectionDefinition maps lon/lat onto a Cartesian easting/northing
     // plane. It carries no EPSG authority, so it must be classified before
     // the EPSG-code requirement below.
-    if spec.projection.is_some() {
-        return Ok(MeasureMode::Planar);
-    }
+    return_if!(spec.projection.is_some() => Ok(MeasureMode::Planar));
     let Some(code) = crate::gis::crs::epsg_code(spec) else {
         return Err(GisError::InvalidCrs(format!(
             "invalid_crs: {operation} requires an EPSG-identified CRS to determine \
@@ -93,9 +88,7 @@ pub(super) fn merged_feature_collection_crs(
             candidate_spec,
             "FeatureCollection",
         )?;
-        if value.is_none() {
-            value = Some(candidate);
-        }
+        apply_if!(value.is_none() => value = Some(candidate))
     }
     Ok(value)
 }

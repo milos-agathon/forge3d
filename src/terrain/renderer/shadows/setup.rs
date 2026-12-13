@@ -59,7 +59,7 @@ impl TerrainScene {
             positive_exponent,
             negative_exponent,
         )?;
-        if let Some(blur_pass) = self.moment_blur_pass.as_mut() {
+        apply_if!(let Some(blur_pass) = self.moment_blur_pass.as_mut() =>
             blur_pass.execute(
                 &self.device,
                 &self.queue,
@@ -70,8 +70,7 @@ impl TerrainScene {
                 crate::shadows::DEFAULT_MOMENT_BLUR_RADIUS,
                 technique,
                 positive_exponent,
-            )?;
-        }
+            )?);
         log::debug!(
             target: "terrain.shadow",
             "Executed moment generation pass for technique {} with {} cascades",
@@ -90,7 +89,12 @@ impl TerrainScene {
             Some(
                 ShadowTechnique::from_name(&settings.technique)
                     .filter(|technique| *technique != ShadowTechnique::CSM)
-                    .ok_or_else(|| anyhow!("Unsupported terrain shadow technique: {}", settings.technique))?,
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Unsupported terrain shadow technique: {}",
+                            settings.technique
+                        )
+                    })?,
             )
         } else {
             None
@@ -265,9 +269,8 @@ impl TerrainScene {
             .take(cascade_count.saturating_sub(1) as usize)
         {
             let clamped = (*split).min(shadow_far);
-            if clamped > *cascade_splits.last().unwrap_or(&params.clip.0) {
-                cascade_splits.push(clamped);
-            }
+            apply_if!(clamped > *cascade_splits.last().unwrap_or(&params.clip.0) =>
+                cascade_splits.push(clamped));
         }
         while cascade_splits.len() < cascade_count as usize {
             let last = *cascade_splits.last().unwrap_or(&params.clip.0);
@@ -275,11 +278,9 @@ impl TerrainScene {
             let step = (shadow_far - last) / remaining.max(1) as f32;
             cascade_splits.push((last + step).min(shadow_far));
         }
-        if cascade_splits.len() == cascade_count as usize {
+        apply_if!(cascade_splits.len() == cascade_count as usize =>
             cascade_splits.push(shadow_far);
-        } else {
-            *cascade_splits.last_mut().unwrap() = shadow_far;
-        }
+            otherwise *cascade_splits.last_mut().unwrap() = shadow_far);
 
         let csm = self
             .csm_renderer
@@ -304,11 +305,10 @@ impl TerrainScene {
                 technique_enum
             );
         }
-        if requires_moment_blur && self.moment_blur_pass.is_none() {
-            self.moment_blur_pass = Some(crate::shadows::ShadowBlurPass::new(&self.device)?);
-        }
-        if !requires_moment_blur {
-            self.moment_blur_pass = None;
+        apply_if! {
+            requires_moment_blur && self.moment_blur_pass.is_none() =>
+                self.moment_blur_pass = Some(crate::shadows::ShadowBlurPass::new(&self.device)?),
+            !requires_moment_blur => self.moment_blur_pass = None,
         }
         if !requires_moments && self.moment_pass.is_some() {
             self.moment_pass = None;

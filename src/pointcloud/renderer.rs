@@ -1,10 +1,10 @@
 //! Point cloud renderer with caching
 
 use glam::DVec3;
-use std::collections::HashMap;
+use crate::util::TimedCache;
 
-use super::copc::{CopcDataset, PointData as CopcPointData};
-use super::ept::{EptDataset, PointData as EptPointData};
+use super::copc::CopcDataset;
+use super::ept::EptDataset;
 use super::error::PointCloudResult;
 use super::traversal::{PointCloudTraverser, TraversalParams, VisibleNode};
 
@@ -34,6 +34,22 @@ impl PointBuffer {
         self.positions.len() * 8 + self.colors.as_ref().map_or(0, |c| c.len())
     }
 
+    fn from_parts(positions: Vec<f64>, colors: Option<Vec<u8>>) -> Self {
+        let point_count = positions.len() / 3;
+        Self {
+            positions,
+            colors,
+            point_count,
+        }
+    }
+
+    fn append(&mut self, other: &Self) {
+        self.positions.extend(&other.positions);
+        apply_if!(let Some(colors) = &other.colors =>
+            self.colors.get_or_insert_with(Vec::new).extend(colors));
+        self.point_count += other.point_count;
+    }
+
     /// Create interleaved GPU vertex data: [x, y, z, r, g, b] per point.
     ///
     /// Positions are taken from `self.positions` (packed [x,y,z,x,y,z,...]).
@@ -46,17 +62,14 @@ impl PointBuffer {
 
     fn default_anchor(&self) -> crate::camera::Anchor {
         let mut anchor = crate::camera::Anchor::new();
-        if let Some(point) = self.positions.chunks_exact(3).next() {
-            anchor.rebase_if_needed(DVec3::new(point[0], point[1], point[2]));
-        }
+        apply_if!(let Some(point) = self.positions.chunks_exact(3).next() =>
+            anchor.rebase_if_needed(DVec3::new(point[0], point[1], point[2])));
         anchor
     }
 
     /// Create GPU data after rebasing positions against an explicit anchor.
     pub fn create_gpu_buffer_anchored(&self, anchor: &crate::camera::Anchor) -> Vec<f32> {
-        if self.point_count == 0 {
-            return Vec::new();
-        }
+        return_if!(self.point_count == 0 => Vec::new());
         let mut out = Vec::with_capacity(self.point_count * GPU_FLOATS_PER_VERTEX);
         let colors = self.colors.as_deref();
 
@@ -69,9 +82,7 @@ impl PointBuffer {
                 self.positions.get(pi + 2).copied().unwrap_or(0.0),
             );
             let render = anchor.to_render_f32(crate::geo::units::SceneCoord::scene(point));
-            out.push(render.x);
-            out.push(render.y);
-            out.push(render.z);
+            push_each!(out; render.x, render.y, render.z);
 
             // Color: r, g, b (normalized from u8 or default white)
             if let Some(cols) = colors {
@@ -79,13 +90,9 @@ impl PointBuffer {
                 let r = cols.get(ci).copied().unwrap_or(255) as f32 / 255.0;
                 let g = cols.get(ci + 1).copied().unwrap_or(255) as f32 / 255.0;
                 let b = cols.get(ci + 2).copied().unwrap_or(255) as f32 / 255.0;
-                out.push(r);
-                out.push(g);
-                out.push(b);
+                push_each!(out; r, g, b);
             } else {
-                out.push(1.0);
-                out.push(1.0);
-                out.push(1.0);
+                push_each!(out; 1.0, 1.0, 1.0);
             }
         }
         out
@@ -114,9 +121,7 @@ impl PointBuffer {
         bounds_min: [f64; 3],
         bounds_max: [f64; 3],
     ) -> Vec<f32> {
-        if self.point_count == 0 {
-            return Vec::new();
-        }
+        return_if!(self.point_count == 0 => Vec::new());
         let elev_range = (bounds_max[1] - bounds_min[1]).max(0.001);
         let mut out = Vec::with_capacity(self.point_count * VIEWER_FLOATS_PER_VERTEX);
         let colors = self.colors.as_deref();
@@ -155,16 +160,7 @@ impl PointBuffer {
     }
 }
 
-impl Default for PointBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-struct CacheEntry {
-    buffer: PointBuffer,
-    last_used: std::time::Instant,
-}
+default_from_constructor!(PointBuffer => new());
 
 /// Render statistics
 #[derive(Debug, Clone, Default)]
@@ -190,18 +186,12 @@ pub struct MemoryReport {
 
 /// Point cloud renderer
 pub struct PointCloudRenderer {
-    cache: HashMap<String, CacheEntry>,
-    cache_budget: usize,
-    cache_used: usize,
+    cache: TimedCache<PointBuffer>,
     traverser: PointCloudTraverser,
     stats: RenderStats,
 }
 
-impl Default for PointCloudRenderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(PointCloudRenderer => new());
 
 impl PointCloudRenderer {
     pub fn new() -> Self {
@@ -210,9 +200,7 @@ impl PointCloudRenderer {
 
     pub fn with_cache_budget(budget: usize) -> Self {
         Self {
-            cache: HashMap::new(),
-            cache_budget: budget,
-            cache_used: 0,
+            cache: TimedCache::new(budget),
             traverser: PointCloudTraverser::default(),
             stats: RenderStats::default(),
         }
@@ -247,7 +235,9 @@ impl PointCloudRenderer {
         visible: &[VisibleNode],
     ) -> PointCloudResult<PointBuffer> {
         self.load_points("copc", visible, |key| {
-            dataset.read_points(key).map(copc_to_buffer)
+            dataset
+                .read_points(key)
+                .map(|p| PointBuffer::from_parts(p.positions, p.colors))
         })
     }
 
@@ -258,7 +248,9 @@ impl PointCloudRenderer {
         visible: &[VisibleNode],
     ) -> PointCloudResult<PointBuffer> {
         self.load_points("ept", visible, |key| {
-            dataset.read_points(key).map(ept_to_buffer)
+            dataset
+                .read_points(key)
+                .map(|p| PointBuffer::from_parts(p.positions, p.colors))
         })
     }
 
@@ -273,123 +265,56 @@ impl PointCloudRenderer {
     {
         self.stats = RenderStats::default();
         let mut combined = PointBuffer::new();
-        let mut has_colors = false;
 
         for node in visible {
             let cache_key = format!("{}:{}", prefix, node.key.to_string());
 
-            if let Some(entry) = self.cache.get_mut(&cache_key) {
-                entry.last_used = std::time::Instant::now();
+            if let Some(buffer) = self.cache.touch(&cache_key) {
                 self.stats.cache_hits += 1;
-
-                combined.positions.extend(&entry.buffer.positions);
-                if let Some(ref cols) = entry.buffer.colors {
-                    has_colors = true;
-                    combined.colors.get_or_insert_with(Vec::new).extend(cols);
-                }
-                combined.point_count += entry.buffer.point_count;
-            } else {
-                self.stats.cache_misses += 1;
-
-                match read_fn(&node.key) {
-                    Ok(buffer) => {
-                        let byte_size = buffer.byte_size();
-                        combined.positions.extend(&buffer.positions);
-                        if let Some(ref cols) = buffer.colors {
-                            has_colors = true;
-                            combined.colors.get_or_insert_with(Vec::new).extend(cols);
-                        }
-                        combined.point_count += buffer.point_count;
-
-                        self.ensure_cache_space(byte_size);
-                        self.cache.insert(
-                            cache_key,
-                            CacheEntry {
-                                buffer,
-                                last_used: std::time::Instant::now(),
-                            },
-                        );
-                        self.cache_used += byte_size;
-                    }
-                    Err(_) => continue,
-                }
+                combined.append(buffer);
+                continue;
             }
-        }
 
-        if !has_colors {
-            combined.colors = None;
+            self.stats.cache_misses += 1;
+            let_or!(Ok(buffer) = read_fn(&node.key) => continue);
+            let byte_size = buffer.byte_size();
+            combined.append(&buffer);
+            self.cache.evict_to_fit(byte_size);
+            self.cache.insert(cache_key, buffer, byte_size);
         }
         self.stats.nodes_rendered = visible.len();
         self.stats.points_rendered = combined.point_count as u64;
         Ok(combined)
     }
 
-    fn ensure_cache_space(&mut self, needed: usize) {
-        while self.cache_used + needed > self.cache_budget && !self.cache.is_empty() {
-            let oldest = self
-                .cache
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone());
-
-            if let Some(key) = oldest {
-                if let Some(entry) = self.cache.remove(&key) {
-                    self.cache_used = self.cache_used.saturating_sub(entry.buffer.byte_size());
-                }
-            }
-        }
+    field_getters! {
+        pub fn stats(&self) -> &RenderStats = &stats;
     }
 
-    pub fn stats(&self) -> &RenderStats {
-        &self.stats
-    }
+    delegate_methods! {
+        /// Cache budget in bytes.
+        pub fn cache_budget(&self) -> usize => cache.budget_bytes;
 
-    /// Cache budget in bytes.
-    pub fn cache_budget(&self) -> usize {
-        self.cache_budget
-    }
-
-    /// Current cache usage in bytes.
-    pub fn cache_used(&self) -> usize {
-        self.cache_used
+        /// Current cache usage in bytes.
+        pub fn cache_used(&self) -> usize => cache.used_bytes;
     }
 
     /// Report on memory usage vs budget.
     pub fn memory_report(&self) -> MemoryReport {
-        let utilization = if self.cache_budget > 0 {
-            self.cache_used as f64 / self.cache_budget as f64
-        } else {
-            0.0
-        };
+        let cache_budget = self.cache_budget();
+        let cache_used = self.cache_used();
+        let utilization = select_value!(cache_budget > 0 =>
+            cache_used as f64 / cache_budget as f64; otherwise 0.0);
         MemoryReport {
-            cache_used: self.cache_used,
-            cache_budget: self.cache_budget,
+            cache_used,
+            cache_budget,
             utilization,
-            entry_count: self.cache.len(),
+            entry_count: self.cache.entry_count(),
         }
     }
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
-        self.cache_used = 0;
-    }
-}
-
-fn copc_to_buffer(data: CopcPointData) -> PointBuffer {
-    let point_count = data.positions.len() / 3;
-    PointBuffer {
-        positions: data.positions,
-        colors: data.colors,
-        point_count,
-    }
-}
-
-fn ept_to_buffer(data: EptPointData) -> PointBuffer {
-    let point_count = data.positions.len() / 3;
-    PointBuffer {
-        positions: data.positions,
-        colors: data.colors,
-        point_count,
     }
 }
 

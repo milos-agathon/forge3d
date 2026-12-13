@@ -1,8 +1,13 @@
 // src/viewer/terrain/motion_blur.rs
 // Motion blur via temporal accumulation across shutter interval
 
-use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, draw_fullscreen};
+use crate::core::resource_tracker::{tracked_updatable_uniform_buffer, TrackedBuffer};
+use crate::viewer::terrain::post_process::{
+    color_effect_layout, create_fullscreen_pass, FullscreenPassLabels,
+};
 use std::sync::Arc;
+use wgpu::{Device, TextureFormat};
 
 /// Motion blur accumulation uniforms for the resolve shader
 #[repr(C)]
@@ -24,112 +29,30 @@ pub struct MotionBlurAccumulator {
 }
 
 impl MotionBlurAccumulator {
-    pub fn new(
-        device: Arc<wgpu::Device>,
-        surface_format: wgpu::TextureFormat,
-    ) -> anyhow::Result<Self> {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("motion_blur.bind_group_layout"),
-            entries: &[
-                // Accumulated color texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // Uniforms
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+    pub fn new(device: Arc<Device>, surface_format: TextureFormat) -> anyhow::Result<Self> {
+        let bind_group_layout = color_effect_layout(&device, "motion_blur.bind_group_layout");
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("motion_blur.pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
+        let (resolve_pipeline, sampler) = create_fullscreen_pass(
             &device,
-            "motion_blur.shader",
+            &bind_group_layout,
+            FullscreenPassLabels {
+                layout: "motion_blur.pipeline_layout",
+                shader: "motion_blur.shader",
+                pipeline: "motion_blur.resolve_pipeline",
+                sampler: "motion_blur.sampler",
+            },
             MOTION_BLUR_SHADER,
+            "fs_resolve",
+            surface_format,
         );
 
-        let resolve_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
+        let uniform_buffer = tracked_updatable_uniform_buffer(
             &device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("motion_blur.resolve_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_resolve",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
-        );
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("motion_blur.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
-        let uniform_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("motion_blur.uniforms"),
-                contents: bytemuck::cast_slice(&[MotionBlurUniforms {
-                    screen_dims: [1.0, 1.0, 1.0, 1.0],
-                    sample_count: [1.0, 0.0, 0.0, 0.0],
-                }]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+            "motion_blur.uniforms",
+            bytemuck::cast_slice(&[MotionBlurUniforms {
+                screen_dims: [1.0, 1.0, 1.0, 1.0],
+                sample_count: [1.0, 0.0, 0.0, 0.0],
+            }]),
         )?;
 
         Ok(Self {
@@ -152,6 +75,7 @@ impl MotionBlurAccumulator {
         height: u32,
         sample_count: u32,
     ) {
+        use crate::core::gpu_types::{color_attachment, binding};
         let uniforms = MotionBlurUniforms {
             screen_dims: [
                 width as f32,
@@ -163,43 +87,19 @@ impl MotionBlurAccumulator {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("motion_blur.resolve_bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(accum_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = binding::group!(
+            self.device, "motion_blur.resolve_bind_group", &self.bind_group_layout;
+            texture 0 => accum_view,
+            sampler 1 => &self.sampler,
+            buffer 2 => self.uniform_buffer,
+        );
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("motion_blur.resolve_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = encoder.color_pass("motion_blur.resolve_pass", &[Some(color_attachment(
+            output_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ))]);
 
-        pass.set_pipeline(&self.resolve_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        draw_fullscreen(&mut pass, &self.resolve_pipeline, &bind_group);
     }
 }
 

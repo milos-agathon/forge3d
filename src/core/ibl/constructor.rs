@@ -1,315 +1,140 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::tracked_create_buffer_init;
 
 impl IBLRenderer {
     pub fn new(device: &wgpu::Device, quality: IBLQuality) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         // IBL precompute feeds the deterministic terrain reference. Assemble
         // it through the certificate-aware registry so normalized WGSL hashes
         // describe exactly the source wgpu compiles.
         let equirect_source = crate::shader_sources::ibl_equirect();
         let prefilter_source = crate::shader_sources::ibl_prefilter();
         let brdf_source = crate::shader_sources::ibl_brdf();
-        let shader_equirect = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "ibl.precompute.shader.equirect",
-            &equirect_source,
-        );
-        let shader_prefilter = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "ibl.precompute.shader.prefilter",
-            &prefilter_source,
-        );
-        let shader_brdf = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "ibl.precompute.shader.brdf",
-            &brdf_source,
-        );
+        repeat_calls! { bind [function crate::core::shader_registry::create_labeled_shader_module];
+            shader_equirect => (device, "ibl.precompute.shader.equirect", &equirect_source),
+            shader_prefilter => (device, "ibl.precompute.shader.prefilter", &prefilter_source),
+            shader_brdf => (device, "ibl.precompute.shader.brdf", &brdf_source),
+        };
 
-        let equirect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ibl.precompute.equirect.layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let sampled_input_layout = |label, input_dimension| {
+            device.bind_group_layout(label, &[
+                layout::compute::uniform(0),
+                layout::filterable_texture(1, wgpu::ShaderStages::COMPUTE, input_dimension),
+                layout::filtering_sampler(2, wgpu::ShaderStages::COMPUTE),
+                layout::storage_texture(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::TextureFormat::Rgba16Float,
+                    wgpu::TextureViewDimension::D2Array,
+                    wgpu::StorageTextureAccess::WriteOnly,
+                ),
+            ])
+        };
+        repeat_calls! { bind [function sampled_input_layout];
+            equirect_layout => ("ibl.precompute.equirect.layout", wgpu::TextureViewDimension::D2),
+            convolve_layout => ("ibl.precompute.convolve.layout", wgpu::TextureViewDimension::Cube),
+        };
 
-        let convolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ibl.precompute.convolve.layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::Cube,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let brdf_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ibl.precompute.brdf.layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let brdf_layout = device.bind_group_layout("ibl.precompute.brdf.layout", &[
+            layout::compute::uniform(0),
+            layout::compute::write_only_texture_2d(1, wgpu::TextureFormat::Rgba16Float),
+        ]);
 
         let pbr_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ibl.runtime.pbr.layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::Cube,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::Cube,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &repeat_calls! { array using [function layout::filterable_texture];
+                (0, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::Cube),
+                (1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::Cube),
+                ; after [
+                    layout::filtering_sampler(2, wgpu::ShaderStages::FRAGMENT),
+                    layout::filterable_texture_2d(3, wgpu::ShaderStages::FRAGMENT)
+                ]
+            },
         });
 
-        let equirect_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("ibl.precompute.pipeline.equirect"),
-                layout: Some(
-                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("ibl.precompute.layout.equirect"),
-                        bind_group_layouts: &[&equirect_layout],
-                        push_constant_ranges: &[],
-                    }),
-                ),
-                module: &shader_equirect,
-                entry_point: "cs_equirect_to_cubemap",
-            },
-        );
+        let create_pipeline = |label, layout_label, bind_group_layout, shader, entry| {
+            let pipeline_layout = device.pipeline_layout(layout_label, &[bind_group_layout]);
+            device.compute_entry(label, &pipeline_layout, shader, entry)
+        };
 
-        let irradiance_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("ibl.precompute.pipeline.irradiance"),
-                layout: Some(
-                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("ibl.precompute.layout.irradiance"),
-                        bind_group_layouts: &[&convolve_layout],
-                        push_constant_ranges: &[],
-                    }),
-                ),
-                module: &shader_prefilter,
-                entry_point: "cs_irradiance_convolve",
-            },
-        );
-
-        let specular_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("ibl.precompute.pipeline.specular"),
-                layout: Some(
-                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("ibl.precompute.layout.specular"),
-                        bind_group_layouts: &[&convolve_layout],
-                        push_constant_ranges: &[],
-                    }),
-                ),
-                module: &shader_prefilter,
-                entry_point: "cs_specular_prefilter",
-            },
-        );
-
-        let brdf_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("ibl.precompute.pipeline.brdf"),
-                layout: Some(
-                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("ibl.precompute.layout.brdf"),
-                        bind_group_layouts: &[&brdf_layout],
-                        push_constant_ranges: &[],
-                    }),
-                ),
-                module: &shader_brdf,
-                entry_point: "cs_brdf_lut",
-            },
-        );
+        repeat_calls! { bind [function create_pipeline];
+            equirect_pipeline => (
+                "ibl.precompute.pipeline.equirect",
+                "ibl.precompute.layout.equirect",
+                &equirect_layout,
+                &shader_equirect,
+                "cs_equirect_to_cubemap",
+            ),
+            irradiance_pipeline => (
+                "ibl.precompute.pipeline.irradiance",
+                "ibl.precompute.layout.irradiance",
+                &convolve_layout,
+                &shader_prefilter,
+                "cs_irradiance_convolve",
+            ),
+            specular_pipeline => (
+                "ibl.precompute.pipeline.specular",
+                "ibl.precompute.layout.specular",
+                &convolve_layout,
+                &shader_prefilter,
+                "cs_specular_prefilter",
+            ),
+            brdf_pipeline => (
+                "ibl.precompute.pipeline.brdf",
+                "ibl.precompute.layout.brdf",
+                &brdf_layout,
+                &shader_brdf,
+                "cs_brdf_lut",
+            ),
+        };
 
         let base_resolution = quality.base_environment_size();
         let uniforms = PrefilterUniforms::new(base_resolution, quality);
-        let uniform_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("ibl.prefilter.uniforms"),
-                contents: bytemuck::bytes_of(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniform_buffer = device.tracked_updatable_uniform("ibl.prefilter.uniforms", &uniforms)?;
 
-        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ibl.runtime.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            min_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            lod_min_clamp: 0.0,
-            lod_max_clamp: 16.0,
-            ..Default::default()
-        });
-
+        let create_sampler = |label, address_mode_u| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u,
+                lod_max_clamp: 16.0,
+                ..descriptor::deterministic_sampler(
+                    label, wgpu::FilterMode::Linear, wgpu::FilterMode::Linear,
+                )
+            })
+        };
+        let env_sampler =
+            create_sampler("ibl.runtime.sampler", wgpu::AddressMode::ClampToEdge);
         // Separate sampler for equirectangular sampling: Repeat on U to avoid horizontal seam
-        let equirect_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ibl.precompute.equirect.sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            min_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(wgpu::FilterMode::Linear),
-            lod_min_clamp: 0.0,
-            lod_max_clamp: 16.0,
-            ..Default::default()
-        });
+        let equirect_sampler =
+            create_sampler("ibl.precompute.equirect.sampler", wgpu::AddressMode::Repeat);
 
-        Ok(Self {
-            quality,
-            base_resolution,
-            equirect_layout,
-            convolve_layout,
-            brdf_layout,
-            pbr_layout,
-            equirect_pipeline,
-            irradiance_pipeline,
-            specular_pipeline,
-            brdf_pipeline,
-            uniforms,
-            uniform_buffer,
-            environment_equirect: None,
-            environment_cubemap: None,
-            environment_view: None,
-            irradiance_map: None,
-            irradiance_view: None,
-            specular_map: None,
-            specular_view: None,
-            brdf_lut: None,
-            brdf_view: None,
-            specular_size_override: None,
-            irradiance_size_override: None,
-            brdf_size_override: None,
-            env_sampler,
-            equirect_sampler,
-            cache: None,
-            pbr_bind_group: None,
-            is_initialized: false,
+        Ok(record_fields! { Self;
+            (fields
+                quality,
+                base_resolution,
+                equirect_layout,
+                convolve_layout,
+                brdf_layout,
+                pbr_layout,
+                equirect_pipeline,
+                irradiance_pipeline,
+                specular_pipeline,
+                brdf_pipeline,
+                uniforms,
+                uniform_buffer,
+            )
+            (value None;
+                environment_equirect, environment_cubemap, environment_view, irradiance_map,
+                irradiance_view, specular_map, specular_view, brdf_lut, brdf_view,
+                specular_size_override, irradiance_size_override, brdf_size_override,
+            )
+            (fields
+                env_sampler,
+                equirect_sampler,
+                cache: None,
+                pbr_bind_group: None,
+                is_initialized: false,
+            )
         })
     }
 }

@@ -6,6 +6,7 @@
 //! - Mesh validation and welding
 //! - Coordinate transforms
 
+pub(crate) mod array_convert;
 #[cfg(feature = "extension-module")]
 mod curves;
 #[cfg(feature = "extension-module")]
@@ -13,6 +14,7 @@ mod displacement;
 pub mod exact;
 mod extrude;
 pub mod grid;
+pub(crate) mod mesh_math;
 pub mod overlay;
 mod primitives;
 mod simplify;
@@ -28,8 +30,6 @@ mod weld;
 
 // Python bindings modules (extension-module only)
 #[cfg(feature = "extension-module")]
-mod array_convert;
-#[cfg(feature = "extension-module")]
 mod mesh_python;
 #[cfg(feature = "extension-module")]
 mod py_advanced;
@@ -37,40 +37,19 @@ mod py_advanced;
 mod py_bindings;
 
 #[cfg(feature = "extension-module")]
-pub use exact::euclidea_predicate_report_py;
-#[cfg(feature = "extension-module")]
 pub(crate) use extrude::extrude_rings;
 pub use extrude::{extrude_polygon, extrude_polygon_with_options, ExtrudeOptions};
-#[cfg(feature = "extension-module")]
-pub use overlay::euclidea_boolean_fuzz_report_py;
 pub use primitives::{
     generate_cone, generate_cylinder, generate_plane, generate_primitive, generate_sphere,
     generate_text3d_stub, generate_torus, generate_unit_box, PrimitiveParams, PrimitiveType,
 };
 pub use simplify::simplify_mesh;
 pub use subdivision::subdivide_triangles;
-#[cfg(feature = "extension-module")]
-pub use thick_polyline::geometry_generate_thick_polyline_py;
 pub use transform::{center_to_target, compute_bounds, flip_axis, scale_about_pivot, swap_axes};
 pub use validate::{validate_mesh, MeshStats, MeshValidationIssue, MeshValidationReport};
 pub use weld::{weld_mesh, WeldOptions, WeldResult};
 
 // Re-export Python bindings
-#[cfg(feature = "extension-module")]
-pub use mesh_python::{map_geometry_err, mesh_from_python, mesh_from_python_dict, mesh_to_python};
-#[cfg(feature = "extension-module")]
-pub use py_advanced::{
-    geometry_attach_tangents_py, geometry_displace_heightmap_py, geometry_displace_procedural_py,
-    geometry_generate_ribbon_py, geometry_generate_tangents_py, geometry_generate_tube_py,
-    geometry_subdivide_adaptive_py, geometry_subdivide_py,
-};
-#[cfg(feature = "extension-module")]
-pub use py_bindings::{
-    geometry_extrude_polygon_py, geometry_generate_primitive_py, geometry_simplify_mesh_py,
-    geometry_transform_bounds_py, geometry_transform_center_py, geometry_transform_flip_axis_py,
-    geometry_transform_scale_py, geometry_transform_swap_axes_py, geometry_validate_mesh_py,
-    geometry_weld_mesh_py,
-};
 
 /// Shared mesh container used by the geometry module family.
 #[derive(Debug, Clone, Default)]
@@ -111,7 +90,8 @@ impl MeshBuffers {
 }
 
 /// Error type returned by geometry helpers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
 pub struct GeometryError {
     message: String,
 }
@@ -128,13 +108,25 @@ impl GeometryError {
     }
 }
 
-impl std::fmt::Display for GeometryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for GeometryError {}
-
 /// Convenience alias for geometry results.
 pub type GeometryResult<T> = Result<T, GeometryError>;
+
+#[cfg(feature = "extension-module")]
+pub use self::{
+    exact::euclidea_predicate_report_py,
+    mesh_python::{map_geometry_err, mesh_from_python, mesh_from_python_dict, mesh_to_python},
+    overlay::euclidea_boolean_fuzz_report_py,
+    py_advanced::{
+        geometry_attach_tangents_py, geometry_displace_heightmap_py,
+        geometry_displace_procedural_py, geometry_generate_ribbon_py,
+        geometry_generate_tangents_py, geometry_generate_tube_py, geometry_subdivide_adaptive_py,
+        geometry_subdivide_py,
+    },
+    py_bindings::{
+        geometry_extrude_polygon_py, geometry_generate_primitive_py, geometry_simplify_mesh_py,
+        geometry_transform_bounds_py, geometry_transform_center_py,
+        geometry_transform_flip_axis_py, geometry_transform_scale_py,
+        geometry_transform_swap_axes_py, geometry_validate_mesh_py, geometry_weld_mesh_py,
+    },
+    thick_polyline::geometry_generate_thick_polyline_py,
+};

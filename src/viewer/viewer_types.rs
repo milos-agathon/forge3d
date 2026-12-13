@@ -41,11 +41,10 @@ impl FrameCamera {
 
     pub fn projection(self, width: u32, height: u32) -> Mat4 {
         let aspect = width as f32 / height.max(1) as f32;
-        if let Some([half_width, half_height]) = self.orthographic_half_extents {
+        apply_if!(let Some([half_width, half_height]) = self.orthographic_half_extents =>
             return Mat4::orthographic_rh(
                 -half_width, half_width, -half_height, half_height, self.near, self.far,
-            );
-        }
+            ));
         Mat4::perspective_rh(
             self.fov_deg.to_radians(),
             aspect,
@@ -64,8 +63,7 @@ impl FrameCamera {
     }
 
     pub fn with_pose(mut self, eye_world: DVec3, target_world: DVec3) -> Self {
-        self.eye_world = eye_world;
-        self.target_world = target_world;
+        assign_fields!(self; locals => eye_world, target_world);
         self
     }
 }
@@ -103,12 +101,7 @@ impl SkyUniforms {
             crate::terrain::hosek_sky::hosek_rgb_sky(turbidity, ground_albedo, solar_elevation);
 
         Self {
-            sun_direction_turbidity: [
-                sun_direction[0],
-                sun_direction[1],
-                sun_direction[2],
-                turbidity,
-            ],
+            sun_direction_turbidity: crate::util::with_w(sun_direction, turbidity),
             ground_albedo_sun_size_sun_intensity_exposure: [
                 ground_albedo,
                 sun_size.max(0.0),
@@ -225,6 +218,19 @@ pub struct PackedVertex {
     pub rough_metal: [f32; 2],
 }
 
+impl PackedVertex {
+    pub(super) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3, // position
+            1 => Float32x3, // normal
+            2 => Float32x2, // UV
+            3 => Float32x2  // roughness and metallic
+        ],
+    };
+}
+
 /// State saved before P5.1 Cornell scene setup, restored after capture
 pub struct P51CornellSceneState {
     pub geom_vb: Option<crate::core::resource_tracker::TrackedBuffer>,
@@ -262,17 +268,11 @@ impl SceneMesh {
         for i in 0..mesh.positions.len() {
             let pos = Vec3::from_array(mesh.positions[i]);
             let pos_w = (transform * pos.extend(1.0)).truncate();
-            let normal_src = if mesh.normals.len() == mesh.positions.len() {
-                Vec3::from_array(mesh.normals[i])
-            } else {
-                Vec3::Y
-            };
+            let normal_src = select_value!(mesh.normals.len() == mesh.positions.len() =>
+                Vec3::from_array(mesh.normals[i]); otherwise Vec3::Y);
             let normal_w = (normal_matrix * normal_src).normalize_or_zero();
-            let uv = if mesh.uvs.len() == mesh.positions.len() {
-                Vec2::from_array(mesh.uvs[i])
-            } else {
-                Vec2::ZERO
-            };
+            let uv = select_value!(mesh.uvs.len() == mesh.positions.len() =>
+                Vec2::from_array(mesh.uvs[i]); otherwise Vec2::ZERO);
             self.vertices.push(PackedVertex {
                 position: pos_w.to_array(),
                 normal: normal_w.to_array(),
@@ -280,8 +280,6 @@ impl SceneMesh {
                 rough_metal: [roughness, metallic],
             });
         }
-        for &idx in &mesh.indices {
-            self.indices.push(base + idx);
-        }
+        push_each! { self.indices, for &idx in &mesh.indices => base + idx }
     }
 }

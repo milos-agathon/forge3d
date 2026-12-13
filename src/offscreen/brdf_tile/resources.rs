@@ -1,6 +1,7 @@
-use crate::core::error::RenderResult;
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
 use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_create_buffer_from_bytes, tracked_uniform_buffer, StorageBufferUsage, TrackedBuffer,
+    TrackedTexture,
 };
 
 use super::math::{create_look_at_matrix, create_perspective_matrix, identity_matrix};
@@ -37,44 +38,16 @@ pub(super) struct UniformResources {
 
 impl RenderTargets {
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> RenderResult<Self> {
-        let render_target = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("offscreen.brdf_tile.render_target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        let render_target = device.tracked_readback_target(
+            "offscreen.brdf_tile.render_target", [width, height], wgpu::TextureFormat::Rgba8Unorm,
         )?;
-        let depth_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("offscreen.brdf_tile.depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth24Plus,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+        let depth_texture = device.tracked_attachment(
+            "offscreen.brdf_tile.depth", [width, height], wgpu::TextureFormat::Depth24Plus,
         )?;
 
         Ok(Self {
-            render_view: render_target.create_view(&wgpu::TextureViewDescriptor::default()),
-            depth_view: depth_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            render_view: render_target.default_view(),
+            depth_view: depth_texture.default_view(),
             render_target,
             _depth_texture: depth_texture,
         })
@@ -90,21 +63,17 @@ impl MeshBuffers {
         let (vertices, indices) =
             crate::offscreen::sphere::generate_uv_sphere(sphere_sectors, sphere_stacks, 1.0);
 
-        let vertex_buffer = tracked_create_buffer_init(
+        let vertex_buffer = tracked_create_buffer_from_bytes(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.vertex_buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            },
+            "offscreen.brdf_tile.vertex_buffer",
+            bytemuck::cast_slice(&vertices),
+            wgpu::BufferUsages::VERTEX,
         )?;
-        let index_buffer = tracked_create_buffer_init(
+        let index_buffer = tracked_create_buffer_from_bytes(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.index_buffer"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            },
+            "offscreen.brdf_tile.index_buffer",
+            bytemuck::cast_slice(&indices),
+            wgpu::BufferUsages::INDEX,
         )?;
 
         Ok(Self {
@@ -121,45 +90,25 @@ impl UniformResources {
         pipeline: &crate::offscreen::pipeline::BrdfTilePipeline,
         request: &PreparedBrdfTileRequest,
     ) -> RenderResult<Self> {
-        let uniforms_buffer = tracked_create_buffer_init(
+        repeat_calls! { bind [function tracked_uniform_buffer; before (device) then (?)];
+            uniforms_buffer => (
+                "offscreen.brdf_tile.uniforms",
+                bytemuck::cast_slice(&[camera_uniforms(request.width, request.height)]),
+            ),
+            params_buffer => ("offscreen.brdf_tile.params", &padded_params_bytes(request)),
+            shading_buffer => (
+                "offscreen.brdf_tile.shading",
+                bytemuck::cast_slice(&[shading_params(request)]),
+            ),
+            debug_push_buffer => (
+                "offscreen.brdf_tile.debug_push",
+                bytemuck::bytes_of(&debug_push(request)),
+            ),
+        };
+        let debug_buffer = StorageBufferUsage::COPY_SRC.initialize(
             device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.uniforms"),
-                contents: bytemuck::cast_slice(&[camera_uniforms(request.width, request.height)]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let params_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.params"),
-                contents: &padded_params_bytes(request),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let shading_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.shading"),
-                contents: bytemuck::cast_slice(&[shading_params(request)]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let debug_push_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.debug_push"),
-                contents: bytemuck::bytes_of(&debug_push(request)),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let debug_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("offscreen.brdf_tile.debug_buffer"),
-                contents: bytemuck::cast_slice(&[u32::MAX, 0, u32::MAX, 0]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            },
+            "offscreen.brdf_tile.debug_buffer",
+            bytemuck::cast_slice(&[u32::MAX, 0, u32::MAX, 0]),
         )?;
         let bind_group = pipeline.create_bind_group(
             device,
@@ -201,92 +150,77 @@ fn padded_params_bytes(request: &PreparedBrdfTileRequest) -> Vec<u8> {
 fn brdf_tile_params(
     request: &PreparedBrdfTileRequest,
 ) -> crate::offscreen::pipeline::BrdfTileParams {
-    let f0 = compute_f0(request.base_color, request.metallic);
+    let f0 = compute_f0(request.base_color, request.metallic_override);
 
-    crate::offscreen::pipeline::BrdfTileParams {
-        light_dir: request.light_dir,
-        _pad0: 0.0,
-        light_color: [1.0, 1.0, 1.0],
-        light_intensity: request.light_intensity,
-        camera_pos: CAMERA_POS,
-        _pad1: 0.0,
-        base_color: request.base_color,
-        metallic: request.metallic,
-        roughness: request.roughness,
-        ndf_only: flag(request.ndf_only),
-        g_only: flag(request.g_only),
-        dfg_only: flag(request.dfg_only),
-        spec_only: flag(request.spec_only),
-        roughness_visualize: flag(request.roughness_visualize),
-        f0,
-        _pad_f0: 0.0,
-        clearcoat: request.clearcoat.clamp(0.0, 1.0),
-        clearcoat_roughness: request.clearcoat_roughness.clamp(0.0, 1.0),
-        sheen: request.sheen.clamp(0.0, 1.0),
-        sheen_tint: request.sheen_tint.clamp(0.0, 1.0),
-        specular_tint: request.specular_tint.clamp(0.0, 1.0),
-        debug_lambert_only: flag(request.debug_lambert_only),
-        debug_diffuse_only: flag(request.debug_diffuse_only),
-        debug_energy: flag(request.debug_energy),
-        debug_d: flag(request.debug_d),
-        debug_g_dbg: 0,
-        debug_spec_no_nl: flag(request.debug_spec_no_nl),
-        debug_angle_sweep: flag(request.debug_angle_sweep),
-        debug_angle_component: request.debug_angle_component,
-        debug_no_srgb: flag(request.debug_no_srgb),
-        debug_kind: request.debug_kind,
-        _pad_debug_kind: [0, 0, 0],
-        _pad2: 0,
-        _pad3: 0,
-        _pad4: 0,
-        _pad5: 0,
-        _pad6: 0,
-        _pad7: 0,
+    record_fields! { crate::offscreen::pipeline::BrdfTileParams;
+        (fields
+            light_dir: request.overrides.light_dir,
+            _pad0: 0.0,
+            light_color: [1.0, 1.0, 1.0],
+            light_intensity: request.light_intensity,
+            camera_pos: CAMERA_POS,
+            _pad1: 0.0,
+            base_color: request.base_color,
+            metallic: request.metallic_override,
+            roughness: request.roughness,
+            ndf_only: flag(request.ndf_only),
+            g_only: flag(request.g_only),
+            dfg_only: flag(request.dfg_only),
+            spec_only: flag(request.spec_only),
+            roughness_visualize: flag(request.roughness_visualize),
+            f0,
+            _pad_f0: 0.0,
+            clearcoat: request.clearcoat.clamp(0.0, 1.0),
+            clearcoat_roughness: request.clearcoat_roughness.clamp(0.0, 1.0),
+            sheen: request.sheen.clamp(0.0, 1.0),
+            sheen_tint: request.sheen_tint.clamp(0.0, 1.0),
+            specular_tint: request.specular_tint.clamp(0.0, 1.0),
+            debug_lambert_only: flag(request.debug_lambert_only),
+            debug_diffuse_only: flag(request.debug_diffuse_only),
+            debug_energy: flag(request.debug_energy),
+            debug_d: flag(request.debug_d),
+            debug_g_dbg: 0,
+            debug_spec_no_nl: flag(request.debug_spec_no_nl),
+            debug_angle_sweep: flag(request.debug_angle_sweep),
+            debug_angle_component: request.debug_angle_component,
+            debug_no_srgb: flag(request.debug_no_srgb),
+            debug_kind: request.overrides.debug_kind,
+            _pad_debug_kind: [0, 0, 0],
+        )
+        (value 0; _pad2, _pad3, _pad4, _pad5, _pad6, _pad7)
     }
 }
 
 fn shading_params(
     request: &PreparedBrdfTileRequest,
 ) -> crate::offscreen::pipeline::ShadingParamsGPU {
-    crate::offscreen::pipeline::ShadingParamsGPU {
-        brdf: request.model_u32,
-        metallic: request.metallic,
-        roughness: request.roughness,
-        sheen: 0.0,
-        clearcoat: 0.0,
-        subsurface: 0.0,
-        anisotropy: 0.0,
-        exposure: request.exposure,
-        output_mode: request.output_mode,
-        _pad_out0: 0,
-        _pad_out1: 0,
-        _pad_out2: 0,
+    record_fields! { crate::offscreen::pipeline::ShadingParamsGPU;
+        (fields
+            brdf: request.model_u32,
+            metallic: request.metallic_override,
+            roughness: request.roughness,
+        )
+        (value 0.0; sheen, clearcoat, subsurface, anisotropy)
+        (from request; exposure, output_mode)
+        (value 0; _pad_out0, _pad_out1, _pad_out2)
     }
 }
 
 fn debug_push(request: &PreparedBrdfTileRequest) -> crate::offscreen::pipeline::DebugPush {
     crate::offscreen::pipeline::DebugPush {
-        mode: request.wi3_mode,
-        roughness: request.wi3_roughness,
+        mode: request.wi3_debug_mode,
+        roughness: request.wi3_debug_roughness,
         _pad: [0.0, 0.0],
     }
 }
 
 fn compute_f0(base_color: [f32; 3], metallic: f32) -> [f32; 3] {
     let dielectric_f0 = [0.04f32, 0.04, 0.04];
-    [
-        dielectric_f0[0] * (1.0 - metallic) + base_color[0] * metallic,
-        dielectric_f0[1] * (1.0 - metallic) + base_color[1] * metallic,
-        dielectric_f0[2] * (1.0 - metallic) + base_color[2] * metallic,
-    ]
+    [0, 1, 2].map(|i| dielectric_f0[i] * (1.0 - metallic) + base_color[i] * metallic)
 }
 
 fn flag(value: bool) -> u32 {
-    if value {
-        1
-    } else {
-        0
-    }
+    flag_value!(integer value)
 }
 
 pub(super) fn record_runtime_contract_observation(
@@ -305,48 +239,20 @@ pub(super) fn record_runtime_contract_observation(
         "shaders/contracts/brdf_tile.toml",
     );
 
-    observation.check_range(
-        "value",
-        "input.world_position",
-        None,
-        -1.0,
-        1.0,
-        -10_000_000.0,
-        10_000_000.0,
-    );
-    observation.check_range("value", "input.world_normal", None, -1.0, 1.0, -1.0, 1.0);
+    repeat_calls! { run [method observation => check_range; before ("value")];
+        ("input.world_position", None, -1.0, 1.0, -10_000_000.0, 10_000_000.0),
+        ("input.world_normal", None, -1.0, 1.0, -1.0, 1.0),
+    };
     observation.check_range("value", "input.uv", None, 0.0, 1.0, 0.0, 1.0);
 
-    let (min, max) = min_max(&params.base_color);
-    observation.check_range("uniform", "params.base_color", Some(1), min, max, 0.0, 1.0);
-    let (min, max) = min_max(&params.camera_pos);
-    observation.check_range(
-        "uniform",
-        "params.camera_pos",
-        Some(1),
-        min,
-        max,
-        -10_000_000.0,
-        10_000_000.0,
+    observation.check_uniform_slice("params.base_color", 1, &params.base_color, 0.0, 1.0);
+    observation.check_uniform_slice(
+        "params.camera_pos", 1, &params.camera_pos, -10_000_000.0, 10_000_000.0,
     );
-    observation.check_range(
-        "uniform",
-        "params.clearcoat",
-        Some(1),
-        params.clearcoat,
-        params.clearcoat,
-        0.0,
-        1.0,
-    );
-    observation.check_range(
-        "uniform",
-        "params.clearcoat_roughness",
-        Some(1),
-        params.clearcoat_roughness,
-        params.clearcoat_roughness,
-        0.0,
-        1.0,
-    );
+    repeat_calls! { run [method observation => check_uniform; after (0.0, 1.0)];
+        ("params.clearcoat", 1, params.clearcoat),
+        ("params.clearcoat_roughness", 1, params.clearcoat_roughness),
+    };
     observation.check_range(
         "uniform",
         "params.debug_angle_component",
@@ -389,65 +295,16 @@ pub(super) fn record_runtime_contract_observation(
         0.0,
         32.0,
     );
-    let (min, max) = min_max(&params.f0);
-    observation.check_range("uniform", "params.f0", Some(1), min, max, 0.0, 1.0);
-    let (min, max) = min_max(&params.light_color);
-    observation.check_range(
-        "uniform",
-        "params.light_color",
-        Some(1),
-        min,
-        max,
-        0.0,
-        65_536.0,
-    );
-    let (min, max) = min_max(&params.light_dir);
-    observation.check_range("uniform", "params.light_dir", Some(1), min, max, -1.0, 1.0);
-    observation.check_range(
-        "uniform",
-        "params.light_intensity",
-        Some(1),
-        params.light_intensity,
-        params.light_intensity,
-        0.0,
-        65_536.0,
-    );
-    observation.check_range(
-        "uniform",
-        "params.metallic",
-        Some(1),
-        params.metallic,
-        params.metallic,
-        0.0,
-        1.0,
-    );
-    observation.check_range(
-        "uniform",
-        "params.roughness",
-        Some(1),
-        params.roughness,
-        params.roughness,
-        0.0,
-        1.0,
-    );
-    observation.check_range(
-        "uniform",
-        "params.sheen",
-        Some(1),
-        params.sheen,
-        params.sheen,
-        0.0,
-        1.0,
-    );
-    observation.check_range(
-        "uniform",
-        "params.sheen_tint",
-        Some(1),
-        params.sheen_tint,
-        params.sheen_tint,
-        0.0,
-        1.0,
-    );
+    observation.check_uniform_slice("params.f0", 1, &params.f0, 0.0, 1.0);
+    observation.check_uniform_slice("params.light_color", 1, &params.light_color, 0.0, 65_536.0);
+    observation.check_uniform_slice("params.light_dir", 1, &params.light_dir, -1.0, 1.0);
+    repeat_calls! { run [method observation => check_uniform];
+        ("params.light_intensity", 1, params.light_intensity, 0.0, 65_536.0),
+        ("params.metallic", 1, params.metallic, 0.0, 1.0),
+    };
+    observation.check_uniform("params.roughness", 1, params.roughness, 0.0, 1.0);
+    observation.check_uniform("params.sheen", 1, params.sheen, 0.0, 1.0);
+    observation.check_uniform("params.sheen_tint", 1, params.sheen_tint, 0.0, 1.0);
 
     observation.check_range(
         "uniform",
@@ -458,24 +315,8 @@ pub(super) fn record_runtime_contract_observation(
         0.0,
         32.0,
     );
-    observation.check_range(
-        "uniform",
-        "shading.exposure",
-        Some(2),
-        shading.exposure,
-        shading.exposure,
-        0.0,
-        65_536.0,
-    );
-    observation.check_range(
-        "uniform",
-        "shading.metallic",
-        Some(2),
-        shading.metallic,
-        shading.metallic,
-        0.0,
-        1.0,
-    );
+    observation.check_uniform("shading.exposure", 2, shading.exposure, 0.0, 65_536.0);
+    observation.check_uniform("shading.metallic", 2, shading.metallic, 0.0, 1.0);
     observation.check_range(
         "uniform",
         "shading.output_mode",
@@ -485,15 +326,7 @@ pub(super) fn record_runtime_contract_observation(
         0.0,
         32.0,
     );
-    observation.check_range(
-        "uniform",
-        "shading.roughness",
-        Some(2),
-        shading.roughness,
-        shading.roughness,
-        0.0,
-        1.0,
-    );
+    observation.check_uniform("shading.roughness", 2, shading.roughness, 0.0, 1.0);
 
     observation.check_range(
         "buffer",
@@ -514,15 +347,7 @@ pub(super) fn record_runtime_contract_observation(
         0.0,
         32.0,
     );
-    observation.check_range(
-        "uniform",
-        "debug_push.roughness",
-        Some(7),
-        debug.roughness,
-        debug.roughness,
-        0.0,
-        1.0,
-    );
+    observation.check_uniform("debug_push.roughness", 7, debug.roughness, 0.0, 1.0);
 
     let (min, max) = render_target
         .iter()
@@ -549,11 +374,4 @@ pub(super) fn record_runtime_contract_observation(
 
     crate::core::shader_contract_runtime::record_observation(observation)
         .map_err(crate::core::error::RenderError::render)
-}
-
-fn min_max(values: &[f32]) -> (f32, f32) {
-    values.iter().copied().fold(
-        (f32::INFINITY, f32::NEG_INFINITY),
-        |(min_value, max_value), value| (min_value.min(value), max_value.max(value)),
-    )
 }

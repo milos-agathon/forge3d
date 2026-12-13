@@ -13,7 +13,6 @@ use super::super::*;
 /// Returns `(pt_rgba, raster_rgba, meta)` where both arrays are
 /// `(height, width, 4) uint8` and `meta` is `{"pt": {...}, "raster": {...}}`
 /// with identical camera/light fields for both paths (single scene source).
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (width, height, spp, certificate = None, cache = None))]
 pub(crate) fn render_adjudication_pair(
@@ -28,11 +27,8 @@ pub(crate) fn render_adjudication_pair(
 
     let certificate_capture =
         crate::core::certificate::begin_render_capture("render_adjudication_pair");
-    if width == 0 || height == 0 || spp == 0 {
-        return Err(PyValueError::new_err(
-            "render_adjudication_pair requires width > 0, height > 0, spp > 0",
-        ));
-    }
+    reject_if!(width == 0 || height == 0 || spp == 0 =>
+        PyValueError::new_err("render_adjudication_pair requires width > 0, height > 0, spp > 0"));
 
     let g = crate::core::gpu::try_ctx_generation()?;
     let desc = crate::path_tracing::reference_scene::adjudication_scene();
@@ -69,12 +65,10 @@ pub(crate) fn render_adjudication_pair(
                 })?;
                 let limits = g.device.limits();
                 let capability = crate::core::anamnesis::CapabilityFingerprint {
-                    granted_features: g
-                        .capabilities
-                        .granted_names()
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
+                    granted_features: crate::util::map_collect(
+                        g.capabilities.granted_names().into_iter(),
+                        str::to_string,
+                    ),
                     limits: crate::core::anamnesis::key::device_limits(&limits),
                     backend: format!("{:?}", g.adapter.get_info().backend).to_lowercase(),
                     dx12_compiler: g.dx12_compiler.into(),
@@ -123,17 +117,13 @@ pub(crate) fn render_adjudication_pair(
     let meta = pyo3::types::PyDict::new_bound(py);
     for key in ["pt", "raster"] {
         let sub = pyo3::types::PyDict::new_bound(py);
-        for (name, value) in &fields {
-            sub.set_item(name, value)?;
-        }
+        try_each!((name, value) in &fields => sub.set_item(name, value));
         meta.set_item(key, sub)?;
     }
     let cache_meta = pyo3::types::PyDict::new_bound(py);
-    cache_meta.set_item("hits", cache_report.hits)?;
-    cache_meta.set_item("misses", cache_report.misses)?;
-    cache_meta.set_item("bytes_read", cache_report.bytes_read)?;
-    cache_meta.set_item("bytes_written", cache_report.bytes_written)?;
-    cache_meta.set_item("wall_ms_saved", cache_report.wall_ms_saved)?;
+    set_dict_fields!(cache_meta, cache_report;
+        hits, misses, bytes_read, bytes_written, wall_ms_saved
+    );
     meta.set_item("cache", cache_meta)?;
 
     if !timing.record_into_certificate() {

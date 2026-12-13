@@ -13,6 +13,9 @@ mod tests;
 #[path = "memory_tracker/types.rs"]
 mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use helpers::free_blocks;
+pub(super) use helpers::release_bytes;
 pub use helpers::{
     calculate_compressed_texture_size, calculate_texture_size, is_host_visible_usage,
 };

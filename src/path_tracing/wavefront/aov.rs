@@ -1,3 +1,4 @@
+use crate::core::{gpu_types::DeviceSetup as _, resource_tracker::tracked_updatable_uniform_buffer};
 use super::*;
 
 impl WavefrontScheduler {
@@ -20,16 +21,12 @@ impl WavefrontScheduler {
         encoder.copy_buffer_to_buffer(&self.aov_normal, 0, dst, 0, bytes);
     }
 
-    pub fn aov_depth_buffer(&self) -> &Buffer {
-        &self.aov_depth
-    }
+    field_getters! {
+        pub fn aov_depth_buffer(&self) -> &Buffer = &aov_depth;
 
-    pub fn aov_normal_buffer(&self) -> &Buffer {
-        &self.aov_normal
-    }
+        pub fn aov_normal_buffer(&self) -> &Buffer = &aov_normal;
 
-    pub fn aov_albedo_buffer(&self) -> &Buffer {
-        &self.aov_albedo
+        pub fn aov_albedo_buffer(&self) -> &Buffer = &aov_albedo;
     }
 
     pub fn dispatch_ao_from_aovs(
@@ -41,6 +38,7 @@ impl WavefrontScheduler {
         seed: u32,
         ao_out: &Buffer,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::gpu_types::descriptor;
         #[repr(C)]
         #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
         struct AOUniforms {
@@ -61,28 +59,15 @@ impl WavefrontScheduler {
             seed,
             _pad0: 0,
         };
-        let ubuf = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("ao-uniforms"),
-                contents: bytemuck::bytes_of(&u),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ao-bind-group"),
-            layout: &self.pipelines.ao_bind_group_layout,
-            entries: &[
-                entry(0, &self.aov_depth),
-                entry(1, &self.aov_normal),
-                entry(2, ao_out),
-                entry(3, &ubuf),
-            ],
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("ao-from-aovs-pass"),
-            timestamp_writes: None,
-        });
+        let ubuf =
+            tracked_updatable_uniform_buffer(&self.device, "ao-uniforms", bytemuck::bytes_of(&u))?;
+        let bg = self.device.bind_group("ao-bind-group", &self.pipelines.ao_bind_group_layout, &[
+            entry(0, &self.aov_depth),
+            entry(1, &self.aov_normal),
+            entry(2, ao_out),
+            entry(3, &ubuf),
+        ]);
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("ao-from-aovs-pass"));
         pass.set_pipeline(&self.pipelines.ao_compute);
         pass.set_bind_group(0, &bg, &[]);
         let wg_x = (self.width + 15) / 16;
@@ -93,8 +78,5 @@ impl WavefrontScheduler {
 }
 
 fn entry<'a>(binding: u32, buffer: &'a Buffer) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
+    crate::core::gpu_types::binding::resource(binding, buffer.as_entire_binding())
 }

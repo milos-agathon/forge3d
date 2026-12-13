@@ -1,4 +1,4 @@
-use crate::terrain::tiling::TileId;
+use crate::terrain::tiling::{touch_lru, TileId};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,19 +59,6 @@ impl HeightPageResidency {
         entries
     }
 
-    fn touch(&mut self, id: TileId) {
-        self.lru.retain(|candidate| *candidate != id);
-        self.lru.push_back(id);
-    }
-
-    fn first_free_slot(&self) -> Option<(u32, u32)> {
-        (0..self.tiles_y).find_map(|sy| {
-            (0..self.tiles_x)
-                .find(|sx| !self.slots.values().any(|slot| *slot == (*sx, sy)))
-                .map(|sx| (sx, sy))
-        })
-    }
-
     pub fn evict_lru(&mut self, policy: EvictionPolicy) -> Option<(TileId, (u32, u32))> {
         let candidates = self.lru.len();
         for _ in 0..candidates {
@@ -89,50 +76,38 @@ impl HeightPageResidency {
 
     pub fn place(&mut self, id: TileId, policy: EvictionPolicy) -> Result<Placement, String> {
         if let Some(slot) = self.slot_of(id) {
-            self.touch(id);
+            touch_lru(&mut self.lru, id);
             return Ok(Placement {
                 slot,
                 evicted: None,
                 already_resident: true,
             });
         }
-        if let Some(lod) = self.fixed_lod {
+        let (slot, evicted) = if let Some(lod) = self.fixed_lod {
             if id.lod != lod || id.x >= self.tiles_x || id.y >= self.tiles_y {
                 return Err("tile id is outside fixed height residency".to_string());
             }
-            let slot = (id.x, id.y);
-            self.slots.insert(id, slot);
-            self.touch(id);
-            return Ok(Placement {
-                slot,
-                evicted: None,
-                already_resident: false,
-            });
-        }
-        if let Some(slot) = self.first_free_slot() {
-            self.slots.insert(id, slot);
-            self.touch(id);
-            return Ok(Placement {
-                slot,
-                evicted: None,
-                already_resident: false,
-            });
-        }
-        // A root is always allowed to displace a leaf. A leaf using
-        // PreserveRoot fails atomically when the root is the only candidate.
-        let effective_policy = if id.lod == 0 {
-            EvictionPolicy::Any
+            ((id.x, id.y), None)
+        } else if let Some(slot) = first_free_slot(self.tiles_x, self.tiles_y, &self.slots) {
+            (slot, None)
         } else {
-            policy
-        };
-        let Some((evicted, slot)) = self.evict_lru(effective_policy) else {
-            return Err("height residency has no evictable slot".to_string());
+            // A root is always allowed to displace a leaf. A leaf using
+            // PreserveRoot fails atomically when the root is the only candidate.
+            let effective_policy = if id.lod == 0 {
+                EvictionPolicy::Any
+            } else {
+                policy
+            };
+            let (evicted, slot) = self
+                .evict_lru(effective_policy)
+                .ok_or_else(|| "height residency has no evictable slot".to_string())?;
+            (slot, Some(evicted))
         };
         self.slots.insert(id, slot);
-        self.touch(id);
+        touch_lru(&mut self.lru, id);
         Ok(Placement {
             slot,
-            evicted: Some(evicted),
+            evicted,
             already_resident: false,
         })
     }
@@ -155,9 +130,21 @@ impl HeightPageResidency {
 
     pub fn touch_resolved(&mut self, requested: TileId) -> Option<TileId> {
         let (id, _) = self.resolve(requested)?;
-        self.touch(id);
+        touch_lru(&mut self.lru, id);
         Some(id)
     }
+}
+
+pub(super) fn first_free_slot(
+    tiles_x: u32,
+    tiles_y: u32,
+    slots: &HashMap<TileId, (u32, u32)>,
+) -> Option<(u32, u32)> {
+    (0..tiles_y).find_map(|y| {
+        (0..tiles_x)
+            .find(|&x| !slots.values().any(|slot| *slot == (x, y)))
+            .map(|x| (x, y))
+    })
 }
 
 #[cfg(test)]

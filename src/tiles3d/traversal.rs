@@ -21,27 +21,18 @@ pub struct VisibleTile<'a> {
     pub depth: usize,
 }
 
-/// Tileset traverser for LOD selection
-#[derive(Debug)]
-pub struct TilesetTraverser {
-    /// SSE threshold for refinement (in pixels)
-    pub sse_threshold: f32,
-    /// Maximum depth to traverse
-    pub max_depth: usize,
-    /// SSE computation parameters
-    pub sse_params: SseParams,
-    /// Whether to cull tiles outside frustum
-    pub frustum_cull: bool,
-}
-
-impl Default for TilesetTraverser {
-    fn default() -> Self {
-        Self {
-            sse_threshold: 16.0,
-            max_depth: 32,
-            sse_params: SseParams::default(),
-            frustum_cull: true,
-        }
+settings_with_defaults! {
+    /// Tileset traverser for LOD selection
+    #[derive(Debug)]
+    pub struct TilesetTraverser {
+        /// SSE threshold for refinement (in pixels)
+        pub sse_threshold: f32 = 16.0,
+        /// Maximum depth to traverse
+        pub max_depth: usize = 32,
+        /// SSE computation parameters
+        pub sse_params: SseParams = SseParams::default(),
+        /// Whether to cull tiles outside frustum
+        pub frustum_cull: bool = true,
     }
 }
 
@@ -106,9 +97,7 @@ impl TilesetTraverser {
         depth: usize,
         result: &mut Vec<VisibleTile<'a>>,
     ) {
-        if depth > self.max_depth {
-            return;
-        }
+        return_if!(depth > self.max_depth);
 
         let local_transform = tile.get_transform();
         let world_transform = parent_transform * local_transform;
@@ -134,71 +123,31 @@ impl TilesetTraverser {
         let should_refine =
             depth < self.max_depth && sse > self.sse_threshold && !tile.children.is_empty();
 
-        if should_refine {
-            // Need higher LOD - traverse children
-            match refine {
-                TileRefine::Replace => {
-                    // Children replace parent, don't render this tile
-                    for child in &tile.children {
-                        self.traverse_tile(
-                            child,
-                            world_transform,
-                            refine,
-                            camera_position,
-                            view_proj,
-                            depth + 1,
-                            result,
-                        );
-                    }
-                }
-                TileRefine::Add => {
-                    // Children add to parent, render this tile AND children
-                    if tile.has_content() {
-                        result.push(VisibleTile {
-                            tile,
-                            world_transform,
-                            world_bounds: world_bounds.clone(),
-                            sse,
-                            depth,
-                        });
-                    }
-                    for child in &tile.children {
-                        self.traverse_tile(
-                            child,
-                            world_transform,
-                            refine,
-                            camera_position,
-                            view_proj,
-                            depth + 1,
-                            result,
-                        );
-                    }
-                }
+        // Additive refinement keeps the parent. Replacement visits its children only.
+        if (!should_refine || refine == TileRefine::Add) && tile.has_content() {
+            result.push(VisibleTile {
+                tile,
+                world_transform,
+                world_bounds,
+                sse,
+                depth,
+            });
+            if !should_refine {
+                return;
             }
-        } else {
-            // SSE is acceptable, render this tile (if it has content)
-            if tile.has_content() {
-                result.push(VisibleTile {
-                    tile,
-                    world_transform,
-                    world_bounds,
-                    sse,
-                    depth,
-                });
-            } else if !tile.children.is_empty() {
-                // Empty tile with children - must render children
-                for child in &tile.children {
-                    self.traverse_tile(
-                        child,
-                        world_transform,
-                        refine,
-                        camera_position,
-                        view_proj,
-                        depth + 1,
-                        result,
-                    );
-                }
-            }
+        }
+
+        // A tile without content may still have renderable descendants.
+        for child in &tile.children {
+            self.traverse_tile(
+                child,
+                world_transform,
+                refine,
+                camera_position,
+                view_proj,
+                depth + 1,
+                result,
+            );
         }
     }
 
@@ -282,29 +231,8 @@ mod tests {
 
     #[test]
     fn test_visible_tiles_decreases_with_sse() {
-        let json = r#"{
-            "asset": { "version": "1.0" },
-            "geometricError": 500.0,
-            "root": {
-                "boundingVolume": { "sphere": [0, 0, 0, 100] },
-                "geometricError": 100.0,
-                "content": { "uri": "root.b3dm" },
-                "children": [
-                    {
-                        "boundingVolume": { "sphere": [-50, 0, 0, 50] },
-                        "geometricError": 10.0,
-                        "content": { "uri": "tile1.b3dm" }
-                    },
-                    {
-                        "boundingVolume": { "sphere": [50, 0, 0, 50] },
-                        "geometricError": 10.0,
-                        "content": { "uri": "tile2.b3dm" }
-                    }
-                ]
-            }
-        }"#;
-
-        let tileset = Tileset::from_json(json, PathBuf::from(".")).unwrap();
+        let tileset =
+            super::super::tileset::branching_tileset(PathBuf::from("."), Some("root.b3dm"));
         let camera = DVec3::new(0.0, 0.0, 500.0);
 
         // Low SSE threshold -> more tiles (refined)

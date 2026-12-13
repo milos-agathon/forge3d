@@ -23,9 +23,8 @@ impl PbrPipelineWithShadows {
     }
 
     pub(super) fn rebuild_shadow_resources(&mut self, device: &Device) {
-        let manager = match ShadowManager::new(device, self.shadow_config.clone()) {
-            Ok(manager) => manager,
-            Err(e) => {
+        let manager = value_or!(
+            ShadowManager::new(device, self.shadow_config.clone()), manager, e => {
                 log::error!(target: "pbr.shadow", "failed to rebuild shadow resources: {e}");
                 crate::core::degradation::record_degradation(
                     "allocation_fallback",
@@ -33,23 +32,21 @@ impl PbrPipelineWithShadows {
                     "shadow resources not rebuilt; PBR pipeline renders without shadows",
                 );
                 return;
-            }
-        };
+            },
+        );
         self.shadow_config = manager.config().clone();
         let layout = manager.create_bind_group_layout(device);
         self.shadow_bind_group = None;
         self.shadow_bind_group_layout = Some(layout);
         self.shadow_manager = Some(manager);
-        self.render_pipeline = None;
-        self.pipeline_format = None;
+        assign_fields!(self; value None => render_pipeline, pipeline_format);
     }
 
     pub(super) fn drop_shadow_resources(&mut self) {
-        self.shadow_manager = None;
-        self.shadow_bind_group = None;
-        self.shadow_bind_group_layout = None;
-        self.render_pipeline = None;
-        self.pipeline_format = None;
+        assign_fields!(self; value None =>
+            shadow_manager, shadow_bind_group, shadow_bind_group_layout, render_pipeline,
+            pipeline_format,
+        );
     }
 }
 

@@ -1,38 +1,21 @@
 impl Scene {
     pub(super) fn rebuild_msaa_state(&mut self) -> Result<(), String> {
         let _allocation_scope = self.allocation_owner.activate();
-        let g = self.gpu_generation.checked_lease().map_err(|e| e.to_string())?;
-        let depth_format = if self.sample_count > 1 {
-            Some(wgpu::TextureFormat::Depth32Float)
-        } else {
-            None
-        };
+        let g = self.gpu_generation.checked_lease().map_err(crate::core::error::error_string)?;
+        let depth_format = option_if!(self.sample_count > 1 => wgpu::TextureFormat::Depth32Float);
 
         let (color, color_view) =
             create_color_texture(&g.device, self.width, self.height).map_err(|e| e.to_string())?;
         let (normal, normal_view) =
             create_normal_texture(&g.device, self.width, self.height).map_err(|e| e.to_string())?;
-        let (msaa_color, msaa_view) =
+        let [(msaa_color, msaa_view), (msaa_normal, msaa_normal_view), (depth, depth_view)] =
             create_msaa_targets(&g.device, self.width, self.height, self.sample_count)
                 .map_err(|e| e.to_string())?;
-        let (msaa_normal, msaa_normal_view) =
-            create_msaa_normal_targets(&g.device, self.width, self.height, self.sample_count)
-                .map_err(|e| e.to_string())?;
-        let (depth, depth_view) =
-            create_depth_target(&g.device, self.width, self.height, self.sample_count)
-                .map_err(|e| e.to_string())?;
 
-        self.depth = depth;
-        self.depth_view = depth_view;
-
-        self.color = color;
-        self.color_view = color_view;
-        self.normal = normal;
-        self.normal_view = normal_view;
-        self.msaa_color = msaa_color;
-        self.msaa_view = msaa_view;
-        self.msaa_normal = msaa_normal;
-        self.msaa_normal_view = msaa_normal_view;
+        assign_fields!(self; locals =>
+            depth, depth_view, color, color_view, normal, normal_view, msaa_color, msaa_view,
+            msaa_normal, msaa_normal_view,
+        );
         self.ssao
             .resize(
                 &g.device,
@@ -58,9 +41,8 @@ impl Scene {
         );
 
         self.bg0_globals = self.tp.make_bg_globals(&g.device, &self.ubo);
-        if let (Some(ref view), Some(ref sampler)) = (&self.height_view, &self.height_sampler) {
-            self.bg1_height = self.tp.make_bg_height(&g.device, view, sampler);
-        }
+        apply_if!(let (Some(ref view), Some(ref sampler)) = (&self.height_view, &self.height_sampler) =>
+            self.bg1_height = self.tp.make_bg_height(&g.device, view, sampler));
         self.bg2_lut = self
             .tp
             .make_bg_lut(&g.device, &self.colormap.view, &self.colormap.sampler);
@@ -76,9 +58,8 @@ impl Scene {
             )
             .map_err(|e| e)?;
 
-        if let Some(ref mut renderer) = self.reflection_renderer {
-            renderer.create_bind_group(&g.device, &self.tp.bgl_reflection);
-        }
+        apply_if!(let Some(ref mut renderer) = self.reflection_renderer =>
+            renderer.create_bind_group(&g.device, &self.tp.bgl_reflection));
 
         // Recreate native overlay bind group with current overlay/height views
         if let Some(ref mut ov) = self.overlay_renderer {
@@ -92,16 +73,7 @@ impl Scene {
                 .resize(&g.device, self.width, self.height)
                 .map_err(|e| e.to_string())?;
             if let Some(ref depth_view) = self.depth_view {
-                let color_storage_view = self.color.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("scene-color-storage"),
-                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    aspect: wgpu::TextureAspect::All,
-                    base_mip_level: 0,
-                    mip_level_count: None,
-                    base_array_layer: 0,
-                    array_layer_count: None,
-                });
+                let color_storage_view = color_storage_view(&self.color);
                 renderer.create_bind_group(
                     &g.device,
                     &self.color_view,
@@ -124,4 +96,3 @@ impl Scene {
 
     // B8: Render clouds
 }
-

@@ -15,23 +15,6 @@ pub(super) struct ScreenRenderFlags {
     pub(super) needs_denoise: bool,
 }
 
-pub(super) struct ScreenRenderState {
-    pub(super) view_mat: glam::Mat4,
-    pub(super) proj: glam::Mat4,
-    pub(super) view_proj: glam::Mat4,
-    pub(super) view_proj_array: [[f32; 4]; 4],
-    pub(super) sun_dir: glam::Vec3,
-    pub(super) eye: glam::Vec3,
-    pub(super) render_origin_span: [f32; 4],
-    pub(super) h_range: f32,
-    pub(super) shader_z_scale: f32,
-    /// Clip planes of the frame camera (depth linearisation in effects).
-    pub(super) near: f32,
-    pub(super) far: f32,
-    pub(super) vo_sun_dir: [f32; 3],
-    pub(super) vo_lighting: [f32; 4],
-}
-
 impl ViewerTerrainScene {
     pub fn render(
         &mut self,
@@ -42,38 +25,41 @@ impl ViewerTerrainScene {
         selected_feature_id: u32,
         frame: crate::viewer::viewer_types::FrameCamera,
     ) -> bool {
-        if self.terrain.is_none() {
-            return false;
-        }
+        return_if!(self.terrain.is_none() => false);
 
-        let flags = match self.prepare_screen_resources(width, height) {
-            Ok(flags) => flags,
-            Err(err) => {
+        let flags = value_or!(
+            self.prepare_screen_resources(width, height), flags, err => {
                 if self.canonical_media.is_some() {
                     self.canonical_media_render_error =
                         Some(format!("media_prepare_failed: {err:#}"));
                 }
                 eprintln!("[terrain] screen resource preparation failed: {err:#}");
                 return false;
-            }
-        };
-        let state = match self.build_screen_render_state(encoder, width, height, &flags, frame) {
-            Ok(state) => state,
-            Err(error) => {
+            },
+        );
+        let state = value_or!(
+            self.build_screen_render_state(encoder, width, height, &flags, frame), state, error => {
                 self.canonical_media_render_error =
                     Some(format!("media_prepare_failed: {error:#}"));
                 return false;
-            }
-        };
+            },
+        );
 
-        let has_vector_overlays = self.prepare_screen_overlays();
+        let overlays = self
+            .prepare_vector_overlays(OverlayTarget::Screen)
+            .then_some(vector_layers::OverlayFrame {
+                view_proj: state.view_proj_array,
+                sun_dir: state.vo_sun_dir,
+                lighting: state.vo_lighting,
+                render_origin_span: state.render_origin_span,
+                selected_feature_id,
+            });
         self.render_screen_scene_path(
             encoder,
             view,
-            selected_feature_id,
             &flags,
             &state,
-            has_vector_overlays,
+            overlays.as_ref(),
         );
         if let Err(error) = self.apply_screen_effects(encoder, view, width, height, &flags, &state)
         {

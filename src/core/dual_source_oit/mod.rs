@@ -18,6 +18,12 @@ pub enum DualSourceOITMode {
     Automatic,
 }
 
+impl DualSourceOITMode {
+    fn supported(dual_source_supported: bool) -> Self {
+        select_value!(dual_source_supported => Self::DualSource; otherwise Self::WBOITFallback)
+    }
+}
+
 /// Quality settings for dual-source OIT
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DualSourceOITQuality {
@@ -27,45 +33,27 @@ pub enum DualSourceOITQuality {
     Ultra,
 }
 
-/// Dual-source OIT uniforms matching WGSL layout
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct DualSourceOITUniforms {
-    pub alpha_correction: f32,
-    pub depth_weight_scale: f32,
-    pub max_fragments: f32,
-    pub premultiply_factor: f32,
-}
-
-impl Default for DualSourceOITUniforms {
-    fn default() -> Self {
-        Self {
-            alpha_correction: 1.0,
-            depth_weight_scale: 1.0,
-            max_fragments: 8.0,
-            premultiply_factor: 1.0,
-        }
+settings_with_defaults! {
+    /// Dual-source OIT uniforms matching WGSL layout
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct DualSourceOITUniforms {
+        pub alpha_correction: f32 = 1.0,
+        pub depth_weight_scale: f32 = 1.0,
+        pub max_fragments: f32 = 8.0,
+        pub premultiply_factor: f32 = 1.0,
     }
 }
 
-/// Composition uniforms for final blending
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct DualSourceComposeUniforms {
-    pub use_dual_source: u32,
-    pub tone_mapping_mode: u32,
-    pub exposure: f32,
-    pub gamma: f32,
-}
-
-impl Default for DualSourceComposeUniforms {
-    fn default() -> Self {
-        Self {
-            use_dual_source: 0,
-            tone_mapping_mode: 1,
-            exposure: 0.0,
-            gamma: 2.2,
-        }
+settings_with_defaults! {
+    /// Composition uniforms for final blending
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct DualSourceComposeUniforms {
+        pub use_dual_source: u32 = 0,
+        pub tone_mapping_mode: u32 = 1,
+        pub exposure: f32 = 0.0,
+        pub gamma: f32 = 2.2,
     }
 }
 

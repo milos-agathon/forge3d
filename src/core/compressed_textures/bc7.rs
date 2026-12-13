@@ -9,73 +9,23 @@ const BLOCK_BYTES: usize = 16;
 const WEIGHTS: [u16; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 pub fn encode_bc7_rgba8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("BC7 dimensions must be non-zero".to_string());
-    }
+    reject_if!(width == 0 || height == 0 => "BC7 dimensions must be non-zero".to_string());
     let expected = width as usize * height as usize * 4;
-    if data.len() != expected {
-        return Err(format!(
-            "BC7 input mismatch: got {} bytes, expected {expected}",
-            data.len()
-        ));
-    }
-    let blocks_x = width.div_ceil(4);
-    let blocks_y = height.div_ceil(4);
-    let mut encoded = Vec::with_capacity((blocks_x * blocks_y) as usize * BLOCK_BYTES);
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let mut pixels = [[0u8; 4]; 16];
-            for local_y in 0..4 {
-                for local_x in 0..4 {
-                    let x = (block_x * 4 + local_x).min(width - 1);
-                    let y = (block_y * 4 + local_y).min(height - 1);
-                    let offset = ((y * width + x) * 4) as usize;
-                    pixels[(local_y * 4 + local_x) as usize]
-                        .copy_from_slice(&data[offset..offset + 4]);
-                }
-            }
-            encoded.extend_from_slice(&encode_block(&pixels));
-        }
-    }
-    Ok(encoded)
+    reject_if!(data.len() != expected =>
+        format!("BC7 input mismatch: got {} bytes, expected {expected}", data.len()));
+    Ok(super::encode_blocks(
+        width,
+        height,
+        |x, y| {
+            let offset = ((y * width + x) * 4) as usize;
+            data[offset..offset + 4].try_into().expect("RGBA texel")
+        },
+        encode_block,
+    ))
 }
 
 pub fn decode_bc7_rgba8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("BC7 dimensions must be non-zero".to_string());
-    }
-    let blocks_x = width.div_ceil(4);
-    let blocks_y = height.div_ceil(4);
-    let expected = (blocks_x * blocks_y) as usize * BLOCK_BYTES;
-    if data.len() != expected {
-        return Err(format!(
-            "BC7 block payload mismatch: got {} bytes, expected {expected}",
-            data.len()
-        ));
-    }
-    let mut decoded = vec![0u8; width as usize * height as usize * 4];
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let offset = ((block_y * blocks_x + block_x) as usize) * BLOCK_BYTES;
-            let pixels = decode_block(
-                data[offset..offset + BLOCK_BYTES]
-                    .try_into()
-                    .expect("BC7 block slice"),
-            )?;
-            for local_y in 0..4 {
-                for local_x in 0..4 {
-                    let x = block_x * 4 + local_x;
-                    let y = block_y * 4 + local_y;
-                    if x < width && y < height {
-                        let dst = ((y * width + x) * 4) as usize;
-                        decoded[dst..dst + 4]
-                            .copy_from_slice(&pixels[(local_y * 4 + local_x) as usize]);
-                    }
-                }
-            }
-        }
-    }
-    Ok(decoded)
+    super::decode_blocks(data, width, height, "BC7", decode_block)
 }
 
 #[cfg(test)]
@@ -162,9 +112,8 @@ fn decode_block(block: &[u8; BLOCK_BYTES]) -> Result<[[u8; 4]; 16], String> {
         bits: u128::from_le_bytes(*block),
         position: 0,
     };
-    if reader.read(6) != 0 || reader.read(1) != 1 {
-        return Err("BC7 decoder supports deterministic mode-6 blocks only".to_string());
-    }
+    reject_if!(reader.read(6) != 0 || reader.read(1) != 1 =>
+        "BC7 decoder supports deterministic mode-6 blocks only".to_string());
     let mut quant0 = [0u8; 4];
     let mut quant1 = [0u8; 4];
     for channel in 0..4 {
@@ -185,9 +134,7 @@ fn decode_block(block: &[u8; BLOCK_BYTES]) -> Result<[[u8; 4]; 16], String> {
 }
 
 fn principal_endpoints(pixels: &[[u8; 4]; 16]) -> ([u8; 4], [u8; 4]) {
-    if pixels.iter().all(|pixel| pixel == &pixels[0]) {
-        return (pixels[0], pixels[0]);
-    }
+    return_if!(pixels.iter().all(|pixel| pixel == &pixels[0]) => (pixels[0], pixels[0]));
     let mut mean = [0.0f32; 4];
     for pixel in pixels {
         for channel in 0..4 {
@@ -198,10 +145,8 @@ fn principal_endpoints(pixels: &[[u8; 4]; 16]) -> ([u8; 4], [u8; 4]) {
     for pixel in pixels {
         let delta =
             std::array::from_fn::<_, 4, _>(|channel| f32::from(pixel[channel]) - mean[channel]);
-        for row in 0..4 {
-            for column in 0..4 {
-                covariance[row][column] += delta[row] * delta[column];
-            }
+        for (row, column) in crate::util::grid_indices(0..4, 0..4) {
+            covariance[row][column] += delta[row] * delta[column];
         }
     }
     let mut axis = [0.5f32; 4];
@@ -212,9 +157,7 @@ fn principal_endpoints(pixels: &[[u8; 4]; 16]) -> ([u8; 4], [u8; 4]) {
                 .sum::<f32>()
         });
         let length = next.iter().map(|value| value * value).sum::<f32>().sqrt();
-        if length <= f32::EPSILON {
-            break;
-        }
+        break_if!(length <= f32::EPSILON);
         axis = next.map(|value| value / length);
     }
     let mut min_projection = f32::INFINITY;
@@ -251,11 +194,7 @@ fn quantize_endpoint(endpoint: [u8; 4]) -> ([u8; 4], u8) {
     };
     let zero = candidate(0);
     let one = candidate(1);
-    if zero.1 <= one.1 {
-        (zero.0, 0)
-    } else {
-        (one.0, 1)
-    }
+    select_value!(zero.1 <= one.1 => (zero.0, 0); otherwise (one.0, 1))
 }
 
 fn choose_indices(pixels: &[[u8; 4]; 16], endpoint0: [u8; 4], endpoint1: [u8; 4]) -> [u8; 16] {

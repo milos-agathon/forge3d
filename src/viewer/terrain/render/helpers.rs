@@ -1,8 +1,12 @@
+use crate::core::error::OrError as _;
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, RenderPassExt as _};
+use crate::core::gpu_types::descriptor::{cube_view_descriptor, labeled_view_descriptor};
 use super::*;
 use crate::core::ibl::{IBLQuality, IBLRenderer};
-use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_texture};
+use crate::core::resource_tracker::{tracked_sampled_texel, tracked_empty_uniform_buffer};
 use crate::viewer::terrain::overlay::OverlayStack;
 use half::f16;
+use glam::Vec3;
 
 impl ViewerTerrainScene {
     #[allow(clippy::too_many_arguments)]
@@ -17,22 +21,8 @@ impl ViewerTerrainScene {
         render_origin_span: [f32; 4],
         z_scale: f32,
     ) -> anyhow::Result<()> {
-        let Some(medium) = self.canonical_media.clone() else {
-            return Ok(());
-        };
-        let mut pass = self.canonical_media_pass.take().map_or_else(
-            || {
-                crate::terrain::realtime_media::ViewerMediaPass::new(
-                    self.device.as_ref(),
-                    self.queue.as_ref(),
-                    viewport,
-                    medium,
-                    self.canonical_media_version,
-                    self.canonical_media_options,
-                )
-            },
-            Ok,
-        )?;
+        let_or!(Some(medium) = self.canonical_media.clone() => return Ok(()));
+        let mut pass = self.take_viewer_media_pass(viewport, medium)?;
         let result: anyhow::Result<()> = (|| {
             pass.prepare_viewer_frame(
                 self.queue.as_ref(),
@@ -42,23 +32,10 @@ impl ViewerTerrainScene {
                 far,
                 sun_direction,
             )?;
-            let terrain = self
-                .terrain
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("canonical media requires loaded terrain"))?;
-            pass.prepare_viewer_terrain_trace(
-                self.device.as_ref(),
-                self.queue.as_ref(),
-                self.adapter.as_ref(),
-                viewport,
-                &terrain.heightmap,
-                terrain.dimensions,
-                [render_origin_span[0], render_origin_span[1]],
-                [render_origin_span[2], render_origin_span[3]],
-                terrain.domain.0,
-                terrain.height_range(),
-                z_scale,
-                terrain.revision,
+            let terrain = self.terrain.as_ref()
+                .or_failure("canonical media requires loaded terrain")?;
+            self.prepare_viewer_media_trace(
+                &mut pass, terrain, viewport, render_origin_span, z_scale,
             )?;
             pass.prepare_surface_cloudlight(
                 self.device.as_ref(), self.queue.as_ref(), [terrain.sun_intensity; 3],
@@ -109,181 +86,75 @@ impl ViewerTerrainScene {
     }
 
     fn ensure_media_light_transmittance_fallback(&mut self) -> anyhow::Result<()> {
-        if self.media_light_transmittance_fallback.is_some() {
-            return Ok(());
-        }
-        let texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.media_light_transmittance_fallback"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        use crate::core::gpu_types::extent_2d;
+        return_if!(self.media_light_transmittance_fallback.is_some() => Ok(()));
+        let texture = self.device.tracked_sampled_upload(
+            "terrain_viewer.media_light_transmittance_fallback",
+            (extent_2d(1, 1), wgpu::TextureDimension::D3), wgpu::TextureFormat::Rgba16Float,
         )?;
         let one = half::f16::ONE.to_bits();
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&[one, one, one, one]),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
+        self.queue.write_image_2d(&texture, bytemuck::cast_slice(&[one, one, one, one]), 8, 1, 1);
         self.media_light_transmittance_fallback_view =
-            Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            Some(texture.default_view());
         self.media_light_transmittance_fallback = Some(texture);
         Ok(())
     }
 
     fn clear_terrain_ibl(&mut self) {
-        self.terrain_ibl_renderer = None;
-        self.terrain_ibl_hdr_path = None;
-        self.terrain_ibl_specular_view = None;
-        self.terrain_ibl_irradiance_view = None;
-        self.terrain_ibl_brdf_view = None;
+        assign_fields!(self; value None =>
+            terrain_ibl_renderer, terrain_ibl_hdr_path, terrain_ibl_specular_view,
+            terrain_ibl_irradiance_view, terrain_ibl_brdf_view,
+        );
         self.terrain_ibl_specular_mip_count = 1;
     }
 
     fn ensure_terrain_ibl_sampler(&mut self) {
-        if self.terrain_ibl_sampler.is_none() {
-            self.terrain_ibl_sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("terrain_viewer_pbr.ibl_sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }));
-        }
+        use crate::core::gpu_types::descriptor;
+        apply_if!(self.terrain_ibl_sampler.is_none() =>
+            self.terrain_ibl_sampler = Some(self.device.create_sampler(&descriptor::linear_sampler(
+                "terrain_viewer_pbr.ibl_sampler",
+                wgpu::FilterMode::Linear,
+            ))));
     }
 
     fn ensure_terrain_ibl_fallback_resources(&mut self) -> anyhow::Result<()> {
         self.ensure_terrain_ibl_sampler();
 
         if self.terrain_ibl_fallback_cube.is_none() {
-            let cube = tracked_create_texture(
-                &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("terrain_viewer_pbr.ibl_fallback_cube"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 6,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
+            let cube = self.device.tracked_sampled_upload(
+                "terrain_viewer_pbr.ibl_fallback_cube",
+                (crate::core::texture_layout::extent_3d(1, 1, 6), wgpu::TextureDimension::D2),
+                wgpu::TextureFormat::Rgba16Float,
             )?;
             let zero = f16::from_f32(0.0).to_bits();
             let one = f16::from_f32(1.0).to_bits();
             let mut texels = Vec::with_capacity(24);
-            for _ in 0..6 {
-                texels.extend_from_slice(&[zero, zero, zero, one]);
-            }
-            self.queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &cube,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&texels),
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(8),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 6,
-                },
+            extend_slices!(texels, for _ in 0..6 => &[zero, zero, zero, one]);
+            self.queue.write_image(
+                &cube, bytemuck::cast_slice(&texels),
+                8, crate::core::texture_layout::extent_3d(1, 1, 6),
             );
             self.terrain_ibl_fallback_cube_view =
-                Some(cube.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("terrain_viewer_pbr.ibl_fallback_cube_view"),
-                    format: Some(wgpu::TextureFormat::Rgba16Float),
-                    dimension: Some(wgpu::TextureViewDimension::Cube),
-                    aspect: wgpu::TextureAspect::All,
-                    base_mip_level: 0,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: Some(6),
-                }));
+                Some(cube.create_view(&cube_view_descriptor(
+                    "terrain_viewer_pbr.ibl_fallback_cube_view",
+                    wgpu::TextureFormat::Rgba16Float,
+                    Some(1),
+                )));
             self.terrain_ibl_fallback_cube = Some(cube);
         }
 
         if self.terrain_ibl_fallback_brdf.is_none() {
-            let brdf = tracked_create_texture(
-                &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("terrain_viewer_pbr.ibl_fallback_brdf"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
+            let brdf = self.device.tracked_sampled_upload(
+                "terrain_viewer_pbr.ibl_fallback_brdf", [1, 1], wgpu::TextureFormat::Rgba16Float,
             )?;
             let zero = f16::from_f32(0.0).to_bits();
             let one = f16::from_f32(1.0).to_bits();
             let texels = [zero, zero, zero, one];
-            self.queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &brdf,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&texels),
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(8),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
+            self.queue.write_image_2d(&brdf, bytemuck::cast_slice(&texels), 8, 1, 1);
             self.terrain_ibl_fallback_brdf_view =
-                Some(brdf.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("terrain_viewer_pbr.ibl_fallback_brdf_view"),
-                    ..Default::default()
-                }));
+                Some(brdf.create_view(&labeled_view_descriptor(
+                    "terrain_viewer_pbr.ibl_fallback_brdf_view",
+                )));
             self.terrain_ibl_fallback_brdf = Some(brdf);
         }
         Ok(())
@@ -307,36 +178,25 @@ impl ViewerTerrainScene {
             .map_err(anyhow::Error::msg)?;
 
         let (irr_tex, spec_tex, brdf_tex) = ibl.textures();
-        let irr_tex = irr_tex.ok_or_else(|| anyhow::anyhow!("missing irradiance cube map"))?;
-        let spec_tex = spec_tex.ok_or_else(|| anyhow::anyhow!("missing specular cube map"))?;
-        let brdf_tex = brdf_tex.ok_or_else(|| anyhow::anyhow!("missing BRDF LUT"))?;
+        let irr_tex = irr_tex.or_failure("missing irradiance cube map")?;
+        let spec_tex = spec_tex.or_failure("missing specular cube map")?;
+        let brdf_tex = brdf_tex.or_failure("missing BRDF LUT")?;
         let specular_mip_count = quality.specular_mip_levels();
 
-        self.terrain_ibl_specular_view = Some(spec_tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain_viewer_pbr.ibl_specular_view"),
-            format: Some(wgpu::TextureFormat::Rgba16Float),
-            dimension: Some(wgpu::TextureViewDimension::Cube),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(specular_mip_count),
-            base_array_layer: 0,
-            array_layer_count: Some(6),
-        }));
+        self.terrain_ibl_specular_view = Some(spec_tex.create_view(&cube_view_descriptor(
+            "terrain_viewer_pbr.ibl_specular_view",
+            wgpu::TextureFormat::Rgba16Float,
+            Some(specular_mip_count),
+        )));
         self.terrain_ibl_irradiance_view =
-            Some(irr_tex.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("terrain_viewer_pbr.ibl_irradiance_view"),
-                format: Some(wgpu::TextureFormat::Rgba16Float),
-                dimension: Some(wgpu::TextureViewDimension::Cube),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(6),
-            }));
-        self.terrain_ibl_brdf_view = Some(brdf_tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("terrain_viewer_pbr.ibl_brdf_view"),
-            ..Default::default()
-        }));
+            Some(irr_tex.create_view(&cube_view_descriptor(
+                "terrain_viewer_pbr.ibl_irradiance_view",
+                wgpu::TextureFormat::Rgba16Float,
+                Some(1),
+            )));
+        self.terrain_ibl_brdf_view = Some(brdf_tex.create_view(&labeled_view_descriptor(
+            "terrain_viewer_pbr.ibl_brdf_view",
+        )));
         self.terrain_ibl_specular_mip_count = specular_mip_count;
         self.terrain_ibl_hdr_path = Some(path.to_path_buf());
         self.terrain_ibl_renderer = Some(ibl);
@@ -368,12 +228,74 @@ impl ViewerTerrainScene {
                 }
             }
             None => {
-                if self.terrain_ibl_renderer.is_some() || self.terrain_ibl_hdr_path.is_some() {
-                    self.clear_terrain_ibl();
-                }
+                apply_if!(self.terrain_ibl_renderer.is_some() || self.terrain_ibl_hdr_path.is_some() =>
+                    self.clear_terrain_ibl());
             }
         }
         Ok(())
+    }
+
+    pub(super) fn encode_terrain_mesh_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        class_id_view: Option<&wgpu::TextureView>,
+        use_pbr: bool,
+        label: &str,
+    ) {
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
+        let terrain = self.terrain.as_ref().unwrap();
+        let bg = if self.canonical_media.is_some() {
+            crate::viewer::terrain::post_process::linear_hdr_for_display(terrain.background_color)
+        } else {
+            terrain.background_color
+        };
+        let color_attachments = [
+            Some(color_attachment(
+                color_view,
+                wgpu::LoadOp::Clear(crate::core::gpu_types::descriptor::rgb(
+                    bg[0] as f64, bg[1] as f64, bg[2] as f64,
+                )),
+            )),
+            class_id_view.map(|view| {
+                color_attachment(view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+            }),
+        ];
+        let mut pass = encoder.render_pass(
+            label, &color_attachments[..if class_id_view.is_some() { 2 } else { 1 }],
+            Some(depth_attachment(depth_view, wgpu::LoadOp::Clear(1.0))),
+        );
+
+        self.draw_terrain_mesh(&mut pass, terrain, use_pbr, class_id_view.is_some());
+    }
+
+    pub(super) fn draw_terrain_mesh<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        terrain: &'pass crate::viewer::terrain::scene::ViewerTerrainData,
+        use_pbr: bool,
+        class_id: bool,
+    ) {
+        if let Some(pbr_bind_group) = self.pbr_bind_group.as_ref().filter(|_| use_pbr) {
+            let pipeline = if class_id {
+                &self
+                    .class_id_pipeline
+                    .as_ref()
+                    .expect("class-ID pipeline was prepared")
+                    .1
+            } else {
+                self.pbr_pipeline.as_ref().unwrap()
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, pbr_bind_group, &[]);
+        } else {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &terrain.bind_group, &[]);
+        }
+        pass.set_vertex_buffer(0, terrain.vertex_buffer.slice(..));
+        pass.set_index_buffer(terrain.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..terrain.index_count, 0, 0..1);
     }
 
     pub(super) fn terrain_ibl_uniform_params(&self) -> [f32; 4] {
@@ -399,49 +321,33 @@ impl ViewerTerrainScene {
         &mut self,
         uniforms: &TerrainPbrUniforms,
     ) -> anyhow::Result<()> {
+        use crate::core::gpu_types::{descriptor, binding};
         // Ensure fallback texture exists first (before any borrows)
-        self.ensure_fallback_texture()?;
+        self.ensure_fallback_texture("terrain_viewer.fallback_texture")?;
         self.ensure_terrain_ibl_resources()?;
         self.ensure_media_light_transmittance_fallback()?;
 
         // Early return checks
-        if self.pbr_bind_group_layout.is_none() || self.terrain.is_none() {
-            return Ok(());
-        }
+        return_if!(self.pbr_bind_group_layout.is_none() || self.terrain.is_none() => Ok(()));
 
         // Create or update uniform buffer
-        if self.pbr_uniform_buffer.is_none() {
-            self.pbr_uniform_buffer = Some(tracked_create_buffer(
+        apply_if!(self.pbr_uniform_buffer.is_none() =>
+            self.pbr_uniform_buffer = Some(tracked_empty_uniform_buffer::<TerrainPbrUniforms>(
                 &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("terrain_viewer_pbr.uniform_buffer"),
-                    size: std::mem::size_of::<TerrainPbrUniforms>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?);
-        }
+                "terrain_viewer_pbr.uniform_buffer",
+            )?));
 
         // Recreate bind group
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain_viewer_pbr.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer_pbr.sampler"));
 
         // Ensure overlay stack exists with fallback texture BEFORE borrowing other fields
-        if self.overlay_stack.is_none() {
-            self.overlay_stack = Some(OverlayStack::new(self.device.clone(), self.queue.clone()));
-        }
+        apply_if!(self.overlay_stack.is_none() =>
+            self.overlay_stack = Some(OverlayStack::new(self.device.clone(), self.queue.clone())));
         // Rebuild overlay composite if dirty, then ensure fallback exists
         if let Some(ref mut stack) = self.overlay_stack {
             if stack.is_dirty() {
-                if let Some(ref terrain) = self.terrain {
-                    stack.build_composite(terrain.dimensions.0, terrain.dimensions.1)?;
-                }
+                apply_if!(let Some(ref terrain) = self.terrain =>
+                    stack.build_composite(terrain.dimensions.0, terrain.dimensions.1)?);
             }
             stack.ensure_fallback_texture()?;
             stack.ensure_categorical_fallback()?;
@@ -471,9 +377,8 @@ impl ViewerTerrainScene {
         let ibl_sampler = self.terrain_ibl_sampler.as_ref().unwrap();
         let media_light_transmittance_view = match self.canonical_media_pass.as_ref() {
             Some(pass) => pass.light_transmittance_view(),
-            None => self.media_light_transmittance_fallback
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("media transmittance fallback is unavailable"))?
+            None => self.media_light_transmittance_fallback.as_ref()
+                .or_failure("media transmittance fallback is unavailable")?
                     .create_view(&wgpu::TextureViewDescriptor::default()),
         };
         let media_cloudlight_view = self.canonical_media_pass.as_ref()
@@ -497,18 +402,16 @@ impl ViewerTerrainScene {
             uniforms.categorical_opacity = bindings.opacity;
             uniforms.categorical_enabled = 1.0;
         }
-        if let Some(ref buf) = self.pbr_uniform_buffer {
-            self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
-        }
+        apply_if!(let Some(ref buf) = self.pbr_uniform_buffer =>
+            self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms)));
         // FORGE3D_TERRAIN_DRAPE_LINEAR=1 keeps the overlay's bilinear sampler in the
         // preserve-colours path (antialiased class edges; default stays nearest).
         let drape_linear = std::env::var("FORGE3D_TERRAIN_DRAPE_LINEAR")
             .map(|v| matches!(v.trim(), "1" | "true" | "on"))
             .unwrap_or(false);
-        let overlay_sampler = if self.pbr_config.overlay.preserve_colors && !drape_linear {
-            &sampler
-        } else {
-            overlay_stack.sampler()
+        let overlay_sampler = select_value! {
+            self.pbr_config.overlay.preserve_colors && !drape_linear => &sampler;
+            otherwise overlay_stack.sampler(),
         };
 
         // Get CSM shadow resources - create fallbacks if they don't exist
@@ -530,16 +433,8 @@ impl ViewerTerrainScene {
         // Let's use the one we created above 'sampler' which is Linear/Nearest/Clamp.
         // Or better, creating a dedicated one matching CSM requirements.
 
-        let moment_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("csm.moment.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let moment_sampler =
+            self.device.linear_sampler("csm.moment.sampler", wgpu::FilterMode::Nearest);
 
         let csm_buffer = if let Some(buf) = &self.csm_uniform_buffer {
             buf
@@ -564,9 +459,7 @@ impl ViewerTerrainScene {
             // Copy uniforms from CSM renderer (populated by render_shadow_passes)
             let mut u = csm.uniforms;
             u.technique = technique.as_u32();
-            if !shadows_enabled {
-                u.cascade_count = 0;
-            }
+            apply_if!(!shadows_enabled => u.cascade_count = 0);
             u.pcf_kernel_size = match technique {
                 ShadowTechnique::Hard => 1,
                 ShadowTechnique::PCSS => 5,
@@ -623,151 +516,77 @@ impl ViewerTerrainScene {
                 );
             }
         });
-        self.queue
-            .write_buffer(csm_buffer, 0, bytemuck::cast_slice(&[csm_uniforms]));
+        self.queue.write_slice(csm_buffer, &[csm_uniforms]);
 
-        if let Some(ref buf) = self.pbr_uniform_buffer {
-            self.pbr_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("terrain_viewer_pbr.bind_group"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(ao_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(sv_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(overlay_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::Sampler(overlay_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&shadow_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&moment_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::Sampler(&moment_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: csm_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: wgpu::BindingResource::TextureView(ibl_specular_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: wgpu::BindingResource::TextureView(ibl_irradiance_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 14,
-                        resource: wgpu::BindingResource::Sampler(ibl_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 15,
-                        resource: wgpu::BindingResource::TextureView(ibl_brdf_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 16,
-                        resource: wgpu::BindingResource::TextureView(
-                            &media_light_transmittance_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 17,
-                        resource: wgpu::BindingResource::TextureView(
-                            media_cloudlight_view.as_ref().unwrap_or(ibl_brdf_view),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 18,
-                        resource: wgpu::BindingResource::TextureView(ids_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 19,
-                        resource: wgpu::BindingResource::TextureView(palette_view),
-                    },
-                ],
-            }));
-        }
+        apply_if!(let Some(ref buf) = self.pbr_uniform_buffer =>
+            self.pbr_bind_group = Some(self.device.bind_group("terrain_viewer_pbr.bind_group", layout, &[
+                binding::resource(0, buf.as_entire_binding()),
+                binding::texture(1, &terrain.heightmap_view),
+                binding::sampler(2, &sampler),
+                binding::texture(3, ao_view),
+                binding::texture(4, sv_view),
+                binding::texture(5, overlay_view),
+                binding::sampler(6, overlay_sampler),
+                binding::texture(7, &shadow_view),
+                binding::sampler(8, shadow_sampler),
+                binding::texture(9, &moment_view),
+                binding::sampler(10, &moment_sampler),
+                binding::resource(11, csm_buffer.as_entire_binding()),
+                binding::texture(12, ibl_specular_view),
+                binding::texture(13, ibl_irradiance_view),
+                binding::sampler(14, ibl_sampler),
+                binding::texture(15, ibl_brdf_view),
+                binding::texture(16, &media_light_transmittance_view),
+                binding::texture(17, media_cloudlight_view.as_ref().unwrap_or(ibl_brdf_view)),
+                binding::texture(18, ids_view),
+                binding::texture(19, palette_view),
+            ])));
         Ok(())
     }
 
-    /// Ensure fallback 1x1 white texture exists for when AO/sun_vis are disabled
-    pub(super) fn ensure_fallback_texture(&mut self) -> anyhow::Result<()> {
-        if self.fallback_texture.is_some() {
-            return Ok(());
-        }
+    pub(super) fn prepare_vector_overlays(&mut self, target: OverlayTarget) -> bool {
+        let format = self.scene_color_format();
+        return_if!(!self.vector_overlay_stack.as_ref().is_some_and(|stack| {
+            stack.is_enabled() && stack.visible_layer_count() > 0
+        }) => false);
 
-        let texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.fallback_texture"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
+        let fallback_label = match target {
+            OverlayTarget::Screen => "vector_overlay_fallback_texture",
+            OverlayTarget::Snapshot => "vector_overlay_fallback_texture_snapshot",
+        };
+        exit_if!(let Err(e) = self.ensure_fallback_texture(fallback_label) =>
+            eprintln!("[terrain] failed to allocate overlay fallback texture: {e}"); return false);
+        if let Some(stack) = &mut self.vector_overlay_stack {
+            if !stack.pipelines_ready() || (self.oit_enabled && !stack.oit_pipelines_ready()) {
+                if let Err(e) = stack.init_pipelines(format) {
+                    eprintln!("[terrain] overlay pipeline init failed: {e}");
+                }
+            }
+            let texture = match target {
+                OverlayTarget::Screen => self.sun_vis_view.as_ref()
+                    .or(self.fallback_texture_view.as_ref()),
+                OverlayTarget::Snapshot => self.fallback_texture_view.as_ref(),
+            };
+            stack.prepare_bind_group(texture.unwrap());
+        }
+        true
+    }
+
+    /// Ensure fallback 1x1 white texture exists for when AO/sun_vis are disabled
+    pub(super) fn ensure_fallback_texture(&mut self, label: &'static str) -> anyhow::Result<()> {
+        return_if!(self.fallback_texture.is_some() => Ok(()));
 
         // Write 1.0 (fully lit / no occlusion)
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        let texture = tracked_sampled_texel(
+            &self.device,
+            &self.queue,
+            label,
+            wgpu::TextureFormat::R32Float,
             bytemuck::cast_slice(&[1.0f32]),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
+        )?;
 
         self.fallback_texture_view =
-            Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            Some(texture.default_view());
         self.fallback_texture = Some(texture);
         Ok(())
     }
@@ -779,10 +598,8 @@ impl ViewerTerrainScene {
         terrain_span: [f32; 2],
         sun_dir: glam::Vec3,
     ) {
-        let terrain = match self.terrain.as_ref() {
-            Some(t) => t,
-            None => return,
-        };
+        use crate::terrain::pipeline::heightfield;
+        let terrain = value_or!(self.terrain.as_ref(), t => return);
         let (width, height) = terrain.dimensions;
         let terrain_width = terrain_span[0];
         let terrain_depth = terrain_span[1];
@@ -825,39 +642,26 @@ impl ViewerTerrainScene {
                     0.0,
                     0.0,
                 ];
-                self.queue
-                    .write_buffer(uniform_buf, 0, bytemuck::cast_slice(&uniforms));
+                self.queue.write_slice(uniform_buf, &uniforms);
 
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("terrain_viewer.height_ao_bind_group"),
+                let bind_group = heightfield::bind_group(
+                    &self.device,
+                    "terrain_viewer.height_ao_bind_group",
                     layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(ao_view),
-                        },
-                    ],
-                });
+                    uniform_buf,
+                    &terrain.heightmap_view,
+                    sampler,
+                    ao_view,
+                );
 
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("terrain_viewer.height_ao_compute"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups((ao_width + 7) / 8, (ao_height + 7) / 8, 1);
+                heightfield::dispatch(
+                    encoder,
+                    "terrain_viewer.height_ao_compute",
+                    None,
+                    pipeline,
+                    &bind_group,
+                    (ao_width, ao_height),
+                );
             }
         }
 
@@ -890,11 +694,8 @@ impl ViewerTerrainScene {
                 } else {
                     self.pbr_config.sun_visibility.samples as f32
                 };
-                let effective_softness = if hard_mode {
-                    0.0
-                } else {
-                    self.pbr_config.sun_visibility.softness
-                };
+                let effective_softness = select_value!(hard_mode =>
+                    0.0; otherwise self.pbr_config.sun_visibility.softness);
 
                 // Update uniforms - sun_dir should point toward sun (negate light direction)
                 let uniforms: [f32; 16] = [
@@ -915,39 +716,26 @@ impl ViewerTerrainScene {
                     sun_dir.z,
                     self.pbr_config.sun_visibility.bias,
                 ];
-                self.queue
-                    .write_buffer(uniform_buf, 0, bytemuck::cast_slice(&uniforms));
+                self.queue.write_slice(uniform_buf, &uniforms);
 
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("terrain_viewer.sun_vis_bind_group"),
+                let bind_group = heightfield::bind_group(
+                    &self.device,
+                    "terrain_viewer.sun_vis_bind_group",
                     layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(sv_view),
-                        },
-                    ],
-                });
+                    uniform_buf,
+                    &terrain.heightmap_view,
+                    sampler,
+                    sv_view,
+                );
 
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("terrain_viewer.sun_vis_compute"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups((sv_width + 7) / 8, (sv_height + 7) / 8, 1);
+                heightfield::dispatch(
+                    encoder,
+                    "terrain_viewer.sun_vis_compute",
+                    None,
+                    pipeline,
+                    &bind_group,
+                    (sv_width, sv_height),
+                );
             }
         }
     }
@@ -955,12 +743,7 @@ impl ViewerTerrainScene {
 
 /// Nearest and farthest distances from `eye` to the box `min..max`, as a froxel
 /// clip range. `near` never drops below `min_near`, and `far` stays past it.
-fn canonical_media_clip_for_box(
-    eye: glam::Vec3,
-    min: glam::Vec3,
-    max: glam::Vec3,
-    min_near: f32,
-) -> (f32, f32) {
+fn canonical_media_clip_for_box(eye: Vec3, min: Vec3, max: Vec3, min_near: f32) -> (f32, f32) {
     let nearest = eye.clamp(min, max);
     let farthest = glam::Vec3::select(
         (eye - min).cmpgt(max - eye),

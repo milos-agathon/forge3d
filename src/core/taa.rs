@@ -3,10 +3,9 @@
 //! Provides temporal anti-aliasing using reprojection and neighborhood clamping.
 //! Integrates with P1.1 motion vectors and P1.2 jitter sequence.
 
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _};
 use super::error::RenderResult;
-use super::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use super::resource_tracker::{TrackedBuffer, TrackedTexture};
 use std::mem::size_of;
 use wgpu::*;
 
@@ -46,9 +45,7 @@ impl Default for TaaSettings {
 }
 
 fn settings_for_history_state(mut settings: TaaSettings, history_valid: bool) -> TaaSettings {
-    if !history_valid {
-        settings.history_weight = 0.0;
-    }
+    apply_if!(!history_valid => settings.history_weight = 0.0);
     settings
 }
 
@@ -91,11 +88,8 @@ impl TaaRenderer {
 
     pub(crate) fn shared_geometry_source() -> RenderResult<String> {
         let before = "let history_uv = uv - velocity * 2.0;";
-        if TAA_SHADER_SRC.matches(before).count() != 1 {
-            return Err(super::error::RenderError::Render(
-                "TAA reprojection convention changed".into(),
-            ));
-        }
+        reject_if!(TAA_SHADER_SRC.matches(before).count() != 1 =>
+            super::error::RenderError::render("TAA reprojection convention changed"));
         Ok(TAA_SHADER_SRC
             .replacen(before, "let history_uv = uv - velocity;", 1)
             .replace(
@@ -132,14 +126,7 @@ impl TaaRenderer {
             ..Default::default()
         };
 
-        let settings_buffer = tracked_create_buffer_init(
-            device,
-            &util::BufferInitDescriptor {
-                label: Some("taa.settings"),
-                contents: bytemuck::cast_slice(&[settings]),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let settings_buffer = device.tracked_updatable_uniform("taa.settings", &[settings])?;
 
         // Create ping-pong history textures (Rgba16Float for HDR)
         let history_textures = [
@@ -152,23 +139,10 @@ impl TaaRenderer {
             history_textures[1].create_view(&TextureViewDescriptor::default()),
         ];
 
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("taa.sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = device.linear_sampler("taa.sampler", wgpu::FilterMode::Nearest);
 
         // Create shader module
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            shader_label,
-            source,
-        );
+        let shader = device.registered_shader(shader_label, source);
 
         // Bind group layout:
         // 0: current color (texture)
@@ -178,103 +152,48 @@ impl TaaRenderer {
         // 4: sampler
         // 5: settings (uniform)
         // 6: output (storage texture)
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("taa.bgl"),
-            entries: &[
-                // Current color input
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
+        let bind_group_layout = device.bind_group_layout("taa.bgl", &[
+            // Current color input
+            crate::core::gpu_types::layout::filterable_texture_2d(0, ShaderStages::COMPUTE),
+            // History color input
+            crate::core::gpu_types::layout::filterable_texture_2d(1, ShaderStages::COMPUTE),
+            // Velocity texture
+            crate::core::gpu_types::layout::filterable_texture_2d(2, ShaderStages::COMPUTE),
+            // Depth texture
+            BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Texture {
+                    // Depth is R32Float and is read with textureLoad.
+                    // Filtering would need an optional device feature.
+                    sample_type: TextureSampleType::Float { filterable: false },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
                 },
-                // History color input
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Velocity texture
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Depth texture
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        // Depth is R32Float and is read with textureLoad.
-                        // Filtering would need an optional device feature.
-                        sample_type: TextureSampleType::Float { filterable: false },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Sampler
-                BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // Settings uniform
-                BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: Some(
-                            std::num::NonZeroU64::new(size_of::<TaaSettings>() as u64).unwrap(),
-                        ),
-                    },
-                    count: None,
-                },
-                // Output texture (write to history for next frame)
-                BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::StorageTexture {
-                        access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::Rgba16Float,
-                        view_dimension: TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("taa.pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-            device,
-            &ComputePipelineDescriptor {
-                label: Some("taa.pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "taa_resolve",
+                count: None,
             },
+            // Sampler
+            crate::core::gpu_types::layout::filtering_sampler(4, ShaderStages::COMPUTE),
+            // Settings uniform
+            crate::core::gpu_types::layout::uniform_with_size(
+                5, ShaderStages::COMPUTE,
+                Some(std::num::NonZeroU64::new(size_of::<TaaSettings>() as u64).unwrap()),
+            ),
+            // Output texture (write to history for next frame)
+            crate::core::gpu_types::layout::compute::write_only_texture_2d(
+                6,
+                TextureFormat::Rgba16Float,
+            ),
+        ]);
+
+        let pipeline_layout = device.pipeline_layout("taa.pipeline_layout", &[&bind_group_layout]);
+
+        let pipeline = crate::core::shader_registry::try_create_compute_pipeline_for_entry(
+            device,
+            "taa.pipeline",
+            Some(&pipeline_layout),
+            &shader,
+            "taa_resolve",
         )
         .map_err(crate::core::error::RenderError::Render)?;
 
@@ -301,31 +220,15 @@ impl TaaRenderer {
         height: u32,
         index: usize,
     ) -> RenderResult<TrackedTexture> {
-        tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some(&format!("taa.history.{}", index)),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            },
+        device.tracked_sampled_storage(
+            &format!("taa.history.{}", index), [width, height], TextureFormat::Rgba16Float,
         )
     }
 
     /// Enable/disable TAA
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if enabled {
-            self.first_frame = true;
-        }
+        apply_if!(enabled => self.first_frame = true)
     }
 
     /// Check if TAA is enabled
@@ -347,13 +250,8 @@ impl TaaRenderer {
 
     /// Update settings
     pub fn update_settings(&mut self, queue: &Queue, jitter_offset: [f32; 2], frame_index: u32) {
-        self.settings.jitter_offset = jitter_offset;
-        self.settings.frame_index = frame_index;
-        queue.write_buffer(
-            &self.settings_buffer,
-            0,
-            bytemuck::cast_slice(&[self.settings]),
-        );
+        assign_fields!(self.settings; locals => jitter_offset, frame_index);
+        queue.write_slice(&self.settings_buffer, &[self.settings]);
     }
 
     /// Set history weight (blend factor)
@@ -423,8 +321,7 @@ impl TaaRenderer {
     }
 
     pub(crate) fn install_resize(&mut self, prepared: PreparedTaaTargets) {
-        self.width = prepared.width;
-        self.height = prepared.height;
+        assign_fields!(self; from prepared => width, height);
         self.settings.resolution = [self.width as f32, self.height as f32];
         self.history_textures = prepared.textures;
         self.history_views = prepared.views;
@@ -433,12 +330,9 @@ impl TaaRenderer {
 
     /// Resize TAA buffers
     pub fn resize(&mut self, device: &Device, width: u32, height: u32) -> RenderResult<()> {
-        if self.width == width && self.height == height {
-            return Ok(());
-        }
+        return_if!(self.width == width && self.height == height => Ok(()));
 
-        self.width = width;
-        self.height = height;
+        assign_fields!(self; locals => width, height);
         self.settings.resolution = [width as f32, height as f32];
 
         // Recreate history textures
@@ -475,19 +369,14 @@ impl TaaRenderer {
         velocity_view: &TextureView,
         depth_view: &TextureView,
     ) -> bool {
-        if !self.enabled {
-            return false;
-        }
+        use crate::core::gpu_types::descriptor;
+        return_if!(!self.enabled => false);
 
         // A reset is provenance invalidation, not merely an index rewind. The
         // first post-reset frame must be current-only and populates history for
         // the next frame.
         let frame_settings = settings_for_history_state(self.settings, !self.first_frame);
-        queue.write_buffer(
-            &self.settings_buffer,
-            0,
-            bytemuck::cast_slice(&[frame_settings]),
-        );
+        queue.write_slice(&self.settings_buffer, &[frame_settings]);
 
         let write_index = 1 - self.read_index;
 
@@ -532,10 +421,7 @@ impl TaaRenderer {
         let workgroups_y = (self.height + 7) / 8;
 
         {
-            let mut cpass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("taa.resolve"),
-                timestamp_writes: None,
-            });
+            let mut cpass = encoder.begin_compute_pass(&descriptor::compute_pass("taa.resolve"));
             crate::core::shader_registry::record_shader_use(self.shader_label);
             cpass.set_pipeline(&self.pipeline);
             cpass.set_bind_group(0, &bind_group, &[]);

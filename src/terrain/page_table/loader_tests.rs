@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 pub(super) fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(value) = poll() {
-            return value;
-        }
+        apply_if!(let Some(value) = poll() => return value);
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(1));
     }

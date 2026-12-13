@@ -3,6 +3,7 @@
 //! Provides CPU-side generation for vertices (pos, normal, uv) and triangle indices.
 //! This file is consumed by PyO3 wrappers in lib.rs for testing and future pipelines.
 
+use crate::core::error::runtime_error;
 use bytemuck::{Pod, Zeroable};
 use ndarray::Array2;
 use numpy::{PyArray1, PyArray2, ToPyArray};
@@ -96,11 +97,7 @@ pub fn grid_generate(
     Bound<'_, PyArray2<f32>>,
     Bound<'_, PyArray1<u32>>,
 )> {
-    if nx < 2 || nz < 2 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "nx and nz must be >= 2",
-        ));
-    }
+    reject_if!(nx < 2 || nz < 2 => pyo3::exceptions::PyRuntimeError::new_err("nx and nz must be >= 2"));
     let org = match origin
         .unwrap_or_else(|| "center".to_string())
         .to_lowercase()
@@ -125,10 +122,8 @@ pub fn grid_generate(
         uv_flat.extend_from_slice(&v.uv);
     }
 
-    let pos_array = Array2::from_shape_vec((n_verts, 3), pos_flat)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-    let uv_array = Array2::from_shape_vec((n_verts, 2), uv_flat)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let pos_array = Array2::from_shape_vec((n_verts, 3), pos_flat).map_err(runtime_error)?;
+    let uv_array = Array2::from_shape_vec((n_verts, 2), uv_flat).map_err(runtime_error)?;
 
     let pos_arr = pos_array.to_pyarray_bound(py);
     let uv_arr = uv_array.to_pyarray_bound(py);

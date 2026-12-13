@@ -1,7 +1,6 @@
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
 use super::*;
-use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedTexture,
-};
+use crate::core::{gpu_types::binding, resource_tracker::{tracked_create_texture, TrackedTexture}};
 
 const HZB_BUILD_SOURCE: &str = include_str!("../../shaders/hzb_build.wgsl");
 
@@ -48,10 +47,7 @@ impl HzbPyramid {
     }
 
     pub(crate) fn install_resize(&mut self, prepared: PreparedHzbTargets) {
-        self.tex = prepared.tex;
-        self.mip_count = prepared.mip_count;
-        self.width = prepared.width;
-        self.height = prepared.height;
+        assign_fields!(self; from prepared => tex, mip_count, width, height);
     }
 
     fn allocate_targets(
@@ -59,25 +55,17 @@ impl HzbPyramid {
         width: u32,
         height: u32,
     ) -> RenderResult<PreparedHzbTargets> {
+        use crate::core::gpu_types::extent_2d;
         let mip_count = crate::core::mipmap::calculate_mip_levels(width, height).max(1);
         let tex = tracked_create_texture(
             device,
-            &TextureDescriptor {
-                label: Some("p5.hzb.pyramid"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: mip_count,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R32Float,
-                usage: TextureUsages::TEXTURE_BINDING
+            &crate::core::gpu_types::descriptor::mip_chain(
+                Some("p5.hzb.pyramid"), extent_2d(width, height),
+                mip_count, TextureFormat::R32Float,
+                TextureUsages::TEXTURE_BINDING
                     | TextureUsages::STORAGE_BINDING
                     | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+            ),
         )?;
         Ok(PreparedHzbTargets {
             tex,
@@ -94,31 +82,25 @@ impl HzbPyramid {
         copy_entry: &str,
         linear: bool,
     ) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         let PreparedHzbTargets { tex, mip_count, .. } =
             Self::allocate_targets(device, width, height)?;
 
-        let source = if linear {
-            linear_depth_source()
-        } else {
-            HZB_BUILD_SOURCE.to_owned()
-        };
+        let source = select_value!(linear =>
+            linear_depth_source(); otherwise HZB_BUILD_SOURCE.to_owned());
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            if linear {
-                "concordia.hzb.shader"
-            } else {
-                "p5.hzb.build.shader"
-            },
+            select_value!(linear => "concordia.hzb.shader"; otherwise "p5.hzb.build.shader"),
             &source,
         );
 
-        let bgl_copy = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("p5.hzb.bgl.copy"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
+        let bgl_copy = device.bind_group_layout(
+            "p5.hzb.bgl.copy",
+            &[
+                gpu_layout::layout_entry(
+                    0,
+                    ShaderStages::COMPUTE,
+                    BindingType::Texture {
                         sample_type: if linear {
                             TextureSampleType::Float { filterable: false }
                         } else {
@@ -127,85 +109,27 @@ impl HzbPyramid {
                         view_dimension: TextureViewDimension::D2,
                         multisampled: false,
                     },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::StorageTexture {
-                        access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::R32Float,
-                        view_dimension: TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
+                ),
+                layout::compute::write_only_texture_2d(1, TextureFormat::R32Float),
             ],
-        });
+        );
 
-        let bgl_down = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("p5.hzb.bgl.down"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: false },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::StorageTexture {
-                        access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::R32Float,
-                        view_dimension: TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+        let bgl_down = device.bind_group_layout(
+            "p5.hzb.bgl.down",
+            &[
+                layout::compute::unfilterable_texture_2d(0),
+                layout::compute::write_only_texture_2d(1, TextureFormat::R32Float),
+                layout::compute::uniform(2),
             ],
-        });
+        );
 
-        let pl_copy = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("p5.hzb.pl.copy"),
-            bind_group_layouts: &[&bgl_copy],
-            push_constant_ranges: &[],
-        });
-        let pl_down = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("p5.hzb.pl.down"),
-            bind_group_layouts: &[&bgl_down],
-            push_constant_ranges: &[],
-        });
+        let pl_copy = device.pipeline_layout("p5.hzb.pl.copy", &[&bgl_copy]);
+        let pl_down = device.pipeline_layout("p5.hzb.pl.down", &[&bgl_down]);
         let pipe_copy = crate::core::shader_registry::create_compute_pipeline_scoped(
             device,
-            &ComputePipelineDescriptor {
-                label: Some("p5.hzb.pipe.copy"),
-                layout: Some(&pl_copy),
-                module: &shader,
-                entry_point: copy_entry,
-            },
+            &descriptor::compute_pipeline("p5.hzb.pipe.copy", Some(&pl_copy), &shader, copy_entry),
         );
-        let pipe_down = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &ComputePipelineDescriptor {
-                label: Some("p5.hzb.pipe.down"),
-                layout: Some(&pl_down),
-                module: &shader,
-                entry_point: "cs_downsample",
-            },
-        );
+        let pipe_down = device.compute_entry("p5.hzb.pipe.down", &pl_down, &shader, "cs_downsample");
         Ok(Self {
             tex,
             mip_count,
@@ -229,6 +153,7 @@ impl HzbPyramid {
         levels: u32,
         reversed_z: bool,
     ) -> RenderResult<()> {
+        use crate::core::gpu_types::descriptor;
         crate::core::shader_registry::record_shader_use(if self.linear_depth {
             "concordia.hzb.shader"
         } else {
@@ -237,32 +162,15 @@ impl HzbPyramid {
         // Copy/reduce depth into HZB level 0.
         let dst0 = self.tex.create_view(&TextureViewDescriptor {
             label: Some("p5.hzb.mip0"),
-            format: None,
             dimension: Some(TextureViewDimension::D2),
-            aspect: TextureAspect::All,
-            base_mip_level: 0,
             mip_level_count: Some(1),
-            base_array_layer: 0,
             array_layer_count: Some(1),
+            ..Default::default()
         });
-        let bg_copy = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("p5.hzb.bg.copy"),
-            layout: &self.bgl_copy,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(src_depth),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&dst0),
-                },
-            ],
-        });
-        let mut pass0 = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("p5.hzb.pass.copy"),
-            timestamp_writes: None,
-        });
+        let bg_copy = binding::group!(device, "p5.hzb.bg.copy", &self.bgl_copy;
+            texture 0 => src_depth, texture 1 => &dst0,
+        );
+        let mut pass0 = encoder.begin_compute_pass(&descriptor::compute_pass("p5.hzb.pass.copy"));
         pass0.set_pipeline(&self.pipe_copy);
         pass0.set_bind_group(0, &bg_copy, &[]);
         let mut level_w = self.width;
@@ -276,57 +184,31 @@ impl HzbPyramid {
         let build_to = levels.min(self.mip_count).saturating_sub(1);
         // Create uniform buffer for reversed_z flag
         let reversed_z_val: u32 = if reversed_z { 1 } else { 0 };
-        let params_buf = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("p5.hzb.params"),
-                contents: bytemuck::cast_slice(&[reversed_z_val]),
-                usage: BufferUsages::UNIFORM,
-            },
-        )?;
+        let params_buf = device.tracked_uniform("p5.hzb.params", &[reversed_z_val])?;
         for level in 1..=build_to {
             let src_view = self.tex.create_view(&TextureViewDescriptor {
                 label: Some("p5.hzb.src.prev"),
-                format: None,
                 dimension: Some(TextureViewDimension::D2),
-                aspect: TextureAspect::All,
                 base_mip_level: level - 1,
                 mip_level_count: Some(1),
-                base_array_layer: 0,
                 array_layer_count: Some(1),
+                ..Default::default()
             });
             let dst_view = self.tex.create_view(&TextureViewDescriptor {
                 label: Some("p5.hzb.dst.curr"),
-                format: None,
                 dimension: Some(TextureViewDimension::D2),
-                aspect: TextureAspect::All,
                 base_mip_level: level,
                 mip_level_count: Some(1),
-                base_array_layer: 0,
                 array_layer_count: Some(1),
+                ..Default::default()
             });
-            let bg_down = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("p5.hzb.bg.down"),
-                layout: &self.bgl_down,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(&src_view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(&dst_view),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: params_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("p5.hzb.pass.down"),
-                timestamp_writes: None,
-            });
+            let bg_down = binding::group!(device, "p5.hzb.bg.down", &self.bgl_down;
+                texture 0 => &src_view,
+                texture 1 => &dst_view,
+                buffer 2 => params_buf,
+            );
+            let mut pass =
+                encoder.begin_compute_pass(&descriptor::compute_pass("p5.hzb.pass.down"));
             pass.set_pipeline(&self.pipe_down);
             pass.set_bind_group(0, &bg_down, &[]);
             level_w = (level_w / 2).max(1);
@@ -351,7 +233,7 @@ impl HzbPyramid {
     }
 
     pub(crate) fn texture_view(&self) -> TextureView {
-        self.tex.create_view(&TextureViewDescriptor::default())
+        self.tex.default_view()
     }
 }
 

@@ -1,16 +1,13 @@
 //! Bind group layout creation helpers for GI passes.
 
-use wgpu::{
-    BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType,
-    BufferBindingType, Device, ShaderStages, StorageTextureAccess, TextureFormat,
-    TextureSampleType, TextureViewDimension,
-};
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
+use wgpu::{BindGroupLayout, BindGroupLayoutEntry, Device, ShaderStages, TextureFormat};
 
 /// Create the composite pass bind group layout (10 bindings).
 pub fn create_composite_bind_group_layout(device: &Device) -> BindGroupLayout {
-    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("p5.gi.composite.bgl"),
-        entries: &[
+    device.bind_group_layout(
+        "p5.gi.composite.bgl",
+        &[
             texture_entry(0),         // baseline_lighting
             texture_entry(1),         // diffuse_view
             texture_entry(2),         // spec_view
@@ -22,57 +19,30 @@ pub fn create_composite_bind_group_layout(device: &Device) -> BindGroupLayout {
             storage_texture_entry(8), // output
             uniform_buffer_entry(9),  // params
         ],
-    })
+    )
 }
 
 /// Create the debug pass bind group layout (4 bindings).
 pub fn create_debug_bind_group_layout(device: &Device) -> BindGroupLayout {
-    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("p5.gi.debug.bgl"),
-        entries: &[
+    device.bind_group_layout(
+        "p5.gi.debug.bgl",
+        &[
             texture_entry(0),         // ao_view
             texture_entry(1),         // ssgi_view
             texture_entry(2),         // ssr_view
             storage_texture_entry(3), // debug_output
         ],
-    })
+    )
 }
 
 fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::Texture {
-            sample_type: TextureSampleType::Float { filterable: false },
-            view_dimension: TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+    gpu_layout::unfilterable_texture_2d(binding, ShaderStages::COMPUTE)
 }
 
 fn storage_texture_entry(binding: u32) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::StorageTexture {
-            access: StorageTextureAccess::WriteOnly,
-            format: TextureFormat::Rgba16Float,
-            view_dimension: TextureViewDimension::D2,
-        },
-        count: None,
-    }
+    gpu_layout::compute::write_only_texture_2d(binding, TextureFormat::Rgba16Float)
 }
 
 fn uniform_buffer_entry(binding: u32) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::Buffer {
-            ty: BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    gpu_layout::uniform(binding, ShaderStages::COMPUTE)
 }

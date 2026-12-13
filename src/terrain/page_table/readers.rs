@@ -15,6 +15,13 @@ impl HeightRead {
     }
 }
 
+fn expand_tile_template(template: &str, id: TileId) -> String {
+    template
+        .replace("{lod}", &id.lod.to_string())
+        .replace("{x}", &id.x.to_string())
+        .replace("{y}", &id.y.to_string())
+}
+
 /// Simple file-backed overlay reader that expands a template like
 /// "/data/tiles/{lod}/{x}/{y}.png" and returns RGBA8 bytes.
 pub struct FileOverlayReader {
@@ -24,13 +31,6 @@ pub struct FileOverlayReader {
 impl FileOverlayReader {
     pub fn new(template: String) -> Self {
         Self { template }
-    }
-
-    fn expand(&self, id: TileId) -> String {
-        self.template
-            .replace("{lod}", &id.lod.to_string())
-            .replace("{x}", &id.x.to_string())
-            .replace("{y}", &id.y.to_string())
     }
 }
 
@@ -43,7 +43,7 @@ impl OverlayReader for FileOverlayReader {
         width: u32,
         height: u32,
     ) -> Vec<u8> {
-        let path = self.expand(tile_id);
+        let path = expand_tile_template(&self.template, tile_id);
         match image::open(&path) {
             Ok(img) => {
                 let rgba = img.to_rgba8();
@@ -108,13 +108,6 @@ impl FileHeightReader {
             offset,
         }
     }
-
-    fn expand(&self, id: TileId) -> String {
-        self.template
-            .replace("{lod}", &id.lod.to_string())
-            .replace("{x}", &id.x.to_string())
-            .replace("{y}", &id.y.to_string())
-    }
 }
 
 impl HeightReader for FileHeightReader {
@@ -126,7 +119,7 @@ impl HeightReader for FileHeightReader {
         width: u32,
         height: u32,
     ) -> Result<Vec<f32>, String> {
-        let path = self.expand(tile_id);
+        let path = expand_tile_template(&self.template, tile_id);
         let expected = (width * height) as usize;
         match image::open(&path) {
             Ok(img) => {

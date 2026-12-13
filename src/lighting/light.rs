@@ -23,46 +23,41 @@ impl LightType {
     }
 }
 
-/// Light configuration (P1 extended)
-/// GPU-aligned struct for SSBO upload (std430 layout)
-/// Size: 80 bytes (5 vec4s), Alignment: 16 bytes
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Light {
-    pub kind: u32,
-    pub intensity: f32,
-    pub range: f32,
-    pub env_texture_index: u32,
-    pub color: [f32; 3],
-    pub _pad1: f32,
-    pub pos_ws: [f32; 3],
-    pub _pad2: f32,
-    pub dir_ws: [f32; 3],
-    pub _pad3: f32,
-    pub cone_cos: [f32; 2],
-    pub area_half: [f32; 2],
-}
-
-impl Default for Light {
-    fn default() -> Self {
-        Self {
-            kind: LightType::Directional.as_u32(),
-            intensity: 3.0,
-            range: 1000.0,
-            env_texture_index: 0,
-            color: [1.0, 1.0, 1.0],
-            _pad1: 0.0,
-            pos_ws: [0.0, 0.0, 0.0],
-            _pad2: 0.0,
-            dir_ws: [0.0, -1.0, 0.0],
-            _pad3: 0.0,
-            cone_cos: [0.939, 0.819],
-            area_half: [1.0, 1.0],
-        }
+settings_with_defaults! {
+    /// Light configuration (P1 extended)
+    /// GPU-aligned struct for SSBO upload (std430 layout)
+    /// Size: 80 bytes (5 vec4s), Alignment: 16 bytes
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct Light {
+        pub kind: u32 = LightType::Directional.as_u32(),
+        pub intensity: f32 = 3.0,
+        pub range: f32 = 1000.0,
+        pub env_texture_index: u32 = 0,
+        pub color: [f32; 3] = [1.0, 1.0, 1.0],
+        pub _pad1: f32 = 0.0,
+        pub pos_ws: [f32; 3] = [0.0, 0.0, 0.0],
+        pub _pad2: f32 = 0.0,
+        pub dir_ws: [f32; 3] = [0.0, -1.0, 0.0],
+        pub _pad3: f32 = 0.0,
+        pub cone_cos: [f32; 2] = [0.939, 0.819],
+        pub area_half: [f32; 2] = [1.0, 1.0],
     }
 }
 
 impl Light {
+    /// Start with inactive geometry and texture fields. A cone is active only
+    /// for spot lights. The author's default light has different values.
+    fn emitter(kind: LightType, intensity: f32, color: [f32; 3]) -> Self {
+        Self {
+            kind: kind.as_u32(),
+            intensity,
+            color,
+            cone_cos: [1.0; 2],
+            ..Self::zeroed()
+        }
+    }
+
     pub fn directional(
         azimuth_deg: f32,
         elevation_deg: f32,
@@ -75,35 +70,16 @@ impl Light {
         let y = -el_rad.sin();
         let z = -el_rad.cos() * az_rad.cos();
         Self {
-            kind: LightType::Directional.as_u32(),
-            intensity,
-            range: 0.0,
-            env_texture_index: 0,
-            color,
-            _pad1: 0.0,
-            pos_ws: [0.0; 3],
-            _pad2: 0.0,
             dir_ws: [x, y, z],
-            _pad3: 0.0,
-            cone_cos: [1.0, 1.0],
-            area_half: [0.0, 0.0],
+            ..Self::emitter(LightType::Directional, intensity, color)
         }
     }
 
     pub fn point(position: [f32; 3], range: f32, intensity: f32, color: [f32; 3]) -> Self {
         Self {
-            kind: LightType::Point.as_u32(),
-            intensity,
             range,
-            env_texture_index: 0,
-            color,
-            _pad1: 0.0,
             pos_ws: position,
-            _pad2: 0.0,
-            dir_ws: [0.0; 3],
-            _pad3: 0.0,
-            cone_cos: [1.0, 1.0],
-            area_half: [0.0, 0.0],
+            ..Self::emitter(LightType::Point, intensity, color)
         }
     }
 
@@ -117,38 +93,21 @@ impl Light {
         color: [f32; 3],
     ) -> Self {
         Self {
-            kind: LightType::Spot.as_u32(),
-            intensity,
             range,
-            env_texture_index: 0,
-            color,
-            _pad1: 0.0,
             pos_ws: position,
-            _pad2: 0.0,
             dir_ws: direction,
-            _pad3: 0.0,
             cone_cos: [
                 inner_angle_deg.to_radians().cos(),
                 outer_angle_deg.to_radians().cos(),
             ],
-            area_half: [0.0, 0.0],
+            ..Self::emitter(LightType::Spot, intensity, color)
         }
     }
 
     pub fn environment(intensity: f32, env_texture_index: u32) -> Self {
         Self {
-            kind: LightType::Environment.as_u32(),
-            intensity,
-            range: 0.0,
             env_texture_index,
-            color: [1.0, 1.0, 1.0],
-            _pad1: 0.0,
-            pos_ws: [0.0; 3],
-            _pad2: 0.0,
-            dir_ws: [0.0; 3],
-            _pad3: 0.0,
-            cone_cos: [1.0, 1.0],
-            area_half: [0.0, 0.0],
+            ..Self::emitter(LightType::Environment, intensity, [1.0; 3])
         }
     }
 
@@ -161,18 +120,11 @@ impl Light {
         color: [f32; 3],
     ) -> Self {
         Self {
-            kind: LightType::AreaRect.as_u32(),
-            intensity,
             range: 100.0,
-            env_texture_index: 0,
-            color,
-            _pad1: 0.0,
             pos_ws: position,
-            _pad2: 0.0,
             dir_ws: normal,
-            _pad3: 0.0,
-            cone_cos: [1.0, 1.0],
             area_half: [half_width, half_height],
+            ..Self::emitter(LightType::AreaRect, intensity, color)
         }
     }
 
@@ -184,35 +136,20 @@ impl Light {
         color: [f32; 3],
     ) -> Self {
         Self {
-            kind: LightType::AreaDisk.as_u32(),
-            intensity,
             range: 100.0,
-            env_texture_index: 0,
-            color,
-            _pad1: 0.0,
             pos_ws: position,
-            _pad2: 0.0,
             dir_ws: normal,
-            _pad3: 0.0,
-            cone_cos: [1.0, 1.0],
             area_half: [radius, 0.0],
+            ..Self::emitter(LightType::AreaDisk, intensity, color)
         }
     }
 
     pub fn area_sphere(position: [f32; 3], radius: f32, intensity: f32, color: [f32; 3]) -> Self {
         Self {
-            kind: LightType::AreaSphere.as_u32(),
-            intensity,
             range: 100.0,
-            env_texture_index: 0,
-            color,
-            _pad1: 0.0,
             pos_ws: position,
-            _pad2: 0.0,
-            dir_ws: [0.0; 3],
-            _pad3: 0.0,
-            cone_cos: [1.0, 1.0],
             area_half: [radius, 0.0],
+            ..Self::emitter(LightType::AreaSphere, intensity, color)
         }
     }
 }

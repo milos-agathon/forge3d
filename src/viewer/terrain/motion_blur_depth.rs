@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{DeviceSetup as _, draw_fullscreen, RenderPassExt as _};
 use std::sync::Arc;
 
 /// Conservative regular-Z coverage union for motion-blurred snapshots.
@@ -13,52 +14,25 @@ pub(super) struct MotionBlurDepthAccumulator {
 
 impl MotionBlurDepthAccumulator {
     pub(super) fn new(device: Arc<wgpu::Device>) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("motion_blur.depth_union.bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "motion_blur.depth_union.shader",
-            DEPTH_UNION_SHADER,
-        );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("motion_blur.depth_union.pl"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
+        use crate::core::gpu_types::{descriptor, layout};
+        let layout = device.bind_group_layout("motion_blur.depth_union.bgl", &[layout::depth_texture(
+            0,
+            wgpu::ShaderStages::FRAGMENT,
+            wgpu::TextureViewDimension::D2,
+        )]);
+        let shader = device.registered_shader("motion_blur.depth_union.shader", DEPTH_UNION_SHADER);
+        let pipeline_layout = device.pipeline_layout("motion_blur.depth_union.pl", &[&layout]);
         let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
             &device,
             &wgpu::RenderPipelineDescriptor {
                 label: Some("motion_blur.depth_union.pipeline"),
                 layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_union",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_union",
-                    targets: &[],
-                }),
+                vertex: descriptor::vertex_stage(&shader, "vs_union", &[]),
+                fragment: Some(descriptor::fragment_stage(&shader, "fs_union", &[])),
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
+                depth_stencil: Some(descriptor::depth_test(
+                    wgpu::TextureFormat::Depth32Float, true, wgpu::CompareFunction::Less,
+                )),
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
             },
@@ -76,31 +50,15 @@ impl MotionBlurDepthAccumulator {
         sample_depth: &wgpu::TextureView,
         union_depth: &wgpu::TextureView,
     ) {
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("motion_blur.depth_union.bg"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(sample_depth),
-            }],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("motion_blur.depth_union.pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: union_depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        let bind_group = self.device.bind_group(
+            "motion_blur.depth_union.bg", &self.layout,
+            &[crate::core::gpu_types::binding::texture(0, sample_depth)],
+        );
+        let mut pass = encoder.depth_pass(
+            "motion_blur.depth_union.pass", union_depth,
+            wgpu::LoadOp::Load,
+        );
+        draw_fullscreen(&mut pass, &self.pipeline, &bind_group);
     }
 }
 

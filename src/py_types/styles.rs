@@ -1,23 +1,16 @@
 use super::super::*;
 
 // Plan 2: Selection style Python bindings
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "SelectionStyle")]
+#[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "SelectionStyle")]
 #[derive(Clone)]
 pub struct PySelectionStyle {
-    #[pyo3(get, set)]
     pub color: (f32, f32, f32, f32),
-    #[pyo3(get, set)]
     pub outline: bool,
-    #[pyo3(get, set)]
     pub outline_width: f32,
-    #[pyo3(get, set)]
     pub glow: bool,
-    #[pyo3(get, set)]
     pub glow_intensity: f32,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PySelectionStyle {
     #[new]
@@ -46,52 +39,40 @@ impl PySelectionStyle {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<PySelectionStyle> for crate::picking::SelectionStyle {
     fn from(s: PySelectionStyle) -> Self {
-        Self {
-            color: [s.color.0, s.color.1, s.color.2, s.color.3],
-            outline: s.outline,
-            outline_width: s.outline_width,
-            glow: s.glow,
-            glow_intensity: s.glow_intensity,
+        record_fields! { Self;
+            (fields
+                color: [s.color.0, s.color.1, s.color.2, s.color.3],
+            )
+            (from s; outline, outline_width, glow, glow_intensity)
         }
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<&crate::picking::SelectionStyle> for PySelectionStyle {
     fn from(s: &crate::picking::SelectionStyle) -> Self {
-        Self {
-            color: (s.color[0], s.color[1], s.color[2], s.color[3]),
-            outline: s.outline,
-            outline_width: s.outline_width,
-            glow: s.glow,
-            glow_intensity: s.glow_intensity,
+        record_fields! { Self;
+            (fields
+                color: (s.color[0], s.color[1], s.color[2], s.color[3]),
+            )
+            (from s; outline, outline_width, glow, glow_intensity)
         }
     }
 }
 
 // Plan 3: Highlight style Python bindings
-#[cfg(feature = "extension-module")]
-#[pyclass(module = "forge3d._forge3d", name = "HighlightStyle")]
+#[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "HighlightStyle")]
 #[derive(Clone)]
 pub struct PyHighlightStyle {
-    #[pyo3(get, set)]
     pub color: (f32, f32, f32, f32),
-    #[pyo3(get, set)]
     pub effect: String,
-    #[pyo3(get, set)]
     pub outline_width: f32,
-    #[pyo3(get, set)]
     pub glow_intensity: f32,
-    #[pyo3(get, set)]
     pub glow_radius: f32,
-    #[pyo3(get, set)]
     pub pulse_speed: f32,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyHighlightStyle {
     #[new]
@@ -155,7 +136,6 @@ impl PyHighlightStyle {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl From<PyHighlightStyle> for crate::picking::HighlightStyle {
     fn from(s: PyHighlightStyle) -> Self {
         use crate::picking::HighlightEffect;

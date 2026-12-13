@@ -3,23 +3,17 @@
 //! Provides GPU resource management, texture handling, and bind group creation
 //! for PBR materials using the metallic-roughness workflow.
 
-use crate::core::error::RenderResult;
-use crate::core::material::{texture_flags, PbrLighting, PbrMaterial};
-use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
-use crate::lighting::types::{MaterialShading, ShadowTechnique};
-use crate::lighting::LightBuffer;
+use crate::core::{error::RenderResult, material::{texture_flags, PbrLighting, PbrMaterial}};
+use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
+use crate::lighting::{types::{MaterialShading, ShadowTechnique}, LightBuffer};
 use crate::mesh::vertex::TbnVertex;
 use crate::shadows::{ShadowManager, ShadowManagerConfig};
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use std::collections::HashMap;
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindingResource,
-    BufferUsages, Device, Extent3d, FilterMode, ImageCopyTexture, ImageDataLayout, Origin3d, Queue,
-    Sampler, SamplerDescriptor, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureView, TextureViewDescriptor,
+    BindGroup, BindGroupLayout, Device, Queue, Sampler, TextureFormat, TextureView,
+    TextureViewDescriptor,
 };
 
 // P2-06: Use centralized MaterialShading from lighting::types instead of duplicate definition

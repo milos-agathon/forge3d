@@ -743,9 +743,7 @@ impl ReferenceScene for LambertReferencePlane {
         ray: Ray,
         maximum_distance: f32,
     ) -> Result<Option<ReferenceSurfaceHit>, MediaError> {
-        if ray.direction[1] >= 0.0 || ray.origin[1] <= 0.0 {
-            return Ok(None);
-        }
+        return_if!(ray.direction[1] >= 0.0 || ray.origin[1] <= 0.0 => Ok(None));
         let distance = -ray.origin[1] / ray.direction[1];
         Ok(
             (distance <= maximum_distance).then_some(ReferenceSurfaceHit {

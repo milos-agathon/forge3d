@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     // ---- Bloom methods (P1.2) ----
@@ -48,35 +47,20 @@ impl Scene {
         radius: Option<f32>,
     ) -> PyResult<()> {
         if let Some(t) = threshold {
-            if t < 0.0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "threshold must be >= 0",
-                ));
-            }
+            reject_if!(t < 0.0 => pyo3::exceptions::PyValueError::new_err("threshold must be >= 0"));
             self.bloom_config.threshold = t;
         }
         if let Some(s) = softness {
-            if !(0.0..=1.0).contains(&s) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "softness must be in [0, 1]",
-                ));
-            }
+            reject_if!(!(0.0..=1.0).contains(&s) =>
+                pyo3::exceptions::PyValueError::new_err("softness must be in [0, 1]"));
             self.bloom_config.softness = s;
         }
         if let Some(st) = strength {
-            if st < 0.0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "strength must be >= 0",
-                ));
-            }
+            reject_if!(st < 0.0 => pyo3::exceptions::PyValueError::new_err("strength must be >= 0"));
             self.bloom_config.strength = st;
         }
         if let Some(r) = radius {
-            if r <= 0.0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "radius must be > 0",
-                ));
-            }
+            reject_if!(r <= 0.0 => pyo3::exceptions::PyValueError::new_err("radius must be > 0"));
             self.bloom_config.radius = r;
         }
         Ok(())
@@ -86,11 +70,7 @@ impl Scene {
     #[pyo3(text_signature = "()")]
     pub fn get_bloom_settings(&self, py: Python<'_>) -> PyResult<PyObject> {
         let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("enabled", self.bloom_config.enabled)?;
-        dict.set_item("threshold", self.bloom_config.threshold)?;
-        dict.set_item("softness", self.bloom_config.softness)?;
-        dict.set_item("strength", self.bloom_config.strength)?;
-        dict.set_item("radius", self.bloom_config.radius)?;
+        set_dict_fields!(dict, self.bloom_config; enabled, threshold, softness, strength, radius);
         Ok(dict.into())
     }
 
@@ -138,28 +118,19 @@ impl Scene {
     pub fn set_msaa_samples(&mut self, samples: u32) -> PyResult<u32> {
         let gpu = self.gpu_generation.checked_lease()?;
         const SUPPORTED: [u32; 4] = [1, 2, 4, 8];
-        if !SUPPORTED.contains(&samples) {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Unsupported MSAA sample count: {} (allowed: {:?})",
-                samples, SUPPORTED
+        reject_if!(!SUPPORTED.contains(&samples) =>
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Unsupported MSAA sample count: {samples} (allowed: {SUPPORTED:?})"
             )));
-        }
-        if self.sample_count == samples {
-            return Ok(samples);
-        }
+        return_if!(self.sample_count == samples => Ok(samples));
 
         let caps = DeviceCaps::from_context(&gpu);
         if samples > 1 {
-            if !caps.msaa_supported {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                    "MSAA not supported on current device".to_string(),
-                ));
-            }
-            if samples > caps.max_samples {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Sample count {} exceeds device limit {}",
-                    samples, caps.max_samples
-                )));
+            reject_if! {
+                via pyo3::exceptions::PyRuntimeError::new_err;
+                !caps.msaa_supported => "MSAA not supported on current device".to_string(),
+                samples > caps.max_samples =>
+                    format!("Sample count {} exceeds device limit {}", samples, caps.max_samples),
             }
         }
 

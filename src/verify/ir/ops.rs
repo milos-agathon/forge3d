@@ -2,9 +2,8 @@ use super::{Interval, Value};
 use naga::MathFunction;
 
 pub(super) fn multiply_values(left: Value, right: Value) -> Option<Value> {
-    if let Some(value) = left.clone().binary_float(right.clone(), Interval::mul) {
-        return Some(value);
-    }
+    apply_if!(let Some(value) = left.clone().binary_float(right.clone(), Interval::mul) =>
+        return Some(value));
     match (left, right) {
         (Value::Composite(columns), Value::Composite(vector))
             if columns
@@ -22,9 +21,7 @@ pub(super) fn multiply_values(left: Value, right: Value) -> Option<Value> {
                     return None;
                 };
                 for (sum, component) in output.iter_mut().zip(column) {
-                    let Value::Float(component) = component else {
-                        return None;
-                    };
+                    let_or!(Value::Float(component) = component => return None);
                     *sum = sum.add(component.mul(scalar));
                 }
             }
@@ -45,10 +42,9 @@ pub(super) fn eval_math(
     use MathFunction as M;
     match fun {
         M::FindMsb => match arg {
-            Value::Int { lo, hi } if lo > 0 && hi <= u32::MAX as i64 => Some(Value::Int {
-                lo: (lo as u32).ilog2() as i64,
-                hi: (hi as u32).ilog2() as i64,
-            }),
+            Value::Int { lo, hi } if lo > 0 && hi <= u32::MAX as i64 => Some(Value::integer_range(
+                (lo as u32).ilog2() as i64, (hi as u32).ilog2() as i64,
+            )),
             _ => None,
         },
         M::Abs => arg.unary_float(Interval::abs),
@@ -110,17 +106,12 @@ pub(super) fn eval_math(
                 .fold(Interval::constant(0.0), |sum, lane| sum.add(lane.square()))
                 .nonnegative_sqrt();
             Some(Value::Composite(
-                lanes
-                    .into_iter()
-                    .map(|lane| Value::Float(lane.div(length)))
-                    .collect(),
+                crate::util::map_collect(lanes.into_iter(), |lane| Value::Float(lane.div(length))),
             ))
         }
         M::Cross => {
             let (left, right) = (float_lanes(arg)?, float_lanes(arg1?)?);
-            if left.len() != 3 || right.len() != 3 {
-                return None;
-            }
+            return_if!(left.len() != 3 || right.len() != 3 => None);
             Some(Value::Composite(vec![
                 Value::Float(left[1].mul(right[2]).sub(left[2].mul(right[1]))),
                 Value::Float(left[2].mul(right[0]).sub(left[0].mul(right[2]))),
@@ -198,9 +189,7 @@ pub(super) fn eval_math(
             }
         }),
         M::Pow => arg.binary_float(arg1?, |base, exponent| {
-            if base.lo < 0.0 || (base.lo == 0.0 && exponent.lo <= 0.0) {
-                return Interval::unknown();
-            }
+            return_if!(base.lo < 0.0 || (base.lo == 0.0 && exponent.lo <= 0.0) => Interval::unknown());
             if base.lo == 0.0 {
                 let positive = Interval::new(f32::MIN_POSITIVE, base.hi.max(f32::MIN_POSITIVE));
                 return Interval::rounded_bounds(
@@ -210,16 +199,7 @@ pub(super) fn eval_math(
                         .max((positive.hi as f64).powf(exponent.hi as f64)),
                 );
             }
-            let candidates = [
-                (base.lo as f64).powf(exponent.lo as f64),
-                (base.lo as f64).powf(exponent.hi as f64),
-                (base.hi as f64).powf(exponent.lo as f64),
-                (base.hi as f64).powf(exponent.hi as f64),
-            ];
-            Interval::rounded_bounds(
-                candidates.iter().copied().fold(f64::INFINITY, f64::min),
-                candidates.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            )
+            base.binary_endpoint_hull(exponent, false, f64::powf)
         }),
         M::Floor => arg.unary_float(|value| {
             Interval::rounded_bounds((value.lo as f64).floor(), (value.hi as f64).floor())
@@ -296,65 +276,55 @@ pub(super) fn eval_int_binary(
     // to its input instead of an unconstrained integer interval.
     match op {
         B::InclusiveOr | B::ExclusiveOr => {
-            if matches!(right, Value::Int { lo: 0, hi: 0 }) {
-                return Some(left);
-            }
-            if matches!(left, Value::Int { lo: 0, hi: 0 }) {
-                return Some(right);
-            }
+            return_if!(matches!(right, Value::Int { lo: 0, hi: 0 }) => Some(left));
+            return_if!(matches!(left, Value::Int { lo: 0, hi: 0 }) => Some(right));
         }
         B::And
             if matches!(left, Value::Int { lo: 0, hi: 0 })
                 || matches!(right, Value::Int { lo: 0, hi: 0 }) =>
         {
-            return Some(Value::Int { lo: 0, hi: 0 });
+            return Some(Value::integer(0));
         }
         _ => {}
     }
     let (Value::Int { lo: ll, hi: lh }, Value::Int { lo: rl, hi: rh }) = (left, right) else {
         return None;
     };
-    match op {
-        B::ShiftRight if rl == rh && (0..32).contains(&rl) => Some(Value::Int {
-            lo: ll >> rl,
-            hi: lh >> rl,
-        }),
-        B::Divide if rl > 0 || (rl == rh && rl < 0) => {
-            let values = [ll / rl, ll / rh, lh / rl, lh / rh];
-            Some(Value::Int {
-                lo: *values.iter().min().unwrap(),
-                hi: *values.iter().max().unwrap(),
-            })
+    repeat_calls! { match op;
+        before {
+            B::ShiftRight if rl == rh && (0..32).contains(&rl) => Some(Value::Int {
+                lo: ll >> rl,
+                hi: lh >> rl,
+            }),
+            B::Divide if rl > 0 || (rl == rh && rl < 0) => {
+                let values = [ll / rl, ll / rh, lh / rl, lh / rh];
+                Some(Value::Int {
+                    lo: *values.iter().min().unwrap(),
+                    hi: *values.iter().max().unwrap(),
+                })
+            }
         }
-        B::Modulo if rl > 0 && ll >= 0 => Some(Value::Int {
-            lo: 0,
-            hi: (rh - 1).min(lh),
-        }),
-        B::And if rl == rh && rl >= 0 => Some(Value::Int {
-            lo: 0,
-            hi: rh.min(lh.max(0)),
-        }),
-        _ => None,
+        using [wrapped Some; [record Value::Int; before (lo: 0) fields (hi)]];
+        B::Modulo if rl > 0 && ll >= 0 => ((rh - 1).min(lh)),
+        B::And if rl == rh && rl >= 0 => (rh.min(lh.max(0))),
+        ; after {
+            _ => None,
+        }
     }
 }
 
 fn ternary_int(value: Value, low: Value, high: Value) -> Option<Value> {
     match (value, low, high) {
         (Value::Int { lo, hi }, Value::Int { lo: low, .. }, Value::Int { hi: high, .. }) => {
-            Some(Value::Int {
-                lo: lo.max(low).min(high),
-                hi: hi.max(low).min(high),
-            })
+            Some(Value::integer_range(lo.max(low).min(high), hi.max(low).min(high)))
         }
         (Value::Composite(value), Value::Composite(low), Value::Composite(high))
             if value.len() == low.len() && value.len() == high.len() =>
         {
-            value
-                .into_iter()
-                .zip(low)
-                .zip(high)
-                .map(|((value, low), high)| ternary_int(value, low, high))
-                .collect::<Option<Vec<_>>>()
+            crate::util::map_collect::<_, _, Option<Vec<_>>>(
+                value.into_iter().zip(low).zip(high),
+                |((value, low), high)| ternary_int(value, low, high),
+            )
                 .map(Value::Composite)
         }
         _ => None,
@@ -364,13 +334,10 @@ fn ternary_int(value: Value, low: Value, high: Value) -> Option<Value> {
 pub(super) fn float_lanes(value: Value) -> Option<Vec<Interval>> {
     match value {
         Value::Float(value) => Some(vec![value]),
-        Value::Composite(values) => values
-            .into_iter()
-            .map(|value| match value {
-                Value::Float(value) => Some(value),
-                _ => None,
-            })
-            .collect(),
+        Value::Composite(values) => crate::util::map_collect(values.into_iter(), |value| match value {
+            Value::Float(value) => Some(value),
+            _ => None,
+        }),
         _ => None,
     }
 }
@@ -378,10 +345,7 @@ pub(super) fn float_lanes(value: Value) -> Option<Vec<Interval>> {
 pub(super) fn shape_like_float(value: &Value, interval: Interval) -> Value {
     match value {
         Value::Composite(values) => Value::Composite(
-            values
-                .iter()
-                .map(|value| shape_like_float(value, interval))
-                .collect(),
+            crate::util::map_collect(values.iter(), |value| shape_like_float(value, interval)),
         ),
         _ => Value::Float(interval),
     }
@@ -390,34 +354,24 @@ pub(super) fn shape_like_float(value: &Value, interval: Interval) -> Value {
 pub(super) fn bitcast_value(value: Value, kind: naga::ScalarKind) -> Value {
     match value {
         Value::Composite(values) => Value::Composite(
-            values
-                .into_iter()
-                .map(|value| bitcast_value(value, kind))
-                .collect(),
+            crate::util::map_collect(values.into_iter(), |value| bitcast_value(value, kind)),
         ),
         Value::Float(value) if kind == naga::ScalarKind::Uint => {
             if value.is_finite_only() && value.lo >= 0.0 {
-                Value::Int {
-                    lo: value.lo.to_bits() as i64,
-                    hi: value.hi.to_bits() as i64,
-                }
+                Value::integer_range(value.lo.to_bits() as i64, value.hi.to_bits() as i64)
             } else {
-                Value::Int {
-                    lo: 0,
-                    hi: u32::MAX as i64,
-                }
+                Value::U32_RANGE
             }
         }
         Value::Int { lo, hi } if kind == naga::ScalarKind::Float => {
-            if lo == hi && (0..=u32::MAX as i64).contains(&lo) {
-                Value::Float(Interval::constant(f32::from_bits(lo as u32)))
-            } else if lo >= 0 && hi <= 0x7f7f_ffff {
-                Value::Float(Interval::new(
+            select_value! {
+                lo == hi && (0..=u32::MAX as i64).contains(&lo) =>
+                    Value::Float(Interval::constant(f32::from_bits(lo as u32))),
+                lo >= 0 && hi <= 0x7f7f_ffff => Value::Float(Interval::new(
                     f32::from_bits(lo as u32),
                     f32::from_bits(hi as u32),
-                ))
-            } else {
-                Value::Float(Interval::unknown())
+                ));
+                otherwise Value::Float(Interval::unknown()),
             }
         }
         value => value,
@@ -427,10 +381,7 @@ pub(super) fn bitcast_value(value: Value, kind: naga::ScalarKind) -> Value {
 pub(super) fn convert_value(value: Value, kind: naga::ScalarKind) -> Value {
     match value {
         Value::Composite(values) => Value::Composite(
-            values
-                .into_iter()
-                .map(|value| convert_value(value, kind))
-                .collect(),
+            crate::util::map_collect(values.into_iter(), |value| convert_value(value, kind)),
         ),
         Value::Int { lo, hi } if kind == naga::ScalarKind::Float => {
             Value::Float(Interval::rounded_bounds(lo as f64, hi as f64))

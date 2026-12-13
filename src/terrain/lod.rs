@@ -3,38 +3,24 @@
 //! This module provides Level-of-Detail (LOD) selection based on screen-space error
 //! metrics to optimize triangle count while maintaining visual quality.
 
-use crate::core::gpu_timing::GpuTimingManager;
-use crate::terrain::tiling::{TileBounds, TileId};
+use crate::{core::gpu_timing::GpuTimingManager, terrain::tiling::{TileBounds, TileId}};
 use glam::{Mat4, Vec2, Vec3, Vec4Swizzles};
 use wgpu::CommandEncoder;
 
-/// Configuration for LOD selection
-#[derive(Debug, Clone)]
-pub struct LodConfig {
-    /// Target pixel error budget (pixels)
-    pub pixel_error_budget: f32,
-    /// Viewport width in pixels
-    pub viewport_width: u32,
-    /// Viewport height in pixels  
-    pub viewport_height: u32,
-    /// Camera field of view in radians
-    pub fov_y: f32,
-}
-
-impl LodConfig {
-    pub fn new(
-        pixel_error_budget: f32,
-        viewport_width: u32,
-        viewport_height: u32,
-        fov_y: f32,
-    ) -> Self {
-        Self {
-            pixel_error_budget,
-            viewport_width,
-            viewport_height,
-            fov_y,
-        }
+struct_with_constructor! {
+    /// Configuration for LOD selection
+    #[derive(Debug, Clone)]
+    pub struct LodConfig {
+        /// Target pixel error budget (pixels)
+        pub pixel_error_budget: f32,
+        /// Viewport width in pixels
+        pub viewport_width: u32,
+        /// Viewport height in pixels
+        pub viewport_height: u32,
+        /// Camera field of view in radians
+        pub fov_y: f32,
     }
+    pub fn new;
 }
 
 /// Screen-space error calculation result
@@ -71,13 +57,12 @@ pub fn screen_space_error(
     let clip_pos = proj_matrix * view_pos;
 
     // Avoid division by zero or negative w
-    if clip_pos.w <= 0.001 {
-        return ScreenSpaceError {
+    return_if!(clip_pos.w <= 0.001 =>
+        ScreenSpaceError {
             edge_length_pixels: 0.0,
             error_pixels: f32::INFINITY,
             within_budget: false,
-        };
-    }
+        });
 
     // Convert to NDC then to screen coordinates
     let ndc_pos = clip_pos.xyz() / clip_pos.w;
@@ -89,13 +74,12 @@ pub fn screen_space_error(
     let distance = camera_pos_2d.distance(tile_center);
 
     // Avoid division by very small distances
-    if distance < 0.1 {
-        return ScreenSpaceError {
+    return_if!(distance < 0.1 =>
+        ScreenSpaceError {
             edge_length_pixels: f32::INFINITY,
             error_pixels: 0.0,
             within_budget: true,
-        };
-    }
+        });
 
     // Calculate projected size of tile diagonal on screen
     // Use FOV to estimate pixels per world unit at this distance
@@ -146,9 +130,7 @@ pub fn select_lod_for_tile(
         );
 
         // If this LOD is within budget, use it
-        if sse.within_budget {
-            return test_tile_id;
-        }
+        return_if!(sse.within_budget => test_tile_id);
     }
 
     // If no LOD meets the budget, use the lowest detail available
@@ -167,9 +149,7 @@ pub fn calculate_triangle_reduction(
     tiles_with_lod: &[TileId],
     base_triangles_per_tile: u32,
 ) -> f32 {
-    if tiles_full_res.is_empty() {
-        return 0.0;
-    }
+    return_if!(tiles_full_res.is_empty() => 0.0);
 
     let full_res_triangles: u32 = tiles_full_res.iter().map(|_| base_triangles_per_tile).sum();
 
@@ -212,11 +192,8 @@ pub fn update_terrain_lod_with_timing(
     _proj_matrix: Mat4,
     _config: &LodConfig,
 ) -> Vec<TileId> {
-    let timing_scope = if let Some(timer) = timing_manager.as_mut() {
-        Some(timer.begin_scope(encoder, "terrain_lod_update"))
-    } else {
-        None
-    };
+    let timing_scope = select_value!(let Some(timer) = timing_manager.as_mut() =>
+        Some(timer.begin_scope(encoder, "terrain_lod_update")); otherwise None);
 
     // Stub update: return a small fixed set of tiles until GPU culling/LOD selection is wired.
     let updated_tiles = vec![
@@ -226,9 +203,8 @@ pub fn update_terrain_lod_with_timing(
     ];
 
     // End GPU timing scope
-    if let (Some(timer), Some(scope_id)) = (timing_manager, timing_scope) {
-        timer.end_scope(encoder, scope_id);
-    }
+    apply_if!(let (Some(timer), Some(scope_id)) = (timing_manager, timing_scope) =>
+        timer.end_scope(encoder, scope_id));
 
     updated_tiles
 }

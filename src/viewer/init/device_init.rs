@@ -17,11 +17,10 @@ pub struct DeviceResources {
 
 fn validate_m06_adapter(info: &wgpu::AdapterInfo) -> Result<(), String> {
     let is_nvidia = info.vendor == 0x10de || info.name.to_ascii_lowercase().contains("nvidia");
-    if info.backend == wgpu::Backend::Vulkan
-        && is_nvidia
-        && info.device_type == wgpu::DeviceType::DiscreteGpu
-    {
-        return Ok(());
+    return_if! {
+        info.backend == wgpu::Backend::Vulkan
+            && is_nvidia
+            && info.device_type == wgpu::DeviceType::DiscreteGpu => Ok(()),
     }
     Err(format!(
         "M-06 requires a physical NVIDIA Vulkan viewer adapter; got name={:?} vendor={:#06x} device={:#06x} backend={:?} type={:?} driver={:?} driver_info={:?}",
@@ -74,17 +73,15 @@ pub async fn create_device_and_surface(
     let adapter = Arc::new(adapter);
     let adapter_info = adapter.get_info();
     if let Some((raw, _, expected)) = requested_backend.as_ref() {
-        if adapter_info.backend != *expected {
-            return Err(format!(
+        reject_if!(adapter_info.backend != *expected =>
+            format!(
                 "viewer adapter backend {:?} does not match requested backend '{raw}'",
                 adapter_info.backend
             )
             .into());
-        }
     }
-    if std::env::var("RUN_M06_VIEWER_CI").as_deref() == Ok("1") {
-        validate_m06_adapter(&adapter_info)?;
-    }
+    apply_if!(std::env::var("RUN_M06_VIEWER_CI").as_deref() == Ok("1") =>
+        validate_m06_adapter(&adapter_info)?);
     println!(
         "FORGE3D_VIEWER_ADAPTER name={:?} vendor={:#06x} device={:#06x} backend={:?} device_type={:?} driver={:?} driver_info={:?}",
         adapter_info.name,
@@ -101,19 +98,17 @@ pub async fn create_device_and_surface(
     // record the downgrade instead of failing the viewer.
     let mut capabilities = crate::core::capabilities::CapabilitySet::negotiate(adapter.features());
     let requested_limits = adapter.limits();
-    let (device, queue) = match adapter
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("Viewer Device"),
-                required_features: capabilities.granted,
-                required_limits: requested_limits.clone(),
-            },
-            None,
-        )
-        .await
-    {
-        Ok(pair) => pair,
-        Err(error) => {
+    let (device, queue) = value_or!(
+        adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("Viewer Device"),
+                    required_features: capabilities.granted,
+                    required_limits: requested_limits.clone(),
+                },
+                None,
+            )
+            .await, pair, error => {
             capabilities.downgrade_after_request_failure(&error.to_string());
             adapter
                 .request_device(
@@ -125,8 +120,8 @@ pub async fn create_device_and_surface(
                     None,
                 )
                 .await?
-        }
-    };
+        },
+    );
 
     let device = Arc::new(device);
     let queue = Arc::new(queue);
@@ -145,11 +140,8 @@ pub async fn create_device_and_surface(
         format: surface_format,
         width: size.width,
         height: size.height,
-        present_mode: if vsync {
-            wgpu::PresentMode::AutoVsync
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        },
+        present_mode: select_value!(vsync =>
+            wgpu::PresentMode::AutoVsync; otherwise wgpu::PresentMode::AutoNoVsync),
         alpha_mode: surface_caps.alpha_modes[0],
         view_formats: vec![],
         desired_maximum_frame_latency: 2,

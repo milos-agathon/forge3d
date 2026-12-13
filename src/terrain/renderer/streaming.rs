@@ -11,9 +11,8 @@
 //! using the overview heightmap passed to each render call; streaming
 //! refines the geometry/shading height source only.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use crate::core::{error::OrError as _, gpu_types::labeled_encoder};
+use std::{collections::{HashMap, HashSet}, sync::{atomic::{AtomicBool, Ordering}, Arc}};
 
 use anyhow::ensure;
 use super::*;
@@ -21,9 +20,8 @@ use crate::core::resource_tracker::{
     owner_group_report, tracked_create_buffer, AllocationOwner, TrackedBuffer, TrackedTexture,
 };
 #[cfg(feature = "enable-globe")]
-use crate::core::resource_tracker::tracked_create_texture;
-use crate::terrain::clipmap::{ClipmapConfig, ClipmapStreamer};
-use crate::terrain::lod::LodConfig;
+use crate::core::resource_tracker::{tracked_create_buffer_from_bytes, tracked_create_texture};
+use crate::terrain::{clipmap::{ClipmapConfig, ClipmapStreamer}, lod::LodConfig};
 use crate::terrain::page_table::{
     AsyncTileLoader, CoalescePolicy, HeightReader, OverviewUvTransform, PageTable, TileLoadTerminal,
     MAX_LOADER_WORKERS,
@@ -51,11 +49,8 @@ pub(super) const DEFAULT_HEIGHT_OVERVIEW_SIZE: u32 = 96;
 pub(super) const MAX_FLAT_HEIGHT_STREAMING_LOD: u32 = 6;
 
 pub(super) fn validate_flat_height_streaming_lod(lod: u32) -> Result<()> {
-    if lod > MAX_FLAT_HEIGHT_STREAMING_LOD {
-        return Err(anyhow!(
-            "flat height streaming lod must be in 0..={MAX_FLAT_HEIGHT_STREAMING_LOD}; got {lod}"
-        ));
-    }
+    reject_if!(lod > MAX_FLAT_HEIGHT_STREAMING_LOD =>
+        anyhow!("flat height streaming lod must be in 0..={MAX_FLAT_HEIGHT_STREAMING_LOD}; got {lod}"));
     Ok(())
 }
 
@@ -64,9 +59,8 @@ fn validate_overview_double_residency_budget(
     budget_bytes: u64,
     overview_double_residency_bytes: u64,
 ) -> Result<()> {
-    let required = existing_bytes
-        .checked_add(overview_double_residency_bytes)
-        .ok_or_else(|| anyhow!("overview double-residency budget overflow"))?;
+    let required = existing_bytes.checked_add(overview_double_residency_bytes)
+        .or_failure("overview double-residency budget overflow")?;
     ensure!(
         required <= budget_bytes,
         "GPU-visible budget {budget_bytes} cannot reserve two ORBIS overview textures ({overview_double_residency_bytes} bytes) above existing {existing_bytes} bytes"
@@ -75,20 +69,14 @@ fn validate_overview_double_residency_budget(
 }
 
 fn validate_max_in_flight(max_in_flight: usize) -> Result<usize> {
-    if max_in_flight == 0 || max_in_flight > ORBIS_MAX_IN_FLIGHT {
-        return Err(anyhow!(
-            "height streaming max_in_flight must be in 1..={ORBIS_MAX_IN_FLIGHT}"
-        ));
-    }
+    reject_if!(max_in_flight == 0 || max_in_flight > ORBIS_MAX_IN_FLIGHT =>
+        anyhow!("height streaming max_in_flight must be in 1..={ORBIS_MAX_IN_FLIGHT}"));
     Ok(max_in_flight)
 }
 
 fn validate_pool_size(pool_size: usize) -> Result<usize> {
-    if pool_size > MAX_LOADER_WORKERS {
-        return Err(anyhow!(
-            "height streaming pool_size must be in 0..={MAX_LOADER_WORKERS} (0 selects one worker)"
-        ));
-    }
+    reject_if!(pool_size > MAX_LOADER_WORKERS =>
+        anyhow!("height streaming pool_size must be in 0..={MAX_LOADER_WORKERS} (0 selects one worker)"));
     Ok(pool_size.max(1))
 }
 
@@ -121,34 +109,28 @@ impl HeightUploadRing {
         value
             .checked_add(alignment - 1)
             .map(|aligned| aligned / alignment * alignment)
-            .ok_or_else(|| anyhow!("height upload layout overflow"))
+            .or_failure("height upload layout overflow")
     }
 
     /// Exact COPY_SRC layout shared by prebudgeting and submission.
     fn plan_layout(tile_lengths: &[(u64, u64)], page_bytes: u64) -> Result<HeightUploadLayout> {
         let mut cursor = 0u64;
+        let mut reserve = |bytes, alignment| -> Result<u64> {
+            let offset = Self::align_up(cursor, alignment)?;
+            cursor = offset.checked_add(bytes).or_failure("height upload layout overflow")?;
+            Ok(offset)
+        };
         let mut tile_offsets = Vec::with_capacity(tile_lengths.len());
         for &(height_bytes, coverage_bytes) in tile_lengths {
-            cursor = Self::align_up(cursor, 256)?;
-            let height_offset = cursor;
-            cursor = cursor
-                .checked_add(height_bytes)
-                .ok_or_else(|| anyhow!("height upload layout overflow"))?;
-            cursor = Self::align_up(cursor, 256)?;
-            let coverage_offset = cursor;
-            cursor = cursor
-                .checked_add(coverage_bytes)
-                .ok_or_else(|| anyhow!("height upload layout overflow"))?;
+            let height_offset = reserve(height_bytes, 256)?;
+            let coverage_offset = reserve(coverage_bytes, 256)?;
             tile_offsets.push((height_offset, coverage_offset));
         }
-        let page_offset = Self::align_up(cursor, 4)?;
-        let required_bytes = page_offset
-            .checked_add(page_bytes)
-            .ok_or_else(|| anyhow!("height upload layout overflow"))?;
+        let page_offset = reserve(page_bytes, 4)?;
         Ok(HeightUploadLayout {
             tile_offsets,
             page_offset,
-            required_bytes,
+            required_bytes: cursor,
         })
     }
 
@@ -161,17 +143,13 @@ impl HeightUploadRing {
         let mut cursor = 0u64;
         for _ in 0..max_in_flight {
             cursor = Self::align_up(cursor, 256)?;
-            cursor = cursor
-                .checked_add(height_bytes)
-                .ok_or_else(|| anyhow!("height upload layout overflow"))?;
+            cursor = cursor.checked_add(height_bytes).or_failure("height upload layout overflow")?;
             cursor = Self::align_up(cursor, 256)?;
-            cursor = cursor
-                .checked_add(coverage_bytes)
-                .ok_or_else(|| anyhow!("height upload layout overflow"))?;
+            cursor = cursor.checked_add(coverage_bytes)
+                .or_failure("height upload layout overflow")?;
         }
         Self::align_up(cursor, 4)?
-            .checked_add(page_bytes)
-            .ok_or_else(|| anyhow!("height upload layout overflow"))
+            .checked_add(page_bytes).or_failure("height upload layout overflow")
     }
 
     fn new(
@@ -203,24 +181,40 @@ impl HeightUploadRing {
     fn reclaim(&mut self) {
         self.device.poll(wgpu::Maintain::Poll);
         for flight in &mut self.flights {
-            if flight
-                .as_ref()
-                .is_some_and(|flight| flight.complete.load(Ordering::Acquire))
-            {
-                *flight = None;
+            apply_if! {
+                flight
+                    .as_ref()
+                    .is_some_and(|flight| flight.complete.load(Ordering::Acquire)) => *flight = None,
             }
         }
     }
 
-    fn has_capacity(&mut self) -> bool {
+    fn available_slot(&mut self, slot_count: usize) -> Option<usize> {
         self.reclaim();
         self.flights
             .iter()
-            .take(self.tile_flight_count)
+            .take(slot_count)
             .enumerate()
-            .any(|(index, flight)| {
+            .position(|(index, flight)| {
                 flight.is_none() && Some(index) != self.reserved_overview_rollback_slot
             })
+    }
+
+    fn has_capacity(&mut self) -> bool {
+        self.available_slot(self.tile_flight_count).is_some()
+    }
+
+    fn submit_flight(&mut self, slot: usize, buffer: TrackedBuffer, encoder: wgpu::CommandEncoder) {
+        self.queue.submit([encoder.finish()]);
+        let complete = Arc::new(AtomicBool::new(false));
+        let callback_complete = complete.clone();
+        self.queue.on_submitted_work_done(move || {
+            callback_complete.store(true, Ordering::Release);
+        });
+        self.flights[slot] = Some(HeightUploadFlight {
+            _buffer: buffer,
+            complete,
+        });
     }
 
     #[cfg(feature = "enable-globe")]
@@ -230,12 +224,10 @@ impl HeightUploadRing {
             self.reserved_overview_rollback_slot.is_none(),
             "an overview rollback slot is already reserved"
         );
-        let free = self
-            .flights
-            .iter()
-            .enumerate()
-            .filter_map(|(index, flight)| flight.is_none().then_some(index))
-            .collect::<Vec<_>>();
+        let free = crate::util::filter_map_collect::<_, _, Vec<_>>(
+            self.flights.iter().enumerate(),
+            |(index, flight)| flight.is_none().then_some(index),
+        );
         ensure!(
             free.len() >= 2,
             "overview activation requires two free staging flights (candidate plus guaranteed rollback); found {}",
@@ -258,30 +250,17 @@ impl HeightUploadRing {
         tiles: &[PreparedHeightUpload],
         page_bytes: &[u8],
     ) -> Result<bool> {
-        self.reclaim();
-        let Some(slot) = self
-            .flights
-            .iter()
-            .take(self.tile_flight_count)
-            .enumerate()
-            .position(|(index, flight)| {
-                flight.is_none() && Some(index) != self.reserved_overview_rollback_slot
-            })
-        else {
-            return Ok(false);
-        };
-        let tile_lengths: Vec<_> = tiles
-            .iter()
-            .map(|tile| (tile.bytes.len() as u64, tile.coverage_bytes.len() as u64))
-            .collect();
+        let_or!(Some(slot) = self.available_slot(self.tile_flight_count) => return Ok(false));
+        let tile_lengths: Vec<_> = crate::util::map_collect(tiles.iter(), |tile| {
+            (tile.bytes.len() as u64, tile.coverage_bytes.len() as u64)
+        });
         let layout = Self::plan_layout(&tile_lengths, page_bytes.len() as u64)?;
-        if layout.required_bytes > self.buffer_size {
-            return Err(anyhow!(
+        reject_if!(layout.required_bytes > self.buffer_size =>
+            anyhow!(
                 "height upload batch requires {} bytes, ring buffer holds {}",
                 layout.required_bytes,
                 self.buffer_size
             ));
-        }
         let buffer = {
             let _scope = self.owner.activate_group("orbis.height");
             tracked_create_buffer(
@@ -311,11 +290,7 @@ impl HeightUploadRing {
         }
         buffer.unmap();
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("orbis.height.upload-batch"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "orbis.height.upload-batch");
         for (tile, &(height_offset, coverage_offset)) in
             tiles.iter().zip(&layout.tile_offsets)
         {
@@ -334,220 +309,141 @@ impl HeightUploadRing {
             0,
             page_bytes.len() as u64,
         );
-        self.queue.submit([encoder.finish()]);
-        let complete = Arc::new(AtomicBool::new(false));
-        let callback_complete = complete.clone();
-        self.queue.on_submitted_work_done(move || {
-            callback_complete.store(true, Ordering::Release);
-        });
-        self.flights[slot] = Some(HeightUploadFlight {
-            _buffer: buffer,
-            complete,
-        });
+        self.submit_flight(slot, buffer, encoder);
         Ok(true)
     }
 
-    #[cfg(feature = "enable-globe")]
-    fn submit_overview(
-        &mut self,
-        page_table: &PageTable,
-        width: u32,
-        height: u32,
-        heights: &[f32],
-        page_bytes: &[u8],
-    ) -> Result<Option<Arc<TrackedTexture>>> {
-        ensure!(
-            width > 0
-                && height > 0
-                && heights.len() == width as usize * height as usize,
-            "regional overview dimensions/data are inconsistent"
-        );
-        self.reclaim();
-        let Some(slot) = self
-            .flights
-            .iter()
-            .enumerate()
-            .position(|(index, flight)| {
-                flight.is_none() && Some(index) != self.reserved_overview_rollback_slot
-            })
-        else {
-            return Ok(None);
-        };
-        let bytes_per_row = (width * 4).div_ceil(256) * 256;
-        let texture_bytes = u64::from(bytes_per_row) * u64::from(height);
-        let page_offset = Self::align_up(texture_bytes, 4)?;
-        let required_bytes = page_offset
-            .checked_add(page_bytes.len() as u64)
-            .ok_or_else(|| anyhow!("height overview upload layout overflow"))?;
-        ensure!(
-            required_bytes <= self.buffer_size,
-            "height overview activation requires {required_bytes} bytes, ring buffer holds {}",
-            self.buffer_size
-        );
-        let (buffer, texture) = {
-            let _scope = self.owner.activate_group("orbis.height");
-            let buffer = tracked_create_buffer(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("orbis.height.overview-staging"),
-                    size: self.buffer_size,
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: true,
-                },
-            )?;
-            let texture = Arc::new(tracked_create_texture(
-                &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("orbis.height.regional-overview"),
-                    size: wgpu::Extent3d {
+    cfg_items! { feature = "enable-globe";
+        fn submit_overview(
+            &mut self,
+            page_table: &PageTable,
+            width: u32,
+            height: u32,
+            heights: &[f32],
+            page_bytes: &[u8],
+        ) -> Result<Option<Arc<TrackedTexture>>> {
+            use crate::core::gpu_types::descriptor;
+            use crate::core::gpu_types::extent_2d;
+            use crate::core::gpu_types::texture_2d_descriptor;
+            ensure!(
+                width > 0
+                    && height > 0
+                    && heights.len() == width as usize * height as usize,
+                "regional overview dimensions/data are inconsistent"
+            );
+            let_or!(Some(slot) = self.available_slot(self.flights.len()) => return Ok(None));
+            let bytes_per_row = (width * 4).div_ceil(256) * 256;
+            let texture_bytes = u64::from(bytes_per_row) * u64::from(height);
+            let page_offset = Self::align_up(texture_bytes, 4)?;
+            let required_bytes = page_offset
+                .checked_add(page_bytes.len() as u64)
+                .ok_or_else(|| anyhow!("height overview upload layout overflow"))?;
+            ensure!(
+                required_bytes <= self.buffer_size,
+                "height overview activation requires {required_bytes} bytes, ring buffer holds {}",
+                self.buffer_size
+            );
+            let (buffer, texture) = {
+                let _scope = self.owner.activate_group("orbis.height");
+                let buffer = tracked_create_buffer(
+                    &self.device,
+                    &wgpu::BufferDescriptor {
+                        label: Some("orbis.height.overview-staging"),
+                        size: self.buffer_size,
+                        usage: wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: true,
+                    },
+                )?;
+                let texture = Arc::new(tracked_create_texture(
+                    &self.device,
+                    &texture_2d_descriptor(
+                        "orbis.height.regional-overview",
                         width,
                         height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R32Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-            )?);
-            (buffer, texture)
-        };
-        {
-            let mut mapped = buffer.slice(..).get_mapped_range_mut();
-            let source = bytemuck::cast_slice::<f32, u8>(heights);
-            let source_row = width as usize * 4;
-            for row in 0..height as usize {
-                let source_start = row * source_row;
-                let target_start = row * bytes_per_row as usize;
-                mapped[target_start..target_start + source_row]
-                    .copy_from_slice(&source[source_start..source_start + source_row]);
+                        wgpu::TextureFormat::R32Float,
+                        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    ),
+                )?);
+                (buffer, texture)
+            };
+            {
+                let mut mapped = buffer.slice(..).get_mapped_range_mut();
+                let source = bytemuck::cast_slice::<f32, u8>(heights);
+                let source_row = width as usize * 4;
+                for row in 0..height as usize {
+                    let source_start = row * source_row;
+                    let target_start = row * bytes_per_row as usize;
+                    mapped[target_start..target_start + source_row]
+                        .copy_from_slice(&source[source_start..source_start + source_row]);
+                }
+                let page_offset = page_offset as usize;
+                mapped[page_offset..page_offset + page_bytes.len()].copy_from_slice(page_bytes);
             }
-            let page_offset = page_offset as usize;
-            mapped[page_offset..page_offset + page_bytes.len()].copy_from_slice(page_bytes);
+            buffer.unmap();
+            let mut encoder = labeled_encoder(&self.device, "orbis.height.overview-activation");
+            encoder.copy_buffer_to_texture(
+                descriptor::image_copy_buffer(&buffer, bytes_per_row, height),
+                texture.as_image_copy(),
+                extent_2d(width, height),
+            );
+            encoder.copy_buffer_to_buffer(
+                &buffer,
+                page_offset,
+                &page_table.buffer,
+                0,
+                page_bytes.len() as u64,
+            );
+            self.submit_flight(slot, buffer, encoder);
+            Ok(Some(texture))
         }
-        buffer.unmap();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("orbis.height.overview-activation"),
-            });
-        encoder.copy_buffer_to_texture(
-            wgpu::ImageCopyBuffer {
-                buffer: &buffer,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        encoder.copy_buffer_to_buffer(
-            &buffer,
-            page_offset,
-            &page_table.buffer,
-            0,
-            page_bytes.len() as u64,
-        );
-        self.queue.submit([encoder.finish()]);
-        let complete = Arc::new(AtomicBool::new(false));
-        let callback_complete = complete.clone();
-        self.queue.on_submitted_work_done(move || {
-            callback_complete.store(true, Ordering::Release);
-        });
-        self.flights[slot] = Some(HeightUploadFlight {
-            _buffer: buffer,
-            complete,
-        });
-        Ok(Some(texture))
-    }
 
 
-    #[cfg(feature = "enable-globe")]
-    fn prepare_overview_rollback(&self, patch: &[u8; 20]) -> Result<TrackedBuffer> {
-        let buffer = {
+        fn prepare_overview_rollback(&self, patch: &[u8; 20]) -> Result<TrackedBuffer> {
             let _scope = self.owner.activate_group("orbis.height");
-            tracked_create_buffer(
+            Ok(tracked_create_buffer_from_bytes(
                 &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("orbis.height.overview-rollback-staging"),
-                    size: patch.len() as u64,
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: true,
-                },
-            )?
-        };
-        {
-            let mut mapped = buffer.slice(..).get_mapped_range_mut();
-            mapped.copy_from_slice(patch);
+                "orbis.height.overview-rollback-staging",
+                patch,
+                wgpu::BufferUsages::COPY_SRC,
+            )?)
         }
-        buffer.unmap();
-        Ok(buffer)
-    }
 
-    #[cfg(feature = "enable-globe")]
-    fn submit_prepared_overview_rollback(
-        &mut self,
-        page_table: &PageTable,
-        buffer: TrackedBuffer,
-    ) {
-        let slot = self
-            .reserved_overview_rollback_slot
-            .take()
-            .expect("overview rollback must retain its reserved staging flight");
-        debug_assert!(self.flights[slot].is_none());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("orbis.height.overview-rollback"),
-            });
-        encoder.copy_buffer_to_buffer(
-            &buffer,
-            0,
-            &page_table.buffer,
-            std::mem::offset_of!(crate::terrain::page_table::PageTableHeader, overview_u_min)
-                as u64,
-            20,
-        );
-        self.queue.submit([encoder.finish()]);
-        let complete = Arc::new(AtomicBool::new(false));
-        let callback_complete = complete.clone();
-        self.queue.on_submitted_work_done(move || {
-            callback_complete.store(true, Ordering::Release);
-        });
-        self.flights[slot] = Some(HeightUploadFlight {
-            _buffer: buffer,
-            complete,
-        });
+        fn submit_prepared_overview_rollback(
+            &mut self,
+            page_table: &PageTable,
+            buffer: TrackedBuffer,
+        ) {
+            let slot = self
+                .reserved_overview_rollback_slot
+                .take()
+                .expect("overview rollback must retain its reserved staging flight");
+            debug_assert!(self.flights[slot].is_none());
+            let mut encoder = labeled_encoder(&self.device, "orbis.height.overview-rollback");
+            encoder.copy_buffer_to_buffer(
+                &buffer,
+                0,
+                &page_table.buffer,
+                std::mem::offset_of!(crate::terrain::page_table::PageTableHeader, overview_u_min)
+                    as u64,
+                20,
+            );
+            self.submit_flight(slot, buffer, encoder);
+        }
     }
 }
 
-/// Slices height tiles out of a caller-provided DEM by bilinear sampling.
-/// Worker threads of `AsyncTileLoader` invoke `read` off the render thread.
-pub(in crate::terrain::renderer) struct DemSliceHeightReader {
-    dem: Vec<f32>,
-    width: usize,
-    height: usize,
+crate::core::record_with_constructor! {
+    /// Slices height tiles out of a caller-provided DEM by bilinear sampling.
+    /// Worker threads of `AsyncTileLoader` invoke `read` off the render thread.
+    pub(in crate::terrain::renderer) struct DemSliceHeightReader {
+        dem: Vec<f32>,
+        width: usize,
+        height: usize,
+    }
+    pub(in crate::terrain::renderer) fn new(fields);
 }
 
 impl DemSliceHeightReader {
-    pub(in crate::terrain::renderer) fn new(dem: Vec<f32>, width: usize, height: usize) -> Self {
-        Self { dem, width, height }
-    }
-
     fn sample_bilinear(&self, nx: f32, ny: f32) -> f32 {
         let fx = (nx.clamp(0.0, 1.0)) * (self.width - 1) as f32;
         let fy = (ny.clamp(0.0, 1.0)) * (self.height - 1) as f32;
@@ -577,15 +473,13 @@ impl HeightReader for DemSliceHeightReader {
         let bounds = QuadTreeNode::calculate_bounds(root_bounds, tile_id, tile_size);
         let root_size = root_bounds.max - root_bounds.min;
         let mut out = Vec::with_capacity((width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                let u = x as f32 / (width - 1).max(1) as f32;
-                let v = y as f32 / (height - 1).max(1) as f32;
-                let world = bounds.min + Vec2::new(u, v) * (bounds.max - bounds.min);
-                let nx = (world.x - root_bounds.min.x) / root_size.x.max(1e-6);
-                let ny = (world.y - root_bounds.min.y) / root_size.y.max(1e-6);
-                out.push(self.sample_bilinear(nx, ny));
-            }
+        for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+            let u = x as f32 / (width - 1).max(1) as f32;
+            let v = y as f32 / (height - 1).max(1) as f32;
+            let world = bounds.min + Vec2::new(u, v) * (bounds.max - bounds.min);
+            let nx = (world.x - root_bounds.min.x) / root_size.x.max(1e-6);
+            let ny = (world.y - root_bounds.min.y) / root_size.y.max(1e-6);
+            out.push(self.sample_bilinear(nx, ny));
         }
         Ok(out)
     }
@@ -623,37 +517,30 @@ fn map_tile_to_fixed_lod(tile: TileId, fixed_lod: u32, tiles_axis: u32, out: &mu
     };
     match tile.lod.cmp(&fixed_lod) {
         Ordering::Equal => {
-            if let Some((x, y)) = clamp(tile.x, tile.y) {
-                out.insert(TileId::new(fixed_lod, x, y));
-            }
+            apply_if!(let Some((x, y)) = clamp(tile.x, tile.y) =>
+                out.insert(TileId::new(fixed_lod, x, y)));
         }
         Ordering::Greater => {
             let shift = tile.lod - fixed_lod;
-            if let Some((x, y)) = clamp(tile.x >> shift, tile.y >> shift) {
-                out.insert(TileId::new(fixed_lod, x, y));
-            }
+            apply_if!(let Some((x, y)) = clamp(tile.x >> shift, tile.y >> shift) =>
+                out.insert(TileId::new(fixed_lod, x, y)));
         }
         Ordering::Less => {
             let shift = fixed_lod - tile.lod;
             let scale = 1u32 << shift;
-            for dy in 0..scale {
-                for dx in 0..scale {
-                    if let Some((x, y)) = clamp(tile.x * scale + dx, tile.y * scale + dy) {
-                        out.insert(TileId::new(fixed_lod, x, y));
-                    }
-                }
+            for (dy, dx) in crate::util::grid_indices(0..scale, 0..scale) {
+                apply_if!(let Some((x, y)) = clamp(tile.x * scale + dx, tile.y * scale + dy) =>
+                    out.insert(TileId::new(fixed_lod, x, y)));
             }
         }
     }
 }
 
 fn local_ancestor_chain(tile: TileId) -> Vec<TileId> {
-    (0..tile.lod)
-        .map(|lod| {
-            let shift = tile.lod - lod;
-            TileId::new(lod, tile.x >> shift, tile.y >> shift)
-        })
-        .collect()
+    crate::util::map_collect(0..tile.lod, |lod| {
+        let shift = tile.lod - lod;
+        TileId::new(lod, tile.x >> shift, tile.y >> shift)
+    })
 }
 
 #[cfg(feature = "enable-globe")]
@@ -767,21 +654,16 @@ fn validate_prepared_final_mappings(
     let mut retained = Vec::with_capacity(prepared.len());
     let mut displaced = Vec::new();
     for upload in prepared {
-        if final_slot(upload.id) == Some((upload.sx, upload.sy)) {
-            retained.push(upload);
-        } else {
-            displaced.push(upload.id);
-        }
+        apply_if!(final_slot(upload.id) == Some((upload.sx, upload.sy)) =>
+            retained.push(upload); otherwise displaced.push(upload.id));
     }
     (retained, displaced)
 }
 
 impl HeightVtFamilyRuntime {
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::terrain::renderer) fn new(
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-        allocation_owner: AllocationOwner,
+    pub(super) fn install(
+        scene: &mut TerrainScene,
         terrain_extent: f32,
         ring_count: u32,
         ring_resolution: u32,
@@ -796,14 +678,16 @@ impl HeightVtFamilyRuntime {
         globe_mode: bool,
         overview: OverviewUvTransform,
         overview_reservation_size: u32,
-    ) -> Result<Self> {
+    ) -> Result<()> {
+        let device = scene.device.clone();
+        let queue = scene.queue.clone();
+        let allocation_owner = scene.allocation_owner.clone();
+        let tile_resolution = tile_resolution.clamp(8, 1024);
         ensure!(
             overview_reservation_size > 0,
             "height overview capacity must be positive"
         );
-        if !globe_mode {
-            validate_flat_height_streaming_lod(lod)?;
-        }
+        apply_if!(!globe_mode => validate_flat_height_streaming_lod(lod)?);
         let tiles_axis = 1u32
             .checked_shl(lod)
             .ok_or_else(|| anyhow!("height streaming lod {lod} exceeds the u32 tile address space"))?;
@@ -900,11 +784,9 @@ impl HeightVtFamilyRuntime {
             if actual_bytes <= gpu_visible_budget_bytes {
                 break (tiles_x, tiles_y, upload_buffer_size, actual_bytes);
             }
-            if slots == 1 {
-                return Err(anyhow!(
-                    "height streaming prebudget {actual_bytes} exceeds strict GPU-visible budget {gpu_visible_budget_bytes}"
-                ));
-            }
+            reject_if!(slots == 1 => anyhow!(
+                "height streaming prebudget {actual_bytes} exceeds strict GPU-visible budget {gpu_visible_budget_bytes}"
+            ));
             slots -= 1;
         };
 
@@ -938,13 +820,12 @@ impl HeightVtFamilyRuntime {
             (mosaic, page_table)
         };
         let tracked_after_construction = owner_group_report(&allocation_owner, "orbis.height");
-        if tracked_after_construction.current_total_bytes() > gpu_visible_budget_bytes {
-            return Err(anyhow!(
+        reject_if!(tracked_after_construction.current_total_bytes() > gpu_visible_budget_bytes =>
+            anyhow!(
                 "tracked ORBIS height allocation {} exceeds GPU-visible budget {}",
                 tracked_after_construction.current_total_bytes(),
                 gpu_visible_budget_bytes
             ));
-        }
         debug_assert!(prebudget_total <= gpu_visible_budget_bytes);
         let loader = AsyncTileLoader::new_with_reader(
             root_bounds.clone(),
@@ -969,8 +850,7 @@ impl HeightVtFamilyRuntime {
                     DVec3::X * radius,
                     frame,
                     terrain_extent,
-                )
-                .ok_or_else(|| anyhow!("cannot create ORBIS globe clipmap streamer"))?
+                ).or_failure("cannot create ORBIS globe clipmap streamer")?
             }
             #[cfg(not(feature = "enable-globe"))]
             {
@@ -1029,10 +909,12 @@ impl HeightVtFamilyRuntime {
         // Coarse prefill controls only when root demand begins; startup I/O is
         // always asynchronous. Until the root completes, all render paths keep
         // using the caller-provided overview texture and the disabled table.
-        if coarse_prefill_tile(coarse_prefill).is_some_and(|tile| state.loader.request(tile)) {
-            state.tiles_requested = 1;
-        }
-        Ok(state)
+        apply_if!(coarse_prefill_tile(coarse_prefill).is_some_and(|tile| state.loader.request(tile)) =>
+            state.tiles_requested = 1);
+        scene.height_streaming = Some(state);
+        // Regenerate the clipmap around the new streaming center.
+        scene.geometry_provider = None;
+        Ok(())
     }
 
     fn schedule_retry(&mut self, tile: TileId) {
@@ -1051,11 +933,10 @@ impl HeightVtFamilyRuntime {
     }
 
     fn request_due_retries(&mut self) {
-        let due: Vec<_> = self
-            .retry
-            .iter()
-            .filter_map(|(tile, state)| (state.next_epoch <= self.stream_epoch).then_some(*tile))
-            .collect();
+        let due: Vec<_> = crate::util::filter_map_collect(
+            self.retry.iter(),
+            |(tile, state)| (state.next_epoch <= self.stream_epoch).then_some(*tile),
+        );
         for tile in due {
             if self.loader.request(tile) {
                 self.tiles_requested += 1;
@@ -1066,92 +947,89 @@ impl HeightVtFamilyRuntime {
         }
     }
 
-    #[cfg(feature = "enable-globe")]
-    pub(in crate::terrain::renderer) fn begin_overview_activation(
-        &mut self,
-        overview: OverviewUvTransform,
-        width: u32,
-        height: u32,
-        heights: &[f32],
-    ) -> Result<HeightOverviewActivation> {
-        ensure!(self.globe_mode, "regional overview switching requires globe streaming");
-        ensure!(
-            width <= self.overview_reservation_size && height <= self.overview_reservation_size,
-            "height overview {width}x{height} exceeds the reserved {}x{} budget",
-            self.overview_reservation_size,
-            self.overview_reservation_size
-        );
-        self.upload_ring.reserve_overview_rollback()?;
-        let previous_overview = self.page_table.overview();
-        // Prepare the only resource rollback needs before the candidate is
-        // submitted. The reserved upload flight is already included in the
-        // ring's conservative prebudget, even though this patch is only 20
-        // bytes rather than a full height-upload buffer.
-        let rollback_patch = match self
-            .upload_ring
-            .prepare_overview_rollback(&previous_overview.header_patch_bytes())
-        {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                self.upload_ring.release_overview_rollback();
-                return Err(anyhow!(
-                    "height overview rollback preparation failed: {error}"
-                ));
-            }
-        };
-        let bytes = self
-            .page_table
-            .serialize_with_overview(&self.mosaic, overview)
-            .map(|table| table.bytes())
-            .map_err(|error| anyhow!("height page-table overview serialization failed: {error}"));
-        let texture = bytes.and_then(|bytes| {
+    cfg_items! { feature = "enable-globe";
+        pub(in crate::terrain::renderer) fn begin_overview_activation(
+            &mut self,
+            overview: OverviewUvTransform,
+            width: u32,
+            height: u32,
+            heights: &[f32],
+        ) -> Result<HeightOverviewActivation> {
+            ensure!(self.globe_mode, "regional overview switching requires globe streaming");
+            ensure!(
+                width <= self.overview_reservation_size && height <= self.overview_reservation_size,
+                "height overview {width}x{height} exceeds the reserved {}x{} budget",
+                self.overview_reservation_size,
+                self.overview_reservation_size
+            );
+            self.upload_ring.reserve_overview_rollback()?;
+            let previous_overview = self.page_table.overview();
+            // Prepare the only resource rollback needs before the candidate is
+            // submitted. The reserved upload flight is already included in the
+            // ring's conservative prebudget, even though this patch is only 20
+            // bytes rather than a full height-upload buffer.
+            let rollback_patch = value_or!(
+                self
+                    .upload_ring
+                    .prepare_overview_rollback(&previous_overview.header_patch_bytes()),
+                buffer, error => {
+                    self.upload_ring.release_overview_rollback();
+                    return Err(anyhow!(
+                        "height overview rollback preparation failed: {error}"
+                    ));
+                },
+            );
+            let bytes = self
+                .page_table
+                .serialize_with_overview(&self.mosaic, overview)
+                .map(|table| table.bytes())
+                .map_err(|error| anyhow!("height page-table overview serialization failed: {error}"));
+            let texture = bytes.and_then(|bytes| {
+                self.upload_ring
+                    .submit_overview(&self.page_table, width, height, heights, &bytes)
+                    .map_err(|error| anyhow!("height overview submission failed: {error}"))?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "height overview staging ring is busy; refusing an untracked or blocking fallback"
+                        )
+                    })
+            });
+            let texture = value_or!(
+                texture, texture, error => {
+                    self.upload_ring.release_overview_rollback();
+                    return Err(error);
+                },
+            );
+            let activation = HeightOverviewActivation {
+                previous_overview,
+                previous_texture: self._active_overview_texture.take(),
+                previous_view: self.active_overview_view.take(),
+                rollback_patch,
+            };
+            // The queue submission above contains the complete header plus all
+            // existing buckets. Only after it succeeds does the CPU-side table
+            // adopt the transform used by subsequent resident-page serializations.
+            self.page_table.commit_overview(overview);
+            self.active_overview_view = Some(
+                texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            );
+            self._active_overview_texture = Some(texture);
+            self.page_table_updates = self.page_table_updates.saturating_add(1);
+            Ok(activation)
+        }
+
+        fn commit_overview_activation(&mut self, _activation: HeightOverviewActivation) {
+            self.upload_ring.release_overview_rollback();
+        }
+
+        fn rollback_overview_activation(&mut self, activation: HeightOverviewActivation) {
             self.upload_ring
-                .submit_overview(&self.page_table, width, height, heights, &bytes)
-                .map_err(|error| anyhow!("height overview submission failed: {error}"))?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "height overview staging ring is busy; refusing an untracked or blocking fallback"
-                    )
-                })
-        });
-        let texture = match texture {
-            Ok(texture) => texture,
-            Err(error) => {
-                self.upload_ring.release_overview_rollback();
-                return Err(error);
-            }
-        };
-        let activation = HeightOverviewActivation {
-            previous_overview,
-            previous_texture: self._active_overview_texture.take(),
-            previous_view: self.active_overview_view.take(),
-            rollback_patch,
-        };
-        // The queue submission above contains the complete header plus all
-        // existing buckets. Only after it succeeds does the CPU-side table
-        // adopt the transform used by subsequent resident-page serializations.
-        self.page_table.commit_overview(overview);
-        self.active_overview_view = Some(
-            texture.create_view(&wgpu::TextureViewDescriptor::default()),
-        );
-        self._active_overview_texture = Some(texture);
-        self.page_table_updates = self.page_table_updates.saturating_add(1);
-        Ok(activation)
-    }
-
-    #[cfg(feature = "enable-globe")]
-    fn commit_overview_activation(&mut self, _activation: HeightOverviewActivation) {
-        self.upload_ring.release_overview_rollback();
-    }
-
-    #[cfg(feature = "enable-globe")]
-    fn rollback_overview_activation(&mut self, activation: HeightOverviewActivation) {
-        self.upload_ring
-            .submit_prepared_overview_rollback(&self.page_table, activation.rollback_patch);
-        self.page_table.commit_overview(activation.previous_overview);
-        self._active_overview_texture = activation.previous_texture;
-        self.active_overview_view = activation.previous_view;
-        self.page_table_updates = self.page_table_updates.saturating_add(1);
+                .submit_prepared_overview_rollback(&self.page_table, activation.rollback_patch);
+            self.page_table.commit_overview(activation.previous_overview);
+            self._active_overview_texture = activation.previous_texture;
+            self.active_overview_view = activation.previous_view;
+            self.page_table_updates = self.page_table_updates.saturating_add(1);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1168,18 +1046,14 @@ impl HeightVtFamilyRuntime {
         for ancestor in local_ancestor_chain(tile) {
             if self.mosaic.slot_of(&ancestor).is_none() {
                 self.touch_resident_or_ancestor(ancestor);
-                if self.loader.request(ancestor) {
-                    self.tiles_requested += 1;
-                }
+                apply_if!(self.loader.request(ancestor) => self.tiles_requested += 1)
             }
         }
     }
 
     fn touch_resident_or_ancestor(&mut self, requested: TileId) {
         if let Some(resident) = self.mosaic.touch_nearest_resident_ancestor(requested) {
-            if resident != requested {
-                self.ancestor_fallbacks += 1;
-            }
+            apply_if!(resident != requested => self.ancestor_fallbacks += 1)
         }
     }
 
@@ -1190,17 +1064,12 @@ impl HeightVtFamilyRuntime {
     }
 
     fn invalidate_evicted_leaf(&mut self, victim: TileId) {
-        let affected: Vec<_> = self
-            .streamer
-            .required_tiles()
-            .iter()
-            .copied()
-            .filter(|ring_tile| {
+        let affected: Vec<_> =
+            crate::util::filter_collect(self.streamer.required_tiles().iter().copied(), |ring_tile| {
                 let mut fine = HashSet::new();
                 self.tiles_at_fixed_lod(*ring_tile, &mut fine);
                 fine.contains(&victim)
-            })
-            .collect();
+            });
         self.streamer.invalidate_loaded(&affected);
         for ring_tile in affected {
             self.ring_waiting
@@ -1214,17 +1083,14 @@ impl HeightVtFamilyRuntime {
         // Physical resources are allocated once under `allocation_owner`; an
         // upload is admitted only while those tracked bytes fit the strict
         // ORBIS envelope, and logical leaf residency is LRU-evicted first.
-        if owner_group_report(&self.allocation_owner, "orbis.height").current_total_bytes()
-            > self.gpu_visible_budget_bytes
-        {
-            return false;
+        return_if! {
+            owner_group_report(&self.allocation_owner, "orbis.height").current_total_bytes()
+                > self.gpu_visible_budget_bytes => false,
         }
         while self.mosaic.slot_of(&incoming).is_none()
             && self.mosaic.resident_tile_count() >= self.page_table.capacity
         {
-            let Some(victim) = self.mosaic.evict_least_recently_used_leaf() else {
-                return false;
-            };
+            let_or!(Some(victim) = self.mosaic.evict_least_recently_used_leaf() => return false);
             self.resident_fine.remove(&victim);
             self.resident_ancestors.remove(&victim);
             self.invalidate_evicted_leaf(victim);
@@ -1283,9 +1149,8 @@ impl HeightVtFamilyRuntime {
 
         let required_ring_tiles = self.streamer.required_tiles().to_vec();
         if self.globe_mode {
-            if let Some(center) = required_ring_tiles.first().copied() {
-                self.request_local_ancestors(center);
-            }
+            apply_if!(let Some(center) = required_ring_tiles.first().copied() =>
+                self.request_local_ancestors(center));
         }
 
         let mut active_fine_demand = HashSet::new();
@@ -1295,9 +1160,7 @@ impl HeightVtFamilyRuntime {
             let tile = TileId::new(self.lod, x, y);
             active_fine_demand.insert(tile);
             self.touch_resident_or_ancestor(tile);
-            if self.resident_fine.contains(&tile) {
-                continue;
-            }
+            continue_if!(self.resident_fine.contains(&tile));
             let key = VtTileKey {
                 family_slot: crate::terrain::vt::HEIGHT_FAMILY as u32,
                 material_index: 0,
@@ -1306,16 +1169,13 @@ impl HeightVtFamilyRuntime {
                 mip_level: self.lod,
             };
             self.feedback_requests[crate::terrain::vt::HEIGHT_FAMILY as usize].insert(key);
-            if self.loader.request(tile) {
-                self.tiles_requested += 1;
-            }
+            apply_if!(self.loader.request(tile) => self.tiles_requested += 1)
         }
 
-        let resident_ring_tiles: HashSet<_> = required_ring_tiles
-            .iter()
-            .copied()
-            .filter(|ring_tile| self.ring_tile_is_resident(*ring_tile))
-            .collect();
+        let resident_ring_tiles: HashSet<_> = crate::util::filter_collect(
+            required_ring_tiles.iter().copied(),
+            |ring_tile| self.ring_tile_is_resident(*ring_tile),
+        );
         let ring_tiles = self.streamer.reconcile_residency(&resident_ring_tiles);
         let required_ring_set: HashSet<_> = required_ring_tiles.iter().copied().collect();
         self.ring_waiting
@@ -1344,10 +1204,8 @@ impl HeightVtFamilyRuntime {
                 self.touch_resident_or_ancestor(*tile);
             }
             fine.retain(|t| !self.resident_fine.contains(t));
-            if fine.is_empty() {
-                self.streamer.mark_loaded(std::slice::from_ref(ring_tile));
-                continue;
-            }
+            exit_if!(fine.is_empty() =>
+                self.streamer.mark_loaded(std::slice::from_ref(ring_tile)); continue);
             for t in &fine {
                 self.feedback_requests[crate::terrain::vt::HEIGHT_FAMILY as usize].insert(
                     VtTileKey {
@@ -1358,9 +1216,7 @@ impl HeightVtFamilyRuntime {
                         mip_level: t.lod,
                     },
                 );
-                if self.loader.request(*t) {
-                    self.tiles_requested += 1;
-                }
+                apply_if!(self.loader.request(*t) => self.tiles_requested += 1)
             }
             self.ring_waiting
                 .entry(*ring_tile)
@@ -1380,9 +1236,7 @@ impl HeightVtFamilyRuntime {
             .collect();
         for tile in retry_tiles {
             self.touch_resident_or_ancestor(tile);
-            if self.loader.request(tile) {
-                self.tiles_requested += 1;
-            }
+            apply_if!(self.loader.request(tile) => self.tiles_requested += 1)
         }
 
         // Context pages come after fine demand so the target footprint keeps
@@ -1395,11 +1249,8 @@ impl HeightVtFamilyRuntime {
             }
         }
 
-        let terminals = if max_uploads > 0 && self.upload_ring.has_capacity() {
-            self.loader.drain_terminals(max_uploads)
-        } else {
-            Vec::new()
-        };
+        let terminals = select_value!(max_uploads > 0 && self.upload_ring.has_capacity() =>
+            self.loader.drain_terminals(max_uploads); otherwise Vec::new());
         let mut prepared = Vec::new();
         for terminal in terminals {
             let td = match terminal {
@@ -1449,15 +1300,14 @@ impl HeightVtFamilyRuntime {
                     .submit(&self.mosaic, &self.page_table, &prepared, &bytes)
                     .map_err(|error| anyhow!("height upload submission failed: {error}"))
             });
-            let submitted = match submission {
-                Ok(submitted) => submitted,
-                Err(error) => {
+            let submitted = value_or!(
+                submission, submitted, error => {
                     for upload in prepared {
                         self.mosaic.remove_mapping(upload.id);
                     }
                     return Err(error);
-                }
-            };
+                },
+            );
             if submitted {
                 self.page_table_updates = self.page_table_updates.saturating_add(1);
                 for upload in &prepared {
@@ -1498,16 +1348,12 @@ impl HeightVtFamilyRuntime {
         let mut satisfied: Vec<TileId> = Vec::new();
         for (ring_tile, missing) in self.ring_waiting.iter_mut() {
             missing.retain(|t| !self.resident_fine.contains(t));
-            if missing.is_empty() {
-                satisfied.push(*ring_tile);
-            }
+            apply_if!(missing.is_empty() => satisfied.push(*ring_tile))
         }
         for ring_tile in &satisfied {
             self.ring_waiting.remove(ring_tile);
         }
-        if !satisfied.is_empty() {
-            self.streamer.mark_loaded(&satisfied);
-        }
+        apply_if!(!satisfied.is_empty() => self.streamer.mark_loaded(&satisfied));
 
         self.bounded_steps = self.bounded_steps.saturating_add(1);
         let stats = self.stats()?;
@@ -1582,83 +1428,80 @@ impl Drop for HeightVtFamilyRuntime {
 }
 
 impl TerrainRenderer {
-    #[cfg(feature = "enable-globe")]
-    pub(crate) fn begin_height_streaming_overview_activation(
-        &mut self,
-        bounds: (f64, f64, f64, f64),
-        width: u32,
-        height: u32,
-        heights: &[f32],
-    ) -> Result<HeightOverviewActivation> {
-        let overview = OverviewUvTransform::from_lonlat_bounds(bounds)
-            .map_err(|error| anyhow!("invalid regional overview: {error}"))?;
-        let runtime = self
-            .scene
-            .height_streaming
-            .as_mut()
-            .ok_or_else(|| anyhow!("height streaming is not enabled"))?;
-        runtime.begin_overview_activation(overview, width, height, heights)
-    }
-
-    #[cfg(feature = "enable-globe")]
-    pub(crate) fn commit_height_streaming_overview_activation(
-        &mut self,
-        activation: HeightOverviewActivation,
-    ) {
-        let runtime = self
-            .scene
-            .height_streaming
-            .as_mut()
-            .expect("height streaming cannot disappear during an overview activation");
-        runtime.commit_overview_activation(activation);
-    }
-
-    #[cfg(feature = "enable-globe")]
-    pub(crate) fn rollback_height_streaming_overview_activation(
-        &mut self,
-        activation: HeightOverviewActivation,
-    ) {
-        let runtime = self
-            .scene
-            .height_streaming
-            .as_mut()
-            .expect("height streaming cannot disappear during an overview activation");
-        runtime.rollback_overview_activation(activation);
-    }
-
-    #[cfg(feature = "enable-globe")]
-    pub(crate) fn activate_height_streaming_overview(
-        &mut self,
-        bounds: (f64, f64, f64, f64),
-        width: u32,
-        height: u32,
-        heights: &[f32],
-    ) -> Result<()> {
-        let activation = self.begin_height_streaming_overview_activation(
-            bounds, width, height, heights,
-        )?;
-        self.commit_height_streaming_overview_activation(activation);
-        Ok(())
-    }
-
-    #[cfg(feature = "enable-globe")]
-    /// Coarse ORBIS context tiles (see `HeightVtFamilyRuntime::context_tiles`).
-    /// Tiles must be coarser than the streaming target LOD.
-    pub(crate) fn set_height_streaming_context_tiles(&mut self, tiles: Vec<TileId>) -> Result<()> {
-        let runtime = self
-            .scene
-            .height_streaming
-            .as_mut()
-            .filter(|runtime| runtime.is_globe())
-            .ok_or_else(|| anyhow!("context tiles require globe height streaming"))?;
-        if let Some(tile) = tiles.iter().find(|tile| tile.lod >= runtime.lod) {
-            return Err(anyhow!(
-                "context tile {tile:?} must be coarser than target LOD {}",
-                runtime.lod
-            ));
+    cfg_items! { feature = "enable-globe";
+        pub(crate) fn begin_height_streaming_overview_activation(
+            &mut self,
+            bounds: (f64, f64, f64, f64),
+            width: u32,
+            height: u32,
+            heights: &[f32],
+        ) -> Result<HeightOverviewActivation> {
+            let overview = OverviewUvTransform::from_lonlat_bounds(bounds)
+                .map_err(|error| anyhow!("invalid regional overview: {error}"))?;
+            let runtime = self
+                .scene
+                .height_streaming
+                .as_mut()
+                .ok_or_else(|| anyhow!("height streaming is not enabled"))?;
+            runtime.begin_overview_activation(overview, width, height, heights)
         }
-        runtime.context_tiles = tiles;
-        Ok(())
+
+        pub(crate) fn commit_height_streaming_overview_activation(
+            &mut self,
+            activation: HeightOverviewActivation,
+        ) {
+            let runtime = self
+                .scene
+                .height_streaming
+                .as_mut()
+                .expect("height streaming cannot disappear during an overview activation");
+            runtime.commit_overview_activation(activation);
+        }
+
+        pub(crate) fn rollback_height_streaming_overview_activation(
+            &mut self,
+            activation: HeightOverviewActivation,
+        ) {
+            let runtime = self
+                .scene
+                .height_streaming
+                .as_mut()
+                .expect("height streaming cannot disappear during an overview activation");
+            runtime.rollback_overview_activation(activation);
+        }
+
+        pub(crate) fn activate_height_streaming_overview(
+            &mut self,
+            bounds: (f64, f64, f64, f64),
+            width: u32,
+            height: u32,
+            heights: &[f32],
+        ) -> Result<()> {
+            let activation = self.begin_height_streaming_overview_activation(
+                bounds, width, height, heights,
+            )?;
+            self.commit_height_streaming_overview_activation(activation);
+            Ok(())
+        }
+
+        /// Coarse ORBIS context tiles (see `HeightVtFamilyRuntime::context_tiles`).
+        /// Tiles must be coarser than the streaming target LOD.
+        pub(crate) fn set_height_streaming_context_tiles(&mut self, tiles: Vec<TileId>) -> Result<()> {
+            let runtime = self
+                .scene
+                .height_streaming
+                .as_mut()
+                .filter(|runtime| runtime.is_globe())
+                .ok_or_else(|| anyhow!("context tiles require globe height streaming"))?;
+            if let Some(tile) = tiles.iter().find(|tile| tile.lod >= runtime.lod) {
+                return Err(anyhow!(
+                    "context tile {tile:?} must be coarser than target LOD {}",
+                    runtime.lod
+                ));
+            }
+            runtime.context_tiles = tiles;
+            Ok(())
+        }
     }
 
     #[cfg(all(feature = "enable-globe", feature = "extension-module"))]
@@ -1701,9 +1544,7 @@ impl TerrainScene {
             let runtime = self.height_streaming.as_ref().filter(|runtime| runtime.is_globe())?;
             let anchor = runtime.streamer.clipmap.camera_anchor()?;
             let length = anchor.length();
-            if !length.is_finite() || length <= 0.0 {
-                return None;
-            }
+            return_if!(!length.is_finite() || length <= 0.0 => None);
             Some((anchor.z / length).clamp(-1.0, 1.0).asin())
         }
         #[cfg(not(feature = "enable-globe"))]
@@ -1828,15 +1669,14 @@ mod tests {
     }
 
     fn prepared(id: TileId, sx: u32, sy: u32) -> PreparedHeightUpload {
-        PreparedHeightUpload {
-            id,
-            sx,
-            sy,
-            bytes: Vec::new(),
-            coverage_bytes: Vec::new(),
-            padded_bytes_per_row: 0,
-            coverage_padded_bytes_per_row: 0,
-            rows: 0,
+        record_fields! { PreparedHeightUpload;
+            (fields
+                id,
+                sx,
+                sy,
+            )
+            (value Vec::new(); bytes, coverage_bytes)
+            (value 0; padded_bytes_per_row, coverage_padded_bytes_per_row, rows)
         }
     }
 

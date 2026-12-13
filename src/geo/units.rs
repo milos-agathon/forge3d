@@ -147,8 +147,7 @@
 //! let _ = Coord::<Wgs84, Itrf2014>::geographic(
 //!     Angle::new(f64::NAN), Angle::new(52.5), Height::new(0.0));
 //! ```
-use core::marker::PhantomData;
-use core::ops::{Add, Div, Mul, Neg, Sub};
+use core::{marker::PhantomData, ops::{Add, Div, Mul, Neg, Sub}};
 
 use glam::DVec3;
 
@@ -163,36 +162,19 @@ use sealed::Sealed;
 // Length
 // ---------------------------------------------------------------------------
 
-/// Marker trait for linear units.
-pub trait LengthUnit: Sealed + Copy + core::fmt::Debug + 'static {
-    const METRES_PER_UNIT: f64;
-    const SYMBOL: &'static str;
-}
+geographic_tags! {
+    /// Marker trait for linear units.
+    pub trait LengthUnit {
+        const METRES_PER_UNIT: f64;
+        const SYMBOL: &'static str;
+    }
 
-/// SI metre.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Metre {}
-/// International foot (exactly 0.3048 m).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Foot {}
-/// US survey foot (exactly 1200/3937 m).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum USSurveyFoot {}
-
-impl Sealed for Metre {}
-impl Sealed for Foot {}
-impl Sealed for USSurveyFoot {}
-impl LengthUnit for Metre {
-    const METRES_PER_UNIT: f64 = 1.0;
-    const SYMBOL: &'static str = "m";
-}
-impl LengthUnit for Foot {
-    const METRES_PER_UNIT: f64 = 0.3048;
-    const SYMBOL: &'static str = "ft";
-}
-impl LengthUnit for USSurveyFoot {
-    const METRES_PER_UNIT: f64 = 1200.0 / 3937.0;
-    const SYMBOL: &'static str = "ftUS";
+    /// SI metre.
+    Metre(1.0, "m");
+    /// International foot (exactly 0.3048 m).
+    Foot(0.3048, "ft");
+    /// US survey foot (exactly 1200/3937 m).
+    USSurveyFoot(1200.0 / 3937.0, "ftUS");
 }
 
 /// A length in unit `U`. Arithmetic is only defined between identical units.
@@ -202,91 +184,81 @@ pub struct Length<U: LengthUnit> {
     _unit: PhantomData<U>,
 }
 
-impl<U: LengthUnit> Length<U> {
-    pub const fn new(value: f64) -> Self {
-        Self {
-            value,
-            _unit: PhantomData,
+// Length and angle use the same arithmetic while keeping distinct types and unit traits.
+macro_rules! impl_quantity {
+    ($quantity:ident, $unit:ident, $scale:ident $(, #[$value_doc:meta])?) => {
+        impl<U: $unit> $quantity<U> {
+            pub const fn new(value: f64) -> Self {
+                Self {
+                    value,
+                    _unit: PhantomData,
+                }
+            }
+            $(#[$value_doc])?
+            pub const fn value(self) -> f64 {
+                self.value
+            }
+            /// Explicit unit conversion.
+            pub fn to<V: $unit>(self) -> $quantity<V> {
+                $quantity::new(self.value * U::$scale / V::$scale)
+            }
+            pub fn abs(self) -> Self {
+                Self::new(self.value.abs())
+            }
         }
-    }
-    /// Numeric value in this unit.
-    pub const fn value(self) -> f64 {
-        self.value
-    }
-    /// Explicit unit conversion.
-    pub fn to<V: LengthUnit>(self) -> Length<V> {
-        Length::new(self.value * U::METRES_PER_UNIT / V::METRES_PER_UNIT)
-    }
-    pub fn abs(self) -> Self {
-        Self::new(self.value.abs())
-    }
+
+        impl<U: $unit> Add for $quantity<U> {
+            type Output = Self;
+            fn add(self, rhs: Self) -> Self {
+                Self::new(self.value + rhs.value)
+            }
+        }
+        impl<U: $unit> Sub for $quantity<U> {
+            type Output = Self;
+            fn sub(self, rhs: Self) -> Self {
+                Self::new(self.value - rhs.value)
+            }
+        }
+        impl<U: $unit> Neg for $quantity<U> {
+            type Output = Self;
+            fn neg(self) -> Self {
+                Self::new(-self.value)
+            }
+        }
+        impl<U: $unit> Mul<f64> for $quantity<U> {
+            type Output = Self;
+            fn mul(self, rhs: f64) -> Self {
+                Self::new(self.value * rhs)
+            }
+        }
+        impl<U: $unit> Div<f64> for $quantity<U> {
+            type Output = Self;
+            fn div(self, rhs: f64) -> Self {
+                Self::new(self.value / rhs)
+            }
+        }
+    };
 }
 
-impl<U: LengthUnit> Add for Length<U> {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.value + rhs.value)
-    }
-}
-impl<U: LengthUnit> Sub for Length<U> {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.value - rhs.value)
-    }
-}
-impl<U: LengthUnit> Neg for Length<U> {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self::new(-self.value)
-    }
-}
-impl<U: LengthUnit> Mul<f64> for Length<U> {
-    type Output = Self;
-    fn mul(self, rhs: f64) -> Self {
-        Self::new(self.value * rhs)
-    }
-}
-impl<U: LengthUnit> Div<f64> for Length<U> {
-    type Output = Self;
-    fn div(self, rhs: f64) -> Self {
-        Self::new(self.value / rhs)
-    }
-}
+impl_quantity!(Length, LengthUnit, METRES_PER_UNIT, #[doc = "Numeric value in this unit."]);
 
 // ---------------------------------------------------------------------------
 // Angle
 // ---------------------------------------------------------------------------
 
-/// Marker trait for angular units.
-pub trait AngleUnit: Sealed + Copy + core::fmt::Debug + 'static {
-    const RADIANS_PER_UNIT: f64;
-    const SYMBOL: &'static str;
-}
+geographic_tags! {
+    /// Marker trait for angular units.
+    pub trait AngleUnit {
+        const RADIANS_PER_UNIT: f64;
+        const SYMBOL: &'static str;
+    }
 
-/// Sexagesimal degree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Degree {}
-/// SI radian.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Radian {}
-/// Gradian (400 per turn).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grad {}
-
-impl Sealed for Degree {}
-impl Sealed for Radian {}
-impl Sealed for Grad {}
-impl AngleUnit for Degree {
-    const RADIANS_PER_UNIT: f64 = core::f64::consts::PI / 180.0;
-    const SYMBOL: &'static str = "deg";
-}
-impl AngleUnit for Radian {
-    const RADIANS_PER_UNIT: f64 = 1.0;
-    const SYMBOL: &'static str = "rad";
-}
-impl AngleUnit for Grad {
-    const RADIANS_PER_UNIT: f64 = core::f64::consts::PI / 200.0;
-    const SYMBOL: &'static str = "gon";
+    /// Sexagesimal degree.
+    Degree(core::f64::consts::PI / 180.0, "deg");
+    /// SI radian.
+    Radian(1.0, "rad");
+    /// Gradian (400 per turn).
+    Grad(core::f64::consts::PI / 200.0, "gon");
 }
 
 /// An angle in unit `U`. Arithmetic is only defined between identical units.
@@ -296,55 +268,11 @@ pub struct Angle<U: AngleUnit> {
     _unit: PhantomData<U>,
 }
 
+impl_quantity!(Angle, AngleUnit, RADIANS_PER_UNIT);
+
 impl<U: AngleUnit> Angle<U> {
-    pub const fn new(value: f64) -> Self {
-        Self {
-            value,
-            _unit: PhantomData,
-        }
-    }
-    pub const fn value(self) -> f64 {
-        self.value
-    }
-    pub fn to<V: AngleUnit>(self) -> Angle<V> {
-        Angle::new(self.value * U::RADIANS_PER_UNIT / V::RADIANS_PER_UNIT)
-    }
     pub fn radians(self) -> f64 {
         self.value * U::RADIANS_PER_UNIT
-    }
-    pub fn abs(self) -> Self {
-        Self::new(self.value.abs())
-    }
-}
-
-impl<U: AngleUnit> Add for Angle<U> {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.value + rhs.value)
-    }
-}
-impl<U: AngleUnit> Sub for Angle<U> {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.value - rhs.value)
-    }
-}
-impl<U: AngleUnit> Neg for Angle<U> {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self::new(-self.value)
-    }
-}
-impl<U: AngleUnit> Mul<f64> for Angle<U> {
-    type Output = Self;
-    fn mul(self, rhs: f64) -> Self {
-        Self::new(self.value * rhs)
-    }
-}
-impl<U: AngleUnit> Div<f64> for Angle<U> {
-    type Output = Self;
-    fn div(self, rhs: f64) -> Self {
-        Self::new(self.value / rhs)
     }
 }
 
@@ -352,28 +280,17 @@ impl<U: AngleUnit> Div<f64> for Angle<U> {
 // Height systems
 // ---------------------------------------------------------------------------
 
-/// Marker trait for geoid models a height can be referenced to.
-pub trait GeoidModel: Sealed + Copy + core::fmt::Debug + 'static {
-    type Body: BodyTag;
-    const NAME: &'static str;
-}
+geographic_tags! {
+    /// Marker trait for geoid models a height can be referenced to.
+    pub trait GeoidModel {
+        type Body: BodyTag;
+        const NAME: &'static str;
+    }
 
-/// The EGM96 geoid (see `crate::geo::geoid`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Egm96 {}
-impl Sealed for Egm96 {}
-impl GeoidModel for Egm96 {
-    type Body = Earth;
-    const NAME: &'static str = "EGM96";
-}
-
-/// The GMM3-derived Mars areoid (see `crate::geo::geoid`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MarsAreoid {}
-impl Sealed for MarsAreoid {}
-impl GeoidModel for MarsAreoid {
-    type Body = Mars;
-    const NAME: &'static str = "Mars areoid";
+    /// The EGM96 geoid (see `crate::geo::geoid`).
+    Egm96(type Earth; "EGM96");
+    /// The GMM3-derived Mars areoid (see `crate::geo::geoid`).
+    MarsAreoid(type Mars; "Mars areoid");
 }
 
 /// Marker trait for vertical reference systems.
@@ -463,28 +380,34 @@ impl<S: HeightSystem> Sub for Height<S> {
 // CRS and epoch tags
 // ---------------------------------------------------------------------------
 
-/// Marker trait for coordinate reference systems a `Coord` can be tagged with.
-pub trait CrsTag: Sealed + Copy + core::fmt::Debug + 'static {
-    type Body: BodyTag;
-    const AUTHORITY: &'static str;
-    const CODE: u32;
-    const NAME: &'static str;
+geographic_tags! {
+    /// Marker trait for coordinate reference systems a `Coord` can be tagged with.
+    pub trait CrsTag {
+        type Body: BodyTag;
+        const AUTHORITY: &'static str;
+        const CODE: u32;
+        const NAME: &'static str;
+    }
+
+    /// Geographic WGS84 (EPSG:4326), lon/lat degrees + ellipsoidal height.
+    Wgs84(type Earth; "EPSG", 4326, "WGS 84");
+    /// Spherical Web Mercator (EPSG:3857), metres.
+    WebMercator(type Earth; "EPSG", 3857, "WGS 84 / Pseudo-Mercator");
+    /// Moon ME2000 planetocentric longitude/latitude, positive east.
+    MoonMe2000(type Moon; "IAU", 30100, "Moon (2015) planetocentric +East");
+    /// Mars IAU2000 planetocentric longitude/latitude, positive east.
+    ///
+    /// Planetographic latitude is deliberately unsupported in SELENE v1.
+    MarsIau2000(type Mars; "IAU", 49902, "Mars (2015) planetocentric +East");
+    /// Forge3D scene world: the local engineering frame (metres) that viewer,
+    /// scene, label, point-cloud, and 3D-Tiles positions are stored in before the
+    /// active `Anchor` narrows them. It is not an EPSG CRS; `FORGE3D:0` is its
+    /// internal identifier. Its nominal `Earth` body satisfies the `CrsTag`
+    /// metadata contract; as a metric engineering frame it has no geographic
+    /// height interpretation.
+    SceneWorld(type Earth; "FORGE3D", 0, "forge3d scene world (local engineering, metres)");
 }
 
-/// Geographic WGS84 (EPSG:4326), lon/lat degrees + ellipsoidal height.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wgs84 {}
-/// Spherical Web Mercator (EPSG:3857), metres.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WebMercator {}
-/// Moon ME2000 planetocentric longitude/latitude, positive east.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MoonMe2000 {}
-/// Mars IAU2000 planetocentric longitude/latitude, positive east.
-///
-/// Planetographic latitude is deliberately unsupported in SELENE v1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MarsIau2000 {}
 /// Body-centred, body-fixed geocentric metres for body `B`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EcefOf<B: BodyTag> {
@@ -493,35 +416,7 @@ pub struct EcefOf<B: BodyTag> {
 /// Backward-compatible Earth-centred earth-fixed geocentric frame.
 pub type Ecef = EcefOf<Earth>;
 
-impl Sealed for Wgs84 {}
-impl Sealed for WebMercator {}
-impl Sealed for MoonMe2000 {}
-impl Sealed for MarsIau2000 {}
 impl<B: BodyTag> Sealed for EcefOf<B> {}
-impl CrsTag for Wgs84 {
-    type Body = Earth;
-    const AUTHORITY: &'static str = "EPSG";
-    const CODE: u32 = 4326;
-    const NAME: &'static str = "WGS 84";
-}
-impl CrsTag for WebMercator {
-    type Body = Earth;
-    const AUTHORITY: &'static str = "EPSG";
-    const CODE: u32 = 3857;
-    const NAME: &'static str = "WGS 84 / Pseudo-Mercator";
-}
-impl CrsTag for MoonMe2000 {
-    type Body = Moon;
-    const AUTHORITY: &'static str = "IAU";
-    const CODE: u32 = 30100;
-    const NAME: &'static str = "Moon (2015) planetocentric +East";
-}
-impl CrsTag for MarsIau2000 {
-    type Body = Mars;
-    const AUTHORITY: &'static str = "IAU";
-    const CODE: u32 = 49902;
-    const NAME: &'static str = "Mars (2015) planetocentric +East";
-}
 impl<B: BodyTag> CrsTag for EcefOf<B> {
     type Body = B;
     const AUTHORITY: &'static str = B::BODY_FIXED_AUTHORITY;
@@ -529,57 +424,21 @@ impl<B: BodyTag> CrsTag for EcefOf<B> {
     const NAME: &'static str = B::BODY_FIXED_NAME;
 }
 
-/// Forge3D scene world: the local engineering frame (metres) that viewer,
-/// scene, label, point-cloud, and 3D-Tiles positions are stored in before the
-/// active `Anchor` narrows them. It is not an EPSG CRS; `FORGE3D:0` is its
-/// internal identifier. Its nominal `Earth` body satisfies the `CrsTag`
-/// metadata contract; as a metric engineering frame it has no geographic
-/// height interpretation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SceneWorld {}
-impl Sealed for SceneWorld {}
-impl CrsTag for SceneWorld {
-    type Body = Earth;
-    const AUTHORITY: &'static str = "FORGE3D";
-    const CODE: u32 = 0;
-    const NAME: &'static str = "forge3d scene world (local engineering, metres)";
-}
+geographic_tags! {
+    /// Marker trait for reference-frame realization epochs (ITRF sense).
+    pub trait EpochTag {
+        const NAME: &'static str;
+    }
 
-/// Marker trait for reference-frame realization epochs (ITRF sense).
-pub trait EpochTag: Sealed + Copy + core::fmt::Debug + 'static {
-    const NAME: &'static str;
-}
-
-/// ITRF2014 realization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Itrf2014 {}
-/// ITRF2008 realization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Itrf2008 {}
-/// ITRF2000 realization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Itrf2000 {}
-
-impl Sealed for Itrf2014 {}
-impl Sealed for Itrf2008 {}
-impl Sealed for Itrf2000 {}
-impl EpochTag for Itrf2014 {
-    const NAME: &'static str = "ITRF2014";
-}
-impl EpochTag for Itrf2008 {
-    const NAME: &'static str = "ITRF2008";
-}
-impl EpochTag for Itrf2000 {
-    const NAME: &'static str = "ITRF2000";
-}
-
-/// Epoch tag for a frame that is not tied to any ITRF realization (the
-/// [`SceneWorld`] engineering frame).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unreferenced {}
-impl Sealed for Unreferenced {}
-impl EpochTag for Unreferenced {
-    const NAME: &'static str = "unreferenced";
+    /// ITRF2014 realization.
+    Itrf2014("ITRF2014");
+    /// ITRF2008 realization.
+    Itrf2008("ITRF2008");
+    /// ITRF2000 realization.
+    Itrf2000("ITRF2000");
+    /// Epoch tag for a frame that is not tied to any ITRF realization (the
+    /// [`SceneWorld`] engineering frame).
+    Unreferenced("unreferenced");
 }
 
 // ---------------------------------------------------------------------------
@@ -628,13 +487,7 @@ impl<C: GeographicCrs, E: EpochTag> Coord<C, E> {
         lat: Angle<Degree>,
         h: Height<EllipsoidalOf<C::Body>>,
     ) -> Self {
-        Self {
-            x: lon.value(),
-            y: lat.value(),
-            z: h.metres(),
-            _crs: PhantomData,
-            _epoch: PhantomData,
-        }
+        Self::from_raw(DVec3::new(lon.value(), lat.value(), h.metres()))
     }
 
     /// Validated geographic constructor for trust boundaries: rejects
@@ -646,17 +499,11 @@ impl<C: GeographicCrs, E: EpochTag> Coord<C, E> {
         lat: Angle<Degree>,
         h: Height<EllipsoidalOf<C::Body>>,
     ) -> Result<Self, GeoInputError> {
-        if !lon.value().is_finite() {
-            return Err(GeoInputError::NotFinite("longitude"));
-        }
-        if !lat.value().is_finite() {
-            return Err(GeoInputError::NotFinite("latitude"));
-        }
-        if !h.metres().is_finite() {
-            return Err(GeoInputError::NotFinite("height"));
-        }
-        if lat.value().abs() > 90.0 {
-            return Err(GeoInputError::LatitudeOutOfRange(lat.value()));
+        reject_if! {
+            !lon.value().is_finite() => GeoInputError::NotFinite("longitude"),
+            !lat.value().is_finite() => GeoInputError::NotFinite("latitude"),
+            !h.metres().is_finite() => GeoInputError::NotFinite("height"),
+            lat.value().abs() > 90.0 => GeoInputError::LatitudeOutOfRange(lat.value()),
         }
         Ok(Self::geographic(lon, lat, h))
     }
@@ -678,21 +525,14 @@ impl<B: BodyTag, E: EpochTag> Coord<EcefOf<B>, E> {
     /// through [`Coord::try_ecef`], which rejects non-finite components before any
     /// numerical work.
     pub(crate) fn ecef(x: f64, y: f64, z: f64) -> Self {
-        Self {
-            x,
-            y,
-            z,
-            _crs: PhantomData,
-            _epoch: PhantomData,
-        }
+        Self::from_raw(DVec3::new(x, y, z))
     }
 
     /// Validated geocentric constructor for trust boundaries: rejects
     /// non-finite ECEF components before any numerical work.
     pub fn try_ecef(x: f64, y: f64, z: f64) -> Result<Self, GeoInputError> {
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(GeoInputError::NotFinite("ecef component"));
-        }
+        reject_if!(!x.is_finite() || !y.is_finite() || !z.is_finite() =>
+            GeoInputError::NotFinite("ecef component"));
         Ok(Self::ecef(x, y, z))
     }
     pub fn x(&self) -> Length<Metre> {
@@ -826,15 +666,9 @@ pub struct Helmert {
 }
 
 impl Helmert {
-    pub const IDENTITY: Helmert = Helmert {
-        tx: 0.0,
-        ty: 0.0,
-        tz: 0.0,
-        rx: 0.0,
-        ry: 0.0,
-        rz: 0.0,
-        scale_ppb: 0.0,
-    };
+    pub const IDENTITY: Helmert = record_fields!(Helmert; (value 0.0;
+        tx, ty, tz, rx, ry, rz, scale_ppb,
+    ));
 
     /// Apply to a geocentric position (position-vector rotation convention).
     pub fn apply(&self, p: DVec3) -> DVec3 {
@@ -969,23 +803,19 @@ where
     To: EpochTag,
     T: DatumTransform<From, To>,
 {
-    if !coordinate_epoch.is_finite() {
-        return Err(GeoInputError::NotFinite("coordinate epoch"));
-    }
-    if (coordinate_epoch - ITRF_REFERENCE_EPOCH).abs() > f64::EPSILON {
-        return Err(GeoInputError::NonReferenceEpoch {
-            got: coordinate_epoch,
-            reference: ITRF_REFERENCE_EPOCH,
-        });
+    reject_if! {
+        !coordinate_epoch.is_finite() => GeoInputError::NotFinite("coordinate epoch"),
+        (coordinate_epoch - ITRF_REFERENCE_EPOCH).abs() > f64::EPSILON =>
+            GeoInputError::NonReferenceEpoch {
+                got: coordinate_epoch,
+                reference: ITRF_REFERENCE_EPOCH,
+            },
     }
     let raw = coord.raw();
-    if !raw.x.is_finite() || !raw.y.is_finite() || !raw.z.is_finite() {
-        return Err(GeoInputError::NotFinite("ecef component"));
-    }
+    reject_if!(!raw.x.is_finite() || !raw.y.is_finite() || !raw.z.is_finite() =>
+        GeoInputError::NotFinite("ecef component"));
     let helmert = transform.helmert();
-    if !helmert.is_finite() {
-        return Err(GeoInputError::NonFiniteHelmert);
-    }
+    reject_if!(!helmert.is_finite() => GeoInputError::NonFiniteHelmert);
     Ok(Coord::from_raw(helmert.apply(raw)))
 }
 

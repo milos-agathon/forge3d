@@ -1,6 +1,7 @@
+use crate::core::{error::error_string, gpu_types::DeviceSetup as _};
+use crate::core::gpu_types::{QueueUpload as _, texture_usage, descriptor::cube_view_descriptor};
 use super::*;
-use crate::core::resource_tracker::tracked_create_texture;
-use wgpu::{ImageCopyTexture, ImageDataLayout, TextureViewDescriptor, TextureViewDimension};
+use crate::core::resource_tracker::tracked_single_level_texture;
 
 impl CloudRenderer {
     pub(super) fn recreate_noise_texture(
@@ -10,48 +11,20 @@ impl CloudRenderer {
     ) -> Result<(), String> {
         let resolution = self.desired_noise_resolution();
         let (data, padded_row) = Self::build_noise_data(resolution);
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("cloud_noise_texture"),
-                size: wgpu::Extent3d {
-                    width: resolution,
-                    height: resolution,
-                    depth_or_array_layers: resolution,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        queue.write_texture(
-            ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(resolution),
-            },
-            wgpu::Extent3d {
-                width: resolution,
-                height: resolution,
-                depth_or_array_layers: resolution,
-            },
+        let texture = tracked_single_level_texture(
+            device, "cloud_noise_texture",
+            crate::core::texture_layout::extent_3d(resolution, resolution, resolution),
+            wgpu::TextureDimension::D3, TextureFormat::R8Unorm, texture_usage::SAMPLED_UPLOAD,
+        ).map_err(error_string)?;
+        queue.write_image(
+            &texture, &data,
+            padded_row, crate::core::texture_layout::extent_3d(resolution, resolution, resolution),
         );
         self.noise_texture = Some(texture);
         self.noise_view = self
             .noise_texture
             .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            .map(|texture| texture.default_view());
         self.noise_resolution = resolution;
         self.bind_group_textures = None;
         Ok(())
@@ -64,48 +37,15 @@ impl CloudRenderer {
     ) -> Result<(), String> {
         let size = 256;
         let (data, padded_row) = Self::build_shape_data(size);
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("cloud_shape_texture"),
-                size: wgpu::Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )
+        let texture =
+            device.tracked_sampled_upload("cloud_shape_texture", [size, size], TextureFormat::R8Unorm)
         .map_err(|e| e.to_string())?;
-        queue.write_texture(
-            ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(size),
-            },
-            wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&texture, &data, padded_row, size, size);
         self.shape_texture = Some(texture);
         self.shape_view = self
             .shape_texture
             .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            .map(|texture| texture.default_view());
         self.bind_group_textures = None;
         Ok(())
     }
@@ -135,116 +75,42 @@ impl CloudRenderer {
             [0.83, 0.85, 0.89],
         ];
 
-        for (layer, color) in irradiance_colors.iter().enumerate() {
-            let offset = layer * padded_row as usize;
-            irradiance_data[offset] = Self::float_to_u8(color[0]);
-            irradiance_data[offset + 1] = Self::float_to_u8(color[1]);
-            irradiance_data[offset + 2] = Self::float_to_u8(color[2]);
-            irradiance_data[offset + 3] = 255;
-        }
-        for (layer, color) in prefilter_colors.iter().enumerate() {
-            let offset = layer * padded_row as usize;
-            prefilter_data[offset] = Self::float_to_u8(color[0]);
-            prefilter_data[offset + 1] = Self::float_to_u8(color[1]);
-            prefilter_data[offset + 2] = Self::float_to_u8(color[2]);
-            prefilter_data[offset + 3] = 255;
+        for (colors, data) in [
+            (&irradiance_colors, &mut irradiance_data),
+            (&prefilter_colors, &mut prefilter_data),
+        ] {
+            for (layer, color) in colors.iter().enumerate() {
+                let offset = layer * padded_row as usize;
+                data[offset] = Self::float_to_u8(color[0]);
+                data[offset + 1] = Self::float_to_u8(color[1]);
+                data[offset + 2] = Self::float_to_u8(color[2]);
+                data[offset + 3] = 255;
+            }
         }
 
-        let irradiance = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("cloud_ibl_irradiance"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 6,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        queue.write_texture(
-            ImageCopyTexture {
-                texture: &irradiance,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        let upload_cube = |texture_label, view_label, data: &[u8]| {
+            let size = crate::core::texture_layout::extent_3d(1, 1, 6);
+            let texture = device.tracked_sampled_upload(
+                texture_label, (size, wgpu::TextureDimension::D2), TextureFormat::Rgba8Unorm,
+            ).map_err(error_string)?;
+            queue.write_image(&texture, data, padded_row, size);
+            let view = texture.create_view(&cube_view_descriptor(
+                view_label,
+                TextureFormat::Rgba8Unorm,
+                Some(1),
+            ));
+            Ok::<_, String>((texture, view))
+        };
+        let (irradiance, irradiance_view) = upload_cube(
+            "cloud_ibl_irradiance",
+            "cloud_ibl_irradiance_view",
             &irradiance_data,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 6,
-            },
-        );
-        let irradiance_view = irradiance.create_view(&TextureViewDescriptor {
-            label: Some("cloud_ibl_irradiance_view"),
-            format: Some(TextureFormat::Rgba8Unorm),
-            dimension: Some(TextureViewDimension::Cube),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(6),
-        });
-
-        let prefilter = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("cloud_ibl_prefilter"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 6,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        queue.write_texture(
-            ImageCopyTexture {
-                texture: &prefilter,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        )?;
+        let (prefilter, prefilter_view) = upload_cube(
+            "cloud_ibl_prefilter",
+            "cloud_ibl_prefilter_view",
             &prefilter_data,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 6,
-            },
-        );
-        let prefilter_view = prefilter.create_view(&TextureViewDescriptor {
-            label: Some("cloud_ibl_prefilter_view"),
-            format: Some(TextureFormat::Rgba8Unorm),
-            dimension: Some(TextureViewDimension::Cube),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(6),
-        });
+        )?;
 
         self.ibl_irradiance_texture = Some(irradiance);
         self.ibl_irradiance_view = Some(irradiance_view);

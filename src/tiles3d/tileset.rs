@@ -1,8 +1,6 @@
 //! Tileset parsing and management for 3D Tiles
 
-use super::bounds::BoundingVolume;
-use super::error::{Tiles3dError, Tiles3dResult};
-use super::tile::{Tile, TileRefine};
+use super::{bounds::BoundingVolume, error::{Tiles3dError, Tiles3dResult}, tile::{Tile, TileRefine}};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -60,14 +58,10 @@ pub struct Tileset {
 /// `tileset.json` input. Malformed data becomes a recoverable
 /// `Tiles3dError::InvalidTileset`, never a process abort.
 fn validate_tile_regions(tile: &Tile) -> Tiles3dResult<()> {
-    if !tile.bounding_volume.region_is_well_formed() {
-        return Err(Tiles3dError::InvalidTileset(
-            "bounding volume region has a non-finite or out-of-range coordinate".to_string(),
-        ));
-    }
-    for child in &tile.children {
-        validate_tile_regions(child)?;
-    }
+    reject_if!(!tile.bounding_volume.region_is_well_formed() => Tiles3dError::InvalidTileset(
+        "bounding volume region has a non-finite or out-of-range coordinate".to_string(),
+    ));
+    try_each!(child in &tile.children => validate_tile_regions(child));
     Ok(())
 }
 
@@ -94,14 +88,12 @@ impl Tileset {
         Ok(Self { base_path, json })
     }
 
-    /// Get the root tile
-    pub fn root(&self) -> &Tile {
-        &self.json.root
-    }
+    field_getters! {
+        /// Get the root tile
+        pub fn root(&self) -> &Tile = &json.root;
 
-    /// Get the tileset version
-    pub fn version(&self) -> &str {
-        &self.json.asset.version
+        /// Get the tileset version
+        pub fn version(&self) -> &str = &json.asset.version;
     }
 
     /// Get the root geometric error
@@ -123,14 +115,12 @@ impl Tileset {
         self.json.root.refine.unwrap_or(TileRefine::Replace)
     }
 
-    /// Get total tile count
-    pub fn tile_count(&self) -> usize {
-        self.json.root.count_tiles()
-    }
+    delegate_methods! {
+        /// Get total tile count
+        pub fn tile_count(&self) -> usize => json.root.count_tiles;
 
-    /// Get maximum depth of the tile hierarchy
-    pub fn max_depth(&self) -> usize {
-        self.json.root.max_depth()
+        /// Get maximum depth of the tile hierarchy
+        pub fn max_depth(&self) -> usize => json.root.max_depth;
     }
 
     /// Get the bounding volume of the root tile
@@ -150,6 +140,29 @@ impl Tileset {
     pub fn required_extensions(&self) -> &[String] {
         self.json.extensions_required.as_deref().unwrap_or(&[])
     }
+}
+
+#[cfg(test)]
+pub(super) fn branching_tileset(base_path: PathBuf, root_content: Option<&str>) -> Tileset {
+    use serde_json::json;
+
+    let child = |x, uri| {
+        json!({
+            "boundingVolume": {"sphere": [x, 0, 0, 50]},
+            "geometricError": 10.0,
+            "content": {"uri": uri},
+        })
+    };
+    let mut root = json!({
+        "boundingVolume": {"sphere": [0, 0, 0, 100]},
+        "geometricError": 100.0,
+        "children": [child(-50, "tile1.b3dm"), child(50, "tile2.b3dm")],
+    });
+    if let Some(uri) = root_content {
+        root["content"] = json!({"uri": uri});
+    }
+    let tileset = json!({"asset": {"version": "1.0"}, "geometricError": 500.0, "root": root});
+    Tileset::from_json(&tileset.to_string(), base_path).unwrap()
 }
 
 #[cfg(test)]
@@ -178,28 +191,7 @@ mod tests {
 
     #[test]
     fn test_parse_tileset_with_children() {
-        let json = r#"{
-            "asset": { "version": "1.0" },
-            "geometricError": 500.0,
-            "root": {
-                "boundingVolume": { "sphere": [0, 0, 0, 100] },
-                "geometricError": 100.0,
-                "children": [
-                    {
-                        "boundingVolume": { "sphere": [-50, 0, 0, 50] },
-                        "geometricError": 10.0,
-                        "content": { "uri": "tile1.b3dm" }
-                    },
-                    {
-                        "boundingVolume": { "sphere": [50, 0, 0, 50] },
-                        "geometricError": 10.0,
-                        "content": { "uri": "tile2.b3dm" }
-                    }
-                ]
-            }
-        }"#;
-
-        let tileset = Tileset::from_json(json, PathBuf::from("/data")).unwrap();
+        let tileset = branching_tileset(PathBuf::from("/data"), None);
         assert_eq!(tileset.tile_count(), 3);
         assert_eq!(tileset.max_depth(), 2);
 

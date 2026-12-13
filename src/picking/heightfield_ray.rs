@@ -2,38 +2,26 @@
 // Ray-heightfield intersection for terrain picking
 // Part of Plan 3: Premium - Unified Picking with BVH + Python Callbacks
 
-use super::ray::Ray;
+use super::ray::{normalize_up as normalize, Ray};
 
-/// Configuration for heightfield ray intersection
-#[derive(Debug, Clone)]
-pub struct HeightfieldConfig {
-    /// Terrain width in world units
-    pub terrain_width: f32,
-    /// Terrain depth in world units  
-    pub terrain_depth: f32,
-    /// Minimum elevation
-    pub min_elevation: f32,
-    /// Maximum elevation
-    pub max_elevation: f32,
-    /// Z-scale factor
-    pub z_scale: f32,
-    /// Initial step size for ray marching
-    pub initial_step: f32,
-    /// Refinement iterations for binary search
-    pub refinement_iterations: u32,
-}
-
-impl Default for HeightfieldConfig {
-    fn default() -> Self {
-        Self {
-            terrain_width: 1000.0,
-            terrain_depth: 1000.0,
-            min_elevation: 0.0,
-            max_elevation: 1000.0,
-            z_scale: 1.0,
-            initial_step: 1.0,
-            refinement_iterations: 8,
-        }
+settings_with_defaults! {
+    /// Configuration for heightfield ray intersection
+    #[derive(Debug, Clone)]
+    pub struct HeightfieldConfig {
+        /// Terrain width in world units
+        pub terrain_width: f32 = 1000.0,
+        #[doc = " Terrain depth in world units  "]
+        pub terrain_depth: f32 = 1000.0,
+        /// Minimum elevation
+        pub min_elevation: f32 = 0.0,
+        /// Maximum elevation
+        pub max_elevation: f32 = 1000.0,
+        /// Z-scale factor
+        pub z_scale: f32 = 1.0,
+        /// Initial step size for ray marching
+        pub initial_step: f32 = 1.0,
+        /// Refinement iterations for binary search
+        pub refinement_iterations: u32 = 8,
     }
 }
 
@@ -56,17 +44,16 @@ pub struct HeightfieldHit {
     pub aspect: f32,
 }
 
-/// Heightfield ray intersection engine
-pub struct HeightfieldRayEngine {
-    config: HeightfieldConfig,
+crate::core::record_with_constructor! {
+    /// Heightfield ray intersection engine
+    pub struct HeightfieldRayEngine {
+        config: HeightfieldConfig,
+    }
+    /// Create new heightfield ray engine
+    pub fn new(fields);
 }
 
 impl HeightfieldRayEngine {
-    /// Create new heightfield ray engine
-    pub fn new(config: HeightfieldConfig) -> Self {
-        Self { config }
-    }
-
     /// Update configuration
     pub fn set_config(&mut self, config: HeightfieldConfig) {
         self.config = config;
@@ -193,11 +180,8 @@ impl HeightfieldRayEngine {
 
             let terrain_height = self.sample_heightfield(p, heightmap, width, height);
 
-            if !terrain_height.is_finite() || p[1] > terrain_height {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+            apply_if!(!terrain_height.is_finite() || p[1] > terrain_height =>
+                lo = mid; otherwise hi = mid);
         }
 
         (lo + hi) * 0.5
@@ -223,9 +207,7 @@ impl HeightfieldRayEngine {
             / self.config.z_scale
             + self.config.min_elevation;
 
-        if !elevation.is_finite() {
-            return None;
-        }
+        return_if!(!elevation.is_finite() => None);
 
         // Compute normal from gradient
         let normal = self.compute_normal(u, v, heightmap, width, height);
@@ -257,9 +239,8 @@ impl HeightfieldRayEngine {
             let x = (u * (width - 1) as f32).round() as u32;
             let y = (v * (height - 1) as f32).round() as u32;
             let node = |x: i64, y: i64| {
-                if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
-                    return f64::NAN;
-                }
+                return_if!(x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) =>
+                    f64::NAN);
                 f64::from(heightmap[y as usize * width as usize + x as usize])
             };
             let (x, y) = (i64::from(x), i64::from(y));
@@ -314,23 +295,11 @@ impl HeightfieldRayEngine {
             0.0
         } else {
             let mut a = normal[0].atan2(-normal[2]).to_degrees();
-            if a < 0.0 {
-                a += 360.0;
-            }
+            apply_if!(a < 0.0 => a += 360.0);
             a
         };
 
         (slope, aspect)
-    }
-}
-
-/// Normalize a 3D vector
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len < 1e-10 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
     }
 }
 

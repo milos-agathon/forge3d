@@ -1,3 +1,5 @@
+use crate::core::gpu_types::DeviceSetup as _;
+use crate::core::gpu_types::RenderPassExt as _;
 use crate::core::screen_space_effects::ScreenSpaceEffectsManager;
 use crate::viewer::Viewer;
 
@@ -8,53 +10,27 @@ impl Viewer {
         target: &wgpu::TextureView,
         depth: Option<&wgpu::TextureView>,
     ) {
+        use crate::core::gpu_types::{color_attachment, depth_attachment, binding};
         if self.sky_present_bg_cache.borrow().is_none() {
             self.sky_present_bg_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.sky.present.bg"),
-                        layout: &self.sky_present_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&self.sky_output_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.sky_present_sampler),
-                            },
-                        ],
-                    },
+                .replace(Some(self.device.bind_group(
+                    "viewer.sky.present.bg",
+                    &self.sky_resources.sky_present_bind_group_layout,
+                    &binding::texture_sampler(&self.sky_resources.sky.view, &self.sky_resources.sky_present_sampler),
                 )));
         }
         crate::core::shader_registry::record_shader_use("viewer.sky.present.shader");
-        let depth_attachment = depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
-            view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        });
+        let depth_attachment = depth.map(|view| depth_attachment(view, wgpu::LoadOp::Load));
         let bind_group = self.sky_present_bg_cache.borrow();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("viewer.sky.present.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: depth_attachment,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = encoder.render_pass(
+            "viewer.sky.present.pass",
+            &[Some(color_attachment(target, wgpu::LoadOp::Load))],
+            depth_attachment,
+        );
         pass.set_pipeline(if depth.is_some() {
-            &self.sky_present_depth_pipeline
+            &self.sky_resources.sky_present_depth_pipeline
         } else {
-            &self.sky_present_flat_pipeline
+            &self.sky_resources.sky_present_flat_pipeline
         });
         pass.set_bind_group(
             0,
@@ -67,37 +43,23 @@ impl Viewer {
     }
 
     pub(super) fn ensure_sky_bind_groups(&self) {
+        use crate::core::gpu_types::binding;
         if self.sky_bg0_cache.borrow().is_none() {
-            self.sky_bg0_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.sky.bg0"),
-                        layout: &self.sky_bind_group_layout0,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.sky_params.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&self.sky_output_view),
-                            },
-                        ],
-                    },
-                )));
+            self.sky_bg0_cache.replace(Some(self.device.bind_group(
+                "viewer.sky.bg0",
+                &self.sky_resources.sky_bind_group_layout0,
+                &[
+                    binding::resource(0, self.sky_resources.sky_params.as_entire_binding()),
+                    binding::texture(1, &self.sky_resources.sky.view),
+                ],
+            )));
         }
         if self.sky_bg1_cache.borrow().is_none() {
-            self.sky_bg1_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.sky.bg1"),
-                        layout: &self.sky_bind_group_layout1,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.sky_camera.as_entire_binding(),
-                        }],
-                    },
-                )));
+            self.sky_bg1_cache.replace(Some(self.device.bind_group(
+                "viewer.sky.bg1",
+                &self.sky_resources.sky_bind_group_layout1,
+                &binding::buffers([(0, &self.sky_resources.sky_camera)]),
+            )));
         }
     }
 
@@ -105,87 +67,45 @@ impl Viewer {
         &self,
         gi: &crate::core::screen_space_effects::ScreenSpaceEffectsManager,
     ) {
+        use crate::core::gpu_types::binding;
         if self.fog_bg0_cache.borrow().is_none() {
-            self.fog_bg0_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.fog.bg0"),
-                        layout: &self.fog_bgl0,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.fog_params.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: self.fog_camera.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &gi.gbuffer().depth_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_depth_sampler),
-                            },
-                        ],
-                    },
-                )));
+            self.fog_bg0_cache.replace(Some(self.device.bind_group(
+                "viewer.fog.bg0",
+                &self.fog_resources.fog_bgl0,
+                &[
+                    binding::resource(0, self.fog_resources.fog_params.as_entire_binding()),
+                    binding::resource(1, self.fog_resources.fog_camera.as_entire_binding()),
+                    binding::texture(2, &gi.gbuffer().depth_view),
+                    binding::sampler(3, &self.fog_resources.fog_depth_sampler),
+                ],
+            )));
         }
         if self.fog_bg1_cache.borrow().is_none() {
             let (view, uniforms) = if let Some(csm) = self.csm.as_ref() {
                 (csm.shadow_array_view(), csm.uniform_buffer())
             } else {
-                (&self.fog_shadow_view, self.fog_shadow_matrix.inner())
+                (&self.fog_resources.fog_shadow_view, self.fog_resources.fog_shadow_matrix.inner())
             };
-            self.fog_bg1_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.fog.bg1"),
-                        layout: &self.fog_bgl1,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_shadow_sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: uniforms.as_entire_binding(),
-                            },
-                        ],
-                    },
-                )));
+            self.fog_bg1_cache.replace(Some(self.device.bind_group(
+                "viewer.fog.bg1",
+                &self.fog_resources.fog_bgl1,
+                &[
+                    binding::texture(0, view),
+                    binding::sampler(1, &self.fog_resources.fog_shadow_sampler),
+                    binding::resource(2, uniforms.as_entire_binding()),
+                ],
+            )));
         }
         if self.fog_bg2_cache.borrow().is_none() {
-            self.fog_bg2_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.fog.bg2"),
-                        layout: &self.fog_bgl2,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&self.fog_output_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.fog_history_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_history_sampler),
-                            },
-                        ],
-                    },
-                )));
+            self.fog_bg2_cache.replace(Some(self.device.bind_group(
+                "viewer.fog.bg2",
+                &self.fog_resources.fog_bgl2,
+                &[
+                    binding::texture(0, &self.fog_resources.fog_output.view),
+                    binding::texture(1, &self.fog_resources.fog_history.view),
+                    binding::sampler(2, &self.fog_resources.fog_history_sampler),
+                ],
+            )));
         }
     }
 
@@ -193,104 +113,53 @@ impl Viewer {
         &self,
         gi: &crate::core::screen_space_effects::ScreenSpaceEffectsManager,
     ) {
+        use crate::core::gpu_types::binding;
         if self.fog_bg2_half_cache.borrow().is_none() {
-            self.fog_bg2_half_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.fog.bg2.half"),
-                        layout: &self.fog_bgl2,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.fog_output_half_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.fog_history_half_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_history_sampler),
-                            },
-                        ],
-                    },
-                )));
+            self.fog_bg2_half_cache.replace(Some(self.device.bind_group(
+                "viewer.fog.bg2.half",
+                &self.fog_resources.fog_bgl2,
+                &[
+                    binding::texture(0, &self.fog_resources.fog_output_half.view),
+                    binding::texture(1, &self.fog_resources.fog_history_half.view),
+                    binding::sampler(2, &self.fog_resources.fog_history_sampler),
+                ],
+            )));
         }
         if self.fog_upsample_bg_cache.borrow().is_none() {
             self.fog_upsample_bg_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.fog.upsample.bg"),
-                        layout: &self.fog_upsample_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.fog_output_half_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_history_sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&self.fog_output_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &gi.gbuffer().depth_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::Sampler(&self.fog_depth_sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: self.fog_upsample_params.as_entire_binding(),
-                            },
-                        ],
-                    },
+                .replace(Some(self.device.bind_group(
+                    "viewer.fog.upsample.bg",
+                    &self.fog_resources.fog_upsample_bgl,
+                    &[
+                        binding::texture(0, &self.fog_resources.fog_output_half.view),
+                        binding::sampler(1, &self.fog_resources.fog_history_sampler),
+                        binding::texture(2, &self.fog_resources.fog_output.view),
+                        binding::texture(3, &gi.gbuffer().depth_view),
+                        binding::sampler(4, &self.fog_resources.fog_depth_sampler),
+                        binding::resource(5, self.fog_resources.fog_upsample_params.as_entire_binding()),
+                    ],
                 )));
         }
     }
 
     pub(super) fn ensure_froxel_bind_group(&self) {
+        use crate::core::gpu_types::binding;
         if self.fog_bg3_cache.borrow().is_none() {
-            self.fog_bg3_cache
-                .replace(Some(self.device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("viewer.fog.bg3"),
-                        layout: &self.fog_bgl3,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&self.froxel_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&self.froxel_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&self.froxel_sampler),
-                            },
-                        ],
-                    },
-                )));
+            self.fog_bg3_cache.replace(Some(self.device.bind_group(
+                "viewer.fog.bg3",
+                &self.fog_resources.fog_bgl3,
+                &[
+                    binding::texture(0, &self.fog_resources.froxel_view),
+                    binding::texture(1, &self.fog_resources.froxel_view),
+                    binding::sampler(2, &self.fog_resources.froxel_sampler),
+                ],
+            )));
         }
     }
 
     pub(super) fn ensure_lit_bind_group(&self, gi: &ScreenSpaceEffectsManager) {
-        if self.lit_bind_group_cache.borrow().is_some() {
-            return;
-        }
+        use crate::core::gpu_types::binding;
+        return_if!(self.lit_bind_group_cache.borrow().is_some());
         let env_view = self
             .ibl_env_view
             .as_ref()
@@ -299,40 +168,19 @@ impl Viewer {
             .ibl_sampler
             .as_ref()
             .expect("viewer IBL sampler must be initialized");
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewer.lit.bg.cached"),
-            layout: &self.lit_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&gi.gbuffer().normal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&gi.gbuffer().material_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&gi.gbuffer().depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.lit_output_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(env_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(env_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.lit_uniform.as_entire_binding(),
-                },
+        let bind_group = self.device.bind_group(
+            "viewer.lit.bg.cached",
+            &self.lit.layout,
+            &[
+                binding::texture(0, &gi.gbuffer().normal_view),
+                binding::texture(1, &gi.gbuffer().material_view),
+                binding::texture(2, &gi.gbuffer().depth_view),
+                binding::texture(3, &self.lit.output.view),
+                binding::texture(4, env_view),
+                binding::sampler(5, env_sampler),
+                binding::resource(6, self.lit.uniform.as_entire_binding()),
             ],
-        });
+        );
         *self.lit_bind_group_cache.borrow_mut() = Some(bind_group);
     }
 
@@ -343,43 +191,27 @@ impl Viewer {
         params: &wgpu::Buffer,
         color_view: &wgpu::TextureView,
     ) -> Option<[usize; 5]> {
-        let layout = self.comp_bind_group_layout.as_ref()?;
+        use crate::core::gpu_types::binding;
+        let layout = self.geometry.comp_bind_group_layout.as_ref()?;
         let key = [
-            &self.sky_output_view as *const wgpu::TextureView as usize,
+            &self.sky_resources.sky.view as *const wgpu::TextureView as usize,
             depth_view as *const wgpu::TextureView as usize,
             fog_view as *const wgpu::TextureView as usize,
             params as *const wgpu::Buffer as usize,
             color_view as *const wgpu::TextureView as usize,
         ];
-        if self.comp_bind_group_cache.borrow().contains_key(&key) {
-            return Some(key);
-        }
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewer.comp.bg.cached"),
+        return_if!(self.comp_bind_group_cache.borrow().contains_key(&key) => Some(key));
+        let bind_group = self.device.bind_group(
+            "viewer.comp.bg.cached",
             layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.sky_output_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(color_view),
-                },
+            &[
+                binding::texture(0, &self.sky_resources.sky.view),
+                binding::texture(1, depth_view),
+                binding::texture(2, fog_view),
+                binding::resource(3, params.as_entire_binding()),
+                binding::texture(4, color_view),
             ],
-        });
+        );
         self.comp_bind_group_cache
             .borrow_mut()
             .insert(key, bind_group);

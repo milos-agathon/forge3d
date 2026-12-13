@@ -1,5 +1,8 @@
-use crate::core::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_buffer_init};
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout, labeled_encoder};
+use crate::core::{gpu::read_mapped, error::{RenderError, RenderResult}};
+use crate::core::resource_tracker::{
+    tracked_readback_buffer, tracked_uniform_buffer, StorageBufferUsage, TrackedBuffer,
+};
 use crate::geo::refraction::{principal_radii_m, EarthModel, RefractionModel};
 use crate::path_tracing::hybrid_compute::terrain_heightfield::TerrainMinMaxPyramid;
 use bytemuck::{Pod, Zeroable};
@@ -52,11 +55,9 @@ struct ViewshedCell {
 }
 
 fn physics_terms(options: &ViewshedOptions) -> Result<[f32; 4], String> {
-    if matches!(options.earth_model, EarthModel::Flat)
-        && !matches!(options.refraction_model, RefractionModel::None)
-    {
-        return Err("flat earth only supports refraction_model='none'".into());
-    }
+    reject_if!(matches!(options.earth_model, EarthModel::Flat)
+        && !matches!(options.refraction_model, RefractionModel::None) =>
+        "flat earth only supports refraction_model='none'".into());
     let one_minus_k = 1.0 - options.refraction_model.k()?;
     let (inv_meridional, inv_prime_vertical) = match options.earth_model {
         EarthModel::Flat => (0.0, 0.0),
@@ -87,39 +88,27 @@ fn validate_common(
     // terrain_pack_node reserves 13 bits per cell coordinate, matching the
     // production PROMETHEUS traversal contract used by the shared shader.
     const MAX_PACKED_CELL_COUNT: u32 = 1 << 13;
-    if options.width < 2
-        || options.height < 2
-        || options.width - 1 > MAX_PACKED_CELL_COUNT
-        || options.height - 1 > MAX_PACKED_CELL_COUNT
-        || heights.len() != expected
-        || position_count != expected
-    {
-        return Err(format!(
+    reject_if! {
+        options.width < 2
+            || options.height < 2
+            || options.width - 1 > MAX_PACKED_CELL_COUNT
+            || options.height - 1 > MAX_PACKED_CELL_COUNT
+            || heights.len() != expected
+            || position_count != expected => format!(
             "DEM/position lengths do not match supported dimensions {}x{} (both dimensions must be at least 2 and packed traversal supports at most 8192 cells per axis)",
             options.width,
             options.height
-        ));
-    }
-    if heights.iter().any(|height| !height.is_finite()) || !positions_are_finite {
-        return Err(format!(
+        ),
+        heights.iter().any(|height| !height.is_finite()) || !positions_are_finite => format!(
             "DEM heights and geodesic positions must be finite ({} heights)",
             heights.len(),
-        ));
+        ),
     }
-    let finite = [
-        options.observer_x,
-        options.observer_y,
-        options.observer_height_m,
-        options.target_height_m,
-        options.max_distance_m,
-        options.observer_latitude_rad,
-        options.observer_longitude_rad,
-        options.left_unwrapped_deg,
-        options.top_deg,
-        options.longitude_step_deg,
-        options.latitude_step_deg,
-        options.geodesic_sphere_radius_m,
-    ]
+    let finite = field_values!(options;
+        observer_x, observer_y, observer_height_m, target_height_m, max_distance_m,
+        observer_latitude_rad, observer_longitude_rad, left_unwrapped_deg, top_deg,
+        longitude_step_deg, latitude_step_deg, geodesic_sphere_radius_m,
+    )
     .iter()
     .all(|value| value.is_finite());
     if !finite
@@ -158,37 +147,105 @@ fn validate(
     )
 }
 
-fn compute_visibility(
+struct AnalysisPass {
+    input_binding: u32,
+    output_binding: u32,
+    uniforms: &'static str,
+    input: &'static str,
+    output: &'static str,
+    readback: &'static str,
+    shader: &'static str,
+    bind_group_layout: &'static str,
+    pipeline_layout: &'static str,
+    pipeline: &'static str,
+    bind_group: &'static str,
+    encoder: &'static str,
+    compute_pass: &'static str,
+    entry: &'static str,
+    diagnostic: &'static str,
+}
+
+macro_rules! analysis_pass {
+    ($prefix:literal, $input:literal, $entry:literal, $diagnostic:literal, $input_binding:literal, $output_binding:literal) => {
+        AnalysisPass {
+            input_binding: $input_binding,
+            output_binding: $output_binding,
+            uniforms: concat!($prefix, ".uniforms"),
+            input: concat!($prefix, ".", $input),
+            output: concat!($prefix, ".output"),
+            readback: concat!($prefix, ".readback"),
+            shader: concat!($prefix, ".shader"),
+            bind_group_layout: concat!($prefix, ".bind_group_layout"),
+            pipeline_layout: concat!($prefix, ".pipeline_layout"),
+            pipeline: concat!($prefix, ".pipeline"),
+            bind_group: concat!($prefix, ".bind_group"),
+            encoder: concat!($prefix, ".encoder"),
+            compute_pass: concat!($prefix, ".pass"),
+            entry: $entry,
+            diagnostic: $diagnostic,
+        }
+    };
+}
+
+const VIEWSHED: AnalysisPass =
+    analysis_pass!("helios.viewshed", "geodesic_positions", "main", "viewshed", 2, 3);
+const SHADOW_MASK: AnalysisPass =
+    analysis_pass!("helios.shadow_mask", "inputs", "shadow_mask_main", "shadow-mask", 4, 5);
+
+pub fn compute_viewshed(
     heights: &[f32],
     positions_m: &[[f32; 2]],
     options: &ViewshedOptions,
 ) -> RenderResult<ViewshedOutput> {
     validate(heights, positions_m, options).map_err(RenderError::render)?;
+    run_analysis(
+        heights,
+        bytemuck::cast_slice(positions_m),
+        options,
+        &VIEWSHED,
+        |device, label| {
+            let size = (heights.len() * std::mem::size_of::<ViewshedCell>()) as u64;
+            let output = StorageBufferUsage::COPY_SRC.allocate(device, label, size)?;
+            Ok((output, size))
+        },
+        |bytes| {
+            let cells = bytemuck::cast_slice::<u8, ViewshedCell>(bytes);
+            reject_if!(cells.iter().any(|cell| cell.visible > 1) =>
+                RenderError::render("viewshed geodesic leaves the DEM footprint"));
+            Ok(ViewshedOutput {
+                visibility: cells.iter().map(|cell| cell.visible != 0).collect(),
+                curvature_drop_m: cells.iter().map(|cell| cell.curvature_drop_m).collect(),
+                refraction_gain_m: cells.iter().map(|cell| cell.refraction_gain_m).collect(),
+                horizon_distance_m: cells.iter().map(|cell| cell.horizon_distance_m).collect(),
+            })
+        },
+    )
+}
+
+fn run_analysis<T>(
+    heights: &[f32],
+    input: &[u8],
+    options: &ViewshedOptions,
+    pass: &AnalysisPass,
+    create_output: impl FnOnce(&wgpu::Device, &str) -> RenderResult<(TrackedBuffer, u64)>,
+    decode: impl FnOnce(&[u8]) -> RenderResult<T>,
+) -> RenderResult<T> {
+    use crate::core::gpu_types::{binding, descriptor};
+    let diagnostic = pass.diagnostic;
     let physics = physics_terms(options).map_err(RenderError::render)?;
     let context = crate::core::gpu::try_ctx()?;
     let device = &context.device;
     let queue = &context.queue;
     let uniforms = ViewshedUniforms {
         dimensions: [options.width, options.height, 0, 0],
-        observer: [
-            options.observer_x,
-            options.observer_y,
-            options.observer_height_m,
-            options.target_height_m,
-        ],
-        metric: [
-            options.max_distance_m,
-            options.longitude_step_deg,
-            options.latitude_step_deg,
-            options.geodesic_sphere_radius_m,
-        ],
+        observer: field_values!(options; observer_x, observer_y, observer_height_m, target_height_m),
+        metric: field_values!(options;
+            max_distance_m, longitude_step_deg, latitude_step_deg, geodesic_sphere_radius_m,
+        ),
         physics,
-        geodetic: [
-            options.observer_latitude_rad,
-            options.observer_longitude_rad,
-            options.left_unwrapped_deg,
-            options.top_deg,
-        ],
+        geodetic: field_values!(options;
+            observer_latitude_rad, observer_longitude_rad, left_unwrapped_deg, top_deg,
+        ),
     };
     // HELIOS reuses PROMETHEUS' tracked DEM/min-max textures. This is the only
     // acceleration structure for the call; there is no flat shadow copy or
@@ -200,150 +257,54 @@ fn compute_visibility(
         options.width,
         options.height,
     )?;
-    let height_view = pyramid
-        .height_texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let minmax_view = pyramid
-        .minmax_texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let uniform_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("helios.viewshed.uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        },
-    )?;
-    let position_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("helios.viewshed.geodesic_positions"),
-            contents: bytemuck::cast_slice(positions_m),
-            usage: wgpu::BufferUsages::STORAGE,
-        },
-    )?;
-    let output_size = (heights.len() * std::mem::size_of::<ViewshedCell>()) as u64;
-    let output = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("helios.viewshed.output"),
-            size: output_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
-    )?;
-    let readback = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("helios.viewshed.readback"),
-            size: output_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
-    )?;
+    let height_view = pyramid.height_texture.default_view();
+    let minmax_view = pyramid.minmax_texture.default_view();
+    let uniform_buffer =
+        tracked_uniform_buffer(device, pass.uniforms, bytemuck::bytes_of(&uniforms))?;
+    let input_buffer = StorageBufferUsage::NO_COPY.initialize(device, pass.input, input)?;
+    let (output, output_size) = create_output(device, pass.output)?;
+    let readback = tracked_readback_buffer(device, pass.readback, output_size)?;
 
     let shader_source = shader_source();
-    let module = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "helios.viewshed.shader",
-        &shader_source,
-    );
+    let module = device.registered_shader(pass.shader, &shader_source);
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("helios.viewshed.bind_group_layout"),
-        entries: &analysis_bind_group_layout_entries(2, 3),
+        label: Some(pass.bind_group_layout),
+        entries: &analysis_bind_group_layout_entries(pass.input_binding, pass.output_binding),
     });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("helios.viewshed.pipeline_layout"),
-        bind_group_layouts: &[&bind_group_layout],
-        push_constant_ranges: &[],
-    });
-    let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
+    let pipeline_layout = device.pipeline_layout(pass.pipeline_layout, &[&bind_group_layout]);
+    let pipeline = crate::core::shader_registry::try_create_compute_pipeline_for_entry(
         device,
-        &wgpu::ComputePipelineDescriptor {
-            label: Some("helios.viewshed.pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: "main",
-        },
+        pass.pipeline,
+        Some(&pipeline_layout),
+        &module,
+        pass.entry,
     )
-    .map_err(|error| RenderError::render(format!("viewshed pipeline creation failed: {error}")))?;
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("helios.viewshed.bind_group"),
-        layout: &bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: position_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: output.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&height_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&minmax_view),
-            },
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("helios.viewshed.encoder"),
-    });
+    .map_err(|error| RenderError::render(format!("{diagnostic} pipeline creation failed: {error}")))?;
+    let bind_group = device.bind_group(pass.bind_group, &bind_group_layout, &[
+        binding::resource(0, uniform_buffer.as_entire_binding()),
+        binding::resource(pass.input_binding, input_buffer.as_entire_binding()),
+        binding::resource(pass.output_binding, output.as_entire_binding()),
+        binding::texture(6, &height_view),
+        binding::texture(7, &minmax_view),
+    ]);
+    let mut encoder = labeled_encoder(device, pass.encoder);
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("helios.viewshed.pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(options.width.div_ceil(8), options.height.div_ceil(8), 1);
+        let mut compute = encoder.begin_compute_pass(&descriptor::compute_pass(pass.compute_pass));
+        compute.set_pipeline(&pipeline);
+        compute.set_bind_group(0, &bind_group, &[]);
+        compute.dispatch_workgroups(options.width.div_ceil(8), options.height.div_ceil(8), 1);
     }
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output_size);
     queue.submit(Some(encoder.finish()));
 
     let slice = readback.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
+    let receiver = crate::core::gpu::map_read_channel(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
     receiver
         .recv()
-        .map_err(|error| RenderError::readback(format!("viewshed callback failed: {error}")))?
-        .map_err(|error| RenderError::readback(format!("viewshed map failed: {error}")))?;
-    let mapped = slice.get_mapped_range();
-    let cells = bytemuck::cast_slice::<u8, ViewshedCell>(&mapped);
-    if cells.iter().any(|cell| cell.visible > 1) {
-        drop(mapped);
-        readback.unmap();
-        return Err(RenderError::render(
-            "viewshed geodesic leaves the DEM footprint",
-        ));
-    }
-    let result = ViewshedOutput {
-        visibility: cells.iter().map(|cell| cell.visible != 0).collect(),
-        curvature_drop_m: cells.iter().map(|cell| cell.curvature_drop_m).collect(),
-        refraction_gain_m: cells.iter().map(|cell| cell.refraction_gain_m).collect(),
-        horizon_distance_m: cells.iter().map(|cell| cell.horizon_distance_m).collect(),
-    };
-    drop(mapped);
-    readback.unmap();
-    Ok(result)
-}
-
-pub fn compute_viewshed(
-    heights: &[f32],
-    positions_m: &[[f32; 2]],
-    options: &ViewshedOptions,
-) -> RenderResult<ViewshedOutput> {
-    compute_visibility(heights, positions_m, options)
+        .map_err(|error| RenderError::readback(format!("{diagnostic} callback failed: {error}")))?
+        .map_err(|error| RenderError::readback(format!("{diagnostic} map failed: {error}")))?;
+    read_mapped(&readback, &slice, decode)
 }
 
 fn shader_source() -> String {
@@ -354,39 +315,18 @@ fn analysis_bind_group_layout_entries(
     input_binding: u32,
     output_binding: u32,
 ) -> [wgpu::BindGroupLayoutEntry; 5] {
-    let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let texture = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
-    [
-        buffer(0, wgpu::BufferBindingType::Uniform),
-        buffer(
-            input_binding,
-            wgpu::BufferBindingType::Storage { read_only: true },
-        ),
-        buffer(
-            output_binding,
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ),
-        texture(6),
-        texture(7),
-    ]
+    let buffer = |binding, ty| gpu_layout::buffer(binding, wgpu::ShaderStages::COMPUTE, ty);
+    let texture =
+        |binding| gpu_layout::unfilterable_texture_2d(binding, wgpu::ShaderStages::COMPUTE);
+    repeat_calls! { array using [function buffer];
+        (0, wgpu::BufferBindingType::Uniform),
+        (input_binding, wgpu::BufferBindingType::Storage { read_only: true }),
+        (output_binding, wgpu::BufferBindingType::Storage { read_only: false }),
+        ; after [
+            texture(6),
+            texture(7)
+        ]
+    }
 }
 
 pub fn compute_shadow_mask(
@@ -395,178 +335,37 @@ pub fn compute_shadow_mask(
     options: &ViewshedOptions,
 ) -> RenderResult<Vec<bool>> {
     let expected = options.width as usize * options.height as usize;
-    if geodetic_positions_and_sun_rad.len() != expected
-        || geodetic_positions_and_sun_rad
-            .iter()
-            .flatten()
-            .any(|value| !value.is_finite())
-    {
-        return Err(RenderError::render(
+    reject_if! {
+        geodetic_positions_and_sun_rad.len() != expected
+            || geodetic_positions_and_sun_rad
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite()) => RenderError::render(
             "shadow-mask geodetic/solar inputs do not match the DEM",
-        ));
+        ),
     }
     validate_common(heights, geodetic_positions_and_sun_rad.len(), true, options)
         .map_err(RenderError::render)?;
-    let physics = physics_terms(options).map_err(RenderError::render)?;
-    let context = crate::core::gpu::try_ctx()?;
-    let device = &context.device;
-    let queue = &context.queue;
-    let uniforms = ViewshedUniforms {
-        dimensions: [options.width, options.height, 0, 0],
-        observer: [
-            options.observer_x,
-            options.observer_y,
-            options.observer_height_m,
-            options.target_height_m,
-        ],
-        metric: [
-            options.max_distance_m,
-            options.longitude_step_deg,
-            options.latitude_step_deg,
-            options.geodesic_sphere_radius_m,
-        ],
-        physics,
-        geodetic: [
-            options.observer_latitude_rad,
-            options.observer_longitude_rad,
-            options.left_unwrapped_deg,
-            options.top_deg,
-        ],
-    };
-    let pyramid = TerrainMinMaxPyramid::from_heightfield(
-        device,
-        queue,
+    run_analysis(
         heights,
-        options.width,
-        options.height,
-    )?;
-    let height_view = pyramid
-        .height_texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let minmax_view = pyramid
-        .minmax_texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let uniform_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("helios.shadow_mask.uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
+        bytemuck::cast_slice(geodetic_positions_and_sun_rad),
+        options,
+        &SHADOW_MASK,
+        |device, label| {
+            let word_count = expected.div_ceil(32);
+            let zero_words = vec![0u32; word_count];
+            let size = (word_count * std::mem::size_of::<u32>()) as u64;
+            let output = StorageBufferUsage::COPY_SRC
+                .initialize(device, label, bytemuck::cast_slice(&zero_words))?;
+            Ok((output, size))
         },
-    )?;
-    let input_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("helios.shadow_mask.inputs"),
-            contents: bytemuck::cast_slice(geodetic_positions_and_sun_rad),
-            usage: wgpu::BufferUsages::STORAGE,
-        },
-    )?;
-    let word_count = expected.div_ceil(32);
-    let zero_words = vec![0u32; word_count];
-    let output_size = (word_count * std::mem::size_of::<u32>()) as u64;
-    let output = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("helios.shadow_mask.output"),
-            contents: bytemuck::cast_slice(&zero_words),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        },
-    )?;
-    let readback = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("helios.shadow_mask.readback"),
-            size: output_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
-    )?;
-    let shader_source = shader_source();
-    let module = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "helios.shadow_mask.shader",
-        &shader_source,
-    );
-    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("helios.shadow_mask.bind_group_layout"),
-        entries: &analysis_bind_group_layout_entries(4, 5),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("helios.shadow_mask.pipeline_layout"),
-        bind_group_layouts: &[&bind_group_layout],
-        push_constant_ranges: &[],
-    });
-    let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-        device,
-        &wgpu::ComputePipelineDescriptor {
-            label: Some("helios.shadow_mask.pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: "shadow_mask_main",
+        |bytes| {
+            let words = bytemuck::cast_slice::<u8, u32>(bytes);
+            Ok((0..expected)
+                .map(|index| words[index / 32] & (1u32 << (index % 32)) != 0)
+                .collect())
         },
     )
-    .map_err(|error| {
-        RenderError::render(format!("shadow-mask pipeline creation failed: {error}"))
-    })?;
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("helios.shadow_mask.bind_group"),
-        layout: &bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: input_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: output.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&height_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&minmax_view),
-            },
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("helios.shadow_mask.encoder"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("helios.shadow_mask.pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(options.width.div_ceil(8), options.height.div_ceil(8), 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output_size);
-    queue.submit(Some(encoder.finish()));
-    let slice = readback.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    crate::core::gpu::wait_for_device_idle(&device);
-    receiver
-        .recv()
-        .map_err(|error| RenderError::readback(format!("shadow-mask callback failed: {error}")))?
-        .map_err(|error| RenderError::readback(format!("shadow-mask map failed: {error}")))?;
-    let mapped = slice.get_mapped_range();
-    let words = bytemuck::cast_slice::<u8, u32>(&mapped);
-    let visibility = (0..expected)
-        .map(|index| words[index / 32] & (1u32 << (index % 32)) != 0)
-        .collect();
-    drop(mapped);
-    readback.unmap();
-    Ok(visibility)
 }
 
 #[cfg(test)]

@@ -38,9 +38,8 @@ impl<'de> Deserialize<'de> for PassKey {
 
 impl PassKey {
     pub fn from_hex(value: &str) -> Result<Self, String> {
-        if value.len() != 64 {
-            return Err("ANAMNESIS key must contain exactly 64 hexadecimal characters".into());
-        }
+        reject_if!(value.len() != 64 =>
+            "ANAMNESIS key must contain exactly 64 hexadecimal characters".into());
         fn nibble(byte: u8) -> Result<u8, String> {
             match byte {
                 b'0'..=b'9' => Ok(byte - b'0'),
@@ -69,25 +68,20 @@ impl std::fmt::Display for PassKey {
     }
 }
 
-/// Engine inputs that can change shader translation or engine behaviour.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineFingerprint {
-    pub crate_version: String,
-    pub git_sha: String,
-    pub naga_version: String,
-    pub wgsl_tree_sha256: String,
+crate::core::record_with_constructor! {
+    /// Engine inputs that can change shader translation or engine behaviour.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EngineFingerprint {
+        pub crate_version: String = env!("CARGO_PKG_VERSION").to_string(),
+        pub git_sha: String = env!("FORGE3D_GIT_SHA_FULL").to_string(),
+        pub naga_version: String = env!("FORGE3D_NAGA_VERSION").to_string(),
+        pub wgsl_tree_sha256: String = env!("FORGE3D_WGSL_TREE_SHA256").to_string(),
+    }
+
+    pub fn current();
 }
 
 impl EngineFingerprint {
-    pub fn current() -> Self {
-        Self {
-            crate_version: env!("CARGO_PKG_VERSION").to_string(),
-            git_sha: env!("FORGE3D_GIT_SHA_FULL").to_string(),
-            naga_version: env!("FORGE3D_NAGA_VERSION").to_string(),
-            wgsl_tree_sha256: env!("FORGE3D_WGSL_TREE_SHA256").to_string(),
-        }
-    }
-
     pub fn canonical_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("EngineFingerprint is infallibly serializable")
     }
@@ -304,25 +298,21 @@ fn hash_pass_key(
     engine_fingerprint_bytes: &[u8],
 ) -> PassKey {
     let mut hasher = Sha256::new();
-    add_segment(&mut hasher, b"domain", DOMAIN);
-    add_segment(&mut hasher, b"label", label.as_bytes());
-    add_segment(
-        &mut hasher,
-        b"pipeline_descriptor_hash",
-        &pipeline_descriptor_hash.0,
-    );
+    repeat_calls! { run [function add_segment; before (&mut hasher)];
+        (b"domain", DOMAIN),
+        (b"label", label.as_bytes()),
+        (b"pipeline_descriptor_hash", &pipeline_descriptor_hash.0),
+    };
     // Hash the exact bytes, not a Rust struct or a logical field projection.
     add_segment(&mut hasher, b"uniform_bytes", uniform_bytes);
     for input in sorted_inputs {
         add_segment(&mut hasher, b"input_binding", input.binding.as_bytes());
         add_segment(&mut hasher, b"input_key", &input.key.0);
     }
-    add_segment(
-        &mut hasher,
-        b"capability_fingerprint",
-        capability_fingerprint_bytes,
-    );
-    add_segment(&mut hasher, b"engine_fingerprint", engine_fingerprint_bytes);
+    repeat_calls! { run [function add_segment; before (&mut hasher)];
+        (b"capability_fingerprint", capability_fingerprint_bytes),
+        (b"engine_fingerprint", engine_fingerprint_bytes),
+    };
     PassKey(hasher.finalize().into())
 }
 
@@ -337,36 +327,31 @@ pub fn reconstruct_pass_key(material: &PassKeyMaterial) -> Result<PassKey, Strin
                 _ => None,
             }
         }
-        if !value.len().is_multiple_of(2) {
-            return Err(format!("{name} contains an odd number of hex characters"));
-        }
-        value
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| match (nibble(pair[0]), nibble(pair[1])) {
+        reject_if!(!value.len().is_multiple_of(2) =>
+            format!("{name} contains an odd number of hex characters"));
+        crate::util::map_collect(
+            value.as_bytes().chunks_exact(2),
+            |pair| match (nibble(pair[0]), nibble(pair[1])) {
                 (Some(high), Some(low)) => Ok(high * 16 + low),
                 _ => Err(format!("{name} is not canonical lowercase hex")),
-            })
-            .collect()
+            },
+        )
     }
-    let pipeline = decode("pipeline_descriptor_hex", &material.pipeline_descriptor_hex)?;
-    let uniforms = decode("uniform_hex", &material.uniform_hex)?;
-    let capabilities = decode(
-        "capability_fingerprint_hex",
-        &material.capability_fingerprint_hex,
-    )?;
+    repeat_calls! { bind [function decode; then (?)];
+        pipeline => ("pipeline_descriptor_hex", &material.pipeline_descriptor_hex),
+        uniforms => ("uniform_hex", &material.uniform_hex),
+        capabilities => ("capability_fingerprint_hex", &material.capability_fingerprint_hex),
+    };
     let engine = decode("engine_fingerprint_hex", &material.engine_fingerprint_hex)?;
     // Preserve the full reconstruction comparison without allocating a second
     // metadata record or re-encoding every canonical byte as hexadecimal.
-    if material.pipeline_descriptor_hash != sha256(&pipeline)
+    reject_if!(material.pipeline_descriptor_hash != sha256(&pipeline)
         || material.uniform_sha256 != sha256(&uniforms)
         || material.uniform_byte_length != uniforms.len() as u64
         || material.capability_fingerprint_sha256 != sha256(&capabilities)
         || material.engine_fingerprint_sha256 != sha256(&engine)
-        || material.input_keys.windows(2).any(|pair| pair[0] > pair[1])
-    {
-        return Err("ANAMNESIS derivation hashes do not match stored canonical bytes".into());
-    }
+        || material.input_keys.windows(2).any(|pair| pair[0] > pair[1]) =>
+        "ANAMNESIS derivation hashes do not match stored canonical bytes".into());
     Ok(hash_pass_key(
         &material.label,
         material.pipeline_descriptor_hash,

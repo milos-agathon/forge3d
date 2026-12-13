@@ -3,30 +3,20 @@
 use super::octree::{OctreeBounds, OctreeKey, OctreeNode};
 use glam::{DMat4, DVec3};
 
-/// Parameters for LOD traversal
-#[derive(Debug, Clone)]
-pub struct TraversalParams {
-    /// Maximum points to load
-    pub point_budget: u64,
-    /// Minimum node spacing in world units
-    pub min_spacing: f32,
-    /// Viewport height for SSE computation
-    pub viewport_height: f32,
-    /// Vertical FOV in radians
-    pub fov_y: f32,
-    /// Maximum traversal depth
-    pub max_depth: u32,
-}
-
-impl Default for TraversalParams {
-    fn default() -> Self {
-        Self {
-            point_budget: 5_000_000,
-            min_spacing: 0.01,
-            viewport_height: 1080.0,
-            fov_y: std::f32::consts::FRAC_PI_4,
-            max_depth: 20,
-        }
+settings_with_defaults! {
+    /// Parameters for LOD traversal
+    #[derive(Debug, Clone)]
+    pub struct TraversalParams {
+        /// Maximum points to load
+        pub point_budget: u64 = 5_000_000,
+        /// Minimum node spacing in world units
+        pub min_spacing: f32 = 0.01,
+        /// Viewport height for SSE computation
+        pub viewport_height: f32 = 1080.0,
+        /// Vertical FOV in radians
+        pub fov_y: f32 = std::f32::consts::FRAC_PI_4,
+        /// Maximum traversal depth
+        pub max_depth: u32 = 20,
     }
 }
 
@@ -40,24 +30,16 @@ pub struct VisibleNode {
     pub priority: f32,
 }
 
-/// Point cloud traverser with budget enforcement
-pub struct PointCloudTraverser {
-    params: TraversalParams,
-}
-
-impl Default for PointCloudTraverser {
-    fn default() -> Self {
-        Self {
-            params: TraversalParams::default(),
-        }
+crate::core::record_with_constructor! {
+    /// Point cloud traverser with budget enforcement
+    #[derive(Default)]
+    pub struct PointCloudTraverser {
+        params: TraversalParams,
     }
+    pub fn new(fields);
 }
 
 impl PointCloudTraverser {
-    pub fn new(params: TraversalParams) -> Self {
-        Self { params }
-    }
-
     pub fn set_point_budget(&mut self, budget: u64) {
         self.params.point_budget = budget;
     }
@@ -97,9 +79,7 @@ impl PointCloudTraverser {
             }
 
             // Check depth limit
-            if node.key.depth > self.params.max_depth {
-                continue;
-            }
+            continue_if!(node.key.depth > self.params.max_depth);
 
             // Check if we can add this node within budget
             if total_points + node.point_count > self.params.point_budget {

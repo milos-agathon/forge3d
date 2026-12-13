@@ -19,9 +19,7 @@ pub fn circle_pixel_intersection_area(
     pixel_x: i32,
     pixel_y: i32,
 ) -> f64 {
-    if !center.into_iter().chain([radius]).all(f64::is_finite) || radius <= 0.0 {
-        return 0.0;
-    }
+    return_if!(!center.into_iter().chain([radius]).all(f64::is_finite) || radius <= 0.0 => 0.0);
     let x0 = f64::from(pixel_x);
     let x1 = x0 + 1.0;
     let y0 = f64::from(pixel_y);
@@ -44,28 +42,18 @@ pub fn circle_pixel_intersection_area(
     for slab in breaks.windows(2) {
         let a = slab[0].max(center[1] - radius);
         let b = slab[1].min(center[1] + radius);
-        if b <= a {
-            continue;
-        }
+        continue_if!(b <= a);
         let mid = 0.5 * (a + b);
         let half_width = (radius * radius - (mid - center[1]) * (mid - center[1]))
             .max(0.0)
             .sqrt();
         let raw_left = center[0] - half_width;
         let raw_right = center[0] + half_width;
-        if raw_right <= x0 || raw_left >= x1 {
-            continue;
-        }
-        let left_integral = if raw_left <= x0 {
-            x0 * (b - a)
-        } else {
-            circle_branch_integral(center, radius, -1.0, a, b)
-        };
-        let right_integral = if raw_right >= x1 {
-            x1 * (b - a)
-        } else {
-            circle_branch_integral(center, radius, 1.0, a, b)
-        };
+        continue_if!(raw_right <= x0 || raw_left >= x1);
+        let left_integral = select_value!(raw_left <= x0 =>
+            x0 * (b - a); otherwise circle_branch_integral(center, radius, -1.0, a, b));
+        let right_integral = select_value!(raw_right >= x1 =>
+            x1 * (b - a); otherwise circle_branch_integral(center, radius, 1.0, a, b));
         area += right_integral - left_integral;
     }
     area.clamp(0.0, 1.0)
@@ -88,18 +76,13 @@ pub fn analytic_coverage_pixel(
     let x1 = x0 + 1.0;
     let y0 = f64::from(pixel_y);
     let y1 = y0 + 1.0;
-    let active: Vec<usize> = primitives
-        .iter()
-        .enumerate()
-        .filter_map(|(index, primitive)| {
+    let active: Vec<usize> =
+        crate::util::filter_map_collect(primitives.iter().enumerate(), |(index, primitive)| {
             let min_y = f64::from(primitive.bounds[1]);
             let max_y = f64::from(primitive.bounds[3]);
             (max_y > y0 && min_y < y1 && primitive.winding() != 0).then_some(index)
-        })
-        .collect();
-    if active.is_empty() {
-        return 0.0;
-    }
+        });
+    return_if!(active.is_empty() => 0.0);
 
     let mut breaks = vec![y0, y1];
     for &index in &active {
@@ -125,18 +108,14 @@ pub fn analytic_coverage_pixel(
     for slab in breaks.windows(2) {
         let a = slab[0];
         let b = slab[1];
-        if b - a <= ROOT_EPSILON {
-            continue;
-        }
+        continue_if!(b - a <= ROOT_EPSILON);
         let mid = 0.5 * (a + b);
-        let mut crossings: Vec<(f64, u32, usize)> = active
-            .iter()
-            .filter_map(|&index| {
+        let mut crossings: Vec<(f64, u32, usize)> =
+            crate::util::filter_map_collect(active.iter(), |&index| {
                 let primitive = &primitives[index];
                 primitive_active(primitive, mid)
                     .then(|| (primitive_x(primitive, mid), primitive.stable_id(), index))
-            })
-            .collect();
+            });
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut state = 0_i32;
@@ -160,7 +139,7 @@ pub fn analytic_coverage_pixel(
             if !was_inside && is_inside {
                 start = Some(representative);
             } else if was_inside && !is_inside {
-                if let Some(left_boundary) = start.take() {
+                apply_if!(let Some(left_boundary) = start.take() =>
                     coverage += interval_area(
                         &primitives[left_boundary],
                         &primitives[representative],
@@ -168,8 +147,7 @@ pub fn analytic_coverage_pixel(
                         b,
                         x0,
                         x1,
-                    );
-                }
+                    ));
             }
             cursor = group_end;
         }
@@ -181,12 +159,10 @@ pub fn rasterize_coverage_cpu(geometry: &CoverageGeometry) -> Vec<f32> {
     let pixel_count = geometry.width as usize * geometry.height as usize;
     let mut result = vec![0.0_f32; pixel_count * geometry.layers.len()];
     for (layer_index, layer) in geometry.layers.iter().enumerate() {
-        let layer_primitives: Vec<_> = geometry
-            .primitives
-            .iter()
-            .copied()
-            .filter(|primitive| primitive.layer() as usize == layer_index)
-            .collect();
+        let layer_primitives: Vec<_> = crate::util::filter_collect(
+            geometry.primitives.iter().copied(),
+            |primitive| primitive.layer() as usize == layer_index,
+        );
         for y in 0..geometry.height {
             for x in 0..geometry.width {
                 result[layer_index * pixel_count
@@ -229,12 +205,10 @@ fn clipped_primitive_integral(
     x1: f64,
 ) -> f64 {
     let x = primitive_x(primitive, mid);
-    if x <= x0 {
-        x0 * (b - a)
-    } else if x >= x1 {
-        x1 * (b - a)
-    } else {
-        primitive_integral(primitive, a, b)
+    select_value! {
+        x <= x0 => x0 * (b - a),
+        x >= x1 => x1 * (b - a);
+        otherwise primitive_integral(primitive, a, b),
     }
 }
 
@@ -281,9 +255,8 @@ fn circle_segment_antiderivative(distance: f64, radius: f64) -> f64 {
 }
 
 fn add_break(values: &mut Vec<f64>, value: f64, y0: f64, y1: f64) {
-    if value.is_finite() && value > y0 + ROOT_EPSILON && value < y1 - ROOT_EPSILON {
-        values.push(value);
-    }
+    apply_if!(value.is_finite() && value > y0 + ROOT_EPSILON && value < y1 - ROOT_EPSILON =>
+        values.push(value));
 }
 
 fn sort_breaks(values: &mut Vec<f64>) {
@@ -303,9 +276,7 @@ fn add_side_crossings(
             let [px0, py0, px1, py1] = primitive.geometry.map(f64::from);
             if (px1 - px0).abs() > ROOT_EPSILON {
                 let t = (x - px0) / (px1 - px0);
-                if t > 0.0 && t < 1.0 {
-                    add_break(values, py0 + t * (py1 - py0), y0, y1);
-                }
+                apply_if!(t > 0.0 && t < 1.0 => add_break(values, py0 + t * (py1 - py0), y0, y1))
             }
         }
         PrimitiveKind::Arc => {
@@ -315,9 +286,7 @@ fn add_side_crossings(
                 if remaining >= 0.0 {
                     let dy = remaining.sqrt();
                     for y in [cy - dy, cy + dy] {
-                        if primitive_active(primitive, y) {
-                            add_break(values, y, y0, y1);
-                        }
+                        apply_if!(primitive_active(primitive, y) => add_break(values, y, y0, y1))
                     }
                 }
             }
@@ -333,9 +302,8 @@ fn add_pair_intersections(
 ) {
     match (left.kind(), right.kind()) {
         (PrimitiveKind::Line, PrimitiveKind::Line) => {
-            if let Some(point) = line_line_intersection(left, right) {
-                add_intersection(values, point, left, right, pixel);
-            }
+            apply_if!(let Some(point) = line_line_intersection(left, right) =>
+                add_intersection(values, point, left, right, pixel));
         }
         (PrimitiveKind::Line, PrimitiveKind::Arc) => {
             for point in line_arc_intersections(left, right) {
@@ -362,12 +330,11 @@ fn add_intersection(
     right: &PrimitiveRecord,
     [x0, x1, y0, y1]: [f64; 4],
 ) {
-    if point[0] >= x0 - ROOT_EPSILON
-        && point[0] <= x1 + ROOT_EPSILON
-        && primitive_contains_point(left, point)
-        && primitive_contains_point(right, point)
-    {
-        add_break(values, point[1], y0, y1);
+    apply_if! {
+        point[0] >= x0 - ROOT_EPSILON
+            && point[0] <= x1 + ROOT_EPSILON
+            && primitive_contains_point(left, point)
+            && primitive_contains_point(right, point) => add_break(values, point[1], y0, y1),
     }
 }
 
@@ -395,9 +362,7 @@ fn line_line_intersection(left: &PrimitiveRecord, right: &PrimitiveRecord) -> Op
     let r = [bx - ax, by - ay];
     let s = [dx - cx, dy - cy];
     let denominator = r[0] * s[1] - r[1] * s[0];
-    if denominator.abs() <= ROOT_EPSILON {
-        return None;
-    }
+    return_if!(denominator.abs() <= ROOT_EPSILON => None);
     let qp = [cx - ax, cy - ay];
     let t = (qp[0] * s[1] - qp[1] * s[0]) / denominator;
     let u = (qp[0] * r[1] - qp[1] * r[0]) / denominator;
@@ -413,15 +378,12 @@ fn line_arc_intersections(line: &PrimitiveRecord, arc: &PrimitiveRecord) -> Vec<
     let b = 2.0 * (f[0] * d[0] + f[1] * d[1]);
     let c = f[0] * f[0] + f[1] * f[1] - radius * radius;
     let discriminant = b * b - 4.0 * a * c;
-    if discriminant < 0.0 || a <= ROOT_EPSILON {
-        return Vec::new();
-    }
+    return_if!(discriminant < 0.0 || a <= ROOT_EPSILON => Vec::new());
     let root = discriminant.max(0.0).sqrt();
     let mut result = Vec::with_capacity(2);
-    for t in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
-        if (-ROOT_EPSILON..=1.0 + ROOT_EPSILON).contains(&t) {
-            result.push([x0 + t * d[0], y0 + t * d[1]]);
-        }
+    push_each! {
+        result, for t in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)], if (-ROOT_EPSILON..=1.0 + ROOT_EPSILON).contains(&t) =>
+            [x0 + t * d[0], y0 + t * d[1]],
     }
     result
 }
@@ -431,11 +393,10 @@ fn arc_arc_intersections(left: &PrimitiveRecord, right: &PrimitiveRecord) -> Vec
     let [x1, y1, r1, _] = right.geometry.map(f64::from);
     let delta = [x1 - x0, y1 - y0];
     let distance = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
-    if distance <= ROOT_EPSILON
-        || distance > r0 + r1 + ROOT_EPSILON
-        || distance < (r0 - r1).abs() - ROOT_EPSILON
-    {
-        return Vec::new();
+    return_if! {
+        distance <= ROOT_EPSILON
+            || distance > r0 + r1 + ROOT_EPSILON
+            || distance < (r0 - r1).abs() - ROOT_EPSILON => Vec::new(),
     }
     let along = (r0 * r0 - r1 * r1 + distance * distance) / (2.0 * distance);
     let height = (r0 * r0 - along * along).max(0.0).sqrt();

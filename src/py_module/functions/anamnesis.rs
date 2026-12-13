@@ -1,6 +1,8 @@
 // Callback-free built-ins and approved plain recipes share one native memo.
 // If callbacks may run, copy the entire batch with Python from the beginning:
 // a hook can mutate later state fields, classes or the copy registry.
+use crate::core::error::{OrError as _, runtime_error, value_error};
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
 struct RecipeCopier<'py> {
     py: Python<'py>,
     deepcopy: Bound<'py, PyAny>,
@@ -28,25 +30,17 @@ impl<'py> RecipeCopier<'py> {
         copy_module: &Bound<'py, pyo3::types::PyModule>,
     ) -> PyResult<bool> {
         use pyo3::types::{PyList, PyTuple, PyType};
-        if !copy_module.is_exact_instance_of::<pyo3::types::PyModule>() {
-            return Ok(false);
-        }
+        return_if!(!copy_module.is_exact_instance_of::<pyo3::types::PyModule>() => Ok(false));
         // PyFunction_Type is outside the abi3-py310 surface. Inspect the
         // runtime type without depending on CPython's private object layout.
         let types = self.py.import_bound("types")?;
-        let Some(function_type) = types.dict().get_item("FunctionType")? else {
-            return Ok(false);
-        };
-        if !self.deepcopy.get_type().is(&function_type) {
-            return Ok(false);
-        }
+        let_or!(Some(function_type) = types.dict().get_item("FunctionType")? => return Ok(false));
+        return_if!(!self.deepcopy.get_type().is(&function_type) => Ok(false));
         let copy_state = copy_module.dict();
-        let Some(dispatch) = copy_state.get_item("_deepcopy_dispatch")? else {
-            return Ok(false);
-        };
-        let Some(reducers) = copy_state.get_item("dispatch_table")? else {
-            return Ok(false);
-        };
+        let_or! {
+            Some(dispatch) = copy_state.get_item("_deepcopy_dispatch")? => return Ok(false),
+            Some(reducers) = copy_state.get_item("dispatch_table")? => return Ok(false),
+        }
         if !dispatch.is_exact_instance_of::<PyDict>() || !reducers.is_exact_instance_of::<PyDict>()
         {
             return Ok(false);
@@ -57,33 +51,25 @@ impl<'py> RecipeCopier<'py> {
         // those environments entirely to the original protocol.
         let type_type = self.py.get_type_bound::<PyType>();
         for (key, _) in dispatch.iter().chain(reducers.iter()) {
-            if !key.get_type().is(&type_type) {
-                return Ok(false);
-            }
+            return_if!(!key.get_type().is(&type_type) => Ok(false));
         }
         for (kind, name) in [
             (self.py.get_type_bound::<PyDict>(), "_deepcopy_dict"),
             (self.py.get_type_bound::<PyList>(), "_deepcopy_list"),
             (self.py.get_type_bound::<PyTuple>(), "_deepcopy_tuple"),
         ] {
-            let Some(expected) = copy_state.get_item(name)? else {
-                return Ok(false);
-            };
-            if !expected.get_type().is(&function_type)
-                || !dispatch
-                    .get_item(&kind)?
-                    .is_some_and(|actual| actual.is(&expected))
-            {
-                return Ok(false);
+            let_or!(Some(expected) = copy_state.get_item(name)? => return Ok(false));
+            return_if! {
+                !expected.get_type().is(&function_type)
+                    || !dispatch
+                        .get_item(&kind)?
+                        .is_some_and(|actual| actual.is(&expected)) => Ok(false),
             }
             if name == "_deepcopy_dict" {
                 let defaults = expected.getattr("__defaults__")?;
-                let Ok(defaults) = defaults.downcast::<PyTuple>() else {
-                    return Ok(false);
-                };
-                if defaults.len() != 1 || !defaults.get_item(0)?.is(&self.deepcopy) {
-                    return Ok(false);
-                }
+                let_or!(Ok(defaults) = defaults.downcast::<PyTuple>() => return Ok(false));
+                return_if!(defaults.len() != 1 || !defaults.get_item(0)?.is(&self.deepcopy) =>
+                    Ok(false));
             }
         }
         let Some(atomic) = copy_state.get_item("_deepcopy_atomic")? else {
@@ -92,34 +78,23 @@ impl<'py> RecipeCopier<'py> {
             return Ok(false);
         };
         for kind in &self.atomics {
-            if !dispatch
-                .get_item(kind)?
-                .is_some_and(|actual| actual.is(&atomic))
-            {
-                return Ok(false);
-            }
+            return_if!(!dispatch.get_item(kind)?.is_some_and(|actual| actual.is(&atomic)) => Ok(false));
         }
         let numpy = self.py.import_bound("numpy")?;
-        let Some(ndarray) = numpy.dict().get_item("ndarray")? else {
-            return Ok(false);
-        };
-        if dispatch.contains(&ndarray)? || reducers.contains(&ndarray)? {
-            return Ok(false);
-        }
+        let_or!(Some(ndarray) = numpy.dict().get_item("ndarray")? => return Ok(false));
+        return_if!(dispatch.contains(&ndarray)? || reducers.contains(&ndarray)? => Ok(false));
         let mut pending = vec![recipes.clone().into_any()];
         let mut visited = std::collections::HashSet::new();
         let mut checked_types = std::collections::HashSet::new();
         while let Some(value) = pending.pop() {
             let kind = value.get_type();
-            if self.atomics.iter().any(|atomic| kind.is(atomic))
-                || !visited.insert(value.as_ptr() as usize)
-            {
-                continue;
+            continue_if! {
+                self.atomics.iter().any(|atomic| kind.is(atomic))
+                    || !visited.insert(value.as_ptr() as usize),
             }
             if kind.is(&self.py.get_type_bound::<PyDict>()) {
                 for (key, child) in value.downcast::<PyDict>()?.iter() {
-                    pending.push(key);
-                    pending.push(child);
+                    push_each!(pending; key, child);
                 }
             } else if kind.is(&self.py.get_type_bound::<PyList>()) {
                 pending.extend(value.downcast::<PyList>()?.iter());
@@ -134,17 +109,14 @@ impl<'py> RecipeCopier<'py> {
                 }
             } else if self.ordinary.iter().any(|ordinary| kind.is(ordinary)) {
                 if checked_types.insert(kind.as_ptr() as usize) {
-                    if !kind.get_type().is(&type_type) {
-                        return Ok(false);
-                    }
+                    return_if!(!kind.get_type().is(&type_type) => Ok(false));
                     let bases = kind.getattr("__bases__")?;
                     let bases = bases.downcast::<PyTuple>()?;
-                    if bases.len() != 1
-                        || !bases.get_item(0)?.is(&self.py.get_type_bound::<PyAny>())
-                        || dispatch.contains(&kind)?
-                        || reducers.contains(&kind)?
-                    {
-                        return Ok(false);
+                    return_if! {
+                        bases.len() != 1
+                            || !bases.get_item(0)?.is(&self.py.get_type_bound::<PyAny>())
+                            || dispatch.contains(&kind)?
+                            || reducers.contains(&kind)? => Ok(false),
                     }
                     let attributes = kind.getattr("__dict__")?;
                     for hook in [
@@ -162,9 +134,7 @@ impl<'py> RecipeCopier<'py> {
                         "__getnewargs__",
                         "__getnewargs_ex__",
                     ] {
-                        if attributes.contains(hook)? {
-                            return Ok(false);
-                        }
+                        return_if!(attributes.contains(hook)? => Ok(false));
                     }
                 }
                 pending.push(value.getattr("__dict__")?);
@@ -183,36 +153,27 @@ impl<'py> RecipeCopier<'py> {
         use pyo3::types::{PyList, PyTuple};
 
         let kind = value.get_type();
-        if self.atomics.iter().any(|atomic| kind.is(atomic)) {
-            return Ok(value.clone());
-        }
+        return_if!(self.atomics.iter().any(|atomic| kind.is(atomic)) => Ok(value.clone()));
         let identity = value.as_ptr() as usize;
-        if let Some(owned) = memo.get_item(identity)? {
-            return Ok(owned);
-        }
+        apply_if!(let Some(owned) = memo.get_item(identity)? => return Ok(owned));
         // Since Python 3.12 the C recursion guard is independent of the
         // interpreter's configured limit. Keep both bounds for native copies.
-        if depth >= self.recursion_limit {
-            return Err(pyo3::exceptions::PyRecursionError::new_err(
-                "maximum recursion depth exceeded while copying an ANAMNESIS recipe",
-            ));
-        }
+        reject_if!(depth >= self.recursion_limit => pyo3::exceptions::PyRecursionError::new_err(
+            "maximum recursion depth exceeded while copying an ANAMNESIS recipe",
+        ));
         // Rust frames can exhaust a small native stack before Python's C
         // guard notices, especially in debug builds. Deep subtrees use the
         // already-validated Python copier and the same alias/cycle memo.
-        if depth >= 32.min(self.recursion_limit / 4) {
-            return self.deepcopy.call1((value, memo));
-        }
+        return_if!(depth >= 32.min(self.recursion_limit / 4) => self.deepcopy.call1((value, memo)));
         // Like copy._keep_alive, retain originals while custom hooks execute:
         // hooks can remove objects from their source graph and reuse addresses.
         self.keep_alive.borrow_mut().push(value.clone());
         // SAFETY: the GIL is held; the message is static and NUL terminated.
         // Respect Python's native recursion guard before entering Rust recursion.
-        if unsafe {
-            pyo3::ffi::Py_EnterRecursiveCall(c" while copying an ANAMNESIS recipe".as_ptr())
-        } != 0
-        {
-            return Err(PyErr::fetch(self.py));
+        reject_if! {
+            unsafe {
+                pyo3::ffi::Py_EnterRecursiveCall(c" while copying an ANAMNESIS recipe".as_ptr())
+            } != 0 => PyErr::fetch(self.py),
         }
         let _recursion = CopyRecursionGuard;
         if value.is_exact_instance_of::<PyDict>() {
@@ -233,21 +194,17 @@ impl<'py> RecipeCopier<'py> {
         if value.is_exact_instance_of::<PyList>() {
             let result = PyList::empty_bound(self.py);
             memo.set_item(identity, &result)?;
-            for child in value.iter()? {
-                result.append(self.clone_value(&child?, memo, depth + 1)?)?;
-            }
+            try_each!(child in value.iter()? =>
+                result.append(self.clone_value(&child?, memo, depth + 1)?));
             return Ok(result.into_any());
         }
         if value.is_exact_instance_of::<PyTuple>() {
             let source = value.downcast::<PyTuple>()?;
-            let children = source
-                .iter()
-                .map(|child| self.clone_value(&child, memo, depth + 1))
-                .collect::<PyResult<Vec<_>>>()?;
+            let children = crate::util::map_collect::<_, _, PyResult<Vec<_>>>(source.iter(), |child| {
+                self.clone_value(&child, memo, depth + 1)
+            })?;
             // A list inside the tuple may already have completed this cycle.
-            if let Some(owned) = memo.get_item(identity)? {
-                return Ok(owned);
-            }
+            apply_if!(let Some(owned) = memo.get_item(identity)? => return Ok(owned));
             let result = if source.iter().zip(&children).all(|(a, b)| a.is(b)) {
                 value.clone()
             } else {
@@ -267,10 +224,8 @@ impl<'py> RecipeCopier<'py> {
                 let result = self.new_object.call1((&kind,))?;
                 memo.set_item(identity, &result)?;
                 let state_identity = state.as_ptr() as usize;
-                if let Some(owned) = memo.get_item(state_identity)? {
-                    result.setattr("__dict__", owned)?;
-                    return Ok(result);
-                }
+                exit_if!(let Some(owned) = memo.get_item(state_identity)? =>
+                    result.setattr("__dict__", owned)?; return Ok(result));
                 // Copy atomic fields in one native dict copy, as the Python
                 // recipe fast path does. Recurse only into mutable children.
                 let owned = state.downcast::<PyDict>()?.copy()?;
@@ -281,9 +236,8 @@ impl<'py> RecipeCopier<'py> {
                 // callbacks. Replacing its values cannot invalidate iteration.
                 for (key, child) in owned.iter() {
                     let child_type = child.get_type();
-                    if !self.atomics.iter().any(|atomic| child_type.is(atomic)) {
-                        owned.set_item(key, self.clone_value(&child, memo, depth + 1)?)?;
-                    }
+                    apply_if!(!self.atomics.iter().any(|atomic| child_type.is(atomic)) =>
+                        owned.set_item(key, self.clone_value(&child, memo, depth + 1)?)?);
                 }
                 return Ok(result);
             }
@@ -329,17 +283,12 @@ pub(crate) fn _anamnesis_snapshot_recipes(
     for item in recipes.call_method0("items")?.iter()? {
         let item = item?;
         let mut pair = item.iter()?;
-        let frame = pair.next().transpose()?.ok_or_else(|| {
-            PyValueError::new_err("not enough values to unpack (expected 2, got 0)")
-        })?;
-        let recipe = pair.next().transpose()?.ok_or_else(|| {
-            PyValueError::new_err("not enough values to unpack (expected 2, got 1)")
-        })?;
-        if pair.next().transpose()?.is_some() {
-            return Err(PyValueError::new_err(
-                "too many values to unpack (expected 2)",
-            ));
-        }
+        let frame = pair.next().transpose()?
+            .or_value_error("not enough values to unpack (expected 2, got 0)")?;
+        let recipe = pair.next().transpose()?
+            .or_value_error("not enough values to unpack (expected 2, got 1)")?;
+        reject_if!(pair.next().transpose()?.is_some() =>
+            PyValueError::new_err("too many values to unpack (expected 2)"));
         let owned = if native {
             copier.keep_alive.borrow_mut().clear();
             // A fresh memo for every frame is part of the snapshot contract.
@@ -351,11 +300,7 @@ pub(crate) fn _anamnesis_snapshot_recipes(
         };
         result.set_item(frame, owned)?;
     }
-    if return_preflight {
-        Ok((result, native).into_py(py))
-    } else {
-        Ok(result.into())
-    }
+    select_value!(return_preflight => Ok((result, native).into_py(py)); otherwise Ok(result.into()))
 }
 
 use super::*;
@@ -363,11 +308,9 @@ use super::*;
 // Borrow Python bytes on the hot path; retain the previous Vec<u8> extraction
 // for every other accepted input, including sequences of byte integers.
 fn key_bytes<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<std::borrow::Cow<'a, [u8]>> {
-    if let Ok(bytes) = value.downcast::<PyBytes>() {
-        Ok(std::borrow::Cow::Borrowed(bytes.as_bytes()))
-    } else {
-        Ok(std::borrow::Cow::Owned(value.extract::<Vec<u8>>()?))
-    }
+    select_value!(let Ok(bytes) = value.downcast::<PyBytes>() =>
+        Ok(std::borrow::Cow::Borrowed(bytes.as_bytes()));
+        otherwise Ok(std::borrow::Cow::Owned(value.extract::<Vec<u8>>()?)))
 }
 
 #[pyfunction]
@@ -388,14 +331,12 @@ pub(crate) fn anamnesis_pass_key(
     let uniform_bytes = key_bytes(uniform_bytes)?;
     let capability_fingerprint = key_bytes(capability_fingerprint)?;
     let engine_fingerprint = key_bytes(engine_fingerprint)?;
-    let inputs = input_keys
-        .iter()
-        .map(|(binding, value)| {
+    let inputs =
+        crate::util::map_collect::<_, _, PyResult<Vec<_>>>(input_keys.iter(), |(binding, value)| {
             crate::core::anamnesis::PassKey::from_hex(value)
                 .map(|key| crate::core::anamnesis::InputKey::new(binding, key))
                 .map_err(PyValueError::new_err)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+        })?;
     Ok(crate::core::anamnesis::key::pass_key_only(
         label,
         &pipeline_descriptor,
@@ -410,7 +351,7 @@ pub(crate) fn anamnesis_pass_key(
 #[pyfunction]
 pub(crate) fn anamnesis_engine_fingerprint() -> PyResult<String> {
     serde_json::to_string(&crate::core::anamnesis::EngineFingerprint::current())
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        .map_err(runtime_error)
 }
 
 #[pyfunction]
@@ -420,24 +361,18 @@ pub(crate) fn anamnesis_store_verify(
     max_bytes: u64,
 ) -> PyResult<PyObject> {
     let store = crate::core::anamnesis::ContentStore::new(root, max_bytes.max(1), true)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let report = store
-        .verify()
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(runtime_error)?;
+    let report = store.verify().map_err(runtime_error)?;
     let result = PyDict::new_bound(py);
-    result.set_item("valid", report.valid)?;
-    result.set_item("quarantined", report.quarantined)?;
-    result.set_item("bytes_checked", report.bytes_checked)?;
+    set_dict_fields!(result, report; valid, quarantined, bytes_checked);
     Ok(result.into())
 }
 
 #[pyfunction]
 pub(crate) fn anamnesis_store_gc(root: std::path::PathBuf, max_bytes: u64) -> PyResult<u64> {
     let store = crate::core::anamnesis::ContentStore::new(&root, u64::MAX, false)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    store
-        .gc(max_bytes)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        .map_err(runtime_error)?;
+    store.gc(max_bytes).map_err(runtime_error)
 }
 
 #[pyfunction]
@@ -448,11 +383,10 @@ pub(crate) fn anamnesis_store_put_leaf(
     max_bytes: u64,
 ) -> PyResult<String> {
     let store = crate::core::anamnesis::ContentStore::new(root, max_bytes.max(1), true)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(runtime_error)?;
     let key = crate::core::anamnesis::leaf_key(&blob);
     store
-        .put_leaf(key, &blob, label)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .put_leaf(key, &blob, label).map_err(runtime_error)?;
     Ok(key.to_hex())
 }
 
@@ -465,10 +399,8 @@ pub(crate) fn anamnesis_store_get(
 ) -> PyResult<Option<PyObject>> {
     let key = crate::core::anamnesis::PassKey::from_hex(key).map_err(PyValueError::new_err)?;
     let store = crate::core::anamnesis::ContentStore::new(root, max_bytes.max(1), true)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    Ok(store
-        .get(key)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+        .map_err(runtime_error)?;
+    Ok(store.get(key).map_err(runtime_error)?
         .map(|(blob, _)| PyBytes::new_bound(py, &blob).into()))
 }
 
@@ -479,56 +411,20 @@ pub(crate) fn anamnesis_restore_rgba8(
     width: u32,
     height: u32,
 ) -> PyResult<PyObject> {
-    if width == 0 || height == 0 || blob.len() != width as usize * height as usize * 4 {
-        return Err(PyValueError::new_err(
-            "ANAMNESIS RGBA8 restore requires width*height*4 tightly packed bytes",
-        ));
-    }
+    reject_if!(width == 0 || height == 0 || blob.len() != width as usize * height as usize * 4 =>
+        PyValueError::new_err("ANAMNESIS RGBA8 restore requires width*height*4 tightly packed bytes"));
     let ctx = crate::core::gpu::try_ctx_generation()?;
-    let texture = crate::core::resource_tracker::tracked_create_texture(
-        ctx.device.as_ref(),
-        &wgpu::TextureDescriptor {
-            label: Some("anamnesis.portable.restore.rgba8"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+    let texture = ctx.device.as_ref().tracked_transfer_texture(
+        "anamnesis.portable.restore.rgba8", [width, height], wgpu::TextureFormat::Rgba8Unorm,
     )?;
-    ctx.queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &blob,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    ctx.queue.write_image_2d(&texture, &blob, width * 4, width, height);
     let restored = crate::read_texture_tight(
         ctx.device.as_ref(),
         ctx.queue.as_ref(),
         &texture,
         (width, height),
         wgpu::TextureFormat::Rgba8Unorm,
-    )
-    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    ).map_err(runtime_error)?;
     Ok(PyBytes::new_bound(py, &restored).into())
 }
 
@@ -552,58 +448,38 @@ fn plain_digest(py: Python<'_>, root: &Bound<'_, PyAny>) -> PyResult<Option<[u8;
             || kind.is(&py.get_type_bound::<PyString>())
         {
             let integer = kind.is(&py.get_type_bound::<PyInt>());
-            let string = if integer {
-                match value.str() {
-                    Ok(string) => string,
-                    Err(_) => return Ok(None),
-                }
-            } else {
-                value.downcast::<PyString>()?.clone()
+            let string = select_value! {
+                integer => value_or!(value.str(), string, _ => return Ok(None));
+                otherwise value.downcast::<PyString>()?.clone(),
             };
-            let Ok(text) = string.to_str() else {
-                return Ok(None);
-            };
+            let_or!(Ok(text) = string.to_str() => return Ok(None));
             hash.update(if integer { b"i" } else { b"s" });
             hash.update((text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         } else if kind.is(&py.get_type_bound::<PyDict>()) {
             let mapping = value.downcast::<PyDict>()?;
-            if !mapping.is_empty() && !seen.insert(value.as_ptr() as usize) {
-                return Ok(None);
-            }
+            return_if!(!mapping.is_empty() && !seen.insert(value.as_ptr() as usize) => Ok(None));
             hash.update(b"d");
             hash.update((mapping.len() as u64).to_le_bytes());
             let mut entries = Vec::new();
             for (key, child) in mapping.iter() {
-                if !key.get_type().is(&py.get_type_bound::<PyString>()) {
-                    return Ok(None);
-                }
-                let Ok(text) = key.extract::<String>() else {
-                    return Ok(None);
-                };
+                return_if!(!key.get_type().is(&py.get_type_bound::<PyString>()) => Ok(None));
+                let_or!(Ok(text) = key.extract::<String>() => return Ok(None));
                 entries.push((text, key, child));
             }
             entries.sort_by(|left, right| left.0.cmp(&right.0));
             for (_, key, child) in entries.into_iter().rev() {
-                pending.push(child);
-                pending.push(key);
+                push_each!(pending; child, key);
             }
         } else if kind.is(&py.get_type_bound::<PyList>())
             || kind.is(&py.get_type_bound::<PyTuple>())
         {
             let length = value.len()?;
-            if length != 0 && !seen.insert(value.as_ptr() as usize) {
-                return Ok(None);
-            }
-            hash.update(if kind.is(&py.get_type_bound::<PyList>()) {
-                b"l"
-            } else {
-                b"t"
-            });
+            return_if!(length != 0 && !seen.insert(value.as_ptr() as usize) => Ok(None));
+            hash.update(select_value!(kind.is(&py.get_type_bound::<PyList>()) =>
+                b"l"; otherwise b"t"));
             hash.update((length as u64).to_le_bytes());
-            for index in (0..length).rev() {
-                pending.push(value.get_item(index)?);
-            }
+            push_each! { pending, for index in (0..length).rev() => value.get_item(index)? }
         } else {
             return Ok(None); // No repr, comparison, conversion or user callbacks.
         }
@@ -618,13 +494,9 @@ fn _anamnesis_plain_key(
     value: &Bound<'_, PyAny>,
     guard: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<PyObject>> {
-    let Some(key) = plain_digest(py, value)? else {
-        return Ok(None);
-    };
+    let_or!(Some(key) = plain_digest(py, value)? => return Ok(None));
     if let Some(guard) = guard {
-        if plain_digest(py, guard)?.is_none() {
-            return Ok(None);
-        }
+        return_if!(plain_digest(py, guard)?.is_none() => Ok(None));
     }
     Ok(Some(PyBytes::new_bound(py, &key).into()))
 }
@@ -658,11 +530,8 @@ fn _anamnesis_entry_signatures(
                             .ok()?
                             .as_nanos();
                         let signature = (info.len(), stamp);
-                        if name == "blob" {
-                            blob = Some(signature);
-                        } else {
-                            meta = Some(signature);
-                        }
+                        apply_if!(name == "blob" =>
+                            blob = Some(signature); otherwise meta = Some(signature));
                     }
                 }
                 let (blob, meta) = (blob?, meta?);
@@ -689,21 +558,16 @@ struct PyPackedReadSnapshot {
 #[pymethods]
 impl PyPackedReadSnapshot {
     fn verify(&self, py: Python<'_>, keys: Vec<String>) -> PyResult<Py<PyDict>> {
-        let keys = keys
-            .iter()
-            .map(|key| {
-                crate::core::anamnesis::PassKey::from_hex(key).map_err(PyValueError::new_err)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let keys = crate::util::map_collect::<_, _, PyResult<Vec<_>>>(keys.iter(), |key| {
+            crate::core::anamnesis::PassKey::from_hex(key).map_err(PyValueError::new_err)
+        })?;
         let data = self.data.bind(py).as_bytes();
         let verified = py.allow_threads(|| self.inner.verify(&keys, data));
         let result = PyDict::new_bound(py);
         for (key, blob) in verified {
-            if let Some(blob) = blob {
+            apply_if!(let Some(blob) = blob =>
                 result.set_item(key, PyBytes::new_bound(py, blob))?;
-            } else {
-                result.set_item(key, py.None())?;
-            }
+                otherwise result.set_item(key, py.None())?);
         }
         Ok(result.unbind())
     }
@@ -718,7 +582,7 @@ fn _anamnesis_packed_snapshot(
     let index = index.as_bytes();
     let inner = py
         .allow_threads(|| crate::core::anamnesis::store::PackedReadSnapshot::from_index(index))
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        .map_err(value_error)?;
     Ok(PyPackedReadSnapshot {
         inner,
         data: data.clone().unbind(),
@@ -733,11 +597,8 @@ fn _anamnesis_prepare_label_scene(
     height: u32,
     linear_light: bool,
 ) -> PyResult<crate::scene::label_compositor::LabelCompositor> {
-    if width == 0 || height == 0 {
-        return Err(PyValueError::new_err(
-            "label compositor dimensions must be non-zero",
-        ));
-    }
+    reject_if!(width == 0 || height == 0 =>
+        PyValueError::new_err("label compositor dimensions must be non-zero"));
     py.allow_threads(|| crate::scene::label_compositor::LabelCompositor::new(width, height, linear_light))
 }
 
@@ -746,16 +607,11 @@ pub(super) fn register_anamnesis_py_functions(m: &Bound<'_, PyModule>) -> PyResu
     m.add_function(wrap_pyfunction!(_anamnesis_prepare_label_scene, m)?)?;
     m.add_function(wrap_pyfunction!(_anamnesis_packed_snapshot, m)?)?;
     m.add_class::<PyPackedReadSnapshot>()?;
-    m.add_function(wrap_pyfunction!(_anamnesis_plain_key, m)?)?;
-    m.add_function(wrap_pyfunction!(_anamnesis_entry_signatures, m)?)?;
-    m.add_function(wrap_pyfunction!(_anamnesis_snapshot_recipes, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_leaf_key, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_pass_key, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_engine_fingerprint, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_store_verify, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_store_gc, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_store_put_leaf, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_store_get, m)?)?;
-    m.add_function(wrap_pyfunction!(anamnesis_restore_rgba8, m)?)?;
+    add_functions! { m;
+        _anamnesis_plain_key, _anamnesis_entry_signatures, _anamnesis_snapshot_recipes,
+        anamnesis_leaf_key, anamnesis_pass_key, anamnesis_engine_fingerprint,
+        anamnesis_store_verify, anamnesis_store_gc, anamnesis_store_put_leaf, anamnesis_store_get,
+        anamnesis_restore_rgba8,
+    }
     Ok(())
 }

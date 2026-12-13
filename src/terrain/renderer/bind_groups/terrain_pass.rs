@@ -1,10 +1,67 @@
+use super::super::shadows::ShadowSetup;
+use super::super::{
+    atmosphere::RenderedSky,
+    draw::{PreparedMaterials, UploadedHeightInputs},
+};
 use super::*;
 use crate::core::atmosphere::AETHER_RADIOMETRIC_SCALE_MAX;
+use crate::core::{
+    error::OrError as _,
+    gpu_types::{DeviceSetup as _, QueueUpload as _},
+};
 
 pub(in crate::terrain::renderer) struct TerrainPassBindGroups {
     pub(in crate::terrain::renderer) main: wgpu::BindGroup,
     pub(in crate::terrain::renderer) fog: wgpu::BindGroup,
     pub(in crate::terrain::renderer) material_layer: wgpu::BindGroup,
+}
+
+pub(in crate::terrain::renderer) struct TerrainDrawBindings<'a> {
+    pub(in crate::terrain::renderer) main: &'a wgpu::BindGroup,
+    ibl: &'a wgpu::BindGroup,
+    shadows: &'a wgpu::BindGroup,
+    fog: &'a wgpu::BindGroup,
+    water_reflection: &'a wgpu::BindGroup,
+    material_layer: &'a wgpu::BindGroup,
+}
+
+impl TerrainPassBindGroups {
+    pub(in crate::terrain::renderer) fn draw_bindings<'a>(
+        &'a self,
+        ibl: &'a wgpu::BindGroup,
+        shadows: &'a wgpu::BindGroup,
+        water_reflection: &'a wgpu::BindGroup,
+    ) -> TerrainDrawBindings<'a> {
+        TerrainDrawBindings {
+            main: &self.main,
+            ibl,
+            shadows,
+            fog: &self.fog,
+            water_reflection,
+            material_layer: &self.material_layer,
+        }
+    }
+}
+
+impl TerrainDrawBindings<'_> {
+    pub(in crate::terrain::renderer) fn bind<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        light: &'pass wgpu::BindGroup,
+    ) {
+        let groups = [
+            self.main,
+            light,
+            self.ibl,
+            self.shadows,
+            self.fog,
+            self.water_reflection,
+            self.material_layer,
+        ];
+        for (slot, group) in (0..).zip(groups) {
+            pass.set_bind_group(slot, group, &[]);
+        }
+    }
 }
 
 impl TerrainScene {
@@ -13,21 +70,17 @@ impl TerrainScene {
         &self,
         label: &'static str,
         uniform_buffer: &wgpu::Buffer,
-        uploaded_height_view: &wgpu::TextureView,
+        height_inputs: &UploadedHeightInputs,
         camera_mode: &str,
-        material_view: &wgpu::TextureView,
-        material_sampler: &wgpu::Sampler,
-        shading_buffer: &wgpu::Buffer,
+        materials: &PreparedMaterials,
         colormap_view: &wgpu::TextureView,
-        colormap_sampler: &wgpu::Sampler,
         categorical_view: Option<&wgpu::TextureView>,
-        overlay_buffer: &wgpu::Buffer,
-        detail_normal_view: Option<&wgpu::TextureView>,
         height_curve_view: &wgpu::TextureView,
-        water_mask_view_uploaded: Option<&wgpu::TextureView>,
         height_ao_computed: bool,
         sun_vis_computed: bool,
     ) -> Result<wgpu::BindGroup> {
+        use crate::core::gpu_types::binding;
+        let uploaded_height_view = &height_inputs.heightmap_view;
         // The DEM grid's CPU draw count and shadow pass use the uploaded DEM.
         // Bind that same source even if an overview or streamed pages are resident.
         let (heightmap_view, height_page_table, height_atlas, height_coverage) =
@@ -47,140 +100,84 @@ impl TerrainScene {
                     self.main_pass_height_coverage_view(heightmap_view),
                 )
             };
-        let height_ao_sample_guard = self
-            .height_ao_sample_view
-            .lock()
-            .map_err(|_| anyhow!("height_ao_sample_view mutex poisoned"))?;
-        let sun_vis_sample_guard = self
-            .sun_vis_sample_view
-            .lock()
-            .map_err(|_| anyhow!("sun_vis_sample_view mutex poisoned"))?;
+        let height_ao_sample_guard = lock_resource(
+            &self.height_ao_output.sample_view,
+            "height_ao_sample_view mutex poisoned",
+        )?;
+        let sun_vis_sample_guard = lock_resource(
+            &self.sun_vis_output.sample_view,
+            "sun_vis_sample_view mutex poisoned",
+        )?;
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(heightmap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.ao_debug_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(material_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(material_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: shading_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(colormap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(colormap_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: overlay_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(height_curve_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&self.height_curve_lut_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(
-                        water_mask_view_uploaded.unwrap_or(&self.water_mask_fallback_view),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.ao_debug_view
-                            .as_ref()
-                            .or(self.coarse_ao_view())
-                            .unwrap_or(&self.ao_debug_fallback_view),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: wgpu::BindingResource::Sampler(&self.ao_debug_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(
-                        detail_normal_view.unwrap_or(&self.detail_normal_fallback_view),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: wgpu::BindingResource::Sampler(&self.detail_normal_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: wgpu::BindingResource::TextureView(if height_ao_computed {
+        let bind_group = self.device.bind_group(
+            label,
+            &self.bind_group_layout,
+            &[
+                binding::resource(0, uniform_buffer.as_entire_binding()),
+                binding::texture(1, heightmap_view),
+                binding::sampler(2, &self.heightfield_resources.ao_debug_sampler),
+                binding::texture(3, materials.material_view()),
+                binding::sampler(4, materials.material_sampler()),
+                binding::resource(5, materials.shading_buffer.as_entire_binding()),
+                binding::texture(6, colormap_view),
+                binding::sampler(7, materials.colormap_sampler()),
+                binding::resource(8, materials.overlay_buffer.as_entire_binding()),
+                binding::texture(9, height_curve_view),
+                binding::sampler(10, &self.height_curve_lut_sampler),
+                binding::texture(
+                    11,
+                    height_inputs
+                        .water_mask_view_uploaded
+                        .as_ref()
+                        .unwrap_or(&self.water_mask_fallback_view),
+                ),
+                binding::texture(
+                    12,
+                    self.ao_debug_view
+                        .as_ref()
+                        .or(self.coarse_ao_view())
+                        .unwrap_or(&self.heightfield_resources.ao_debug_fallback_view),
+                ),
+                binding::sampler(13, &self.heightfield_resources.ao_debug_sampler),
+                binding::texture(
+                    14,
+                    materials
+                        .detail_normal_view
+                        .as_ref()
+                        .unwrap_or(&self.detail_normal_fallback_view),
+                ),
+                binding::sampler(15, &self.detail_normal_sampler),
+                binding::texture(
+                    16,
+                    if height_ao_computed {
                         height_ao_sample_guard
                             .as_ref()
-                            .unwrap_or(&self.height_ao_fallback_view)
+                            .unwrap_or(&self.heightfield_resources.height_ao_fallback_view)
                     } else {
-                        &self.height_ao_fallback_view
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: wgpu::BindingResource::Sampler(&self.height_ao_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: wgpu::BindingResource::TextureView(if sun_vis_computed {
+                        &self.heightfield_resources.height_ao_fallback_view
+                    },
+                ),
+                binding::sampler(17, &self.heightfield_resources.height_ao_sampler),
+                binding::texture(
+                    18,
+                    if sun_vis_computed {
                         sun_vis_sample_guard
                             .as_ref()
-                            .unwrap_or(&self.sun_vis_fallback_view)
+                            .unwrap_or(&self.heightfield_resources.sun_vis_fallback_view)
                     } else {
-                        &self.sun_vis_fallback_view
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::Sampler(&self.sun_vis_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: height_page_table.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 21,
-                    resource: wgpu::BindingResource::TextureView(height_atlas),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 22,
-                    resource: wgpu::BindingResource::TextureView(height_coverage),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 23,
-                    resource: wgpu::BindingResource::TextureView(
-                        categorical_view.unwrap_or(&self.categorical_fallback_view),
-                    ),
-                },
+                        &self.heightfield_resources.sun_vis_fallback_view
+                    },
+                ),
+                binding::sampler(19, &self.heightfield_resources.sun_vis_sampler),
+                binding::resource(20, height_page_table.as_entire_binding()),
+                binding::texture(21, height_atlas),
+                binding::texture(22, height_coverage),
+                binding::texture(
+                    23,
+                    categorical_view.unwrap_or(&self.categorical_fallback_view),
+                ),
             ],
-        });
+        );
         drop(sun_vis_sample_guard);
         drop(height_ao_sample_guard);
 
@@ -191,62 +188,47 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn create_terrain_pass_bind_groups(
         &self,
         uniform_buffer: &wgpu::Buffer,
-        heightmap_view: &wgpu::TextureView,
+        height_inputs: &UploadedHeightInputs,
         camera_mode: &str,
-        material_view: &wgpu::TextureView,
-        material_sampler: &wgpu::Sampler,
-        material_normal_view: &wgpu::TextureView,
-        material_roughness_view: &wgpu::TextureView,
-        material_mask_view: &wgpu::TextureView,
-        material_albedo_view: &wgpu::TextureView,
-        material_map_sampler: &wgpu::Sampler,
-        shading_buffer: &wgpu::Buffer,
-        colormap_view: &wgpu::TextureView,
-        colormap_sampler: &wgpu::Sampler,
-        categorical_view: Option<&wgpu::TextureView>,
-        overlay_buffer: &wgpu::Buffer,
-        detail_normal_view: Option<&wgpu::TextureView>,
+        prepared_materials: &PreparedMaterials,
         height_curve_view: &wgpu::TextureView,
-        water_mask_view_uploaded: Option<&wgpu::TextureView>,
-        sky_view: &wgpu::TextureView,
-        atmosphere_scattering_view: &wgpu::TextureView,
+        sky: Option<&RenderedSky>,
         height_ao_computed: bool,
         sun_vis_computed: bool,
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
-        height_min: f32,
-        height_exag: f32,
+        shadow: &ShadowSetup,
         eye_y: f32,
         material_vt_ready: bool,
     ) -> Result<TerrainPassBindGroups> {
+        use crate::core::gpu_types::binding;
+        let colormap_view = prepared_materials.colormap_view();
+        let sky_view = sky.map_or(&self.sky_fallback_view, |sky| &sky.view);
+        let atmosphere_scattering_view = sky
+            .and_then(|sky| sky.scattering_view.as_ref())
+            .unwrap_or(&self.atmosphere_scattering_fallback_view);
+        let categorical_view = prepared_materials.categorical_view();
         let vt_for_main = material_vt_ready
-            .then(|| self.material_vt.lock().map_err(|_| anyhow!("material_vt mutex poisoned")))
+            .then(|| self.lock_material_vt())
             .transpose()?;
-        let categorical_atlas = vt_for_main.as_ref().and_then(|vt| vt.categorical_atlas_view());
+        let categorical_atlas = vt_for_main
+            .as_ref()
+            .and_then(|vt| vt.categorical_atlas_view());
         let main = self.create_terrain_main_bind_group(
             "terrain_pbr_pom.bind_group",
             uniform_buffer,
-            heightmap_view,
+            height_inputs,
             camera_mode,
-            material_view,
-            material_sampler,
-            shading_buffer,
+            prepared_materials,
             colormap_view,
-            colormap_sampler,
             categorical_atlas.or(categorical_view),
-            overlay_buffer,
-            detail_normal_view,
             height_curve_view,
-            water_mask_view_uploaded,
             height_ao_computed,
             sun_vis_computed,
         )?;
         drop(vt_for_main);
 
-        let fog_base_height = if decoded.fog.base_height <= 0.0 {
-            height_min * height_exag
-        } else {
-            decoded.fog.base_height
-        };
+        let fog_base_height = select_value!(decoded.fog.base_height <= 0.0 =>
+            shadow.height_min * shadow.height_exag; otherwise decoded.fog.base_height);
         let sky_enabled = decoded.sky.enabled;
         let sky_aerial_enabled = sky_enabled && decoded.sky.aerial_perspective;
         let aether_planet_lut = decoded
@@ -267,13 +249,13 @@ impl TerrainScene {
         let media_resources = self
             .media_resources
             .lock()
-            .map_err(|_| anyhow!("media_resources mutex poisoned"))?;
-        let media_light_transmittance_view = media_resources.as_ref().map(|r| {
-            r.light_transmittance
-                .create_view(&wgpu::TextureViewDescriptor::default())
-        });
+            .or_failure("media_resources mutex poisoned")?;
+        let media_light_transmittance_view = media_resources
+            .as_ref()
+            .map(|r| r.light_transmittance.default_view());
         let media_cloudlight_view = media_resources.as_ref().map(|r| {
-            r.surface_cloudlight.create_view(&wgpu::TextureViewDescriptor::default())
+            r.surface_cloudlight
+                .create_view(&wgpu::TextureViewDescriptor::default())
         });
         let media_grid =
             media_resources
@@ -297,19 +279,14 @@ impl TerrainScene {
                 fog_base_height,
                 eye_y,
             ],
-            fog_inscatter: [
-                decoded.fog.inscatter[0],
-                decoded.fog.inscatter[1],
-                decoded.fog.inscatter[2],
+            fog_inscatter: crate::util::with_w(
+                decoded.fog.inscatter,
                 if decoded.sky.model == 3 { 1.0 } else { 0.0 },
-            ],
+            ),
             sky_params0: [
                 if sky_enabled { 1.0 } else { 0.0 },
-                if sky_aerial_enabled {
-                    decoded.sky.aerial_density.max(0.0)
-                } else {
-                    0.0
-                },
+                select_value!(sky_aerial_enabled =>
+                    decoded.sky.aerial_density.max(0.0); otherwise 0.0),
                 if sky_aerial_enabled { 1.0 } else { 0.0 },
                 decoded
                     .sky
@@ -334,12 +311,7 @@ impl TerrainScene {
                     decoded.sky.sky_exposure.max(0.0),
                 ]
             },
-            aether_sun_direction: [
-                decoded.light.direction[0],
-                decoded.light.direction[1],
-                decoded.light.direction[2],
-                0.0,
-            ],
+            aether_sun_direction: crate::util::with_w(decoded.light.direction, 0.0),
             aether_planet_lut,
             media_params: [
                 if media_resources.is_some() { 1.0 } else { 0.0 },
@@ -353,43 +325,24 @@ impl TerrainScene {
                 values
             },
         };
-        self.queue.write_buffer(
-            &self.fog_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&fog_uniforms),
-        );
-        let fog = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.atmosphere.bind_group"),
-            layout: &self.fog_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.fog_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(sky_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(atmosphere_scattering_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        media_light_transmittance_view
-                            .as_ref()
-                            .unwrap_or(&self.media_light_transmittance_fallback_view),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        media_cloudlight_view.as_ref().unwrap_or(sky_view),
-                    ),
-                },
+        self.queue
+            .write_value(&self.fog_uniform_buffer, &fog_uniforms);
+        let fog = self.device.bind_group(
+            "terrain.atmosphere.bind_group",
+            &self.fog_bind_group_layout,
+            &[
+                binding::resource(0, self.fog_uniform_buffer.as_entire_binding()),
+                binding::texture(1, sky_view),
+                binding::texture(2, atmosphere_scattering_view),
+                binding::texture(
+                    3,
+                    media_light_transmittance_view
+                        .as_ref()
+                        .unwrap_or(&self.media_light_transmittance_fallback_view),
+                ),
+                binding::texture(4, media_cloudlight_view.as_ref().unwrap_or(sky_view)),
             ],
-        });
+        );
         drop(media_resources);
 
         let materials = &decoded.materials;
@@ -414,36 +367,19 @@ impl TerrainScene {
                 if materials.snow_enabled { 1.0 } else { 0.0 },
                 materials.snow_subsurface_strength,
             ],
-            snow_color: [
-                materials.snow_color[0],
-                materials.snow_color[1],
-                materials.snow_color[2],
-                0.0,
-            ],
-            snow_sss_tint: [
-                materials.snow_subsurface_tint[0],
-                materials.snow_subsurface_tint[1],
-                materials.snow_subsurface_tint[2],
-                0.0,
-            ],
+            snow_color: crate::util::with_w(materials.snow_color, 0.0),
+            snow_sss_tint: crate::util::with_w(materials.snow_subsurface_tint, 0.0),
             rock_params: [
                 materials.rock_slope_min * deg_to_rad,
                 materials.rock_slope_blend * deg_to_rad,
                 materials.rock_roughness,
                 if materials.rock_enabled { 1.0 } else { 0.0 },
             ],
-            rock_color: [
-                materials.rock_color[0],
-                materials.rock_color[1],
-                materials.rock_color[2],
+            rock_color: crate::util::with_w(
+                materials.rock_color,
                 materials.rock_subsurface_strength,
-            ],
-            rock_sss_tint: [
-                materials.rock_subsurface_tint[0],
-                materials.rock_subsurface_tint[1],
-                materials.rock_subsurface_tint[2],
-                0.0,
-            ],
+            ),
+            rock_sss_tint: crate::util::with_w(materials.rock_subsurface_tint, 0.0),
             wetness_params: [
                 materials.wetness_strength,
                 materials.wetness_slope_influence,
@@ -468,45 +404,25 @@ impl TerrainScene {
                 0.0,
                 if materials.physical_normals { 1.0 } else { 0.0 },
             ],
-            rock_variation: [
-                variation.rock_macro_amplitude,
-                variation.rock_detail_amplitude,
-                0.0,
-                0.0,
-            ],
-            wetness_variation: [
-                variation.wetness_macro_amplitude,
-                variation.wetness_detail_amplitude,
-                0.0,
-                0.0,
-            ],
+            rock_variation: field_values!(variation; rock_macro_amplitude, rock_detail_amplitude; 0.0, 0.0),
+            wetness_variation: field_values!(variation; wetness_macro_amplitude, wetness_detail_amplitude; 0.0, 0.0),
             map_flags: [
-                if materials.normal_path.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
-                if materials.roughness_path.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
-                if materials.mask_path.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
-                match (materials.albedo_path.is_some(), materials.albedo_linear_light) {
-                    (true, true) => 2.0,   // Linear premultiplied drape
-                    (true, false) => 1.0,  // Legacy straight drape
+                flag_value!(float materials.normal_path.is_some()),
+                flag_value!(float materials.roughness_path.is_some()),
+                flag_value!(float materials.mask_path.is_some()),
+                match (
+                    materials.albedo_path.is_some(),
+                    materials.albedo_linear_light,
+                ) {
+                    (true, true) => 2.0,  // Linear premultiplied drape
+                    (true, false) => 1.0, // Legacy straight drape
                     (false, _) => 0.0,
                 },
             ],
         };
-        self.queue.write_buffer(
+        self.queue.write_value(
             &self.material_layer_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&material_layer_uniforms),
+            &material_layer_uniforms,
         );
         let build_material_layer_bind_group =
             |atlas_views: &[wgpu::TextureView],
@@ -523,103 +439,42 @@ impl TerrainScene {
                                 .expect("VT fallback always has an atlas view"),
                         )
                     };
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("terrain.material_layer.bind_group"),
-                    layout: &self.material_layer_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.material_layer_uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.probe_grid_uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.probe_ssbo.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self
-                                .reflection_probe_grid_uniform_buffer
-                                .as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.reflection_probe_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.reflection_probe_sampler,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: self.vt_uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: self.vt_fallback_uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 8,
-                            resource: atlas_resource,
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 9,
-                            resource: wgpu::BindingResource::Sampler(&self.vt_atlas_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 10,
-                            resource: wgpu::BindingResource::TextureView(page_table_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: feedback_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 12,
-                            resource: wgpu::BindingResource::TextureView(material_normal_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 13,
-                            resource: wgpu::BindingResource::TextureView(material_roughness_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 14,
-                            resource: wgpu::BindingResource::TextureView(material_mask_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 15,
-                            resource: wgpu::BindingResource::Sampler(material_map_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 17,
-                            resource: wgpu::BindingResource::TextureView(material_albedo_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 16,
-                            resource: self.vt_frame_counters_buffer.as_entire_binding(),
-                        },
-                    ],
-                })
+                self.device.bind_group(
+                    "terrain.material_layer.bind_group", &self.material_layer_bind_group_layout,
+                    &repeat_calls! { array using [function binding::resource];
+                        (0, self.material_layer_uniform_buffer.as_entire_binding()),
+                        (1, self.probe_grid_uniform_buffer.as_entire_binding()),
+                        (2, self.probe_ssbo.as_entire_binding()),
+                        (
+                            3,
+                            self.reflection_probe_grid_uniform_buffer
+                            .as_entire_binding(),
+                        ),
+                        ; after [
+                            binding::texture(4, &self.reflection_probe_view),
+                            binding::sampler(5, &self.reflection_probe_sampler),
+                            binding::resource(6, self.vt_uniform_buffer.as_entire_binding()),
+                            binding::resource(7, self.vt_fallback_uniform_buffer.as_entire_binding()),
+                            binding::resource(8, atlas_resource),
+                            binding::sampler(9, &self.vt_atlas_sampler),
+                            binding::texture(10, page_table_view),
+                            binding::resource(11, feedback_buffer.as_entire_binding()),
+                            binding::texture(12, prepared_materials.material_normal_view()),
+                            binding::texture(13, prepared_materials.material_roughness_view()),
+                            binding::texture(14, prepared_materials.material_mask_view()),
+                            binding::sampler(15, prepared_materials.material_map_sampler()),
+                            binding::texture(17, prepared_materials.material_albedo_view()),
+                            binding::resource(16, self.vt_frame_counters_buffer.as_entire_binding())
+                        ]
+                    },
+                )
             };
 
         let material_layer = if material_vt_ready {
-            let material_vt = self
-                .material_vt
-                .lock()
-                .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+            let material_vt = self.lock_material_vt()?;
             if let Some(bindings) = material_vt.binding_resources() {
-                let atlas_views = if bindings.atlas_views.is_empty() {
-                    &self.vt_atlas_fallback_views
-                } else {
-                    bindings.atlas_views
-                };
+                let atlas_views = select_value!(bindings.atlas_views.is_empty() =>
+                    &self.vt_atlas_fallback_views; otherwise bindings.atlas_views);
                 build_material_layer_bind_group(
                     atlas_views,
                     bindings.page_table_view,

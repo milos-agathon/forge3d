@@ -12,13 +12,11 @@ pub(super) fn build_observation(
     water: &WaterReflectionUniforms,
     water_mask_max: f32,
 ) -> Result<RuntimeContractObservation, String> {
-    if terrain.len() != 44 || shading.len() != 48 {
-        return Err("terrain contract uniforms have an unexpected ABI length".to_string());
-    }
-    if width == 0 || height == 0 || heightmap.len() != width as usize * height as usize {
-        return Err(
+    reject_if! {
+        terrain.len() != 44 || shading.len() != 48 =>
+            "terrain contract uniforms have an unexpected ABI length".to_string(),
+        width == 0 || height == 0 || heightmap.len() != width as usize * height as usize =>
             "terrain contract height texture dimensions do not match its samples".to_string(),
-        );
     }
 
     let mut observation = RuntimeContractObservation::new(
@@ -29,74 +27,22 @@ pub(super) fn build_observation(
         "fs_main",
         "shaders/contracts/terrain_pbr_pom.toml",
     );
-    check_slice(
-        &mut observation,
-        "u_overlay.params6.w",
-        8,
-        &overlay.params6[3..4],
-        0.0,
-        1.0,
-    );
-    check_slice(
-        &mut observation,
-        "u_terrain.view",
-        0,
-        &terrain[..16],
-        -65_536.0,
-        65_536.0,
-    );
-    check_slice(
-        &mut observation,
-        "u_terrain.proj",
-        0,
-        &terrain[16..32],
-        -65_536.0,
-        65_536.0,
-    );
-    check_slice(
-        &mut observation,
-        "u_terrain.sun_exposure",
-        0,
-        &terrain[32..36],
-        -1.0,
-        65_536.0,
-    );
+    repeat_calls! { run [function check_slice; before (&mut observation)];
+        ("u_overlay.params6.w", 8, &overlay.params6[3..4], 0.0, 1.0),
+        ("u_terrain.view", 0, &terrain[..16], -65_536.0, 65_536.0),
+        ("u_terrain.proj", 0, &terrain[16..32], -65_536.0, 65_536.0),
+        ("u_terrain.sun_exposure", 0, &terrain[32..36], -1.0, 65_536.0),
+    };
     // spacing_h_exag.xy carry the terrain extent in world units (upload.rs packs
     // [terrain_span, terrain_span, z_scale, render_scale] for mesh/clipmap modes;
     // the shader maps uv - 0.5 onto it), so real DEM spans exceed 65536 m. They
     // share the contract's world_position bound; .zw keep the 65536 cap.
-    check_slice(
-        &mut observation,
-        "u_terrain.spacing_h_exag.xy",
-        0,
-        &terrain[36..38],
-        0.0,
-        10_000_000.0,
-    );
-    check_slice(
-        &mut observation,
-        "u_terrain.spacing_h_exag.z",
-        0,
-        &terrain[38..39],
-        0.0,
-        65_536.0,
-    );
-    check_slice(
-        &mut observation,
-        "u_terrain.spacing_h_exag.w",
-        0,
-        &terrain[39..40],
-        -2.0,
-        65_536.0,
-    );
-    check_slice(
-        &mut observation,
-        "u_terrain.camera_mode_params",
-        0,
-        &terrain[40..44],
-        0.0,
-        10_000_000.0,
-    );
+    repeat_calls! { run [function check_slice; before (&mut observation)];
+        ("u_terrain.spacing_h_exag.xy", 0, &terrain[36..38], 0.0, 10_000_000.0),
+        ("u_terrain.spacing_h_exag.z", 0, &terrain[38..39], 0.0, 65_536.0),
+        ("u_terrain.spacing_h_exag.w", 0, &terrain[39..40], -2.0, 65_536.0),
+        ("u_terrain.camera_mode_params", 0, &terrain[40..44], 0.0, 10_000_000.0),
+    };
 
     for (name, range, allowed) in [
         ("u_shading.triplanar_params", 0..4, (0.0, 65_536.0)),
@@ -131,16 +77,9 @@ pub(super) fn build_observation(
         131_072.0,
     );
 
-    for (index, values) in [
-        overlay.params0,
-        overlay.params1,
-        overlay.params2,
-        overlay.params3,
-        overlay.params4,
-        overlay.params5,
-        overlay.params6,
-        overlay.params7,
-    ]
+    for (index, values) in field_values!(overlay;
+        params0, params1, params2, params3, params4, params5, params6, params7,
+    )
     .iter()
     .enumerate()
     {
@@ -161,20 +100,10 @@ pub(super) fn build_observation(
         -65_536.0,
         65_536.0,
     );
-    observation.check_length(
-        "texture_dimension",
-        "height_tex.width",
-        Some(1),
-        width.into(),
-        1,
-    );
-    observation.check_length(
-        "texture_dimension",
-        "height_tex.height",
-        Some(1),
-        height.into(),
-        1,
-    );
+    repeat_calls! { run [method observation => check_length];
+        ("texture_dimension", "height_tex.width", Some(1), width.into(), 1),
+        ("texture_dimension", "height_tex.height", Some(1), height.into(), 1),
+    };
     check_slice(
         &mut observation,
         "water_reflection_uniforms.optics.mode_range",
@@ -241,19 +170,15 @@ pub(super) fn build_observation(
 pub(super) fn record_observation(
     scene: &str,
     terrain: &[f32],
-    shading: &[f32],
-    overlay: &OverlayUniforms,
-    heightmap: &[f32],
-    width: u32,
-    height: u32,
-    water: &WaterReflectionUniforms,
-    water_mask_max: f32,
+    materials: &super::draw::PreparedMaterials,
+    height_inputs: &super::draw::UploadedHeightInputs,
+    params: &crate::terrain::render_params::TerrainRenderParams,
 ) -> Result<(), String> {
-    if !crate::core::shader_contract_runtime::capture_active() {
-        return Ok(());
-    }
+    let water = WaterReflectionUniforms::disabled().with_optics(&params.water_optics);
+    return_if!(!crate::core::shader_contract_runtime::capture_active() => Ok(()));
     // The shader observes the finite R channel uploaded by masked_texels.
     // Validate that payload with the same range checks as a dense R32F upload.
+    let heightmap = height_inputs.heightmap_data.as_slice();
     let packed = crate::terrain::masked_height::masked_texels(heightmap);
     let uploaded = packed
         .as_ref()
@@ -261,13 +186,13 @@ pub(super) fn record_observation(
     let observation = build_observation(
         scene,
         terrain,
-        shading,
-        overlay,
+        &materials.shading_uniforms,
+        &materials.overlay_binding.uniform,
         uploaded.as_deref().unwrap_or(heightmap),
-        width,
-        height,
-        water,
-        water_mask_max,
+        height_inputs.width,
+        height_inputs.height,
+        &water,
+        height_inputs.water_mask_max,
     )?;
     crate::core::shader_contract_runtime::record_observation(observation)
 }
@@ -384,16 +309,13 @@ mod tests {
             "terrain.render_internal",
             &terrain,
             &shading,
-            &OverlayUniforms {
-                params0: [0.0; 4],
-                params1: [0.0; 4],
-                params2: [0.0; 4],
-                params3: [0.0; 4],
-                params4: [0.0; 4],
-                params5: [0.0; 4],
-                params6: [0.0; 4],
-                params7: [0.0; 4],
-                categorical_dimensions: [0; 4],
+            &record_fields! { OverlayUniforms;
+                (value [0.0; 4];
+                    params0, params1, params2, params3, params4, params5, params6, params7,
+                )
+                (fields
+                    categorical_dimensions: [0; 4],
+                )
             },
             &[0.0, 0.5, 1.0, 0.25],
             2,

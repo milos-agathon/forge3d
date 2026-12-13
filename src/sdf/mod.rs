@@ -83,21 +83,33 @@ impl SdfScene {
         self.bounds = Some((min, max));
     }
 
-    /// Get the number of primitives in the scene
-    pub fn primitive_count(&self) -> usize {
-        self.csg_tree.primitives.len()
-    }
+    delegate_methods! {
+        /// Get the number of primitives in the scene
+        pub fn primitive_count(&self) -> usize => csg_tree.primitives.len;
 
-    /// Get the number of CSG nodes in the scene
-    pub fn node_count(&self) -> usize {
-        self.csg_tree.nodes.len()
+        /// Get the number of CSG nodes in the scene
+        pub fn node_count(&self) -> usize => csg_tree.nodes.len;
     }
 }
 
-impl Default for SdfScene {
-    fn default() -> Self {
-        Self::new()
-    }
+default_from_constructor!(SdfScene => new());
+
+/// Declare both forms of a node builder with a single parameter list.
+macro_rules! sdf_builder_nodes {
+    ($(
+        $(#[$owned_doc:meta])* $owned:ident;
+        $(#[$mutable_doc:meta])* $mutable:ident($($arg:ident: $ty:ty),+ $(,)?)
+            |$builder:ident| $body:block
+    )+) => {$(
+        $(#[$owned_doc])*
+        pub fn $owned(mut self, $($arg: $ty),+) -> (Self, u32) {
+            let node_idx = self.$mutable($($arg),+);
+            (self, node_idx)
+        }
+
+        $(#[$mutable_doc])*
+        pub fn $mutable(&mut $builder, $($arg: $ty),+) -> u32 $body
+    )+};
 }
 
 /// Builder pattern for constructing complex SDF scenes
@@ -143,231 +155,142 @@ impl SdfSceneBuilder {
         (self, node_idx)
     }
 
+    sdf_builder_nodes! {
     /// Add a box primitive
-    pub fn add_box(
-        mut self,
-        center: glam::Vec3,
-        extents: glam::Vec3,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.add_box_mut(center, extents, material_id);
-        (self, node_idx)
-    }
-
+        add_box;
     /// In-place box primitive helper
-    pub fn add_box_mut(
-        &mut self,
-        center: glam::Vec3,
-        extents: glam::Vec3,
-        material_id: u32,
-    ) -> u32 {
-        let primitive = SdfPrimitive::box_primitive(center, extents, material_id);
-        self.add_primitive_internal(primitive, material_id)
-    }
+        add_box_mut(
+            center: glam::Vec3,
+            extents: glam::Vec3,
+            material_id: u32,
+        ) |self| {
+            let primitive = SdfPrimitive::box_primitive(center, extents, material_id);
+            self.add_primitive_internal(primitive, material_id)
+        }
 
     /// Add a cylinder primitive
-    pub fn add_cylinder(
-        mut self,
-        center: glam::Vec3,
-        radius: f32,
-        height: f32,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.add_cylinder_mut(center, radius, height, material_id);
-        (self, node_idx)
-    }
-
+        add_cylinder;
     /// In-place cylinder primitive helper
-    pub fn add_cylinder_mut(
-        &mut self,
-        center: glam::Vec3,
-        radius: f32,
-        height: f32,
-        material_id: u32,
-    ) -> u32 {
-        let primitive = SdfPrimitive::cylinder(center, radius, height, material_id);
-        self.add_primitive_internal(primitive, material_id)
-    }
+        add_cylinder_mut(
+            center: glam::Vec3,
+            radius: f32,
+            height: f32,
+            material_id: u32,
+        ) |self| {
+            let primitive = SdfPrimitive::cylinder(center, radius, height, material_id);
+            self.add_primitive_internal(primitive, material_id)
+        }
 
     /// Add a plane primitive
-    pub fn add_plane(mut self, normal: glam::Vec3, distance: f32, material_id: u32) -> (Self, u32) {
-        let node_idx = self.add_plane_mut(normal, distance, material_id);
-        (self, node_idx)
-    }
-
+        add_plane;
     /// In-place plane primitive helper
-    pub fn add_plane_mut(&mut self, normal: glam::Vec3, distance: f32, material_id: u32) -> u32 {
-        let primitive = SdfPrimitive::plane(normal, distance, material_id);
-        self.add_primitive_internal(primitive, material_id)
-    }
+        add_plane_mut(normal: glam::Vec3, distance: f32, material_id: u32) |self| {
+            let primitive = SdfPrimitive::plane(normal, distance, material_id);
+            self.add_primitive_internal(primitive, material_id)
+        }
 
     /// Add a torus primitive
-    pub fn add_torus(
-        mut self,
-        center: glam::Vec3,
-        major_radius: f32,
-        minor_radius: f32,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.add_torus_mut(center, major_radius, minor_radius, material_id);
-        (self, node_idx)
-    }
-
+        add_torus;
     /// In-place torus primitive helper
-    pub fn add_torus_mut(
-        &mut self,
-        center: glam::Vec3,
-        major_radius: f32,
-        minor_radius: f32,
-        material_id: u32,
-    ) -> u32 {
-        let primitive = SdfPrimitive::torus(center, major_radius, minor_radius, material_id);
-        self.add_primitive_internal(primitive, material_id)
-    }
+        add_torus_mut(
+            center: glam::Vec3,
+            major_radius: f32,
+            minor_radius: f32,
+            material_id: u32,
+        ) |self| {
+            let primitive = SdfPrimitive::torus(center, major_radius, minor_radius, material_id);
+            self.add_primitive_internal(primitive, material_id)
+        }
 
     /// Add a capsule primitive
-    pub fn add_capsule(
-        mut self,
-        point_a: glam::Vec3,
-        point_b: glam::Vec3,
-        radius: f32,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.add_capsule_mut(point_a, point_b, radius, material_id);
-        (self, node_idx)
-    }
-
+        add_capsule;
     /// In-place capsule primitive helper
-    pub fn add_capsule_mut(
-        &mut self,
-        point_a: glam::Vec3,
-        point_b: glam::Vec3,
-        radius: f32,
-        material_id: u32,
-    ) -> u32 {
-        let primitive = SdfPrimitive::capsule(point_a, point_b, radius, material_id);
-        self.add_primitive_internal(primitive, material_id)
-    }
+        add_capsule_mut(
+            point_a: glam::Vec3,
+            point_b: glam::Vec3,
+            radius: f32,
+            material_id: u32,
+        ) |self| {
+            let primitive = SdfPrimitive::capsule(point_a, point_b, radius, material_id);
+            self.add_primitive_internal(primitive, material_id)
+        }
 
     /// Union two nodes
-    pub fn union(mut self, left: u32, right: u32, material_id: u32) -> (Self, u32) {
-        let node_idx = self.union_mut(left, right, material_id);
-        (self, node_idx)
-    }
-
+        union;
     /// In-place union operation helper
-    pub fn union_mut(&mut self, left: u32, right: u32, material_id: u32) -> u32 {
-        self.add_operation_internal(CsgOperation::Union, left, right, 0.0, material_id)
-    }
+        union_mut(left: u32, right: u32, material_id: u32) |self| {
+            self.add_operation_internal(CsgOperation::Union, left, right, 0.0, material_id)
+        }
 
     /// Smooth union two nodes
-    pub fn smooth_union(
-        mut self,
-        left: u32,
-        right: u32,
-        smoothing: f32,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.smooth_union_mut(left, right, smoothing, material_id);
-        (self, node_idx)
-    }
-
+        smooth_union;
     /// In-place smooth union helper
-    pub fn smooth_union_mut(
-        &mut self,
-        left: u32,
-        right: u32,
-        smoothing: f32,
-        material_id: u32,
-    ) -> u32 {
-        self.add_operation_internal(
-            CsgOperation::SmoothUnion,
-            left,
-            right,
-            smoothing,
-            material_id,
-        )
-    }
+        smooth_union_mut(
+            left: u32,
+            right: u32,
+            smoothing: f32,
+            material_id: u32,
+        ) |self| {
+            self.add_operation_internal(
+                CsgOperation::SmoothUnion,
+                left,
+                right,
+                smoothing,
+                material_id,
+            )
+        }
 
     /// Subtract right node from left node
-    pub fn subtract(mut self, left: u32, right: u32, material_id: u32) -> (Self, u32) {
-        let node_idx = self.subtract_mut(left, right, material_id);
-        (self, node_idx)
-    }
-
+        subtract;
     /// In-place subtraction helper
-    pub fn subtract_mut(&mut self, left: u32, right: u32, material_id: u32) -> u32 {
-        self.add_operation_internal(CsgOperation::Subtraction, left, right, 0.0, material_id)
-    }
+        subtract_mut(left: u32, right: u32, material_id: u32) |self| {
+            self.add_operation_internal(CsgOperation::Subtraction, left, right, 0.0, material_id)
+        }
 
     /// Intersect two nodes
-    pub fn intersect(mut self, left: u32, right: u32, material_id: u32) -> (Self, u32) {
-        let node_idx = self.intersect_mut(left, right, material_id);
-        (self, node_idx)
-    }
-
+        intersect;
     /// In-place intersection helper
-    pub fn intersect_mut(&mut self, left: u32, right: u32, material_id: u32) -> u32 {
-        self.add_operation_internal(CsgOperation::Intersection, left, right, 0.0, material_id)
-    }
+        intersect_mut(left: u32, right: u32, material_id: u32) |self| {
+            self.add_operation_internal(CsgOperation::Intersection, left, right, 0.0, material_id)
+        }
 
     /// Smooth intersection of two nodes
-    pub fn smooth_intersection(
-        mut self,
-        left: u32,
-        right: u32,
-        smoothing: f32,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.smooth_intersection_mut(left, right, smoothing, material_id);
-        (self, node_idx)
-    }
-
+        smooth_intersection;
     /// In-place smooth intersection helper
-    pub fn smooth_intersection_mut(
-        &mut self,
-        left: u32,
-        right: u32,
-        smoothing: f32,
-        material_id: u32,
-    ) -> u32 {
-        self.add_operation_internal(
-            CsgOperation::SmoothIntersection,
-            left,
-            right,
-            smoothing,
-            material_id,
-        )
-    }
+        smooth_intersection_mut(
+            left: u32,
+            right: u32,
+            smoothing: f32,
+            material_id: u32,
+        ) |self| {
+            self.add_operation_internal(
+                CsgOperation::SmoothIntersection,
+                left,
+                right,
+                smoothing,
+                material_id,
+            )
+        }
 
     /// Smooth subtraction helper (left - right with smoothing)
-    pub fn smooth_subtraction(
-        mut self,
-        left: u32,
-        right: u32,
-        smoothing: f32,
-        material_id: u32,
-    ) -> (Self, u32) {
-        let node_idx = self.smooth_subtraction_mut(left, right, smoothing, material_id);
-        (self, node_idx)
+        smooth_subtraction;
+    /// In-place smooth subtraction helper
+        smooth_subtraction_mut(
+            left: u32,
+            right: u32,
+            smoothing: f32,
+            material_id: u32,
+        ) |self| {
+            self.add_operation_internal(
+                CsgOperation::SmoothSubtraction,
+                left,
+                right,
+                smoothing,
+                material_id,
+            )
+        }
     }
 
-    /// In-place smooth subtraction helper
-    pub fn smooth_subtraction_mut(
-        &mut self,
-        left: u32,
-        right: u32,
-        smoothing: f32,
-        material_id: u32,
-    ) -> u32 {
-        self.add_operation_internal(
-            CsgOperation::SmoothSubtraction,
-            left,
-            right,
-            smoothing,
-            material_id,
-        )
-    }
 
     /// Set scene bounds
     pub fn with_bounds(mut self, min: glam::Vec3, max: glam::Vec3) -> Self {
@@ -391,11 +314,7 @@ impl SdfSceneBuilder {
     }
 }
 
-impl Default for SdfSceneBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(SdfSceneBuilder => new());
 
 #[cfg(test)]
 mod tests {

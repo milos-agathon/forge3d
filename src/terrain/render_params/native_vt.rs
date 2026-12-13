@@ -1,4 +1,3 @@
-#[cfg(feature = "extension-module")]
 #[derive(Clone)]
 pub struct VTLayerFamilyNative {
     // Python accepts "albedo", "normal", and "mask". The terrain VT runtime
@@ -10,27 +9,14 @@ pub struct VTLayerFamilyNative {
     pub fallback: [f32; 4],
 }
 
-#[cfg(feature = "extension-module")]
-#[derive(Clone)]
-pub struct TerrainVTSettingsNative {
-    pub enabled: bool,
-    pub layers: Vec<VTLayerFamilyNative>,
-    pub atlas_size: u32,
-    pub residency_budget_mb: f32,
-    pub max_mip_levels: u32,
-    pub use_feedback: bool,
-}
-
-#[cfg(feature = "extension-module")]
-impl Default for TerrainVTSettingsNative {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            layers: vec![],
-            atlas_size: 4096,
-            residency_budget_mb: 256.0,
-            max_mip_levels: 8,
-            use_feedback: true,
-        }
+settings_with_defaults! {
+    #[derive(Clone)]
+    pub struct TerrainVTSettingsNative {
+        pub enabled: bool = false,
+        pub layers: Vec<VTLayerFamilyNative> = vec![],
+        pub atlas_size: u32 = 4096,
+        pub residency_budget_mb: f32 = 256.0,
+        pub max_mip_levels: u32 = 8,
+        pub use_feedback: bool = true,
     }
 }

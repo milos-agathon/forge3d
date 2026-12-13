@@ -1,7 +1,7 @@
 //! Native ORBIS scene orchestration exposed to Python.
 
-use crate::terrain::cog::py_bindings::PyCogDataset;
-use crate::terrain::planetary_tiles::global_tile_lonlat_bounds;
+use crate::core::error::{OrError as _, runtime_error, runtime_context, string_context};
+use crate::terrain::{cog::py_bindings::PyCogDataset, planetary_tiles::global_tile_lonlat_bounds};
 use crate::terrain::renderer::TerrainRenderer;
 use numpy::{PyArray2, PyArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -15,6 +15,7 @@ use source::{
     coverage_error, default_render_params, extract_source_path, load_covered_overview,
     normalize_source, source_error, tile_extent_m, OverviewSeed, OverviewSeedCache,
 };
+use glam::DVec3;
 
 const DEFAULT_START_ALTITUDE_M: f64 = 408_000.0;
 /// Highest supported camera altitude: far enough to frame the whole visible
@@ -41,6 +42,13 @@ struct Waypoint {
     altitude: f64,
     heading: f64,
     pitch: f64,
+}
+
+impl Waypoint {
+    // Diagnostic paths need the original inputs, including invalid values.
+    fn raw(lon: f64, lat: f64, altitude: f64, heading: f64, pitch: f64) -> Self {
+        Self { lon, lat, altitude, heading, pitch }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,39 +108,30 @@ impl GlobeScene {
         validate_target(target_lon, target_lat, target_name)?;
         let earth_texture = earth_texture.map(extract_earth_texture).transpose()?;
         let cog_source = extract_source_path(py, cog_source)?;
-        if cog_source.trim().is_empty() {
-            return Err(PyValueError::new_err("cog_source must not be empty"));
-        }
-        let source_url = normalize_source(&cog_source).map_err(|error| {
-            source_error(&cog_source, target_name, target_lon, target_lat, error)
-        })?;
-        let dataset = PyCogDataset::new(&source_url, 64, None, Some(64)).map_err(|error| {
-            source_error(
-                &cog_source,
-                target_name,
-                target_lon,
-                target_lat,
-                error.to_string(),
-            )
-        })?;
+        reject_if!(cog_source.trim().is_empty() =>
+            PyValueError::new_err("cog_source must not be empty"));
+        let open_error = |detail: &str| {
+            source_error(&cog_source, target_name, target_lon, target_lat, detail)
+        };
+        let source_url = normalize_source(&cog_source).map_err(|error| open_error(&error))?;
+        let dataset = PyCogDataset::new(&source_url, 64, None, Some(64))
+            .map_err(|error| open_error(&error.to_string()))?;
         let bounds = dataset.bounds();
-        if target_lon < bounds.0
-            || target_lon > bounds.2
-            || target_lat < bounds.1
-            || target_lat > bounds.3
-        {
-            return Err(coverage_error(
+        reject_if! {
+            target_lon < bounds.0
+                || target_lon > bounds.2
+                || target_lat < bounds.1
+                || target_lat > bounds.3 => coverage_error(
                 &cog_source,
                 target_name,
                 target_lon,
                 target_lat,
                 bounds,
-            ));
+            ),
         }
         let (initial_seed, overview_lod) =
-            load_covered_overview(&dataset, target_lon, target_lat).map_err(|error| {
-                source_error(&cog_source, target_name, target_lon, target_lat, error)
-            })?;
+            load_covered_overview(&dataset, target_lon, target_lat)
+                .map_err(|error| open_error(&error))?;
         let tile = initial_seed.tile;
         let tile_bounds = initial_seed.bounds;
         let terrain_extent_m = tile_extent_m(tile_bounds, target_lat);
@@ -149,58 +148,25 @@ impl GlobeScene {
             .header()
             .full_resolution()
             .map(|full| (full.width, full.height))
-            .ok_or_else(|| {
-                source_error(
-                    &cog_source,
-                    target_name,
-                    target_lon,
-                    target_lat,
-                    "COG contains no full-resolution image",
-                )
-            })?;
+            .ok_or_else(|| open_error("COG contains no full-resolution image"))?;
         let initial_legacy_seed = if initial_seed.size == source::MIN_OVERVIEW_SIZE {
             initial_seed.clone()
         } else {
             source::read_covered_seed(&dataset, tile, source::MIN_OVERVIEW_SIZE)
-                .map_err(|error| {
-                    source_error(&cog_source, target_name, target_lon, target_lat, error)
-                })?
-                .ok_or_else(|| {
-                    source_error(
-                        &cog_source,
-                        target_name,
-                        target_lon,
-                        target_lat,
-                        "legacy ground overview tile is not fully covered",
-                    )
-                })?
+                .map_err(|error| open_error(&error))?
+                .ok_or_else(|| open_error("legacy ground overview tile is not fully covered"))?
         };
 
         // Source and target are fully validated before GPU initialization, so
         // diagnostic failures never get masked by hosted-adapter availability.
-        let session = crate::core::session::Session::new(false, None).map_err(|error| {
-            source_error(
-                &cog_source,
-                target_name,
-                target_lon,
-                target_lat,
-                format!("GPU adapter/session unavailable: {error}"),
-            )
-        })?;
-        let mut renderer = TerrainRenderer::new(&session).map_err(|error| {
-            source_error(
-                &cog_source,
-                target_name,
-                target_lon,
-                target_lat,
-                format!("terrain renderer unavailable: {error}"),
-            )
-        })?;
-        if let Some((width, height, rgba)) = &earth_texture {
+        let session = crate::core::session::Session::new(false, None)
+            .map_err(|error| open_error(&format!("GPU adapter/session unavailable: {error}")))?;
+        let mut renderer = TerrainRenderer::new(&session)
+            .map_err(|error| open_error(&format!("terrain renderer unavailable: {error}")))?;
+        apply_if!(let Some((width, height, rgba)) = &earth_texture =>
             renderer
-                .set_orbis_earth_texture(*width, *height, rgba)
-                .map_err(|error| PyValueError::new_err(format!("earth_texture: {error:#}")))?;
-        }
+            .set_orbis_earth_texture(*width, *height, rgba)
+            .map_err(|error| PyValueError::new_err(format!("earth_texture: {error:#}")))?);
         renderer.enable_height_streaming_cog_globe_with_overview_capacity(
             &dataset,
             terrain_extent_m,
@@ -216,15 +182,7 @@ impl GlobeScene {
             Some(GPU_VISIBLE_BUDGET),
             source::overview_size_for_extent(terrain_extent_m),
         )
-        .map_err(|error| {
-            source_error(
-                &cog_source,
-                target_name,
-                target_lon,
-                target_lat,
-                format!("globe streaming unavailable: {error}"),
-            )
-        })?;
+        .map_err(|error| open_error(&format!("globe streaming unavailable: {error}")))?;
         renderer
             .activate_height_streaming_overview(
                 tile_bounds,
@@ -232,15 +190,7 @@ impl GlobeScene {
                 initial_seed.size,
                 &initial_seed.heights,
             )
-            .map_err(|error| {
-                source_error(
-                    &cog_source,
-                    target_name,
-                    target_lon,
-                    target_lat,
-                    format!("initial overview activation failed: {error:#}"),
-                )
-            })?;
+            .map_err(|error| open_error(&format!("initial overview activation failed: {error:#}")))?;
         renderer
             .set_height_streaming_context_tiles(source::context_tiles(
                 bounds,
@@ -248,31 +198,20 @@ impl GlobeScene {
                 target_lat,
                 source_lod,
             ))
-            .map_err(|error| {
-                source_error(
-                    &cog_source,
-                    target_name,
-                    target_lon,
-                    target_lat,
-                    format!("context tile setup failed: {error:#}"),
-                )
-            })?;
+            .map_err(|error| open_error(&format!("context tile setup failed: {error:#}")))?;
 
-        let material_set = match material_set {
-            Some(value) => value,
-            None => Py::new(
+        let material_set = value_or!(
+            material_set, value => Py::new(
                 py,
                 crate::render::material_set::MaterialSet::terrain_default(6.0, 1.0, 4.0)?,
             )?,
-        };
-        let env_maps = match env_maps {
-            Some(value) => value,
-            None => Py::new(py, crate::lighting::ibl_wrapper::IBL::neutral_orbis())?,
-        };
-        let params = match params {
-            Some(value) => value,
-            None => Py::new(py, default_render_params(py, terrain_extent_m)?)?,
-        };
+        );
+        let env_maps = value_or!(
+            env_maps, value => Py::new(py, crate::lighting::ibl_wrapper::IBL::neutral_orbis())?,
+        );
+        let params = value_or!(
+            params, value => Py::new(py, default_render_params(py, terrain_extent_m)?)?,
+        );
 
         Ok(Self {
             source: cog_source,
@@ -323,22 +262,11 @@ impl GlobeScene {
         pitch: f64,
     ) -> PyResult<Py<crate::Frame>> {
         self.renderer.check_gpu_generation()?;
-        let waypoint = validate_waypoint(lon, lat, altitude, heading, pitch).map_err(|error| {
-            self.waypoint_validation_error(
-                Waypoint {
-                    lon,
-                    lat,
-                    altitude,
-                    heading,
-                    pitch,
-                },
-                "validation",
-                error,
-            )
-        })?;
-        self.validate_waypoint_coverage(waypoint).map_err(|error| {
-            self.waypoint_validation_error(waypoint, "coverage validation", error)
-        })?;
+        let waypoint = validate_waypoint(lon, lat, altitude, heading, pitch).map_err(
+            self.validation_at(Waypoint::raw(lon, lat, altitude, heading, pitch), "validation"),
+        )?;
+        self.validate_waypoint_coverage(waypoint)
+            .map_err(self.validation_at(waypoint, "coverage validation"))?;
         let tile = self.prepare_overview_seed(waypoint)?;
         self.render_waypoint_with_overview(py, waypoint, tile)
     }
@@ -353,26 +281,20 @@ impl GlobeScene {
         let path = match waypoints {
             Some(values) => {
                 let mut path = Vec::new();
-                let items = values.iter().map_err(|error| {
-                    PyValueError::new_err(format!(
+                let items = values.iter().map_err(format_error!(block py error => PyValueError;
+                    "ORBIS waypoint parsing failed for COG source {:?}, target {:?}: {error}",
+                    self.source, self.target_name,
+                ))?;
+                for item in items {
+                    let item = item.map_err(format_error!(block py error => PyValueError;
                         "ORBIS waypoint parsing failed for COG source {:?}, target {:?}: {error}",
                         self.source, self.target_name,
-                    ))
-                })?;
-                for item in items {
-                    let item = item.map_err(|error| {
-                        PyValueError::new_err(format!(
-                            "ORBIS waypoint parsing failed for COG source {:?}, target {:?}: {error}",
-                            self.source, self.target_name,
-                        ))
-                    })?;
+                    ))?;
                     path.push(parse_waypoint(&item).map_err(|error| {
                         self.waypoint_parse_error(&item, error)
                     })?);
                 }
-                if path.is_empty() {
-                    return Err(PyValueError::new_err("waypoints must not be empty"));
-                }
+                reject_if!(path.is_empty() => PyValueError::new_err("waypoints must not be empty"));
                 path
             }
             None => default_descent_altitudes()
@@ -386,11 +308,8 @@ impl GlobeScene {
         // Validate and synchronously preload every distinct CPU overview seed
         // before descent state, metrics, or GPU work is mutated. The frame
         // loop below performs only cached activation plus bounded GPU work.
-        for waypoint in &path {
-            self.validate_waypoint_coverage(*waypoint).map_err(|error| {
-                self.waypoint_validation_error(*waypoint, "coverage validation", error)
-            })?;
-        }
+        try_each!(waypoint in &path => self.validate_waypoint_coverage(*waypoint)
+            .map_err(self.validation_at(*waypoint, "coverage validation")));
         let prepared_path = path
             .iter()
             .copied()
@@ -411,9 +330,8 @@ impl GlobeScene {
         self.renderer.begin_orbis_descent();
         crate::core::resource_tracker::begin_owner_ledger_capture(&owner);
         let frame_result = (|| {
-            for (waypoint, tile) in prepared_path {
-                self.render_waypoint_with_overview(py, waypoint, tile)?;
-            }
+            try_each!((waypoint, tile) in prepared_path =>
+                self.render_waypoint_with_overview(py, waypoint, tile));
             self.run_orbis_physical_probe(py)?;
             let physical = self
                 .renderer
@@ -423,21 +341,19 @@ impl GlobeScene {
         })();
         let allocation = crate::core::resource_tracker::finish_owner_ledger_capture(&owner);
         self.renderer.end_orbis_descent();
-        let physical = match frame_result {
-            Ok(value) => value,
-            Err(error) => {
+        let physical = value_or!(
+            frame_result, value, error => {
                 self.renderer.abort_orbis_physical_capture();
                 return Err(error);
-            }
-        };
+            },
+        );
         let metrics = GlobeMetrics::measured(
             physical,
             allocation.peak_total_bytes,
             &self.streaming_evidence,
             adapter,
             software_fallback,
-        )
-        .map_err(|error| PyRuntimeError::new_err(format!("ORBIS metrics incomplete: {error}")))?;
+        ).map_err(runtime_context("ORBIS metrics incomplete"))?;
         self.descent_complete = true;
         self.metrics = Some(metrics.clone());
         Ok(metrics)
@@ -447,18 +363,14 @@ impl GlobeScene {
         self.last_frame
             .as_ref()
             .map(|frame| frame.clone_ref(py))
-            .ok_or_else(|| PyRuntimeError::new_err("snapshot unavailable before a rendered frame"))
+            .or_runtime_error("snapshot unavailable before a rendered frame")
     }
 
     fn metrics(&self) -> PyResult<GlobeMetrics> {
-        if !self.descent_complete {
-            return Err(PyRuntimeError::new_err(
-                "metrics unavailable before scripted descent is complete",
-            ));
-        }
-        self.metrics.clone().ok_or_else(|| {
-            PyRuntimeError::new_err("metrics unavailable: physical GPU evidence is incomplete")
-        })
+        reject_if!(!self.descent_complete =>
+            PyRuntimeError::new_err("metrics unavailable before scripted descent is complete"));
+        self.metrics.clone()
+            .or_runtime_error("metrics unavailable: physical GPU evidence is incomplete")
     }
 
     #[getter]
@@ -496,9 +408,7 @@ impl GlobeScene {
         let dict = stats
             .bind(py)
             .downcast::<pyo3::types::PyDict>()
-            .map_err(|_| {
-                PyRuntimeError::new_err("ORBIS streaming stats were not a native dict")
-            })?;
+            .or_runtime_error("ORBIS streaming stats were not a native dict")?;
         dict.set_item("source_sample_spacing_m", self.source_sample_spacing_m)?;
         Ok(stats)
     }
@@ -516,22 +426,19 @@ fn validate_selected_acceptance_adapter(
     software_fallback: bool,
 ) -> PyResult<()> {
     let selected = std::env::var("FORGE3D_RUN_ORBIS_GPU").as_deref() == Ok("1");
-    if !selected {
-        return Ok(());
-    }
+    return_if!(!selected => Ok(()));
     let valid = adapter.vendor == 0x10de
         && adapter.name.to_ascii_lowercase().contains("nvidia")
         && adapter.backend == wgpu::Backend::Vulkan
         && adapter.device_type == wgpu::DeviceType::DiscreteGpu
         && !software_fallback;
-    if valid {
-        Ok(())
-    } else {
-        Err(PyRuntimeError::new_err(format!(
+    result_if!(
+        valid => (),
+        PyRuntimeError::new_err(format!(
             "FORGE3D_RUN_ORBIS_GPU=1 requires a physical NVIDIA Vulkan discrete adapter with software_fallback=false; got name={:?} vendor={:#06x} backend={:?} type={:?} software_fallback={software_fallback}",
             adapter.name, adapter.vendor, adapter.backend, adapter.device_type,
-        )))
-    }
+        )),
+    )
 }
 
 impl GlobeScene {
@@ -540,9 +447,8 @@ impl GlobeScene {
         py: Python<'_>,
         stats: &PyObject,
     ) -> PyResult<StreamingProgressSnapshot> {
-        let dict = stats.bind(py).downcast::<pyo3::types::PyDict>().map_err(|_| {
-            PyRuntimeError::new_err("ORBIS streaming stats were not a native dict")
-        })?;
+        let dict = stats.bind(py).downcast::<pyo3::types::PyDict>()
+            .or_runtime_error("ORBIS streaming stats were not a native dict")?;
         let get_u64 = |name: &str| -> PyResult<u64> {
             dict.get_item(name)?
                 .ok_or_else(|| {
@@ -570,9 +476,8 @@ impl GlobeScene {
     }
 
     fn record_streaming_evidence(&mut self, py: Python<'_>, stats: &PyObject) -> PyResult<()> {
-        let dict = stats.bind(py).downcast::<pyo3::types::PyDict>().map_err(|_| {
-            PyRuntimeError::new_err("ORBIS streaming stats were not a native dict")
-        })?;
+        let dict = stats.bind(py).downcast::<pyo3::types::PyDict>()
+            .or_runtime_error("ORBIS streaming stats were not a native dict")?;
         let get_u64 = |name: &str| -> PyResult<u64> {
             dict.get_item(name)?
                 .ok_or_else(|| PyRuntimeError::new_err(format!("ORBIS streaming stat {name:?} missing")))?
@@ -581,12 +486,11 @@ impl GlobeScene {
         let snapshot = self.streaming_snapshot(py, stats)?;
         let pending = snapshot.pending_ring_tiles + snapshot.loader_pending;
         let effective_target_lod = get_u64("effective_target_lod")?;
-        if effective_target_lod != u64::from(self.source_lod) {
-            return Err(PyRuntimeError::new_err(format!(
+        reject_if!(effective_target_lod != u64::from(self.source_lod) =>
+            PyRuntimeError::new_err(format!(
                 "ORBIS streaming target LOD changed from validated source LOD {} to {effective_target_lod}",
                 self.source_lod
             )));
-        }
         let coarse_valid = get_u64("coarse_prefilled")? > 0 && get_u64("ancestor_fallbacks")? > 0;
         self.streaming_evidence
             .observe(snapshot)
@@ -609,34 +513,24 @@ impl GlobeScene {
         PyValueError::new_err(self.waypoint_context(waypoint, stage, error))
     }
 
+    fn validation_at<E: std::fmt::Display>(
+        &self,
+        waypoint: Waypoint,
+        stage: &'static str,
+    ) -> impl FnOnce(E) -> PyErr + '_ {
+        move |error| self.waypoint_validation_error(waypoint, stage, error)
+    }
+
     fn waypoint_parse_error(&self, item: &Bound<'_, PyAny>, error: PyErr) -> PyErr {
-        if let Ok((lon, lat, altitude, heading, pitch)) =
-            item.extract::<(f64, f64, f64, f64, f64)>()
-        {
-            return PyValueError::new_err(self.waypoint_context(
-                Waypoint {
-                    lon,
-                    lat,
-                    altitude,
-                    heading,
-                    pitch,
-                },
-                "validation",
-                error,
-            ));
-        }
-        if let Ok((lon, lat, altitude)) = item.extract::<(f64, f64, f64)>() {
-            return PyValueError::new_err(self.waypoint_context(
-                Waypoint {
-                    lon,
-                    lat,
-                    altitude,
-                    heading: 0.0,
-                    pitch: 0.0,
-                },
-                "validation",
-                error,
-            ));
+        apply_if! {
+            let Ok((lon, lat, altitude, heading, pitch)) = item.extract::<(f64, f64, f64, f64, f64)>() =>
+                return self.waypoint_validation_error(
+                    Waypoint::raw(lon, lat, altitude, heading, pitch), "validation", error,
+                ),
+            let Ok((lon, lat, altitude)) = item.extract::<(f64, f64, f64)>() =>
+                return self.waypoint_validation_error(
+                    Waypoint::raw(lon, lat, altitude, 0.0, 0.0), "validation", error,
+                ),
         }
         PyValueError::new_err(format!(
             "ORBIS waypoint parsing failed for COG source {:?}, target {:?}: {error}",
@@ -646,18 +540,17 @@ impl GlobeScene {
 
     fn validate_waypoint_coverage(&self, waypoint: Waypoint) -> PyResult<()> {
         let bounds = self.source_bounds;
-        if waypoint.lon < bounds.0
-            || waypoint.lon > bounds.2
-            || waypoint.lat < bounds.1
-            || waypoint.lat > bounds.3
-        {
-            return Err(coverage_error(
+        reject_if! {
+            waypoint.lon < bounds.0
+                || waypoint.lon > bounds.2
+                || waypoint.lat < bounds.1
+                || waypoint.lat > bounds.3 => coverage_error(
                 &self.source,
                 &self.target_name,
                 waypoint.lon,
                 waypoint.lat,
                 bounds,
-            ));
+            ),
         }
         Ok(())
     }
@@ -678,23 +571,11 @@ impl GlobeScene {
                 waypoint.lon,
                 waypoint.lat,
             )
-            .map_err(|error| {
-                PyValueError::new_err(self.waypoint_context(
-                    waypoint,
-                    "overview seed preparation",
-                    error,
-                ))
-            })?;
+            .map_err(self.validation_at(waypoint, "overview seed preparation"))?;
             let tile = seed.tile;
             self.overview_seeds
                 .prepare_with(tile, || Ok(seed))
-                .map_err(|error| {
-                    PyValueError::new_err(self.waypoint_context(
-                        waypoint,
-                        "overview seed preparation",
-                        error,
-                    ))
-                })?;
+                .map_err(self.validation_at(waypoint, "overview seed preparation"))?;
             tile
         };
         let dataset = &self.dataset;
@@ -702,19 +583,11 @@ impl GlobeScene {
             .prepare_with(tile, || {
                 source::read_covered_seed(dataset, tile, source::MIN_OVERVIEW_SIZE).and_then(
                     |seed| {
-                        seed.ok_or_else(|| {
-                            "legacy ground overview tile is not fully covered".to_string()
-                        })
+                        seed.or_string_error("legacy ground overview tile is not fully covered")
                     },
                 )
             })
-            .map_err(|error| {
-                PyValueError::new_err(self.waypoint_context(
-                    waypoint,
-                    "overview seed preparation",
-                    error,
-                ))
-            })?;
+            .map_err(self.validation_at(waypoint, "overview seed preparation"))?;
         Ok(tile)
     }
 
@@ -725,28 +598,20 @@ impl GlobeScene {
         tile: crate::terrain::tiling::TileId,
     ) -> PyResult<Py<crate::Frame>> {
         let legacy = waypoint.altitude == 0.0;
-        if tile == self.active_overview_tile && self.ground_legacy_active == legacy {
-            return self.render_waypoint(py, waypoint);
-        }
+        return_if!(tile == self.active_overview_tile && self.ground_legacy_active == legacy =>
+            self.render_waypoint(py, waypoint));
         let previous_tile = self.active_overview_tile;
         let previous_legacy = self.ground_legacy_active;
+        let missing = |message: &str| {
+            PyRuntimeError::new_err(self.waypoint_context(waypoint, "overview activation", message))
+        };
         let (bounds, size, heights) = if legacy {
-            let seed = self.legacy_ground_seeds.get(tile).ok_or_else(|| {
-                PyRuntimeError::new_err(self.waypoint_context(
-                    waypoint,
-                    "overview activation",
-                    "legacy ground overview seed is missing from the cache",
-                ))
-            })?;
+            let seed = self.legacy_ground_seeds.get(tile)
+                .ok_or_else(|| missing("legacy ground overview seed is missing from the cache"))?;
             (seed.bounds, seed.size, seed.heights.clone())
         } else {
-            let seed = self.overview_seeds.get(tile).ok_or_else(|| {
-                PyRuntimeError::new_err(self.waypoint_context(
-                    waypoint,
-                    "overview activation",
-                    "prepared overview seed is missing from the cache",
-                ))
-            })?;
+            let seed = self.overview_seeds.get(tile)
+                .ok_or_else(|| missing("prepared overview seed is missing from the cache"))?;
             (seed.bounds, seed.size, seed.heights.clone())
         };
         let activation = self
@@ -778,18 +643,15 @@ impl GlobeScene {
     }
 
     fn active_overview(&self) -> PyResult<&OverviewSeed> {
-        self.overview_seeds
-            .get(self.active_overview_tile)
-            .ok_or_else(|| PyRuntimeError::new_err("active ORBIS overview seed is missing"))
+        self.overview_seeds.get(self.active_overview_tile)
+            .or_runtime_error("active ORBIS overview seed is missing")
     }
 
     fn waypoint_height_source(&self) -> PyResult<&OverviewSeed> {
         let active_tile = self.active_overview()?.tile;
-        self.legacy_ground_seeds.get(active_tile).ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "legacy ground overview seed is missing from the cache".to_string(),
-            )
-        })
+        self.legacy_ground_seeds
+            .get(active_tile)
+            .or_runtime_error("legacy ground overview seed is missing from the cache")
     }
 
     fn render_waypoint(
@@ -801,9 +663,7 @@ impl GlobeScene {
             super::globe::GlobeFrame::WGS84_MEAN_RADIUS_M,
             glam::DVec3::X * super::globe::GlobeFrame::WGS84_MEAN_RADIUS_M,
         )
-        .map_err(|error| {
-            PyValueError::new_err(self.waypoint_context(waypoint, "ECEF validation", error))
-        })?;
+        .map_err(self.validation_at(waypoint, "ECEF validation"))?;
         let mut params = self.params.borrow(py).clone();
         params.camera_mode = GLOBE_CAMERA_MODE.to_string();
         params.terrain_span = self.terrain_extent_m;
@@ -811,13 +671,7 @@ impl GlobeScene {
             .waypoint_height_source()?
             .sample_height(waypoint.lon, waypoint.lat);
         let target_height = target_sample
-            .map_err(|error| {
-                PyValueError::new_err(self.waypoint_context(
-                    waypoint,
-                    "ground reference sampling",
-                    error,
-                ))
-            })?;
+            .map_err(self.validation_at(waypoint, "ground reference sampling"))?;
         let height_range = params.decoded().clamp.height_range;
         let rendered_target_height = crate::terrain::renderer::visibility_buffer::apply_height_curve(
             target_height,
@@ -830,39 +684,22 @@ impl GlobeScene {
             height_range,
             params.z_scale,
         )
-        .map_err(|error| {
-            PyValueError::new_err(self.waypoint_context(
-                waypoint,
-                "ground reference validation",
-                error,
-            ))
-        })?;
+        .map_err(self.validation_at(waypoint, "ground reference validation"))?;
         let target_ecef = seed
             .lonlat_alt_to_ecef(
                 waypoint.lon,
                 waypoint.lat,
                 anchor_altitude - waypoint.altitude,
             )
-            .map_err(|error| {
-                PyValueError::new_err(self.waypoint_context(
-                    waypoint,
-                    "ECEF validation",
-                    error,
-                ))
-            })?;
-        let camera_ecef = oriented_camera_ecef(target_ecef, waypoint).map_err(|error| {
-            PyValueError::new_err(self.waypoint_context(waypoint, "ECEF validation", error))
-        })?;
+            .map_err(self.validation_at(waypoint, "ECEF validation"))?;
+        let camera_ecef = oriented_camera_ecef(target_ecef, waypoint).map_err(self.validation_at(waypoint, "ECEF validation"))?;
         let camera_frame = super::globe::GlobeFrame::globe(
             super::globe::GlobeFrame::WGS84_MEAN_RADIUS_M,
             camera_ecef,
         )
-        .map_err(|error| {
-            PyValueError::new_err(self.waypoint_context(waypoint, "ECEF validation", error))
-        })?;
-        let pose = camera_pose(camera_frame, target_ecef, waypoint).map_err(|error| {
-            PyValueError::new_err(self.waypoint_context(waypoint, "camera validation", error))
-        })?;
+        .map_err(self.validation_at(waypoint, "ECEF validation"))?;
+        let pose = camera_pose(camera_frame, target_ecef, waypoint)
+            .map_err(self.validation_at(waypoint, "camera validation"))?;
         params.cam_phi_deg = pose.phi_deg;
         params.cam_theta_deg = pose.theta_deg;
         params.cam_radius = pose.radius;
@@ -873,13 +710,10 @@ impl GlobeScene {
         );
         let (eye, view, projection) =
             crate::terrain::renderer::TerrainScene::build_camera_matrices(&params);
-        if !eye.is_finite() || !view.is_finite() || !projection.is_finite() {
-            return Err(PyValueError::new_err(self.waypoint_context(
-                waypoint,
-                "camera validation",
-                format!("camera eye/matrices must be finite; eye={eye:?}"),
-            )));
-        }
+        reject_if!(!eye.is_finite() || !view.is_finite() || !projection.is_finite() =>
+            self.waypoint_validation_error(
+                waypoint, "camera validation", format!("camera eye/matrices must be finite; eye={eye:?}"),
+            ));
 
         // Exactly one bounded poll/upload step per rendered waypoint. This is
         // intentionally not a convergence loop.
@@ -898,20 +732,16 @@ impl GlobeScene {
         )?;
         let rows = {
             let source = self.waypoint_height_source()?;
-            source
-                .heights
-                .chunks_exact(source.size as usize)
-                .map(|row| row.to_vec())
-                .collect::<Vec<_>>()
+            crate::util::map_vec(
+                source.heights.chunks_exact(source.size as usize),
+                |row| row.to_vec(),
+            )
         };
-        let heights = PyArray2::from_vec2_bound(py, &rows)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let heights = PyArray2::from_vec2_bound(py, &rows).map_err(runtime_error)?;
         self.renderer
-            .set_height_detail_blend_override(Some(if waypoint.altitude == 0.0 {
-                0.0
-            } else {
-                1.0
-            }));
+            .set_height_detail_blend_override(Some(flag_value!(
+                float unless waypoint.altitude == 0.0
+            )));
         let render_result = self.renderer.render_terrain_pbr_pom(
             py,
             &self.material_set.borrow(py),
@@ -934,9 +764,8 @@ impl GlobeScene {
         )?;
         // Count progress only after both the one bounded stream step and the
         // corresponding render submission have completed successfully.
-        if self.renderer.orbis_descent_active() {
-            self.record_streaming_evidence(py, &stream_stats)?;
-        }
+        apply_if!(self.renderer.orbis_descent_active() =>
+            self.record_streaming_evidence(py, &stream_stats)?);
         self.current = Some(waypoint);
         self.rendered_waypoints += 1;
         self.last_frame = Some(frame.clone_ref(py));
@@ -947,14 +776,10 @@ impl GlobeScene {
         let waypoint = self.current.unwrap_or(self.target);
         let radius = crate::terrain::clipmap::globe::GlobeFrame::WGS84_MEAN_RADIUS_M;
         let seed = super::globe::GlobeFrame::globe(radius, glam::DVec3::X * radius)
-            .map_err(|error| {
-                PyRuntimeError::new_err(format!("ORBIS probe base frame failed: {error}"))
-            })?;
+            .map_err(crate::core::error::runtime_context("ORBIS probe base frame failed"))?;
         let surface = seed
             .lonlat_alt_to_ecef(waypoint.lon, waypoint.lat, 0.0)
-            .map_err(|error| {
-                PyRuntimeError::new_err(format!("ORBIS probe base coordinate failed: {error}"))
-            })?;
+            .map_err(crate::core::error::runtime_context("ORBIS probe base coordinate failed"))?;
         let probe_base = safe_orbis_probe_base(surface).map_err(PyRuntimeError::new_err)?;
         let base_stream = self.renderer.stream_height_tiles_globe(
             py,
@@ -972,11 +797,9 @@ impl GlobeScene {
         let (anchor, threshold) = self.renderer.orbis_reanchor_state().map_err(|error| {
             PyRuntimeError::new_err(format!("ORBIS reanchor probe state failed: {error:#}"))
         })?;
-        if anchor != probe_base {
-            return Err(PyRuntimeError::new_err(
-                "ORBIS globe streamer did not reanchor at the requested elevated probe base",
-            ));
-        }
+        reject_if!(anchor != probe_base => PyRuntimeError::new_err(
+            "ORBIS globe streamer did not reanchor at the requested elevated probe base",
+        ));
         let [camera_0, camera_1] =
             orbis_probe_cameras(anchor, threshold).map_err(PyRuntimeError::new_err)?;
         let anchor_altitude = anchor.length() - radius;
@@ -994,16 +817,12 @@ impl GlobeScene {
                 stream,
             )?;
             let camera_altitude = camera.length() - radius;
-            let actual_anchor_altitude = if frame_index == 0 {
-                anchor_altitude
-            } else {
-                camera_altitude
-            };
+            let actual_anchor_altitude = select_value!(frame_index == 0 =>
+                anchor_altitude; otherwise camera_altitude);
             let mut params = self.params.borrow(py).clone();
             params.camera_mode = GLOBE_CAMERA_MODE.to_string();
             params.terrain_span = self.terrain_extent_m;
-            params.cam_phi_deg = 0.0;
-            params.cam_theta_deg = 0.0;
+            assign_fields!(params; value 0.0 => cam_phi_deg, cam_theta_deg);
             params.cam_radius = camera_altitude as f32;
             params.cam_target = [0.0, 0.0, -(actual_anchor_altitude as f32)];
             params.clip = (
@@ -1016,13 +835,11 @@ impl GlobeScene {
                     "ORBIS physical frame {frame_index} setup failed: {error:#}"
                 )))?;
             let overview = self.active_overview()?;
-            let rows = overview
-                .heights
-                .chunks_exact(overview.size as usize)
-                .map(|row| row.to_vec())
-                .collect::<Vec<_>>();
-            let heights = PyArray2::from_vec2_bound(py, &rows)
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            let rows = crate::util::map_vec(
+                overview.heights.chunks_exact(overview.size as usize),
+                |row| row.to_vec(),
+            );
+            let heights = PyArray2::from_vec2_bound(py, &rows).map_err(runtime_error)?;
             let rendered = self.renderer.render_terrain_pbr_pom(
                 py,
                 &self.material_set.borrow(py),
@@ -1050,9 +867,8 @@ impl GlobeScene {
 fn safe_orbis_probe_base(surface_ecef: glam::DVec3) -> Result<glam::DVec3, String> {
     let radius = crate::terrain::clipmap::globe::GlobeFrame::WGS84_MEAN_RADIUS_M;
     let surface_radius = surface_ecef.length();
-    if !surface_ecef.is_finite() || !surface_radius.is_finite() || surface_radius <= 0.0 {
-        return Err("ORBIS probe surface coordinate must be finite and non-zero".to_string());
-    }
+    reject_if!(!surface_ecef.is_finite() || !surface_radius.is_finite() || surface_radius <= 0.0 =>
+        "ORBIS probe surface coordinate must be finite and non-zero".to_string());
     Ok(surface_ecef / surface_radius * (radius + ORBIS_PROBE_BASE_ALTITUDE_M))
 }
 
@@ -1060,18 +876,15 @@ fn orbis_probe_cameras(
     anchor: glam::DVec3,
     threshold: f64,
 ) -> Result<[glam::DVec3; 2], String> {
-    if !anchor.is_finite() || anchor.length_squared() == 0.0 {
-        return Err("ORBIS elevated probe anchor must be finite and non-zero".to_string());
-    }
-    if !threshold.is_finite() || threshold <= MICRO_STEP_M {
-        return Err("ORBIS clipmap reanchor threshold is too small for the 2 mm probe".to_string());
-    }
+    reject_if!(!anchor.is_finite() || anchor.length_squared() == 0.0 =>
+        "ORBIS elevated probe anchor must be finite and non-zero".to_string());
+    reject_if!(!threshold.is_finite() || threshold <= MICRO_STEP_M =>
+        "ORBIS clipmap reanchor threshold is too small for the 2 mm probe".to_string());
     let up = anchor.normalize();
     let camera_0 = anchor + up * (threshold - MICRO_STEP_M * 0.5);
     let camera_1 = anchor + up * (threshold + MICRO_STEP_M * 0.5);
-    if ((camera_1 - camera_0).length() - MICRO_STEP_M).abs() > 1.0e-9 {
-        return Err("ORBIS physical probe cameras are not separated by exactly 2 mm".to_string());
-    }
+    reject_if!(((camera_1 - camera_0).length() - MICRO_STEP_M).abs() > 1.0e-9 =>
+        "ORBIS physical probe cameras are not separated by exactly 2 mm".to_string());
     Ok([camera_0, camera_1])
 }
 
@@ -1107,35 +920,22 @@ fn contextualize_waypoint_runtime<T>(
 }
 
 fn validate_target(lon: f64, lat: f64, name: &str) -> PyResult<()> {
-    if !lon.is_finite() || !lat.is_finite() {
-        return Err(PyValueError::new_err(
-            "target longitude and latitude must be finite",
-        ));
-    }
-    if !(-180.0..=180.0).contains(&lon) {
-        return Err(PyValueError::new_err(
-            "target longitude must be in [-180, 180]",
-        ));
-    }
-    if !(-90.0..=90.0).contains(&lat) {
-        return Err(PyValueError::new_err(
-            "target latitude must be in [-90, 90]",
-        ));
-    }
-    if name.trim().is_empty() {
-        return Err(PyValueError::new_err("target_name must not be empty"));
+    reject_if! {
+        via PyValueError::new_err;
+        !lon.is_finite() || !lat.is_finite() => "target longitude and latitude must be finite",
+        !(-180.0..=180.0).contains(&lon) => "target longitude must be in [-180, 180]",
+        !(-90.0..=90.0).contains(&lat) => "target latitude must be in [-90, 90]",
+        name.trim().is_empty() => "target_name must not be empty",
     }
     Ok(())
 }
 
 fn parse_waypoint(value: &Bound<'_, PyAny>) -> PyResult<Waypoint> {
-    if let Ok((lon, lat, altitude, heading, pitch)) =
-        value.extract::<(f64, f64, f64, f64, f64)>()
-    {
-        return validate_waypoint(lon, lat, altitude, heading, pitch);
-    }
-    if let Ok((lon, lat, altitude)) = value.extract::<(f64, f64, f64)>() {
-        return validate_waypoint(lon, lat, altitude, 0.0, 0.0);
+    apply_if! {
+        let Ok((lon, lat, altitude, heading, pitch)) = value.extract::<(f64, f64, f64, f64, f64)>() =>
+            return validate_waypoint(lon, lat, altitude, heading, pitch),
+        let Ok((lon, lat, altitude)) = value.extract::<(f64, f64, f64)>() =>
+            return validate_waypoint(lon, lat, altitude, 0.0, 0.0),
     }
     Err(PyValueError::new_err(
         "waypoints must contain (lon, lat, altitude) or (lon, lat, altitude, heading, pitch) tuples",
@@ -1165,30 +965,21 @@ fn earth_texture_rgba(
     channels: usize,
     sample: impl Fn(usize, usize, usize) -> u8,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    if channels != 3 && channels != 4 {
-        return Err(format!(
+    reject_if! {
+        channels != 3 && channels != 4 => format!(
             "earth_texture must have 3 (RGB) or 4 (RGBA) channels, got {channels}"
-        ));
-    }
-    if height < 2 || width != height * 2 {
-        return Err(format!(
+        ),
+        height < 2 || width != height * 2 => format!(
             "earth_texture must be equirectangular with width == 2 * height, got {width}x{height}"
-        ));
+        ),
     }
     let max_width = crate::terrain::renderer::ORBIS_EARTH_TEXTURE_MAX_WIDTH as usize;
-    if width > max_width {
-        return Err(format!(
-            "earth_texture width {width} exceeds the supported maximum {max_width}"
-        ));
-    }
+    reject_if!(width > max_width =>
+        format!("earth_texture width {width} exceeds the supported maximum {max_width}"));
     let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            for c in 0..3 {
-                rgba.push(sample(y, x, c));
-            }
-            rgba.push(u8::MAX);
-        }
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        push_each! { rgba, for c in 0..3 => sample(y, x, c) }
+        rgba.push(u8::MAX);
     }
     Ok((width as u32, height as u32, rgba))
 }
@@ -1201,58 +992,34 @@ fn validate_waypoint(
     pitch: f64,
 ) -> PyResult<Waypoint> {
     validate_target(lon, lat, "waypoint")?;
-    if !altitude.is_finite() || !(0.0..=MAX_SUPPORTED_ALTITUDE_M).contains(&altitude) {
-        return Err(PyValueError::new_err(
+    reject_if! {
+        via PyValueError::new_err;
+        !altitude.is_finite() || !(0.0..=MAX_SUPPORTED_ALTITUDE_M).contains(&altitude) =>
             "waypoint altitude must be finite and in [0, 9000000] metres",
-        ));
-    }
-    if !heading.is_finite() {
-        return Err(PyValueError::new_err("waypoint heading must be finite"));
-    }
-    if !pitch.is_finite() || !(0.0..90.0).contains(&pitch) {
-        return Err(PyValueError::new_err(
+        !heading.is_finite() => "waypoint heading must be finite",
+        !pitch.is_finite() || !(0.0..90.0).contains(&pitch) =>
             "waypoint pitch must be finite and in [0, 90) degrees",
-        ));
     }
     let camera_distance = altitude / pitch.to_radians().cos();
-    if camera_distance > MAX_CAMERA_TARGET_DISTANCE_M {
-        return Err(PyValueError::new_err(format!(
-            "waypoint camera sits {camera_distance:.0} m from its target (altitude / cos(pitch)); the maximum is {MAX_CAMERA_TARGET_DISTANCE_M:.0} m"
-        )));
-    }
-    Ok(Waypoint {
-        lon,
-        lat,
-        altitude,
-        heading: heading.rem_euclid(360.0),
-        pitch,
-    })
+    reject_if!(camera_distance > MAX_CAMERA_TARGET_DISTANCE_M => PyValueError::new_err(format!(
+        "waypoint camera sits {camera_distance:.0} m from its target (altitude / cos(pitch)); the maximum is {MAX_CAMERA_TARGET_DISTANCE_M:.0} m"
+    )));
+    Ok(Waypoint::raw(lon, lat, altitude, heading.rem_euclid(360.0), pitch))
 }
 
-fn oriented_camera_ecef(
-    target_ecef: glam::DVec3,
-    waypoint: Waypoint,
-) -> Result<glam::DVec3, String> {
-    let up = target_ecef
-        .try_normalize()
-        .ok_or_else(|| "camera target ECEF must be non-zero".to_string())?;
+fn oriented_camera_ecef(target_ecef: DVec3, waypoint: Waypoint) -> Result<DVec3, String> {
+    let up = target_ecef.try_normalize().or_string_error("camera target ECEF must be non-zero")?;
     let lon = waypoint.lon.to_radians();
     let lat = waypoint.lat.to_radians();
-    let east = glam::DVec3::new(-lon.sin(), lon.cos(), 0.0);
-    let north = glam::DVec3::new(
-        -lat.sin() * lon.cos(),
-        -lat.sin() * lon.sin(),
-        lat.cos(),
-    );
+    repeat_calls! { bind [function glam::DVec3::new];
+        east => (-lon.sin(), lon.cos(), 0.0),
+        north => (-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()),
+    };
     let heading = waypoint.heading.to_radians();
     let forward = east * heading.sin() + north * heading.cos();
     let horizontal = waypoint.altitude * waypoint.pitch.to_radians().tan();
     let camera = target_ecef + up * waypoint.altitude - forward * horizontal;
-    if camera.is_finite() {
-        Ok(camera)
-    } else {
-        Err("oriented camera ECEF is non-finite".to_string())
-    }
+    result_if!(camera.is_finite() => camera, "oriented camera ECEF is non-finite".to_string())
 }
 
 fn camera_pose(
@@ -1271,15 +1038,13 @@ fn camera_pose(
             target: [0.0, 0.0, -1.0],
         });
     }
-    let target = frame
-        .camera_relative(target_ecef)
-        .map_err(|error| format!("camera target rebase failed: {error}"))?
+    let target = frame.camera_relative(target_ecef)
+        .map_err(string_context("camera target rebase failed"))?
         .position;
     let offset = -target;
     let radius = offset.length();
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err("oriented camera radius must be finite and positive".to_string());
-    }
+    reject_if!(!radius.is_finite() || radius <= 0.0 =>
+        "oriented camera radius must be finite and positive".to_string());
     Ok(CameraPose {
         radius,
         phi_deg: offset.y.atan2(offset.x).to_degrees(),
@@ -1294,37 +1059,30 @@ fn camera_anchor_altitude(
     height_range: (f32, f32),
     z_scale: f32,
 ) -> Result<f64, String> {
-    if !requested_altitude.is_finite()
+    reject_if!(!requested_altitude.is_finite()
         || !rendered_target_height.is_finite()
         || !height_range.0.is_finite()
         || !height_range.1.is_finite()
         || height_range.0 > height_range.1
         || !z_scale.is_finite()
-        || z_scale <= 0.0
-    {
-        return Err("ground-relative camera inputs must be finite and ordered".to_string());
-    }
+        || z_scale <= 0.0 => "ground-relative camera inputs must be finite and ordered".to_string());
     let altitude = requested_altitude + f64::from(rendered_target_height * z_scale);
-    if !altitude.is_finite() {
-        return Err("ground-relative camera altitude is not finite".to_string());
-    }
+    reject_if!(!altitude.is_finite() => "ground-relative camera altitude is not finite".to_string());
     Ok(altitude)
 }
 
 fn default_descent_altitudes() -> Vec<f64> {
     let log_start = (DEFAULT_START_ALTITUDE_M + 1.0).ln();
-    (0..DEFAULT_WAYPOINT_COUNT)
-        .map(|index| {
-            if index == 0 {
-                DEFAULT_START_ALTITUDE_M
-            } else if index + 1 == DEFAULT_WAYPOINT_COUNT {
-                0.0
-            } else {
-                let t = index as f64 / (DEFAULT_WAYPOINT_COUNT - 1) as f64;
-                (log_start * (1.0 - t)).exp() - 1.0
-            }
-        })
-        .collect()
+    crate::util::map_collect(0..DEFAULT_WAYPOINT_COUNT, |index| {
+        if index == 0 {
+            DEFAULT_START_ALTITUDE_M
+        } else if index + 1 == DEFAULT_WAYPOINT_COUNT {
+            0.0
+        } else {
+            let t = index as f64 / (DEFAULT_WAYPOINT_COUNT - 1) as f64;
+            (log_start * (1.0 - t)).exp() - 1.0
+        }
+    })
 }
 
 pub fn register_globe_scene_bindings(m: &Bound<'_, PyModule>) -> PyResult<()> {

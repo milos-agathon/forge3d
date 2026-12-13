@@ -9,9 +9,7 @@ pub fn validate_ktx2_file<P: AsRef<std::path::Path>>(path: P) -> Result<bool, St
 
 /// Validate KTX2 data
 pub fn validate_ktx2_data(data: &[u8]) -> Result<bool, String> {
-    if data.len() < 12 {
-        return Ok(false);
-    }
+    return_if!(data.len() < 12 => Ok(false));
 
     let magic = &data[..12];
     Ok(magic == KTX2_MAGIC)

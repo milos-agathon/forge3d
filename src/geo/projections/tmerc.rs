@@ -128,11 +128,10 @@ impl TransverseMercator {
 
     /// Forward: WGS-style geographic degrees → (easting, northing) metres.
     pub fn forward(&self, lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-        if !(-90.0..=90.0).contains(&lat_deg) || !lon_deg.is_finite() {
-            return Err(ProjError::Domain(format!(
+        reject_if!(!(-90.0..=90.0).contains(&lat_deg) || !lon_deg.is_finite() =>
+            ProjError::Domain(format!(
                 "transverse mercator input out of range: lon={lon_deg}, lat={lat_deg}"
             )));
-        }
         let n = self.ellipsoid.n();
         let big_a = rectifying_radius(self.ellipsoid.a, n);
         let (xi_p, eta_p) = self.xi_eta_prime(lon_deg, lat_deg);
@@ -143,11 +142,8 @@ impl TransverseMercator {
             xi += aj * (k * xi_p).sin() * (k * eta_p).cosh();
             eta += aj * (k * xi_p).cos() * (k * eta_p).sinh();
         }
-        let m0 = if self.lat0_deg == 0.0 {
-            0.0
-        } else {
-            self.xi_of_meridian(self.lat0_deg)
-        };
+        let m0 = select_value!(self.lat0_deg == 0.0 =>
+            0.0; otherwise self.xi_of_meridian(self.lat0_deg));
         Ok((
             self.false_easting + self.k0 * big_a * eta,
             self.false_northing + self.k0 * big_a * (xi - m0),
@@ -156,19 +152,13 @@ impl TransverseMercator {
 
     /// Inverse: (easting, northing) metres → geographic degrees (lon, lat).
     pub fn inverse(&self, easting: f64, northing: f64) -> ProjResult<(f64, f64)> {
-        if !easting.is_finite() || !northing.is_finite() {
-            return Err(ProjError::Domain(
-                "transverse mercator inverse input must be finite".to_string(),
-            ));
-        }
+        reject_if!(!easting.is_finite() || !northing.is_finite() =>
+            ProjError::Domain("transverse mercator inverse input must be finite".to_string()));
         let n = self.ellipsoid.n();
         let es = self.ellipsoid.e();
         let big_a = rectifying_radius(self.ellipsoid.a, n);
-        let m0 = if self.lat0_deg == 0.0 {
-            0.0
-        } else {
-            self.xi_of_meridian(self.lat0_deg)
-        };
+        let m0 = select_value!(self.lat0_deg == 0.0 =>
+            0.0; otherwise self.xi_of_meridian(self.lat0_deg));
         let xi = (northing - self.false_northing) / (self.k0 * big_a) + m0;
         let eta = (easting - self.false_easting) / (self.k0 * big_a);
         let b = beta(n);

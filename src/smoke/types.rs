@@ -1,5 +1,7 @@
 use std::fmt;
 
+use super::sampling::cells_in_box;
+
 pub const DEFAULT_BRICK_AXIS: usize = 16;
 pub const MAX_CPU_VOXELS: usize = 256 * 256 * 256;
 const FIELD_COUNT_F32: usize = 10;
@@ -27,36 +29,23 @@ impl SmokeDomainConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        for (axis, value) in self.dims.iter().enumerate() {
-            if *value < 2 {
-                return Err(format!("dims[{axis}] must be >= 2"));
-            }
-        }
-        if self.voxel_count() > MAX_CPU_VOXELS {
-            return Err(format!(
+        reject_if!(for (axis, value) in self.dims.iter().enumerate();
+            *value < 2 => format!("dims[{axis}] must be >= 2"));
+        reject_if!(self.voxel_count() > MAX_CPU_VOXELS =>
+            format!(
                 "smoke domain has {} voxels, exceeding CPU reference limit {}",
                 self.voxel_count(),
                 MAX_CPU_VOXELS
             ));
-        }
-        for (axis, value) in self.voxel_size.iter().enumerate() {
-            if !value.is_finite() || *value <= 0.0 {
-                return Err(format!("voxel_size[{axis}] must be finite and > 0"));
-            }
-        }
-        for (axis, value) in self.origin.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!("origin[{axis}] must be finite"));
-            }
-        }
-        for (axis, value) in self.brick_size.iter().enumerate() {
-            if *value == 0 {
-                return Err(format!("brick_size[{axis}] must be >= 1"));
-            }
-        }
-        if !self.sparse_threshold.is_finite() || self.sparse_threshold < 0.0 {
-            return Err("sparse_threshold must be finite and >= 0".to_string());
-        }
+        reject_if!(for (axis, value) in self.voxel_size.iter().enumerate();
+            !value.is_finite() || *value <= 0.0 =>
+                format!("voxel_size[{axis}] must be finite and > 0"));
+        reject_if!(for (axis, value) in self.origin.iter().enumerate();
+            !value.is_finite() => format!("origin[{axis}] must be finite"));
+        reject_if!(for (axis, value) in self.brick_size.iter().enumerate();
+            *value == 0 => format!("brick_size[{axis}] must be >= 1"));
+        reject_if!(!self.sparse_threshold.is_finite() || self.sparse_threshold < 0.0 =>
+            "sparse_threshold must be finite and >= 0".to_string());
         Ok(())
     }
 
@@ -65,50 +54,30 @@ impl SmokeDomainConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SmokeEmitter {
-    pub center: [f32; 3],
-    pub radius: f32,
-    pub density_rate: f32,
-    pub temperature_rate: f32,
-    pub fuel_rate: f32,
-    pub soot_rate: f32,
-    pub humidity_rate: f32,
-    pub emission_rate: f32,
-    pub velocity: [f32; 3],
-    pub start_time: f32,
-    pub end_time: f32,
-}
-
-impl Default for SmokeEmitter {
-    fn default() -> Self {
-        Self {
-            center: [0.0, 0.0, 0.0],
-            radius: 1.0,
-            density_rate: 1.0,
-            temperature_rate: 1.0,
-            fuel_rate: 0.0,
-            soot_rate: 0.2,
-            humidity_rate: 0.0,
-            emission_rate: 1.0,
-            velocity: [0.0, 1.0, 0.0],
-            start_time: 0.0,
-            end_time: f32::MAX,
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct SmokeEmitter {
+        pub center: [f32; 3] = [0.0, 0.0, 0.0],
+        pub radius: f32 = 1.0,
+        pub density_rate: f32 = 1.0,
+        pub temperature_rate: f32 = 1.0,
+        pub fuel_rate: f32 = 0.0,
+        pub soot_rate: f32 = 0.2,
+        pub humidity_rate: f32 = 0.0,
+        pub emission_rate: f32 = 1.0,
+        pub velocity: [f32; 3] = [0.0, 1.0, 0.0],
+        pub start_time: f32 = 0.0,
+        pub end_time: f32 = f32::MAX,
     }
 }
 
 impl SmokeEmitter {
     pub fn validate(&self) -> Result<(), String> {
-        for (axis, value) in self.center.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!("center[{axis}] must be finite"));
-            }
-        }
-        if !self.radius.is_finite() || self.radius <= 0.0 {
-            return Err("radius must be finite and > 0".to_string());
-        }
-        for (name, value) in [
+        reject_if!(for (axis, value) in self.center.iter().enumerate();
+            !value.is_finite() => format!("center[{axis}] must be finite"));
+        reject_if!(!self.radius.is_finite() || self.radius <= 0.0 =>
+            "radius must be finite and > 0".to_string());
+        reject_if!(for (name, value) in [
             ("density_rate", self.density_rate),
             ("temperature_rate", self.temperature_rate),
             ("fuel_rate", self.fuel_rate),
@@ -117,19 +86,10 @@ impl SmokeEmitter {
             ("emission_rate", self.emission_rate),
             ("start_time", self.start_time),
             ("end_time", self.end_time),
-        ] {
-            if !value.is_finite() {
-                return Err(format!("{name} must be finite"));
-            }
-        }
-        for (axis, value) in self.velocity.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!("velocity[{axis}] must be finite"));
-            }
-        }
-        if self.end_time < self.start_time {
-            return Err("end_time must be >= start_time".to_string());
-        }
+        ]; !value.is_finite() => format!("{name} must be finite"));
+        reject_if!(for (axis, value) in self.velocity.iter().enumerate();
+            !value.is_finite() => format!("velocity[{axis}] must be finite"));
+        reject_if!(self.end_time < self.start_time => "end_time must be >= start_time".to_string());
         Ok(())
     }
 
@@ -138,50 +98,30 @@ impl SmokeEmitter {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SmokeStepSettings {
-    pub dt: f32,
-    pub density_decay: f32,
-    pub temperature_decay: f32,
-    pub velocity_damping: f32,
-    pub diffusion: f32,
-    pub buoyancy: f32,
-    pub vorticity: f32,
-    pub pressure_iterations: u32,
-    pub turbulence_strength: f32,
-    pub turbulence_seed: u32,
-    pub mac_cormack: bool,
-    pub mass_conservation: bool,
-    pub terrain_collision: bool,
-    pub boundary_damping: f32,
-    pub wind: [f32; 3],
-}
-
-impl Default for SmokeStepSettings {
-    fn default() -> Self {
-        Self {
-            dt: 1.0 / 30.0,
-            density_decay: 0.015,
-            temperature_decay: 0.08,
-            velocity_damping: 0.01,
-            diffusion: 0.0005,
-            buoyancy: 0.7,
-            vorticity: 0.12,
-            pressure_iterations: 20,
-            turbulence_strength: 0.0,
-            turbulence_seed: 0,
-            mac_cormack: false,
-            mass_conservation: true,
-            terrain_collision: true,
-            boundary_damping: 0.0,
-            wind: [0.0, 0.0, 0.0],
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct SmokeStepSettings {
+        pub dt: f32 = 1.0 / 30.0,
+        pub density_decay: f32 = 0.015,
+        pub temperature_decay: f32 = 0.08,
+        pub velocity_damping: f32 = 0.01,
+        pub diffusion: f32 = 0.0005,
+        pub buoyancy: f32 = 0.7,
+        pub vorticity: f32 = 0.12,
+        pub pressure_iterations: u32 = 20,
+        pub turbulence_strength: f32 = 0.0,
+        pub turbulence_seed: u32 = 0,
+        pub mac_cormack: bool = false,
+        pub mass_conservation: bool = true,
+        pub terrain_collision: bool = true,
+        pub boundary_damping: f32 = 0.0,
+        pub wind: [f32; 3] = [0.0, 0.0, 0.0],
     }
 }
 
 impl SmokeStepSettings {
     pub fn validate(&self) -> Result<(), String> {
-        for (name, value) in [
+        reject_if!(for (name, value) in [
             ("dt", self.dt),
             ("density_decay", self.density_decay),
             ("temperature_decay", self.temperature_decay),
@@ -191,83 +131,50 @@ impl SmokeStepSettings {
             ("vorticity", self.vorticity),
             ("turbulence_strength", self.turbulence_strength),
             ("boundary_damping", self.boundary_damping),
-        ] {
-            if !value.is_finite() {
-                return Err(format!("{name} must be finite"));
-            }
-        }
-        if self.dt <= 0.0 {
-            return Err("dt must be > 0".to_string());
-        }
-        if self.density_decay < 0.0
-            || self.temperature_decay < 0.0
-            || self.velocity_damping < 0.0
-            || self.diffusion < 0.0
-            || self.vorticity < 0.0
-            || self.turbulence_strength < 0.0
-        {
-            return Err(
+        ]; !value.is_finite() => format!("{name} must be finite"));
+        reject_if! {
+            self.dt <= 0.0 => "dt must be > 0".to_string(),
+            self.density_decay < 0.0
+                || self.temperature_decay < 0.0
+                || self.velocity_damping < 0.0
+                || self.diffusion < 0.0
+                || self.vorticity < 0.0
+                || self.turbulence_strength < 0.0 =>
                 "decay, damping, diffusion, vorticity, and turbulence must be >= 0".to_string(),
-            );
+            !(0.0..=1.0).contains(&self.boundary_damping) =>
+                "boundary_damping must be in [0, 1]".to_string(),
         }
-        if !(0.0..=1.0).contains(&self.boundary_damping) {
-            return Err("boundary_damping must be in [0, 1]".to_string());
-        }
-        for (axis, value) in self.wind.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!("wind[{axis}] must be finite"));
-            }
-        }
+        reject_if!(for (axis, value) in self.wind.iter().enumerate();
+            !value.is_finite() => format!("wind[{axis}] must be finite"));
         Ok(())
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SmokeRenderSettings {
-    pub density_scale: f32,
-    pub extinction: f32,
-    pub scattering: f32,
-    pub absorption: f32,
-    pub phase_g: f32,
-    pub step_size: f32,
-    pub max_steps: u32,
-    pub self_shadow: bool,
-    pub shadow_steps: u32,
-    pub shadow_step_size: f32,
-    pub jitter_strength: f32,
-    pub exposure: f32,
-    pub thin_color: [f32; 3],
-    pub dense_color: [f32; 3],
-    pub soot_absorption: f32,
-    pub fire_glow: f32,
-}
-
-impl Default for SmokeRenderSettings {
-    fn default() -> Self {
-        Self {
-            density_scale: 1.0,
-            extinction: 2.6,
-            scattering: 0.85,
-            absorption: 0.45,
-            phase_g: 0.24,
-            step_size: 0.0,
-            max_steps: 256,
-            self_shadow: true,
-            shadow_steps: 20,
-            shadow_step_size: 0.0,
-            jitter_strength: 0.5,
-            exposure: 1.0,
-            thin_color: [0.50, 0.54, 0.58],
-            dense_color: [0.93, 0.91, 0.82],
-            soot_absorption: 0.22,
-            fire_glow: 0.35,
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct SmokeRenderSettings {
+        pub density_scale: f32 = 1.0,
+        pub extinction: f32 = 2.6,
+        pub scattering: f32 = 0.85,
+        pub absorption: f32 = 0.45,
+        pub phase_g: f32 = 0.24,
+        pub step_size: f32 = 0.0,
+        pub max_steps: u32 = 256,
+        pub self_shadow: bool = true,
+        pub shadow_steps: u32 = 20,
+        pub shadow_step_size: f32 = 0.0,
+        pub jitter_strength: f32 = 0.5,
+        pub exposure: f32 = 1.0,
+        pub thin_color: [f32; 3] = [0.50, 0.54, 0.58],
+        pub dense_color: [f32; 3] = [0.93, 0.91, 0.82],
+        pub soot_absorption: f32 = 0.22,
+        pub fire_glow: f32 = 0.35,
     }
 }
 
 impl SmokeRenderSettings {
     pub fn validate(&self) -> Result<(), String> {
-        for (name, value) in [
+        reject_if!(for (name, value) in [
             ("density_scale", self.density_scale),
             ("extinction", self.extinction),
             ("scattering", self.scattering),
@@ -279,38 +186,28 @@ impl SmokeRenderSettings {
             ("exposure", self.exposure),
             ("soot_absorption", self.soot_absorption),
             ("fire_glow", self.fire_glow),
-        ] {
-            if !value.is_finite() {
-                return Err(format!("{name} must be finite"));
-            }
-        }
-        if self.density_scale < 0.0 || self.extinction < 0.0 || self.scattering < 0.0 {
-            return Err("density_scale, extinction, and scattering must be >= 0".to_string());
-        }
-        if self.absorption < 0.0 || self.soot_absorption < 0.0 || self.fire_glow < 0.0 {
-            return Err("absorption, soot_absorption, and fire_glow must be >= 0".to_string());
-        }
-        if !(-0.99..=0.99).contains(&self.phase_g) {
-            return Err("phase_g must be in [-0.99, 0.99]".to_string());
-        }
-        if self.step_size < 0.0 || self.shadow_step_size < 0.0 {
-            return Err("step sizes must be >= 0".to_string());
-        }
-        if self.max_steps == 0 || self.shadow_steps == 0 {
-            return Err("max_steps and shadow_steps must be >= 1".to_string());
-        }
-        if !(0.0..=1.0).contains(&self.jitter_strength) {
-            return Err("jitter_strength must be in [0, 1]".to_string());
+        ]; !value.is_finite() => format!("{name} must be finite"));
+        reject_if! {
+            self.density_scale < 0.0 || self.extinction < 0.0 || self.scattering < 0.0 =>
+                "density_scale, extinction, and scattering must be >= 0".to_string(),
+            self.absorption < 0.0 || self.soot_absorption < 0.0 || self.fire_glow < 0.0 =>
+                "absorption, soot_absorption, and fire_glow must be >= 0".to_string(),
+            !(-0.99..=0.99).contains(&self.phase_g) =>
+                "phase_g must be in [-0.99, 0.99]".to_string(),
+            self.step_size < 0.0 || self.shadow_step_size < 0.0 =>
+                "step sizes must be >= 0".to_string(),
+            self.max_steps == 0 || self.shadow_steps == 0 =>
+                "max_steps and shadow_steps must be >= 1".to_string(),
+            !(0.0..=1.0).contains(&self.jitter_strength) =>
+                "jitter_strength must be in [0, 1]".to_string(),
         }
         for (name, color) in [
             ("thin_color", self.thin_color),
             ("dense_color", self.dense_color),
         ] {
-            for (axis, value) in color.iter().enumerate() {
-                if !value.is_finite() || *value < 0.0 {
-                    return Err(format!("{name}[{axis}] must be finite and >= 0"));
-                }
-            }
+            reject_if!(for (axis, value) in color.iter().enumerate();
+                !value.is_finite() || *value < 0.0 =>
+                    format!("{name}[{axis}] must be finite and >= 0"));
         }
         Ok(())
     }
@@ -385,11 +282,7 @@ impl SmokeVolume {
     }
 
     pub fn grid_coord_from_world(&self, position: [f32; 3]) -> [f32; 3] {
-        [
-            (position[0] - self.config.origin[0]) / self.config.voxel_size[0] - 0.5,
-            (position[1] - self.config.origin[1]) / self.config.voxel_size[1] - 0.5,
-            (position[2] - self.config.origin[2]) / self.config.voxel_size[2] - 0.5,
-        ]
+        [0, 1, 2].map(|i| (position[i] - self.config.origin[i]) / self.config.voxel_size[i] - 0.5)
     }
 
     pub fn bounds_min(&self) -> [f32; 3] {
@@ -419,45 +312,27 @@ impl SmokeVolume {
     pub fn active_brick_count(&self) -> usize {
         let [nx, ny, nz] = self.config.dims;
         let [bx, by, bz] = self.config.brick_size;
-        let bricks_x = nx.div_ceil(bx);
-        let bricks_y = ny.div_ceil(by);
-        let bricks_z = nz.div_ceil(bz);
+        let brick_dims = [nx.div_ceil(bx), ny.div_ceil(by), nz.div_ceil(bz)];
         let threshold = self.config.sparse_threshold;
-        let mut active = 0;
-
-        for brick_z in 0..bricks_z {
-            for brick_y in 0..bricks_y {
-                for brick_x in 0..bricks_x {
-                    let x0 = brick_x * bx;
-                    let y0 = brick_y * by;
-                    let z0 = brick_z * bz;
-                    let x1 = (x0 + bx).min(nx);
-                    let y1 = (y0 + by).min(ny);
-                    let z1 = (z0 + bz).min(nz);
-                    let mut brick_active = false;
-                    'cells: for z in z0..z1 {
-                        for y in y0..y1 {
-                            for x in x0..x1 {
-                                let idx = self.index(x, y, z);
-                                if self.density[idx].abs() > threshold
-                                    || self.temperature[idx].abs() > threshold
-                                    || self.fuel[idx].abs() > threshold
-                                    || self.soot[idx].abs() > threshold
-                                    || self.emission_rate[idx].abs() > threshold
-                                {
-                                    brick_active = true;
-                                    break 'cells;
-                                }
-                            }
-                        }
-                    }
-                    if brick_active {
-                        active += 1;
-                    }
-                }
-            }
-        }
-        active
+        cells_in_box([0; 3], brick_dims)
+            .filter(|&(bx_index, by_index, bz_index)| {
+                let x = bx_index * bx;
+                let y = by_index * by;
+                let z = bz_index * bz;
+                cells_in_box(
+                    [x, y, z],
+                    [(x + bx).min(nx), (y + by).min(ny), (z + bz).min(nz)],
+                )
+                .any(|(x, y, z)| {
+                    let idx = self.index(x, y, z);
+                    self.density[idx].abs() > threshold
+                        || self.temperature[idx].abs() > threshold
+                        || self.fuel[idx].abs() > threshold
+                        || self.soot[idx].abs() > threshold
+                        || self.emission_rate[idx].abs() > threshold
+                })
+            })
+            .count()
     }
 
     pub fn memory_report(&self) -> SmokeMemoryReport {
@@ -488,37 +363,31 @@ impl SmokeVolume {
     }
 
     pub fn set_density(&mut self, density: Vec<f32>) -> Result<(), String> {
-        if density.len() != self.voxel_count() {
-            return Err(format!(
+        reject_if! {
+            density.len() != self.voxel_count() => format!(
                 "density length {} does not match voxel_count {}",
                 density.len(),
                 self.voxel_count()
-            ));
-        }
-        if density.iter().any(|v| !v.is_finite()) {
-            return Err("density contains non-finite values".to_string());
+            ),
+            density.iter().any(|v| !v.is_finite()) =>
+                "density contains non-finite values".to_string(),
         }
         self.density = density;
         for (age, d) in self.particle_age.iter_mut().zip(self.density.iter()) {
-            *age = if *d > self.config.sparse_threshold {
-                0.0
-            } else {
-                -1.0
-            };
+            *age = select_value!(*d > self.config.sparse_threshold => 0.0; otherwise -1.0);
         }
         Ok(())
     }
 
     pub fn set_velocity(&mut self, velocity: Vec<f32>) -> Result<(), String> {
-        if velocity.len() != self.voxel_count() * 3 {
-            return Err(format!(
+        reject_if! {
+            velocity.len() != self.voxel_count() * 3 => format!(
                 "velocity length {} does not match voxel_count*3 {}",
                 velocity.len(),
                 self.voxel_count() * 3
-            ));
-        }
-        if velocity.iter().any(|v| !v.is_finite()) {
-            return Err("velocity contains non-finite values".to_string());
+            ),
+            velocity.iter().any(|v| !v.is_finite()) =>
+                "velocity contains non-finite values".to_string(),
         }
         self.velocity = velocity;
         Ok(())
