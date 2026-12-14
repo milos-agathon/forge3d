@@ -235,16 +235,35 @@ def test_gpu_runs_share_one_queued_group_and_prs_stay_cancellable(workflows):
     if ACCEPT_LEGACY_RELEASE_WORKFLOW and "gpu-lease" not in workflows["ci.yml"]["jobs"]:
         return
     ci = workflows["ci.yml"]["concurrency"]
-    assert f"&& '{gr.GPU_GROUP}' ||" in ci["group"]
-    assert "github.event_name == 'schedule'" in ci["group"].split(gr.GPU_GROUP)[0]
-    assert "inputs.scope != 'core'" in ci["group"].split(gr.GPU_GROUP)[0]
-    assert ci["queue"] == "max"
+    assert "queue" not in ci, "Workflow-level cancellable concurrency cannot combine with queue: max"
+    assert gr.GPU_GROUP not in ci["group"], "GPU lock belongs on GPU jobs, not the whole workflow"
     # Only PRs and hosted core dispatches cancel; a GPU run is never cancelled by a newer one.
     assert ci["cancel-in-progress"] == (
         "${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'core') }}")
     assert "format('pr-{0}', github.event.pull_request.number)" in ci["group"]
+    expected_gpu_lock = {"group": gr.GPU_GROUP, "cancel-in-progress": "false", "queue": "max"}
+    jobs = workflows["ci.yml"]["jobs"]
+    gpu_jobs = [name for name, job in jobs.items() if _uses_self_hosted(job, workflows)]
+    assert gpu_jobs
+    for name in gpu_jobs:
+        assert jobs[name].get("concurrency") == expected_gpu_lock, (
+            f"{name} must hold the queued {gr.GPU_GROUP} lock without cancellation"
+        )
     cert = workflows["certificate-refresh.yml"]["concurrency"]
-    assert cert == {"group": gr.GPU_GROUP, "cancel-in-progress": "false", "queue": "max"}
+    assert cert == expected_gpu_lock
+
+
+def test_queue_max_never_combines_with_cancellable_concurrency(workflows):
+    for name, data in workflows.items():
+        blocks = [("workflow", data.get("concurrency"))] + [
+            (f"job {job_name}", job.get("concurrency"))
+            for job_name, job in data.get("jobs", {}).items()
+        ]
+        for label, block in blocks:
+            if isinstance(block, dict) and "queue" in block:
+                assert block.get("cancel-in-progress") == "false", (
+                    f"{name} ({label}) combines queue with cancellable concurrency"
+                )
 
 
 def test_reusable_children_never_take_the_caller_lock(workflows):

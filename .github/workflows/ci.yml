@@ -30,17 +30,15 @@ permissions:
   contents: read
   pull-requests: read
 
-# Runs that can reach the single NVIDIA runner (schedules and non-core manual
-# acceptance) share one repository-wide group with certificate-refresh.yml, so
-# they execute one at a time across refs; queue: max keeps a pending release
-# candidate from being evicted by a later nightly. The lock is held here, at the
-# caller, so the reusable children never wait on their own parent. Pull
-# requests and hosted core dispatches keep their own cancellable groups. Release
+# Pull requests and hosted core dispatches stay cancellable per PR/ref without
+# queue: max (GitHub rejects queue: max with cancel-in-progress: true). The
+# shared forge3d-nvidia-gpu lock lives on each GPU job below (with
+# cancel-in-progress: false and queue: max), so hosted work does not hold the
+# GPU lock and reusable children never wait on their own caller. Release
 # priority comes from the reservation evaluated by gpu-reservation below.
 concurrency:
-  group: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope != 'core')) && 'forge3d-nvidia-gpu' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.ref_name) || format('run-{0}', github.run_id)) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.ref_name) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'core') }}
-  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -1200,6 +1198,10 @@ jobs:
 
   test-python-full-windows:
     name: Python Full Matrix (Windows)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, prepare-lfs-fixtures, build-vtpack-fixture, gpu-lease]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     uses: ./.github/workflows/test-python-wheel.yml
@@ -1541,6 +1543,10 @@ jobs:
 
   test-golden-images-nvidia:
     name: Visual Goldens (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     # Candidate acceptance proves physical pixels without exposing production
     # signing material to branch code. Signed certificate rotation remains the
     # protected main-only responsibility of certificate-refresh.yml.
@@ -2115,6 +2121,10 @@ jobs:
   # then pass the independent exact-SHA evidence verifier.
   test-substratia-gpu-nvidia:
     name: SUBSTRATIA Physical GPU (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -2237,6 +2247,10 @@ jobs:
   # ============================================================================
   test-m06-full-geospatial-viewer:
     name: M-06 Full Geospatial Viewer (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -2515,6 +2529,10 @@ jobs:
   # ============================================================================
   test-f3dz-gpu:
     name: F3DZ Codec (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -2648,6 +2666,10 @@ jobs:
   # ============================================================================
   test-anamnesis-portability-seed:
     name: ANAMNESIS Physical Seed (Windows Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -2735,6 +2757,10 @@ jobs:
 
   test-anamnesis-portability:
     name: ANAMNESIS Physical Consume (Windows Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, test-anamnesis-portability-seed, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -2838,6 +2864,10 @@ jobs:
   # ============================================================================
   test-anamnesis-production:
     name: ANAMNESIS 600-frame Production (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -2940,6 +2970,10 @@ jobs:
   # leaves a successful 600-frame execution untouched.
   test-anamnesis-restoration:
     name: ANAMNESIS GPU Restoration (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -3055,6 +3089,10 @@ jobs:
 
   test-anamnesis-hermeticity:
     name: ANAMNESIS Native Inputs and Public Scenes (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -3186,6 +3224,10 @@ jobs:
   # ============================================================================
   test-tessella-gpu:
     name: TESSELLA Out-of-Core Terrain (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -3367,6 +3409,10 @@ jobs:
   # ============================================================================
   test-helios-gpu:
     name: HELIOS (NVIDIA DX12 + Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths, test-helios-rust-conservative, gpu-lease]
     if: >-
       (github.event_name == 'workflow_dispatch' &&
@@ -3499,6 +3545,10 @@ jobs:
   # ============================================================================
   test-nephele-gpu:
     name: NEPHELE (NVIDIA Vulkan)
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-windows, terrain-golden-paths, prepare-lfs-fixtures, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
@@ -3679,6 +3729,10 @@ jobs:
   # ============================================================================
   determinism-render:
     name: Hosted Render Determinism
+    concurrency:
+      group: forge3d-nvidia-gpu
+      cancel-in-progress: false
+      queue: max
     needs: [build-wheel-linux, build-wheel-windows, build-wheel-macos, terrain-golden-paths, gpu-lease]
     if: >-
       github.event_name == 'schedule' ||
