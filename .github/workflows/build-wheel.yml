@@ -46,6 +46,20 @@ jobs:
           EXPECTED_HEAD: ${{ inputs.ref }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
 
+      - name: Pin wheel build provenance to the built commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: |
+          if [[ $(git rev-parse --verify HEAD) != "$RELEASE_SHA" ]]; then
+            echo '::error::The wheel checkout differs from the requested commit.'
+            exit 1
+          fi
+          # build.rs reads GITHUB_SHA; pin it so a release bundle built here
+          # embeds exactly the commit it was accepted at.
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' \
+            "$RELEASE_SHA" > .forge3d-release-cargo.toml
+
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
@@ -55,7 +69,7 @@ jobs:
           # Keep candidate and release builds on the reviewed full-CI toolchain.
           rust-toolchain: '1.97.1'
           target: ${{ inputs.target }}
-          args: ${{ inputs.maturin_args }}
+          args: ${{ inputs.maturin_args }} --config .forge3d-release-cargo.toml
           manylinux: ${{ inputs.manylinux }}
 
       - name: Upload wheel artifact
@@ -64,4 +78,5 @@ jobs:
           name: ${{ inputs.artifact }}
           path: dist/*.whl
           if-no-files-found: error
+          # Release bundles are copied into their own seven-day artifact.
           retention-days: 1

@@ -234,9 +234,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: actions/setup-python@v5
+      - name: Isolate job Python
+        uses: ./.github/actions/isolated-python
         with:
           python-version: '3.11'
+          leg: single
       - uses: actions/download-artifact@v4
         with:
           name: wheels-windows
@@ -247,6 +249,11 @@ jobs:
           python scripts/install_compatible_wheel.py dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install numpy
+          exit $LASTEXITCODE
+      - name: Verify isolated Python before expensive work
+        shell: pwsh
+        run: |
+          python scripts/ci_isolated_python.py verify --module numpy --module forge3d --expect-sha '${{ inputs.ref }}'
           exit $LASTEXITCODE
       - name: Initialize NVIDIA determinism evidence
         shell: pwsh

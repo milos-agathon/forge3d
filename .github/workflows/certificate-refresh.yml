@@ -12,9 +12,11 @@ on:
 permissions:
   contents: read
 
+# Shares the NVIDIA runner lock with GPU-consuming ci.yml runs.
 concurrency:
-  group: certificate-refresh-production
+  group: forge3d-nvidia-gpu
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build-wheel-windows:
@@ -40,7 +42,6 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN: '1'
-      FORGE3D_CERT_SIGNING_KEY: ${{ secrets.FORGE3D_CERT_SIGNING_KEY }}
       FORGE3D_REQUIRE_PRODUCTION_SIGNING: '1'
       FORGE3D_NO_BOOTSTRAP: '1'
 
@@ -48,6 +49,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+
+      - name: Isolate job Python
+        uses: ./.github/actions/isolated-python
+        with:
+          python-version: '3.11'
+          leg: single
 
       - name: Prove exact-head checkout
         shell: pwsh
@@ -67,16 +74,29 @@ jobs:
         shell: pwsh
         run: |
           python scripts/install_compatible_wheel.py dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install pytest numpy pyproj pillow
+          exit $LASTEXITCODE
 
+      - name: Verify isolated Python before signing work
+        shell: pwsh
+        run: |
+          python scripts/ci_isolated_python.py verify --module numpy --module forge3d --expect-sha '${{ github.sha }}'
+          exit $LASTEXITCODE
+
+      # The signing key is visible only to the two steps that need it, never to
+      # dependency installation or other third-party code paths.
       - name: Require production signing and physical NVIDIA Vulkan
         shell: pwsh
+        env:
+          FORGE3D_CERT_SIGNING_KEY: ${{ secrets.FORGE3D_CERT_SIGNING_KEY }}
         run: |
           if (-not $env:FORGE3D_CERT_SIGNING_KEY) { throw 'missing production signing key' }
           python scripts/terrain_ci_probe.py --mode terrain --require-nvidia-vulkan --json "$env:RUNNER_TEMP/certificate-refresh-adapter.json"
 
       - name: Render and sign the recipe catalog
         env:
+          FORGE3D_CERT_SIGNING_KEY: ${{ secrets.FORGE3D_CERT_SIGNING_KEY }}
           FORGE3D_RUN_TERRAIN_GOLDENS: '1'
           FORGE3D_UPDATE_RECIPE_CERTIFICATES: '1'
         run: python -m pytest tests/test_recipe_goldens.py::test_recipe_goldens_render_and_match -v --tb=short
