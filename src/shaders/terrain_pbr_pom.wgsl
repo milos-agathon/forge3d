@@ -1945,10 +1945,13 @@ fn sample_shadow_pcf_terrain(
 fn normalize_for_shadow(world_pos: vec3<f32>, tex_coord: vec2<f32>) -> vec3<f32> {
     let camera_mode = u32(u_terrain.camera_mode_params.x);
     let h_exag = u_terrain.spacing_h_exag.z;
-    if (camera_mode != 0u) {
+    if (camera_mode == 1u || camera_mode == 2u) {
         // MESH MODE: the interpolated vertex position is the visible surface.
         // The shadow slab is centred on zero for Z-up and absolute for Y-up,
         // exactly as `terrain_shadow_depth.wgsl::vs_shadow` builds it.
+        // Clipmap mode (camera_mode == 3u) falls through to the LOD-0 bilinear
+        // heightfield reconstruction below so its receiver matches the 1024x1024
+        // heightfield caster without LOD-morph or skirt self-shadowing.
         let h_center = det_barrier((u_shading.clamp0.x + u_shading.clamp0.y) * 0.5);
         return select(
             vec3<f32>(world_pos.x, world_pos.y, world_pos.z - det_barrier(h_center * h_exag)),
