@@ -73,9 +73,13 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/setup-python@v5
+      # Self-hosted legs share a persistent machine: every leg gets a fresh
+      # virtual environment keyed by run, attempt, job and matrix leg.
+      - name: Isolate job Python
+        uses: ./.github/actions/isolated-python
         with:
           python-version: ${{ matrix.python-version }}
+          leg: ${{ matrix.python-version }}-${{ matrix.shard }}-${{ matrix.macos-part }}
 
       # The full Python suite also invokes Cargo for its Unicode and VT-store
       # contracts. Use the same reviewed compiler as the Rust acceptance lane.
@@ -211,6 +215,9 @@ jobs:
         if: inputs.test_mode == 'full' && runner.os == 'Linux'
         run: sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
 
+      - name: Verify isolated Python before expensive tests
+        run: python scripts/ci_isolated_python.py verify --module numpy --module forge3d --expect-sha ${{ inputs.ref }}
+
       - name: Require physical NVIDIA Vulkan terrain adapter
         if: inputs.physical_windows_gpu
         shell: pwsh
@@ -320,7 +327,8 @@ jobs:
           ${{ steps.physical-test-routing.outputs.args }}
           ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
-          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
+          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0} --forge3d-shard-weights=tests/ci_shard_weights.json', steps.python-shard.outputs.shard) || '' }}
+          ${{ inputs.physical_windows_gpu && vars.FORGE3D_HOSTED_SPLIT == '1' && '--forge3d-route=physical' || '' }}
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
@@ -344,6 +352,263 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # P1.4: reviewed CPU-only nodes (tests/ci_hosted_allowlist.json) on hosted
+  # Windows with the same wheel, fixtures and Python versions. Runs only when
+  # FORGE3D_HOSTED_SPLIT is '1'; the shard plugin also refuses to route until the
+  # allowlist records two equivalent runs with less physical time.
+  test-hosted-split:
+    if: inputs.test_mode == 'full' && inputs.physical_windows_gpu && vars.FORGE3D_HOSTED_SPLIT == '1'
+    name: Python full hosted CPU split (${{ inputs.runner }}, ${{ matrix.python-version }})
+    runs-on: ${{ inputs.runner }}
+    # The owner-approved hosted allowance.
+    timeout-minutes: 45
+    env:
+      # Self-hosted runners must use declared dependencies, not user packages.
+      PYTHONNOUSERSITE: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJSON(inputs.python_versions) }}
+        shard: ['1-of-1']
+        macos-part: [0]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # Self-hosted legs share a persistent machine: every leg gets a fresh
+      # virtual environment keyed by run, attempt, job and matrix leg.
+      - name: Isolate job Python
+        uses: ./.github/actions/isolated-python
+        with:
+          python-version: ${{ matrix.python-version }}
+          leg: ${{ matrix.python-version }}-${{ matrix.shard }}-${{ matrix.macos-part }}
+
+      # The full Python suite also invokes Cargo for its Unicode and VT-store
+      # contracts. Use the same reviewed compiler as the Rust acceptance lane.
+      - name: Install reviewed Rust toolchain for full-suite subprocesses
+        if: inputs.test_mode == 'full' && runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt
+
+      # The physical runner's bash resolves to WSL, which cannot open the
+      # Windows script path passed by composite actions. Use native PowerShell.
+      - name: Install reviewed Rust toolchain for Windows full-suite subprocesses
+        if: inputs.test_mode == 'full' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          'RUSTUP_TOOLCHAIN=1.97.1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          rustup run 1.97.1 rustfmt --version
+          exit $LASTEXITCODE
+
+      - name: Prove exact-head checkout
+        shell: python
+        env:
+          EXPECTED_HEAD: ${{ inputs.ref }}
+        run: |
+          import os
+          import subprocess
+          actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          expected = os.environ["EXPECTED_HEAD"]
+          if actual != expected:
+              raise SystemExit(f"Checkout mismatch: expected {expected}, got {actual}")
+
+      - name: Download exact VT-store fixture tool
+        if: inputs.prebuilt_vtpack
+        uses: actions/download-artifact@v4
+        with:
+          name: vtpack-fixture-${{ runner.os }}-${{ inputs.ref }}
+          path: ci-fixture-tools/
+
+      - name: Set the prebuilt VT-store fixture tool path
+        if: inputs.prebuilt_vtpack
+        shell: python
+        run: |
+          import os
+          import stat
+          from pathlib import Path
+
+          name = "forge3d-vtpack.exe" if os.name == "nt" else "forge3d-vtpack"
+          tool = (Path("ci-fixture-tools") / name).resolve(strict=True)
+          if not tool.is_file():
+              raise SystemExit(f"Expected a fixture executable at {tool}")
+          if os.name != "nt":
+              tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+              env.write(f"FORGE3D_TEST_VTPACK={tool}\n")
+
+      - name: Download exact platform wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.wheel_artifact }}
+          path: dist/
+
+      - name: Install wheel and compatibility dependencies
+        if: inputs.test_mode == 'compatibility'
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          subprocess.check_call([sys.executable, "scripts/install_compatible_wheel.py", "dist"])
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "pytest", "numpy"])
+
+      - name: Install wheel and full-suite dependencies
+        if: inputs.test_mode == 'full'
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          subprocess.check_call([sys.executable, "scripts/install_compatible_wheel.py", "dist"])
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "pytest", "pyyaml", "numpy", "pillow", "mypy", "pyproj", "rasterio"])
+
+      - name: Install DEM repair test dependency
+        if: inputs.test_mode == 'full'
+        run: python -m pip install scipy
+
+      - name: Install vector-overlay test dependency
+        if: inputs.test_mode == 'full'
+        run: python -m pip install shapely
+
+      - name: Install Windows timezone data
+        if: inputs.test_mode == 'full' && runner.os == 'Windows'
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "tzdata"])
+
+      - name: Install system fonts
+        if: inputs.test_mode == 'full' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+
+      - name: Install Vulkan runtime for native constructor tests
+        if: inputs.test_mode == 'full' && runner.os == 'Linux'
+        run: sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+
+      - name: Verify isolated Python before expensive tests
+        run: python scripts/ci_isolated_python.py verify --module numpy --module forge3d --expect-sha ${{ inputs.ref }}
+
+      - name: Run compatibility smoke
+        if: inputs.test_mode == 'compatibility'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: >-
+          python -m pytest
+          tests/test_install_smoke.py
+          tests/test_license.py
+          tests/test_api_contracts.py
+          -v --tb=short
+
+      - name: Record D02 physical-test deselection
+        if: inputs.test_mode == 'full' && runner.os != 'macOS'
+        run: >-
+          python -c "import os; from pathlib import Path; reason = 'D02: Linux/Windows Python matrices deselect tests/test_raster_styles_gpu.py (three physical cases); required NVIDIA Vulkan acceptance runs all three with zero skips and unchanged physical/pixel assertions.'; print('::notice::' + reason); Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write(reason + '\n')"
+
+      - name: Route physical-only tests on nonphysical Python runners
+        id: physical-test-routing
+        if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          cinema = "tests/test_cinema_solver.py"
+          mapscene = (
+              "tests/test_mapscene_buildings.py",
+              "tests/test_mapscene_building_anchoring.py",
+              "tests/test_mapscene_furniture.py",
+              "tests/test_mapscene_render_png.py",
+              "tests/test_mapscene_screen_space_settings.py",
+          )
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              args = " ".join(f"--deselect={path}" for path in (cinema, *mapscene))
+              print(f"args={args}", file=output)
+
+          reasons = (
+              f"AUTOCHIRON: {cinema} (44 cases) runs in required NVIDIA Vulkan acceptance with zero skips and unchanged safety, framing, motion and replay assertions.",
+              f"MapScene: {', '.join(mapscene)} run in required NVIDIA Vulkan acceptance with zero skips and unchanged assertions.",
+          )
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              for reason in reasons:
+                  print("::notice::" + reason)
+                  print(reason, file=summary)
+
+      - name: Route approved NVIDIA-only Python cases on hosted Linux and macOS
+        id: approved-nvidia-routing
+        if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu && (runner.os == 'Linux' || runner.os == 'macOS')
+        shell: python
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          import os
+          from pathlib import Path
+          from scripts.ci_required_nvidia_python import REQUIRED_CASES
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              args = " ".join(f"--deselect={path}" for path in REQUIRED_CASES)
+              print(f"args={args}", file=output)
+          reason = f"{sum(REQUIRED_CASES.values())} physical Python cases run in the required NVIDIA Vulkan job with unchanged assertions and zero skips."
+          print("::notice::" + reason)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              print(reason, file=summary)
+
+      - name: Resolve full Python shard
+        id: python-shard
+        if: inputs.test_mode == 'full' && matrix.shard != 'all'
+        shell: python
+        env:
+          PYTHON_SHARD: ${{ matrix.shard }}
+          MACOS_PART: ${{ matrix.macos-part }}
+        run: |
+          import os
+          from pathlib import Path
+
+          shard = os.environ["PYTHON_SHARD"]
+          part = int(os.environ["MACOS_PART"])
+          if part:
+              index, count = map(int, shard.split("-of-"))
+              shard = f"{index + (part - 1) * count}-of-{count * 2}"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"shard={shard}", file=output)
+
+      - name: Run full default Python lane
+        if: inputs.test_mode == 'full'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: >-
+          python scripts/ci_pytest_lane.py --profile full -v --tb=short
+          --durations=30 -rs --junitxml=python-full-junit.xml
+          ${{ steps.physical-test-routing.outputs.args }}
+          ${{ steps.approved-nvidia-routing.outputs.args }}
+          ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
+          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0} --forge3d-shard-weights=tests/ci_shard_weights.json', steps.python-shard.outputs.shard) || '' }}
+          --forge3d-route=hosted
+
+      - name: Record full Python timings and explicit skips
+        if: always() && inputs.test_mode == 'full'
+        run: python scripts/summarize_python_lane.py python-full-junit.xml
+
+      - name: Upload full Python timing and skip evidence
+        if: always() && inputs.test_mode == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-full-split-hosted-${{ runner.os }}-${{ matrix.python-version }}
+          path: python-full-junit.xml
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Upload Python collection receipt
+        if: always() && inputs.test_mode == 'full' && matrix.shard != 'all'
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-full-split-hosted-${{ runner.os }}-${{ matrix.python-version }}-collection
+          path: python-full-shard.json
+          if-no-files-found: error
+          retention-days: 1
+
   verify-hosted-full-shards:
     name: ${{ inputs.physical_windows_gpu && 'Verify complete physical Python coverage' || 'Verify complete hosted Python coverage' }}
     if: inputs.test_mode == 'full' && (inputs.physical_windows_gpu || startsWith(inputs.runner, 'ubuntu-') || startsWith(inputs.runner, 'macos-'))
@@ -362,3 +627,26 @@ jobs:
         env:
           PYTHON_VERSIONS: ${{ inputs.python_versions }}
         run: python scripts/ci_pytest_shards.py python-full-shards "$PYTHON_VERSIONS"
+
+  verify-hosted-split:
+    name: Verify hosted/physical Python split
+    if: ${{ !cancelled() && inputs.test_mode == 'full' && inputs.physical_windows_gpu && vars.FORGE3D_HOSTED_SPLIT == '1' }}
+    needs: [test, test-hosted-split]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-full-Windows-*-*-of-*
+          path: python-split
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-full-split-hosted-Windows-*
+          path: python-split
+      - name: Verify the routes are disjoint and cover the reference inventory
+        env:
+          PYTHON_VERSIONS: ${{ inputs.python_versions }}
+        run: python scripts/ci_pytest_shards.py split python-split "$PYTHON_VERSIONS"
