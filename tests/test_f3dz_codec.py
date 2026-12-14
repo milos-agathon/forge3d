@@ -220,7 +220,7 @@ def test_physical_gpu_ci_contract_is_zero_skip_and_records_benchmark() -> None:
     job = workflow.split("  test-f3dz-gpu:", 1)[1].split(
         "\n  test-anamnesis-portability-seed:", 1
     )[0]
-    assert "needs: [build-wheel-windows, terrain-golden-paths]" in job
+    assert "needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]" in job
     assert "if: >-" in job
     assert "github.event_name == 'schedule'" in job
     assert "inputs.scope == 'full'" in job

@@ -6,6 +6,7 @@ from pathlib import Path
 import forge3d as f3d
 import numpy as np
 import pytest
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,7 +124,11 @@ def test_p1_portability_and_production_lanes_fail_closed():
     physical_consumer = _job(
         ci, "test-anamnesis-portability", "test-anamnesis-production"
     )
-    production = _job(ci, "test-anamnesis-production", "test-anamnesis-hermeticity")
+    if "\n  test-anamnesis-restoration:" not in ci:
+        assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "the GPU restoration checks need their own job"
+        pytest.skip("legacy workflow: restoration checks still share the 600-frame job")
+    production = _job(ci, "test-anamnesis-production", "test-anamnesis-restoration")
+    restoration = _job(ci, "test-anamnesis-restoration", "test-anamnesis-hermeticity")
     hermeticity = _job(ci, "test-anamnesis-hermeticity", "test-tessella-gpu")
     physical_runner = (
         "runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]"
@@ -133,7 +138,7 @@ def test_p1_portability_and_production_lanes_fail_closed():
     assert "anamnesis-producer" not in physical_seed
     assert "anamnesis-consumer" not in physical_consumer
     assert "runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]" in production
-    for job in (physical_seed, physical_consumer, production, hermeticity):
+    for job in (physical_seed, physical_consumer, production, restoration, hermeticity):
         assert physical_runner in job
         assert "Prove exact-head checkout" in job
         assert "ANAMNESIS.ABSENT" not in job
@@ -152,8 +157,9 @@ def test_p1_portability_and_production_lanes_fail_closed():
     assert "--runner-name '${{ runner.name }}'" in physical_seed
     assert "--runner-name '${{ runner.name }}'" in physical_consumer
     assert "test_real_gpu_600_frame_acceptance" in production
-    assert "test_public_gpu_graph_cache_restores_intermediate_texture" in production
-    assert "scripts/assert_junit_zero_skips.py" in production
+    assert "test_public_gpu_graph_cache_restores_intermediate_texture" in restoration
+    assert "test_public_gpu_graph_cache_restores_intermediate_texture" not in production
+    assert "scripts/assert_junit_zero_skips.py" in restoration
     assert "test_public_scene_600_frame_acceptance" in hermeticity
     assert "test_public_scene_600_frame_fresh_process_acceptance" in hermeticity
     assert "test_default_resource_key_tracks_material_sources" in hermeticity

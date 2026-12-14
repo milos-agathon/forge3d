@@ -17,6 +17,16 @@ ROOT = Path(
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 
+
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW  # noqa: E402
+
+
+def _gpu_needs_line(needs: str, job: str) -> bool:
+    """GPU jobs also need the release-reservation lease (legacy form only during migration)."""
+    if f"needs: [{needs}, gpu-lease]" in job:
+        return True
+    return ACCEPT_LEGACY_RELEASE_WORKFLOW and f"needs: [{needs}]" in job
+
 def _workflow() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
@@ -156,7 +166,7 @@ def test_python_nvidia_golden_and_m06_use_only_their_fixtures() -> None:
         assert "restore_lfs:" not in workflow.split(f"  {smoke_job}:", 1)[1].split(
             "\n\n", 1
         )[0]
-    assert "needs: [build-wheel-windows, terrain-golden-paths]" in golden_job
+    assert _gpu_needs_line("build-wheel-windows, terrain-golden-paths", golden_job)
     assert "prepare-lfs-fixtures" not in golden_job
     assert "lfs-fixture-bundles" not in golden_job
     assert "python-tiffs.zip" not in golden_job
@@ -195,7 +205,7 @@ def test_python_nvidia_golden_and_m06_use_only_their_fixtures() -> None:
     assert "FORGE3D_RUN_OBLIQUA_GPU: '1'" in golden_job
     assert "name: Upload OBLIQUA artifacts\n        if: always()" in golden_job
 
-    assert "needs: [build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths]" in m06_job
+    assert _gpu_needs_line("build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths", m06_job)
     assert "m06-dem.zip" in m06_job
     assert "python-tiffs.zip" not in m06_job
     assert "Get-PSDrive -PSProvider FileSystem" in m06_job
@@ -266,7 +276,7 @@ def test_m06_path_filter_and_aggregator_contract() -> None:
     m06_job = workflow.split("  test-m06-full-geospatial-viewer:", 1)[1].split(
         "\n  # ============================================================================\n  # COMPENDIUM F3DZ", 1
     )[0]
-    assert "needs: [build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths]" in m06_job
+    assert _gpu_needs_line("build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths", m06_job)
     assert "if: >-" in m06_job
     for clause in (
         "github.event_name == 'schedule'",

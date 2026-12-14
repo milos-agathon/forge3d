@@ -1,0 +1,45 @@
+name: Isolated job Python
+description: >-
+  Select the intended interpreter, then create a fresh virtual environment under
+  the runner temp directory keyed by run, attempt, job and matrix leg. Later
+  steps resolve python and pip to that environment; user site-packages are
+  excluded. Run after actions/checkout so the helper script is available.
+inputs:
+  python-version:
+    description: Interpreter version passed to actions/setup-python.
+    required: true
+  leg:
+    description: Matrix leg label that keeps parallel or repeated legs apart.
+    required: false
+    default: single
+outputs:
+  python:
+    description: Absolute path of the isolated interpreter.
+    value: ${{ steps.create.outputs.python }}
+  receipt:
+    description: JSON receipt with interpreter and module paths.
+    value: ${{ steps.create.outputs.receipt }}
+runs:
+  using: composite
+  steps:
+    - name: Select the intended interpreter
+      id: setup
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        update-environment: false
+    - name: Create the per-job virtual environment
+      id: create
+      shell: pwsh
+      env:
+        BASE_PYTHON: ${{ steps.setup.outputs.python-path }}
+        ISOLATION_KEY: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ inputs.leg }}
+        PYTHONNOUSERSITE: '1'
+      run: |
+        $receipt = Join-Path $env:RUNNER_TEMP "isolated-python-$env:ISOLATION_KEY.json"
+        & $env:BASE_PYTHON -I "$env:GITHUB_WORKSPACE/scripts/ci_isolated_python.py" create `
+          --base-python $env:BASE_PYTHON --root $env:RUNNER_TEMP --key $env:ISOLATION_KEY --receipt $receipt
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $python = (Get-Content $receipt -Raw | ConvertFrom-Json).python
+        "python=$python" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "receipt=$receipt" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append

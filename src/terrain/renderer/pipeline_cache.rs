@@ -245,7 +245,21 @@ impl TerrainScene {
         include_aov_depth: bool,
         include_orbis_probe: bool,
     ) -> String {
-        let mut source = select_value!(Self::terrain_atlas_is_bindless(device) =>
+        Self::assemble_terrain_source(
+            Self::terrain_atlas_is_bindless(device),
+            include_aov_depth,
+            include_orbis_probe,
+        )
+    }
+
+    /// Device-free half of [`Self::preprocess_terrain_shader_with_orbis`]:
+    /// the production assembly for one atlas variant.
+    pub(super) fn assemble_terrain_source(
+        bindless: bool,
+        include_aov_depth: bool,
+        include_orbis_probe: bool,
+    ) -> String {
+        let mut source = select_value!(bindless =>
             crate::shader_sources::terrain_bindless(); otherwise crate::shader_sources::terrain());
 
         if !include_orbis_probe {
@@ -763,6 +777,45 @@ impl TerrainScene {
             },
         ))
     }
+}
+
+/// Production sources of the shader labels that committed recipe certificates
+/// record, assembled without a device. A label lists every source a supported
+/// adapter can compile: the bindless and single-atlas variants of the terrain
+/// modules. The release drift check compares their hashes with the committed
+/// certificates before any physical acceptance starts.
+pub(crate) fn certificate_shader_sources() -> Result<Vec<(&'static str, Vec<String>)>> {
+    let variants = |include_aov_depth: bool| -> Vec<String> {
+        [true, false]
+            .into_iter()
+            .map(|bindless| TerrainScene::assemble_terrain_source(bindless, include_aov_depth, false))
+            .collect()
+    };
+    let general = variants(false)
+        .into_iter()
+        .map(|source| ForwardShader::General.specialize(source))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(vec![
+        (ForwardShader::General.label(), general),
+        ("terrain_pbr_pom.clipmap.shader", variants(false)),
+        (super::aov::AOV_SHADER_LABELS[0], variants(true)),
+        ("terrain.shadow_depth.shader", vec![crate::shader_sources::terrain_shadow_depth()]),
+        ("ibl.precompute.shader.equirect", vec![crate::shader_sources::ibl_equirect()]),
+        ("ibl.precompute.shader.prefilter", vec![crate::shader_sources::ibl_prefilter()]),
+        ("ibl.precompute.shader.brdf", vec![crate::shader_sources::ibl_brdf()]),
+        (
+            "concordia.geometry.shader",
+            [true, false]
+                .into_iter()
+                .map(super::interactive::shaders::terrain_source)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ("concordia.atmosphere.shader", vec![super::interactive::shaders::atmosphere_source()?]),
+        (
+            "concordia.compose.shader",
+            vec![include_str!("../../shaders/concordia_compose.wgsl").to_string()],
+        ),
+    ])
 }
 
 #[cfg(test)]

@@ -21,32 +21,39 @@ def api_items(endpoint: str, key: str) -> list[dict]:
     return [item for page in pages for item in page[key]]
 
 
+def run_has_green_full_summary(repository: str, run: dict, sha: str) -> bool:
+    """True when this completed schedule/dispatch run has a green full-scope summary for sha."""
+    if (run.get("head_sha") != sha or run.get("status") != "completed"
+            or run.get("event") not in {"schedule", "workflow_dispatch"}):
+        return False
+    jobs = api_items(
+        f"repos/{repository}/actions/runs/{run['id']}/jobs?filter=latest&per_page={API_PAGE_SIZE}",
+        "jobs",
+    )
+    for job in jobs:
+        if (job.get("name") != SUMMARY_JOB or job.get("status") != "completed"
+                or job.get("conclusion") != "success" or job.get("head_sha") != sha):
+            continue
+        # Dispatch inputs are not exposed by the workflow-runs API. The
+        # summary's executed step name records the selected input instead.
+        if run["event"] == "workflow_dispatch" and not any(
+            step.get("name") == FULL_SCOPE_STEP
+            and step.get("status") == "completed"
+            and step.get("conclusion") == "success"
+            for step in job.get("steps", [])
+        ):
+            continue
+        return True
+    return False
+
+
 def find_green_full_run(repository: str, sha: str) -> dict | None:
     query = urlencode({"head_sha": sha, "status": "completed", "per_page": API_PAGE_SIZE})
     runs = api_items(
         f"repos/{repository}/actions/workflows/ci.yml/runs?{query}", "workflow_runs"
     )
     for run in runs:
-        if (run.get("head_sha") != sha or run.get("status") != "completed"
-                or run.get("event") not in {"schedule", "workflow_dispatch"}):
-            continue
-        jobs = api_items(
-            f"repos/{repository}/actions/runs/{run['id']}/jobs?filter=latest&per_page={API_PAGE_SIZE}",
-            "jobs",
-        )
-        for job in jobs:
-            if (job.get("name") != SUMMARY_JOB or job.get("status") != "completed"
-                    or job.get("conclusion") != "success" or job.get("head_sha") != sha):
-                continue
-            # Dispatch inputs are not exposed by the workflow-runs API. The
-            # summary's executed step name records the selected input instead.
-            if run["event"] == "workflow_dispatch" and not any(
-                step.get("name") == FULL_SCOPE_STEP
-                and step.get("status") == "completed"
-                and step.get("conclusion") == "success"
-                for step in job.get("steps", [])
-            ):
-                continue
+        if run_has_green_full_summary(repository, run, sha):
             return run
     return None
 

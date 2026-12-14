@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
 
 import forge3d as f3d
 from forge3d.anamnesis import render_sequence
@@ -52,6 +53,13 @@ def test_native_recompute_control_is_required_on_physical_gpu_ci():
         Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
     ).read_text(encoding="utf-8")
     production_job = workflow.split("  test-anamnesis-production:", 1)[1].split("\n  test-anamnesis-hermeticity:", 1)[0]
+    # The restoration checks run in their own job so a retry leaves the
+    # 600-frame execution untouched; each job keeps its own evidence.
+    if "\n  test-anamnesis-restoration:" not in production_job:
+        assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "the GPU restoration checks need their own job"
+        pytest.skip("legacy workflow: restoration checks still share the 600-frame job")
+    restoration_job = production_job.split("\n  test-anamnesis-restoration:", 1)[1]
+    production_job = production_job.split("\n  test-anamnesis-restoration:", 1)[0]
     native_job = workflow.split("  test-anamnesis-hermeticity:", 1)[1].split("\n  test-tessella-gpu:", 1)[0]
     for fragment in (
         "test_native_production_10000_mutations_match_independent_fresh_frames",
@@ -67,13 +75,35 @@ def test_native_recompute_control_is_required_on_physical_gpu_ci():
         "scripts/assert_junit_zero_skips.py",
     ):
         assert fragment in native_job
-    required_fragments = (
+    shared_fragments = (
         "runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]",
         "WGPU_BACKEND: vulkan",
         "FORGE3D_RUN_GPU_ANAMNESIS: '1'",
+        "--require-nvidia-vulkan",
+        "Get-PSDrive -PSProvider FileSystem",
+        '$scratchScope = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB"',
+        "name: Clean ANAMNESIS scratch",
+        "(Split-Path -Leaf $parentDir) -ne 'forge3d-ci-scratch'",
+        "Prove exact-head checkout",
+    )
+    for fragment in shared_fragments:
+        assert fragment in production_job and fragment in restoration_job, fragment
+    for fragment in (
         "test_native_terrain_cache_restores_all_graph_passes",
+        "test_public_gpu_graph_cache_restores_intermediate_texture",
         "--junitxml",
         "scripts/assert_junit_zero_skips.py",
+        "anamnesis-restoration-adapter.json",
+        '$actual | Set-Content "$env:RUNNER_TEMP/anamnesis-restoration-checked-out-head.txt"',
+        "name: anamnesis-restoration-evidence",
+    ):
+        assert fragment in restoration_job, fragment
+    assert "test_real_gpu_600_frame_acceptance" not in restoration_job
+    assert "test_native_terrain_cache_restores_all_graph_passes" not in production_job
+    assert restoration_job.index("name: Upload ANAMNESIS restoration evidence") < restoration_job.index(
+        "name: Clean ANAMNESIS scratch")
+    required_fragments = (
+        "test_real_gpu_600_frame_acceptance",
         "anamnesis-p0-adapter.json",
         '$actual | Set-Content "$env:RUNNER_TEMP/anamnesis-checked-out-head.txt"',
         "Get-PSDrive -PSProvider FileSystem",

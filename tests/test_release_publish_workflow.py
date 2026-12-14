@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW  # noqa: E402
+
 
 ROOT = Path(os.environ.get("FORGE3D_CI_CONTRACT_ROOT", Path(__file__).resolve().parents[1]))
 TAG = "v1.53.1"
@@ -149,16 +152,40 @@ def test_existing_tag_event_keeps_its_source(workflow, release_repo, event, dry_
     assert release_repo.args.read_text().splitlines()[-4:] == ["--event", event, "--dry-run", dry_run]
 
 
+def _legacy_publish(workflow) -> bool:
+    """The pre-bundle publish workflow builds and smoke-tests inline."""
+    legacy = "prepared-bundle" not in workflow["jobs"]
+    assert not legacy or ACCEPT_LEGACY_RELEASE_WORKFLOW, "publish.yml must publish the prepared bundle"
+    return legacy
+
+
+def _smoke_workflow():
+    return yaml.load((ROOT / ".github/workflows/release-smoke.yml").read_text(encoding="utf-8"),
+                     Loader=yaml.BaseLoader)
+
+
 def test_builds_and_destinations_use_the_gated_source(workflow):
     jobs = workflow["jobs"]
-    for name in ("build-wheels", "build-sdist", "smoke-test", "release-assets", "publish"):
+    gated = "${{ " + GATE_OUTPUT + "release_sha }}"
+    if _legacy_publish(workflow):
+        names, inputs = ("build-wheels", "build-sdist", "smoke-test", "release-assets", "publish"), ()
+        upstream = {"build-wheels", "build-sdist", "smoke-test"}
+    else:
+        names = ("prepared-bundle", "build-wheels", "build-sdist", "rebuilt-dist", "release-assets",
+                 "publish", "verify-publication")
+        inputs = ("smoke-test",)
+        upstream = {"prepared-bundle", "rebuilt-dist", "smoke-test"}
+    for name in names:
         job = jobs[name]
         assert GATE_JOB in job["needs"]
         checkouts = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
         assert checkouts
-        assert all(step["with"]["ref"] == "${{ " + GATE_OUTPUT + "release_sha }}" for step in checkouts)
+        assert all(step["with"]["ref"] == gated for step in checkouts)
+    for name in inputs:
+        assert GATE_JOB in jobs[name]["needs"]
+        assert jobs[name]["with"]["ref"] == gated
     for name in ("release-assets", "publish"):
-        assert {"build-wheels", "build-sdist", "smoke-test"} <= set(jobs[name]["needs"])
+        assert upstream <= set(jobs[name]["needs"])
 
 
 def test_wheels_embed_the_verified_commit_and_smoke_checks_the_install(workflow, release_repo):
@@ -183,17 +210,109 @@ def test_wheels_embed_the_verified_commit_and_smoke_checks_the_install(workflow,
         f'[env]\nGITHUB_SHA = {{ value = "{release_repo.main_sha}", force = true }}\n'
     )
 
-    smoke = jobs["smoke-test"]
-    assert smoke["env"]["EXPECTED_RELEASE_SHA"] == "${{ " + GATE_OUTPUT + "release_sha }}"
+    if _legacy_publish(workflow):
+        smoke, expected, arm = jobs["smoke-test"], "${{ " + GATE_OUTPUT + "release_sha }}", "linux-arm"
+        condition = "matrix.platform.os"
+    else:
+        assert jobs["smoke-test"]["uses"] == "./.github/workflows/release-smoke.yml"
+        smoke, expected, arm = _smoke_workflow()["jobs"]["smoke"], "${{ inputs.ref }}", "linux-arm64"
+        condition = "matrix.platform.name"
+        platforms = [item["name"] for item in smoke["strategy"]["matrix"]["platform"]]
+        assert platforms == ["windows-x64", "linux-x64", "linux-arm64", "macos-universal2"]
+    assert smoke["env"]["EXPECTED_RELEASE_SHA"] == expected
     install = [step for step in smoke["steps"] if "install_compatible_wheel.py" in step.get("run", "")]
-    assert {step["if"] for step in install} == {"matrix.platform.os == 'linux-arm'",
-                                                "matrix.platform.os != 'linux-arm'"}
+    assert {step["if"] for step in install} == {f"{condition} == '{arm}'", f"{condition} != '{arm}'"}
     for step in install:
         run = step["run"]
         assert run.index("install_compatible_wheel.py") < run.index("anamnesis_engine_fingerprint()")
         assert "assert actual == expected" in run
         if "docker run" in run:
             assert "--env EXPECTED_RELEASE_SHA" in run
+            assert "--platform linux/arm64/v8" in run
+
+
+def _prepared_step(workflow):
+    steps = workflow["jobs"]["prepared-bundle"]["steps"]
+    return next(step for step in steps if "release_bundle.py readiness" in step.get("run", ""))
+
+
+@pytest.mark.parametrize(("tag", "version_args"), [(TAG, ["--version", "1.53.1"]), ("", [])])
+def test_prepared_bundle_is_verified_for_the_gated_commit_and_tag(workflow, release_repo, tag, version_args):
+    if _legacy_publish(workflow):
+        return
+    job = workflow["jobs"]["prepared-bundle"]
+    assert job["if"] == "inputs.rebuild != 'true'"
+    assert job["permissions"] == {"contents": "read", "actions": "read"}
+    step = _prepared_step(workflow)
+    assert step["env"]["RELEASE_SHA"] == "${{ " + GATE_OUTPUT + "release_sha }}"
+    assert step["env"]["RELEASE_TAG"] == "${{ " + GATE_OUTPUT + "release_tag }}"
+    calls = release_repo.checkout.parent / "calls"
+    stub = 'python() { printf "%s\\n" "$*" >> "$CALLS"; return "${STUB_EXIT:-0}"; }\n'
+    env = {"CALLS": calls.as_posix(), "GITHUB_REPOSITORY": "test/forge3d",
+           "RELEASE_SHA": release_repo.tagged_sha, "RELEASE_TAG": tag}
+    result = _shell(stub + step["run"], release_repo, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    readiness, verify = calls.read_text().splitlines()
+    expected = ["--repository", "test/forge3d", "--sha", release_repo.tagged_sha, *version_args]
+    assert readiness.split() == ["scripts/release_bundle.py", "readiness", *expected,
+                                 "--download", "dist", "--json", "readiness.json"]
+    assert verify.split() == ["scripts/release_bundle.py", "verify", "--dist", "dist", *expected]
+    # A candidate that is not ready stops before anything is uploaded.
+    calls.unlink()
+    failed = _shell(stub + step["run"], release_repo, {**env, "STUB_EXIT": "1"})
+    assert failed.returncode != 0
+    assert len(calls.read_text().splitlines()) == 1
+    upload = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["with"]["name"] == "release-dist"
+
+
+def test_rebuild_is_explicit_protected_main_recovery_only(workflow):
+    if _legacy_publish(workflow):
+        return
+    jobs = workflow["jobs"]
+    rebuild = workflow["on"]["workflow_dispatch"]["inputs"]["rebuild"]
+    assert rebuild["default"] == "false"
+    for name in ("build-wheels", "build-sdist", "rebuilt-dist"):
+        condition = jobs[name]["if"]
+        for clause in ("inputs.rebuild == 'true'", "github.event_name == 'workflow_dispatch'",
+                       "github.ref == 'refs/heads/main'", "github.ref_protected",
+                       "inputs.release_tag != ''"):
+            assert clause in condition, (name, clause)
+    smoke = jobs["smoke-test"]["if"]
+    assert "needs.release-full-ci.result == 'success'" in smoke
+    assert "needs.prepared-bundle.result == 'success' || needs.rebuilt-dist.result == 'success'" in smoke
+    for name, job in jobs.items():
+        assert "always()" not in job.get("if", ""), name
+
+
+def test_destinations_upload_only_the_smoke_tested_files(workflow):
+    if _legacy_publish(workflow):
+        return
+    jobs = workflow["jobs"]
+    for name, action in (("release-assets", "softprops/action-gh-release@"),
+                         ("publish", "pypa/gh-action-pypi-publish@")):
+        job = jobs[name]
+        assert "needs.smoke-test.result == 'success'" in job["if"]
+        assert "needs.release-full-ci.result == 'success'" in job["if"]
+        steps = job["steps"]
+        downloads = [s for s in steps if s.get("uses", "").startswith("actions/download-artifact@")]
+        assert [s["with"]["name"] for s in downloads] == ["release-dist"]
+        check = next(s for s in steps if "release_bundle.py destinations" in s.get("run", ""))
+        uploads = [s for s in steps if s.get("uses", "").startswith(action)]
+        assert uploads and all(steps.index(check) < steps.index(u) for u in uploads)
+        assert '--sha "$RELEASE_SHA"' in check["run"]
+        if name == "release-assets":
+            assert "--upload-dir upload" in check["run"]
+            assert uploads[0]["if"] == "steps.destinations.outputs.github_missing != '0'"
+            assert uploads[0]["with"]["files"] == "upload/*"
+        else:
+            assert "--pypi-dir pypi" in check["run"]
+            assert all(u["with"]["packages-dir"] == "pypi/" for u in uploads)
+            assert all(u["with"]["skip-existing"] == "true" for u in uploads)
+    final = jobs["verify-publication"]
+    assert {"release-assets", "publish"} <= set(final["needs"])
+    check = next(s for s in final["steps"] if "release_bundle.py destinations" in s.get("run", ""))
+    assert "--require-complete" in check["run"]
 
 
 def test_destinations_require_live_publish_and_use_the_gated_tag(workflow):
@@ -239,3 +358,108 @@ def test_destinations_recheck_tag_identity_before_upload(workflow, release_repo,
         mismatched = _shell(run, release_repo, env)
         assert mismatched.returncode != 0
         assert "does not match release tag" in mismatched.stderr
+
+
+# ---------------------------------------------------------------------------
+# Release preparation in the protected main full run (ci.yml)
+# ---------------------------------------------------------------------------
+
+PROTECTED_FULL = ("(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && "
+                  "inputs.scope == 'full')) && github.ref == 'refs/heads/main' && github.ref_protected")
+PREPARE_JOBS = ("build-sdist-candidate", "assemble-release-dist", "release-smoke", "release-bundle-ready")
+CI_WHEELS = {"build-wheel-windows": "windows", "build-wheel-linux": "linux",
+             "build-wheel-linux-arm": "linux-arm", "build-wheel-macos": "macos"}
+
+
+@pytest.fixture(scope="module")
+def ci_jobs():
+    return yaml.load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+                     Loader=yaml.BaseLoader)["jobs"]
+
+
+def _prepares(ci_jobs) -> bool:
+    present = "release-bundle-ready" in ci_jobs
+    assert present or ACCEPT_LEGACY_RELEASE_WORKFLOW, "ci.yml must prepare the release bundle"
+    return present
+
+
+def test_only_a_protected_main_full_run_prepares_a_bundle(ci_jobs):
+    if not _prepares(ci_jobs):
+        return
+    for name in PREPARE_JOBS:
+        condition = " ".join(ci_jobs[name]["if"].split())
+        assert condition == PROTECTED_FULL, name
+        assert "pull_request" not in condition
+    ready = ci_jobs["release-bundle-ready"]
+    assert set(ready["needs"]) == {"full-acceptance-summary", "assemble-release-dist", "release-smoke"}
+    assert ready["permissions"] == {"contents": "read", "actions": "read"}
+    for name in PREPARE_JOBS:
+        text = yaml.dump(ci_jobs[name])
+        assert "secrets." not in text and "id-token" not in text, name
+        assert "always()" not in text and "cancelled()" not in text, name
+
+
+def test_bundle_is_the_assembled_accepted_files_with_a_seven_day_lifetime(ci_jobs):
+    if not _prepares(ci_jobs):
+        return
+    assemble = ci_jobs["assemble-release-dist"]
+    assert set(assemble["needs"]) == {*CI_WHEELS, "build-sdist-candidate"}
+    names = [s["with"]["name"] for s in assemble["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert sorted(names) == sorted([f"wheels-{v}" for v in CI_WHEELS.values()] + ["sdist-candidate"])
+    assert any("release_bundle.py assemble" in s.get("run", "") for s in assemble["steps"])
+    smoke = ci_jobs["release-smoke"]
+    assert smoke["uses"] == "./.github/workflows/release-smoke.yml"
+    assert smoke["with"]["artifact"] == "release-dist"
+    ready = ci_jobs["release-bundle-ready"]
+    run = next(s["run"] for s in ready["steps"] if "release_bundle.py produce" in s.get("run", ""))
+    for command in ("sources", "assemble", "produce", "verify"):
+        assert f"release_bundle.py {command}" in run
+    assert "--workflow .github/workflows/ci.yml" in run and '--ref "$GITHUB_REF"' in run
+    upload = next(s for s in ready["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["with"]["name"] == "release-bundle-${{ github.sha }}-attempt-${{ github.run_attempt }}"
+    assert upload["with"]["retention-days"] == "7"
+    from scripts import release_bundle
+    assert upload["with"]["name"].startswith(release_bundle.BUNDLE_PREFIX)
+    assert release_bundle.LIFETIME_DAYS == 7
+
+
+def test_accepted_wheels_are_built_exactly_like_the_recovery_release(workflow, ci_jobs):
+    if not _prepares(ci_jobs):
+        return
+    publish = {item["os"]: item for item in workflow["jobs"]["build-wheels"]["strategy"]["matrix"]["platform"]}
+    for job, os_name in CI_WHEELS.items():
+        call = ci_jobs[job]
+        assert call["uses"] == "./.github/workflows/build-wheel.yml"
+        assert call["with"]["target"] == publish[os_name]["target"]
+        assert call["with"]["maturin_args"] == publish[os_name]["maturin_args"]
+        # Every release wheel is publishable; a bare linux_x86_64 wheel is not.
+        assert call["with"]["manylinux"] == "auto"
+        assert call["with"]["artifact"] == f"wheels-{os_name}"
+    reusable = yaml.load((ROOT / ".github/workflows/build-wheel.yml").read_text(encoding="utf-8"),
+                         Loader=yaml.BaseLoader)["jobs"]["build"]["steps"]
+    pin = next(s for s in reusable if "RELEASE_SHA" in s.get("env", {}))
+    build = next(s for s in reusable if s.get("uses", "").startswith("PyO3/maturin-action@"))
+    recovery = next(s for s in workflow["jobs"]["build-wheels"]["steps"]
+                    if s.get("uses", "").startswith("PyO3/maturin-action@"))
+    assert reusable.index(pin) < reusable.index(build)
+    assert pin["env"]["RELEASE_SHA"] == "${{ inputs.ref }}"
+    assert build["with"]["args"].endswith("--config .forge3d-release-cargo.toml")
+    assert build["with"]["rust-toolchain"] == recovery["with"]["rust-toolchain"]
+    assert build["env"] == recovery["env"] | {
+        "CFLAGS_aarch64_unknown_linux_gnu": build["env"]["CFLAGS_aarch64_unknown_linux_gnu"]}
+    assert "-D__ARM_ARCH=8" in build["env"]["CFLAGS_aarch64_unknown_linux_gnu"]
+
+
+def test_release_smoke_records_each_engine_commit(ci_jobs):
+    if not _prepares(ci_jobs):
+        return
+    smoke = _smoke_workflow()
+    assert smoke["permissions"] == {"contents": "read"}
+    job = smoke["jobs"]["smoke"]
+    runs = [s["run"] for s in job["steps"] if "anamnesis_engine_fingerprint" in s.get("run", "")]
+    assert len(runs) == 2 and all("'engine_sha': actual" in run for run in runs)
+    upload = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["with"]["path"] == "smoke-${{ matrix.platform.name }}.json"
+    assert upload["with"]["if-no-files-found"] == "error"
+    from scripts import release_bundle
+    assert [i["name"] for i in job["strategy"]["matrix"]["platform"]] == list(release_bundle.WHEEL_PLATFORMS)
