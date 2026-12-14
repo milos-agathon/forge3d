@@ -265,6 +265,25 @@ pub(crate) fn native_degradations(py: Python<'_>) -> PyResult<PyObject> {
     Ok(list.into())
 }
 
+/// `{label: [sha256, ...]}` for the shader labels committed recipe
+/// certificates record, from the production assembly compiled into this
+/// build. Used by `scripts/release_drift_check.py`; no device is created.
+#[pyfunction]
+pub(crate) fn _certificate_shader_hashes() -> PyResult<std::collections::BTreeMap<String, Vec<String>>> {
+    let sources = crate::terrain::renderer::certificate_shader_sources()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(sources
+        .into_iter()
+        .map(|(label, variants)| {
+            let hashes = variants
+                .iter()
+                .map(|source| crate::core::shader_registry::shader_source_hash(source))
+                .collect();
+            (label.to_string(), hashes)
+        })
+        .collect())
+}
+
 #[pyfunction]
 pub(crate) fn _gpu_error_epoch() -> u64 {
     crate::core::degradation::gpu_error_epoch()

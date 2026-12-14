@@ -11,6 +11,9 @@ import yaml
 ROOT = Path(
     os.environ.get("FORGE3D_CI_CONTRACT_ROOT", Path(__file__).resolve().parents[1])
 )
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW  # noqa: E402
+
+ISOLATED_PYTHON_ACTION = "./.github/actions/isolated-python"
 UPLOAD_STEP = re.compile(
     r"(?ms)^      - (?:name|uses):.*?"
     r"(?=^      - (?:name|uses):|^  [A-Za-z0-9_-]+:|\Z)"
@@ -31,6 +34,14 @@ class _UniqueKeyLoader(yaml.BaseLoader):
                 )
             mapping[key] = self.construct_object(value_node, deep=deep)
         return mapping
+
+
+def _gpu_needs(needs: list[str]) -> list[list[str]]:
+    """GPU jobs also need the reservation lease; legacy lists only during migration."""
+    accepted = [[*needs, "gpu-lease"]]
+    if ACCEPT_LEGACY_RELEASE_WORKFLOW:
+        accepted.append(needs)
+    return accepted
 
 
 def _workflow(name: str) -> str:
@@ -239,6 +250,8 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
         ("test-anamnesis-production", "anamnesis-production-evidence"),
         ("test-anamnesis-hermeticity", "anamnesis-hermeticity-evidence"),
     ]
+    if "test-anamnesis-restoration" in jobs or not ACCEPT_LEGACY_RELEASE_WORKFLOW:
+        physical_artifacts.append(("test-anamnesis-restoration", "anamnesis-restoration-evidence"))
     if tessella_enabled:
         physical_artifacts.append(
             ("test-tessella-gpu", "tessella-physical-gpu-evidence")
@@ -292,7 +305,9 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     assert "github.ref == 'refs/heads/main'" in certificate
     assert "github.ref_protected" in certificate
     assert "environment: production-signing" in certificate
-    assert "group: certificate-refresh-production" in certificate
+    # Certificate refresh shares the NVIDIA runner lock with GPU ci.yml runs.
+    assert "group: forge3d-nvidia-gpu" in certificate or (
+        ACCEPT_LEGACY_RELEASE_WORKFLOW and "group: certificate-refresh-production" in certificate)
     assert "retention-days: 90" in _artifact_step(
         _job(certificate, "refresh"), "refreshed-recipe-certificates"
     )
@@ -572,7 +587,7 @@ def test_tessella_acceptance_is_absent_or_exactly_scoped() -> None:
         """.split()
     )
     assert " ".join(lane["if"].split()) == expected_condition
-    assert lane["needs"] == ["build-wheel-windows", "terrain-golden-paths"]
+    assert lane["needs"] in _gpu_needs(["build-wheel-windows", "terrain-golden-paths"])
     assert lane["runs-on"] == [
         "self-hosted",
         "Windows",
@@ -692,6 +707,8 @@ def test_physical_selection_truth_table_and_job_conditions() -> None:
         "test-anamnesis-production": expected_condition("anamnesis"),
         "test-anamnesis-hermeticity": expected_condition("anamnesis"),
     }
+    if "test-anamnesis-restoration" in jobs or not ACCEPT_LEGACY_RELEASE_WORKFLOW:
+        expected["test-anamnesis-restoration"] = expected_condition("anamnesis")
     if "test-tessella-gpu" in jobs:
         expected["test-tessella-gpu"] = expected_condition("tessella")
     for job_name, condition in expected.items():
@@ -1203,7 +1220,7 @@ def test_d02_reuses_the_full_nvidia_lane_without_build_fanout() -> None:
               if "tests/test_raster_styles_gpu.py" in str(job.get("steps", []))]
     assert owners == ["test-golden-images-nvidia"]
     job = jobs[owners[0]]
-    assert job["needs"] == ["build-wheel-windows", "terrain-golden-paths"]
+    assert job["needs"] in _gpu_needs(["build-wheel-windows", "terrain-golden-paths"])
     assert "inputs.scope == 'full'" in job["if"]
     assert job["env"]["WGPU_BACKEND"] == "vulkan"
     assert sum(step.get("uses") == "actions/download-artifact@v4"
@@ -1221,7 +1238,15 @@ def test_python_wheel_checkout_proof_is_native_and_rejects_wrong_head(tmp_path) 
     import sys
 
     steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
-    setup = next(step for step in steps if step.get("uses") == "actions/setup-python@v5")
+    selectors = {ISOLATED_PYTHON_ACTION} | (
+        {"actions/setup-python@v5"} if ACCEPT_LEGACY_RELEASE_WORKFLOW else set())
+    setup = next(step for step in steps if step.get("uses") in selectors)
+    if setup["uses"] == ISOLATED_PYTHON_ACTION:
+        # Equivalent safety: the same matrix interpreter, isolated per leg.
+        assert setup["with"]["python-version"] == "${{ matrix.python-version }}"
+        assert "matrix.shard" in setup["with"]["leg"] and "matrix.python-version" in setup["with"]["leg"]
+        checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+        assert steps.index(checkout) < steps.index(setup)
     proof = next(step for step in steps if step.get("name") == "Prove exact-head checkout")
     assert proof["shell"] == "python"
     assert steps.index(setup) < steps.index(proof)

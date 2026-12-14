@@ -21,6 +21,16 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
+
+_CI_TEXT = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+# Phase one of a contract migration still judges the workflow without the split.
+_RESTORATION_JOB = (
+    ("test-anamnesis-restoration",)
+    if "\n  test-anamnesis-restoration:" in _CI_TEXT or not ACCEPT_LEGACY_RELEASE_WORKFLOW
+    else ()
+)
+
 import pytest
 
 from _toml_compat import load_toml
@@ -632,6 +642,7 @@ def test_e_anamnesis_physical_jobs_are_acceptance_scoped_honestly():
         "test-anamnesis-portability-seed",
         "test-anamnesis-portability",
         "test-anamnesis-production",
+        *_RESTORATION_JOB,
         "test-anamnesis-hermeticity",
     ):
         job = ci_yml.split(f"  {job_name}:", 1)[1].split(
@@ -665,6 +676,7 @@ def test_e_anamnesis_physical_jobs_are_acceptance_scoped_honestly():
         "test-anamnesis-portability-seed",
         "test-anamnesis-portability",
         "test-anamnesis-production",
+        *_RESTORATION_JOB,
         "test-anamnesis-hermeticity",
     ):
         assert (
@@ -853,6 +865,7 @@ def test_f_pr_core_is_lightweight_and_full_profiles_are_acceptance_only():
         "test-golden-images",
         "test-m06-full-geospatial-viewer",
         "test-anamnesis-production",
+        *_RESTORATION_JOB,
         "test-anamnesis-hermeticity",
         "test-python-full-linux",
         "test-python-full-windows",

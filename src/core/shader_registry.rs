@@ -144,6 +144,12 @@ pub fn create_labeled_shader_module(device: &Device, label: &str, source: &str) 
     })
 }
 
+/// The hash a certificate records for `source`: sha256 of the normalized WGSL,
+/// exactly as [`create_labeled_shader_module`] registers it. No device needed.
+pub fn shader_source_hash(source: &str) -> String {
+    to_hex(&sha256(normalize_shader_source(source).as_bytes()))
+}
+
 fn normalize_shader_source(source: &str) -> String {
     source.replace("\r\n", "\n")
 }

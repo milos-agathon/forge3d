@@ -494,3 +494,15 @@ landuse/landuse/glad_cropland_2019.tif
 # Understand-Anything knowledge graph (generated, ~1.4 MB, not source)
 .ua/
 !scripts/nephele_acceptance.py
+!scripts/release_timing.py
+!scripts/ci_isolated_python.py
+!scripts/check_contract_migration.py
+!scripts/gpu_reservation.py
+!scripts/release_bundle.py
+!scripts/release.py
+!scripts/runner_readiness.py
+!scripts/runner_recovery.ps1
+!scripts/ci_memory_trace.py
+!scripts/release_drift_check.py
+!scripts/runner_capacity_sim.py
+!scripts/release_rehearsal.py

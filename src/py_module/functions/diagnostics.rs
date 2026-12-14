@@ -20,6 +20,7 @@ pub(super) fn register_diagnostics_py_functions(m: &Bound<'_, PyModule>) -> PyRe
         c7_async_compute_demo,
         native_degradations,
         _gpu_error_epoch,
+        _certificate_shader_hashes,
         terrain_culling_stats,
         terrain_visibility_stats,
         terrain_vt_stats,

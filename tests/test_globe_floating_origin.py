@@ -711,7 +711,7 @@ def test_orbis_ci_contract_is_lfs_restored_zero_skip_and_evidence_bound():
     job = workflow.split("  test-golden-images-nvidia:", 1)[1].split(
         "\n  # ============================================================================", 1
     )[0]
-    assert "needs: [build-wheel-windows, terrain-golden-paths]" in job
+    assert "needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]" in job
     assert "prepare-lfs-fixtures" not in job
     assert "lfs-fixture-bundles" not in job and "python-tiffs.zip" not in job
     assert (
