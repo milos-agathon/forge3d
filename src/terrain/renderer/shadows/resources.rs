@@ -152,7 +152,10 @@ impl TerrainScene {
                 vertex: descriptor::vertex_stage(&shader, "vs_shadow", &[]),
                 fragment: Some(descriptor::fragment_stage(&shader, "fs_shadow", &[])),
                 primitive: wgpu::PrimitiveState {
-                    cull_mode: Some(wgpu::Face::Back),
+                    // Render the heightfield caster two-sided so steep cliffs
+                    // facing away from the sun cannot be culled and leak light
+                    // onto basins or lower slopes behind them.
+                    cull_mode: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {

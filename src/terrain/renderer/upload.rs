@@ -383,7 +383,8 @@ impl TerrainScene {
 
         let camera_mode = select_value! {
             is_yup_camera_mode(&params.camera_mode) => 2.0,
-            is_mesh_mode || is_clipmap_mode => 1.0;
+            is_clipmap_mode => 3.0,
+            is_mesh_mode => 1.0;
             otherwise 0.0,
         };
         let grid_size = clipmap_camera_config(&params.camera_mode)
