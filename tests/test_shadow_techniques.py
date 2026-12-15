@@ -65,7 +65,7 @@ def test_shadow_slab_matches_between_depth_caster_and_fragment_lookup():
     # The mesh branch returns before the screen-space height reconstruction.
     # Y-up must select the interpolated world position with absolute elevation.
     receiver = pbr.split("fn normalize_for_shadow(", 1)[1].split("\n}", 1)[0]
-    mesh = receiver.split("if (camera_mode != 0u) {", 1)[1].split("}", 1)[0]
+    mesh = receiver.split("if (camera_mode == 1u || camera_mode == 2u) {", 1)[1].split("}", 1)[0]
     assert (
         "return select( vec3<f32>(world_pos.x, world_pos.y, world_pos.z - "
         "det_barrier(h_center * h_exag)), world_pos, camera_mode == 2u, );"
@@ -1619,3 +1619,157 @@ def test_shadow_diagnostics_share_the_production_factor():
         in pbr
     )
     assert "max(shadow_factor, 0.30)" not in pbr
+
+
+def test_clipmap_receiver_and_two_sided_caster_source_contracts():
+    """Lock the clipmap shadow receiver mode and two-sided heightfield caster."""
+    root = Path(__file__).parent.parent
+    upload = (root / "src" / "terrain" / "renderer" / "upload.rs").read_text(encoding="utf-8")
+    pbr = (root / "src" / "shaders" / "terrain_pbr_pom.wgsl").read_text(encoding="utf-8")
+    resources = (
+        root / "src" / "terrain" / "renderer" / "shadows" / "resources.rs"
+    ).read_text(encoding="utf-8")
+
+    assert "is_clipmap_mode => 3.0," in upload
+    norm_body = pbr.split("fn normalize_for_shadow(", 1)[1].split("\n}", 1)[0]
+    assert "if (camera_mode == 1u || camera_mode == 2u)" in norm_body
+    pipe_body = resources.split("fn create_shadow_depth_pipeline(", 1)[1].split(
+        "depth_stencil:", 1
+    )[0]
+    assert "cull_mode: None," in pipe_body
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_clipmap_shadows_avoid_lod_morph_self_shadowing_and_cast_ridge_shadows(tmp_path):
+    """Clipmap mode must not self-shadow from morphed LOD rings vs the LOD-0 caster."""
+    import forge3d as f3d
+    from forge3d import terrain_demo as td
+    from forge3d.config import ShadowParams
+    from _terrain_runtime import _write_test_hdr
+
+    size = 32
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    dem = (
+        0.5
+        + 0.35 * np.sin(xx * 0.55) * np.cos(yy * 0.45)
+        + 0.25 * np.exp(-((xx - 16.0) ** 2 + (yy - 16.0) ** 2) / 18.0)
+    ).astype(np.float32)
+    colormap = td._build_colormap(
+        (float(dem.min()), float(dem.max())), colormap_name="terrain", heightmap=dem
+    )
+    hdr = tmp_path / "sky.hdr"
+    _write_test_hdr(hdr)
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.0)
+
+    def render(elevation: float, enabled: bool, debug_mode: int = 0) -> np.ndarray:
+        params = td._build_params(
+            size=(128, 80),
+            render_scale=1.0,
+            terrain_span=1.0,
+            msaa=1,
+            z_scale=1.2,
+            exposure=1.0,
+            domain=(float(dem.min()), float(dem.max())),
+            colormap=colormap,
+            albedo_mode="material",
+            colormap_strength=0.5,
+            ibl_enabled=False,
+            light_azimuth_deg=45.0,
+            light_elevation_deg=elevation,
+            sun_intensity=4.0,
+            cam_radius=1.44,
+            cam_phi_deg=135.0,
+            cam_theta_deg=45.0,
+            fov_y_deg=55.0,
+            camera_mode="clipmap:4:32:32:10:0.3",
+            clip=(0.1, 6000.0),
+            shadow_config=ShadowParams(
+                enabled=enabled, technique="hard", map_size=2048, cascades=1
+            ),
+            debug_mode=debug_mode,
+        )
+        frame = renderer.render_terrain_pbr_pom(
+            material_set=f3d.MaterialSet.terrain_default(),
+            env_maps=ibl,
+            params=params,
+            heightmap=dem,
+            target=None,
+        )
+        return np.asarray(frame.to_numpy())[..., :3].astype(np.float64)
+
+    # Under a near-vertical sun, a matched clipmap receiver/caster has negligible self-shadowing.
+    overhead_off = render(85.0, False)
+    overhead_on = render(85.0, True)
+    overhead_darkened = (overhead_on - overhead_off).mean(axis=2) < -2.0
+    assert overhead_darkened.mean() < 0.01, (
+        f"clipmap self-shadowed {overhead_darkened.mean():.2%} of pixels under an overhead sun"
+    )
+
+    # Under a low sun, cast shadows darken leeward slopes without brightening any pixel.
+    low_off = render(25.0, False)
+    low_on = render(25.0, True)
+    low_delta = (low_on - low_off).mean(axis=2)
+    assert (low_delta < -2.0).mean() > 0.10, "clipmap low-sun cast shadows disappeared"
+    assert (low_delta > 2.0).mean() == 0.0, "clipmap shadows unexpectedly brightened pixels"
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_steep_back_facing_pit_cliff_casts_shadow_without_light_leak(tmp_path):
+    """Two-sided terrain shadow casting prevents light leaking through back-facing cliffs."""
+    import forge3d as f3d
+    from forge3d import terrain_demo as td
+    from forge3d.config import ShadowParams
+    from _terrain_runtime import _write_test_hdr
+
+    dem = np.ones((8, 8), dtype=np.float32)
+    dem[2:6, 2:6] = 0.0
+    colormap = td._build_colormap((0.0, 1.0), colormap_name="terrain", heightmap=dem)
+    hdr = tmp_path / "sky.hdr"
+    _write_test_hdr(hdr)
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.0)
+
+    params = td._build_params(
+        size=(128, 80),
+        render_scale=1.0,
+        terrain_span=1.0,
+        msaa=1,
+        z_scale=1.35,
+        exposure=1.0,
+        domain=(0.0, 1.0),
+        colormap=colormap,
+        albedo_mode="material",
+        colormap_strength=0.5,
+        ibl_enabled=False,
+        light_azimuth_deg=45.0,
+        light_elevation_deg=25.0,
+        sun_intensity=4.0,
+        cam_radius=1.44,
+        cam_phi_deg=135.0,
+        cam_theta_deg=45.0,
+        fov_y_deg=55.0,
+        camera_mode="screen",
+        clip=(0.1, 6000.0),
+        shadow_config=ShadowParams(
+            enabled=True, technique="hard", map_size=2048, cascades=1
+        ),
+        debug_mode=31,
+    )
+    frame = renderer.render_terrain_pbr_pom(
+        material_set=f3d.MaterialSet.terrain_default(),
+        env_maps=ibl,
+        params=params,
+        heightmap=dem,
+        target=None,
+    )
+    vis = np.asarray(frame.to_numpy())[..., 0] / 255.0
+    # Pit center must be in shadow (back-face culling previously leaked light and left it 1.0).
+    assert vis[40, 64] < 0.5, f"pit center leaked light through back-facing cliff: vis={vis[40, 64]:.3f}"
+    assert (vis < 0.5).mean() >= 0.25, f"pit shadow area too small: {(vis < 0.5).mean():.2%}"

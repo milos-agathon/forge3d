@@ -15,10 +15,9 @@
       "Light Storage Buffer 1": 1280,
       "Light Storage Buffer 2": 1280,
       "colormap1d-lut": 1024,
-      "csm_evsm_maps": 134217728,
-      "csm_moment_fallback": 64,
-      "csm_shadow_maps": 335544320,
-      "csm_uniforms": 1728,
+      "csm_moment_fallback": 32,
+      "csm_shadow_maps": 268435456,
+      "csm_uniforms": 864,
       "forge3d-readback-staging": 40960,
       "gpu_timing.readback_slot0": 512,
       "gpu_timing.readback_slot1": 512,
@@ -43,15 +42,15 @@
       "nephele.media.tonemap.identity_lut": 32,
       "orbis.globe.background.uniform": 208,
       "orbis.globe.earth-texture": 4,
-      "src/terrain/renderer/constructor.rs:673": 4,
-      "src/terrain/renderer/constructor.rs:674": 1024,
-      "src/terrain/renderer/constructor.rs:675": 1,
-      "src/terrain/renderer/constructor.rs:676": 4,
-      "src/terrain/renderer/constructor.rs:677": 1048576,
-      "src/terrain/renderer/constructor.rs:678": 1048576,
-      "src/terrain/renderer/constructor.rs:683": 4,
-      "src/terrain/renderer/constructor.rs:688": 16,
-      "src/terrain/renderer/constructor.rs:689": 8,
+      "src/terrain/renderer/constructor.rs:669": 4,
+      "src/terrain/renderer/constructor.rs:670": 1024,
+      "src/terrain/renderer/constructor.rs:671": 1,
+      "src/terrain/renderer/constructor.rs:672": 4,
+      "src/terrain/renderer/constructor.rs:673": 1048576,
+      "src/terrain/renderer/constructor.rs:674": 1048576,
+      "src/terrain/renderer/constructor.rs:679": 4,
+      "src/terrain/renderer/constructor.rs:684": 16,
+      "src/terrain/renderer/constructor.rs:685": 8,
       "sun_vis.uniform_buffer": 64,
       "terrain.aether.scattering.fallback": 8,
       "terrain.ao_debug_fallback": 4,
@@ -115,7 +114,7 @@
       "vt_page_table_fallback": 64,
       "vt_uniforms": 160
     },
-    "peak_device_local_bytes": 474231366,
+    "peak_device_local_bytes": 303764342,
     "peak_host_visible_bytes": 41984
   },
   "capabilities": {
@@ -154,15 +153,15 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "150eef8bbf24",
-    "version": "1.53.0",
+    "git_sha": "6c55d37bceb2",
+    "version": "1.53.1",
     "wgsl_module_hashes": {
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
       "ibl.precompute.shader.equirect": "c77440fdaca6bb421e6775d86cb0be2f7cb3638e103de07121027e338c2a9772",
       "ibl.precompute.shader.prefilter": "7e705dff6742aa1a9ad760a42561d01d66899e27408043c0e62f8c907f9d1694",
       "point_instanced.wgsl": "e8159414ae314a3988323cde19c5f4e0ebbc61f01dead822d25e3b386f438dfc",
-      "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
-      "terrain_pbr_pom.shader": "ac3ed3e14280f21282c7e30ded30cbd63c19c19179f8353ae34dc6797479853e",
+      "terrain.shadow_depth.shader": "8e9a74fc50117eed6bb829391598c8ca2a2bbb9c7d569056f2c94a672aea6173",
+      "terrain_pbr_pom.shader": "3e6134f4161378ef1b0f8da1159005e94c07a9685634627111d2fb4caa59392e",
       "vf.Vector.OIT.Compose": "934b46d4b65e4911a49ba0b29b6c2deea2662d8eac1db0cab40a78677a88122d",
       "vf.Vector.PointEDL": "7072f56a0ae357ab08cd6b4fc1f82573b3abf01db331b205f82c0596c678f8de"
     }
@@ -170,52 +169,52 @@
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 1.632256031036377,
+      "gpu_ms": 3.916800022125244,
       "label": "terrain.shadow"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.material_vt"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.height_ao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.sun_visibility"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.sky"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.1884160041809082,
+      "gpu_ms": 0.7208960056304932,
       "label": "terrain.main"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.resolve"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.01024,
+      "gpu_ms": 0.029696,
       "label": "vector.oit"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.003072,
+      "gpu_ms": 0.01024,
       "label": "vector.oit.compose"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.003072,
+      "gpu_ms": 0.008192,
       "label": "vector.edl"
     },
     {
@@ -228,7 +227,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "25993ba4cc4890d3269cccaf91e25ced5f509c04062366d10d7ab7b7ec1fc2969d42bcd6839159954b7aca4a231c49c134beb3584f080e7ff51bcd4766faa50c",
+    "sig": "2d7601dbaa640cf55f5cec12f6a375cfda55bfc4121d2f211eb0b84db383a9901df2c5949c8b4778e895659c0160a9bf679960564ec2ad174f9834b8767e8b07",
     "signed_fields": [
       "adapter",
       "allocations",
