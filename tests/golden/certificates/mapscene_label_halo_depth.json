@@ -16,10 +16,9 @@
       "Light Storage Buffer 2": 1280,
       "colormap-lut": 1024,
       "colormap1d-lut": 1024,
-      "csm_evsm_maps": 134217728,
-      "csm_moment_fallback": 64,
-      "csm_shadow_maps": 335544320,
-      "csm_uniforms": 1728,
+      "csm_moment_fallback": 32,
+      "csm_shadow_maps": 268435456,
+      "csm_uniforms": 864,
       "forge3d-readback-staging": 40960,
       "gpu_timing.readback_slot0": 512,
       "gpu_timing.readback_slot1": 512,
@@ -67,15 +66,15 @@
       "scene.mosaic_params_ubo": 16,
       "scene.tile_slot_ubo": 16,
       "scene.tile_ubo": 16,
-      "src/terrain/renderer/constructor.rs:673": 4,
-      "src/terrain/renderer/constructor.rs:674": 1024,
-      "src/terrain/renderer/constructor.rs:675": 1,
-      "src/terrain/renderer/constructor.rs:676": 4,
-      "src/terrain/renderer/constructor.rs:677": 1048576,
-      "src/terrain/renderer/constructor.rs:678": 1048576,
-      "src/terrain/renderer/constructor.rs:683": 4,
-      "src/terrain/renderer/constructor.rs:688": 16,
-      "src/terrain/renderer/constructor.rs:689": 8,
+      "src/terrain/renderer/constructor.rs:669": 4,
+      "src/terrain/renderer/constructor.rs:670": 1024,
+      "src/terrain/renderer/constructor.rs:671": 1,
+      "src/terrain/renderer/constructor.rs:672": 4,
+      "src/terrain/renderer/constructor.rs:673": 1048576,
+      "src/terrain/renderer/constructor.rs:674": 1048576,
+      "src/terrain/renderer/constructor.rs:679": 4,
+      "src/terrain/renderer/constructor.rs:684": 16,
+      "src/terrain/renderer/constructor.rs:685": 8,
       "ssao-blur-settings": 40,
       "ssao-depth": 40960,
       "ssao-noise": 64,
@@ -136,7 +135,7 @@
       "vt_page_table_fallback": 64,
       "vt_uniforms": 160
     },
-    "peak_device_local_bytes": 474231366,
+    "peak_device_local_bytes": 303764342,
     "peak_host_visible_bytes": 41984
   },
   "capabilities": {
@@ -175,32 +174,32 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "150eef8bbf24",
-    "version": "1.53.0",
+    "git_sha": "6c55d37bceb2",
+    "version": "1.53.1",
     "wgsl_module_hashes": {
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
       "ibl.precompute.shader.equirect": "c77440fdaca6bb421e6775d86cb0be2f7cb3638e103de07121027e338c2a9772",
       "ibl.precompute.shader.prefilter": "7e705dff6742aa1a9ad760a42561d01d66899e27408043c0e62f8c907f9d1694",
       "overlays_shader": "f98b431073a25343ed76a7ae28bb4a73673300d65f98649f53278c3969ea5380",
-      "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
-      "terrain_pbr_pom.shader": "ac3ed3e14280f21282c7e30ded30cbd63c19c19179f8353ae34dc6797479853e",
+      "terrain.shadow_depth.shader": "8e9a74fc50117eed6bb829391598c8ca2a2bbb9c7d569056f2c94a672aea6173",
+      "terrain_pbr_pom.shader": "3e6134f4161378ef1b0f8da1159005e94c07a9685634627111d2fb4caa59392e",
       "text_overlay_shader": "9d830aa2ca5a432f06e4376ac365ded9e7a475ac4061d6be2909957f8dd1fa83"
     }
   },
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 1.6291840076446533,
+      "gpu_ms": 4.460544109344482,
       "label": "terrain.shadow"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.material_vt"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.height_ao"
     },
     {
@@ -210,27 +209,27 @@
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.sky"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.1884160041809082,
+      "gpu_ms": 0.6656000018119812,
       "label": "terrain.main"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.0010239999974146485,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.resolve"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0071680000983178616,
       "label": "scene.main"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.008191999979317188,
+      "gpu_ms": 0.01740800030529499,
       "label": "scene.readback_copy"
     },
     {
@@ -243,7 +242,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "0c44e54655796f6e79b52127eefe46539d0e6012064da7155292a9a7fd193e4d2e2068de51404329ac98501b4e4279712cd7962dcb3d1c0c545ba3d607883e01",
+    "sig": "d81400c1c4f9723088ebbab6b58f542d0e6e6dbb170a88ab3f590fdfa9ee6c7e9644ce68e151d6fdfe1a9f9f91a2ea5017a7a30c5c467f2b98a10ff707d98800",
     "signed_fields": [
       "adapter",
       "allocations",
