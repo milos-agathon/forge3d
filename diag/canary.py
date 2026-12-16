@@ -43,9 +43,24 @@ def _probe():
     return out
 
 
+def _generic():
+    import forge3d as f3d
+    try:
+        r = f3d._forge3d.determinism_probe()
+        return {"compute": r["probe_sha256"][:16], "raster": r["raster_sha256"][:16]}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)[:160]}
+
+
 def _context():
     import forge3d as f3d
-    ctx = {}
+    ctx = {"generic": _generic(), "generic_baseline": STATE.get("generic")}
+    try:
+        import forge3d.mem as mem
+        m = mem.memory_metrics()
+        ctx["mem"] = {k: m.get(k) for k in ("total_bytes", "buffer_count", "texture_count", "peak_total_bytes")}
+    except Exception as exc:  # noqa: BLE001
+        ctx["mem"] = repr(exc)
     try:
         ctx["degradations"] = f3d.native_degradations()
     except Exception as exc:  # noqa: BLE001
@@ -59,8 +74,14 @@ def _context():
 
 def pytest_sessionstart(session):
     STATE["baseline"] = _probe()
+    STATE["generic"] = _generic()
     print(f"\nCANARY baseline {json.dumps(STATE['baseline'])}\nCANARY context {json.dumps(_context(), default=str)[:3000]}",
           flush=True)
+
+
+def pytest_runtest_logstart(nodeid, location):
+    import sys
+    print(f"\nDIAG START {nodeid}", file=sys.stderr, flush=True)
 
 
 def pytest_runtest_logfinish(nodeid, location):

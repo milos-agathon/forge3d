@@ -812,6 +812,10 @@ pub const NATIVE_CONTRACTS: &[&str] = &[
 #[cfg(feature = "extension-module")]
 #[pymodule]
 fn _forge3d(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // DIAG ONLY (diag/macos-wait-fix): surface wgpu and engine logs on stderr.
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
+        .format_timestamp_millis()
+        .try_init();
     m.add("__doc__", "forge3d native module")?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // The Python<->native contracts this binary implements. The Python package
