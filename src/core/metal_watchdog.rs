@@ -14,6 +14,9 @@
 //! The sentinel copies a fresh nonce through the device's own queue and reads
 //! it back. Metal executed the queue's work only if the nonce arrives.
 
+use crate::core::resource_tracker::{
+    tracked_create_unmapped_buffer, tracked_readback_buffer, TrackedBuffer,
+};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 
 const WORD: u64 = std::mem::size_of::<u32>() as u64;
@@ -25,8 +28,8 @@ struct Sentinel {
 }
 
 struct SentinelState {
-    source: wgpu::Buffer,
-    readback: wgpu::Buffer,
+    source: TrackedBuffer,
+    readback: TrackedBuffer,
     nonce: u32,
 }
 
@@ -38,32 +41,40 @@ fn sentinels() -> std::sync::MutexGuard<'static, Vec<Sentinel>> {
 
 /// Check this Metal device's queue from now on.
 pub(crate) fn watch(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
-    let buffer = |label, usage| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: WORD,
-            usage,
-            mapped_at_creation: false,
-        })
-    };
-    let state = SentinelState {
-        source: buffer(
-            "forge3d.metal_watchdog.source",
-            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        ),
-        readback: buffer(
-            "forge3d.metal_watchdog.readback",
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        ),
-        nonce: 0,
+    let buffers = tracked_create_unmapped_buffer(
+        device,
+        "forge3d.metal_watchdog.source",
+        WORD,
+        wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+    )
+    .and_then(|source| {
+        tracked_readback_buffer(device, "forge3d.metal_watchdog.readback", WORD)
+            .map(|readback| (source, readback))
+    });
+    let (source, readback) = match buffers {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            crate::core::degradation::record_degradation(
+                "metal_watchdog_unavailable",
+                "forge3d.metal_watchdog",
+                &format!("the sentinel buffers could not be allocated: {error}"),
+            );
+            return;
+        }
     };
     let mut all = sentinels();
-    all.retain(|sentinel| sentinel.device.strong_count() > 0);
+    prune(&mut all);
     all.push(Sentinel {
         device: Arc::downgrade(device),
         queue: Arc::downgrade(queue),
-        state: Arc::new(Mutex::new(state)),
+        state: Arc::new(Mutex::new(SentinelState { source, readback, nonce: 0 })),
     });
+}
+
+/// Drop the sentinels of dropped devices; their buffers keep the device's
+/// GPU memory alive.
+fn prune(all: &mut Vec<Sentinel>) {
+    all.retain(|sentinel| sentinel.device.strong_count() > 0);
 }
 
 /// Describe why the queue of `device` did not execute a sentinel copy, or
@@ -72,7 +83,8 @@ pub(crate) fn watch(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
 /// report `None`.
 pub(crate) fn ignored_work(device: &wgpu::Device) -> Option<String> {
     let (queue, state) = {
-        let all = sentinels();
+        let mut all = sentinels();
+        prune(&mut all);
         let sentinel = all.iter().find(|sentinel| {
             sentinel.device.upgrade().is_some_and(|watched| std::ptr::eq(&*watched, device))
         })?;
