@@ -219,7 +219,7 @@ impl TerrainScene {
         // it on the first draw, as we already do for clipmap geometry.
         let eager_forward = !super::pipeline_cache::needs_fxc_specialization(&adapter);
         let make_forward = || Self::create_forward_pipeline(
-            device.as_ref(),
+            &device,
             [
                 &bind_group_layout,
                 light_buffer_layout,

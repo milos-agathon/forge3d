@@ -29,7 +29,7 @@ pub(super) struct AovPipelineKey {
 
 pub(super) struct CachedAovPipeline {
     key: AovPipelineKey,
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Arc<wgpu::RenderPipeline>,
 }
 
 pub(super) fn ordered_aov_main_passes(
@@ -365,7 +365,7 @@ impl TerrainScene {
 
         let light_buffer = self.lock_light_buffer()?;
         let pipeline = Self::create_aov_render_pipeline(
-            self.device.as_ref(),
+            &self.device,
             self.terrain_layouts(light_buffer.bind_group_layout()),
             key,
         )?;
@@ -483,7 +483,7 @@ impl TerrainScene {
                 let cached = cached_pipeline
                     .as_ref()
                     .or_failure("terrain AOV pipeline not initialized")?;
-                (&cached.pipeline, history_view, primary_depth_preinitialized)
+                (&*cached.pipeline, history_view, primary_depth_preinitialized)
             }
             // The offline background may come from an AETHER color copy.
             // That copy leaves depth untouched, so the terrain draw clears it.

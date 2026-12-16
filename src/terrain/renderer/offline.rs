@@ -259,7 +259,7 @@ impl TerrainScene {
         );
         let light_buffer = self.lock_light_buffer()?;
         let hdr_aov_pipeline = Self::create_aov_render_pipeline(
-            self.device.as_ref(),
+            &self.device,
             self.terrain_layouts(light_buffer.bind_group_layout()),
             AovPipelineKey {
                 sample_count: 1,
