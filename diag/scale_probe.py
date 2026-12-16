@@ -12,11 +12,11 @@ out = Path(tempfile.mkdtemp())
 normal_png = out / "n.png"
 Image.fromarray(np.full((2, 2, 3), 128, np.uint8)).save(normal_png)
 
-def run(tag, width, height, dem=64, aovs=("normal",), normal_map=True, presentation="physical"):
+def run(tag, width, height, dem=64, aovs=("normal",), normal_map=True, presentation="physical", mode="mesh:zup:north"):
     grid, base = _scene()
     base = replace(base, camera=replace(base.camera, distance=110, elevation_deg=35),
         lighting=replace(base.lighting, sun_direction=(0, .6, .8),
-            settings={"cli_params": {"camera_mode": "mesh:zup:north"},
+            settings={"cli_params": {"camera_mode": mode},
                       "renderer_config": {"shadows": {"enabled": False}},
                       "height_ao": {"enabled": False}, "sun_visibility": {"enabled": False},
                       "fog": {"density": 0}, "pom": False}),
@@ -36,10 +36,19 @@ def run(tag, width, height, dem=64, aovs=("normal",), normal_map=True, presentat
     print(f"PROBE END {tag} {time.perf_counter() - start:.2f}s", file=sys.stderr, flush=True)
 
 run("warm", 128, 128)
-for size in (32, 64, 128, 256):
-    run(f"size{size}", size, size)
-run("noaov128", 128, 128, aovs=())
-run("nonormalmap128", 128, 128, normal_map=False)
-for dem in (16, 256):
-    run(f"dem{dem}", 128, 128, dem=dem)
-run("again128", 128, 128)
+run("grid512", 128, 128)
+for dem in (64, 128, 256, 512):
+    run(f"demgrid{dem}", 128, 128, dem=dem, mode="mesh:zup:north:dem")
+run("grid512again", 128, 128)
+run("demgrid64again", 128, 128, mode="mesh:zup:north:dem")
+# Force the watchdog: a 2048 grid is 16x the default vertex count.
+for attempt in range(3):
+    try:
+        run(f"force{attempt}", 64, 64, dem=2048, mode="mesh:zup:north:dem")
+    except Exception as error:
+        print(f"PROBE RAISED force{attempt}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+try:
+    run("after", 64, 64, dem=64, mode="mesh:zup:north:dem")
+    print("PROBE AFTER: no error", file=sys.stderr, flush=True)
+except Exception as error:
+    print(f"PROBE RAISED after: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
