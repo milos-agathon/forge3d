@@ -57,6 +57,8 @@ mod dd_tests;
 pub mod device_caps;
 pub mod error;
 pub mod gpu;
+#[cfg(target_os = "macos")]
+pub(crate) mod metal_watchdog;
 #[cfg(feature = "extension-module")]
 pub mod session;
 

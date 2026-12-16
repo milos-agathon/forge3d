@@ -327,6 +327,34 @@ pub fn wait_for_device_idle(device: &wgpu::Device) {
     while !device.poll(wgpu::Maintain::Poll).is_queue_empty() {
         std::thread::yield_now();
     }
+    #[cfg(target_os = "macos")]
+    refuse_ignored_metal_work(device);
+}
+
+/// Fail loudly once Metal has stopped executing this process's GPU work.
+///
+/// See [`crate::core::metal_watchdog`]: after the GPU watchdog kills one of
+/// the process's command buffers, Metal ignores every later one and wgpu
+/// reports them as complete, so the caller would read stale buffers. The
+/// current generation is marked lost (unless its holder lock is busy on this
+/// path), and the panic carries the device-loss form that
+/// `GpuGeneration::run_on_live_device` converts into a `device_lost` error.
+#[cfg(target_os = "macos")]
+fn refuse_ignored_metal_work(device: &wgpu::Device) {
+    return_if!(std::thread::panicking());
+    let Some(detail) = crate::core::metal_watchdog::ignored_work(device) else {
+        return;
+    };
+    let message = format!(
+        "Metal is not executing this process's GPU work after a GPU error: {detail}; \
+         results would be stale or blank"
+    );
+    if let Ok(current) = CTX.try_lock() {
+        apply_if!(let Some(generation) = current.as_ref().filter(|generation| {
+            std::ptr::eq(&*generation.context.device, device)
+        }) => record_loss(&generation.loss, generation.number, "Unknown", &message));
+    }
+    panic!("Error in Device::poll: {message}\nParent device is lost");
 }
 
 /// Block until `submission`, and everything submitted before it, has actually
