@@ -44,7 +44,7 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     overlay = '\n'.join(function(overlay_path, name) for name in ('shared_depth_source', 'overlay_shader_source'))
     pipeline_path = 'src/terrain/renderer/pipeline_cache.rs'
     forward_preprocess = '\n'.join(function(pipeline_path, name) for name in (
-        'preprocess_terrain_shader', 'preprocess_terrain_shader_with_orbis',
+        'preprocess_terrain_shader', 'preprocess_terrain_shader_with_orbis', 'assemble_terrain_source',
     ))
     forward_specialize = function(pipeline_path, 'specialize')
     sdf_specializer_path = 'src/path_tracing/hybrid_compute/sdf_scene.rs'
@@ -57,6 +57,57 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     sdf_fixture = function(sdf_specializer_path, 'all_six_primitives_generate_valid_wgsl')
     sdf_fixture = sdf_fixture[sdf_fixture.index('{') + 1:sdf_fixture.index('validate_wgsl(&source);')]
 
+    def macros(path, names=None):
+        text = read(path)
+        found = []
+        for match in re.finditer(r'macro_rules!\s+([A-Za-z_]\w*)\s*\{', text):
+            if names is not None and match[1] not in names:
+                continue
+            _, end = balanced(text, text.index('{', match.start()), '{', '}')
+            found.append((match[1], text[match.start():end]))
+        if names is not None and sorted(n for n, _ in found) != sorted(names):
+            raise ValueError(f'expected macros {sorted(names)} in {path}')
+        if not found:
+            raise ValueError(f'expected crate macros in {path}')
+        return '\n'.join(body for _, body in found)
+
+    def without_python_methods(block):
+        # The pure builders never construct Python exceptions; drop those helpers.
+        out, cursor = [], 0
+        for match in re.finditer(r'(?:#\[cfg\([^\]]*\)\]\s*)?fn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\(', block):
+            if match.start() < cursor:
+                continue
+            _, after = balanced(block, block.index('(', match.start()))
+            opening = block.index('{', after)
+            semicolon = block.find(';', after)
+            if 0 <= semicolon < opening:
+                end = semicolon + 1
+            else:
+                _, end = balanced(block, opening, '{', '}')
+            if re.search(r'\bPy[A-Z]\w*', block[match.start():opening]):
+                out.append(block[cursor:match.start()])
+                cursor = end
+        out.append(block[cursor:])
+        return ''.join(out)
+
+    def item(path, pattern):
+        text = read(path)
+        found = list(re.finditer(pattern, text))
+        if len(found) != 1:
+            raise ValueError(f'expected one item {pattern!r} in {path}')
+        _, end = balanced(text, text.index('{', found[0].start()), '{', '}')
+        return text[found[0].start():end]
+
+    crate_macros = macros('src/lib_native.rs') + '\n' + macros('src/lighting/mod.rs', ['named_lighting_mode'])
+    error_path = 'src/core/error.rs'
+    or_error = '\n'.join([
+        without_python_methods(item(error_path, r'pub\(crate\)\s+trait\s+OrError<T>')),
+        item(error_path, r'impl<T>\s+OrError<T>\s+for\s+Option<T>'),
+        item(error_path, r'impl<T,\s*F>\s+OrError<T>\s+for\s+Result<T,\s*F>'),
+    ])
+    util = '\n'.join(item('src/util/mod.rs', r'\bpub\(crate\)\s+fn\s+' + name + r'\s*<')
+                     for name in ('map_collect', 'map_vec'))
+
     def constant(path, name):
         source=read(path)
         value=assignment(source,name,len(source))
@@ -67,7 +118,9 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
         return 'include_str!(' + json.dumps((root / path).as_posix()) + ')'
 
     # Keep module nesting so Self/super/crate references execute unchanged.
-    harness = '''#![allow(dead_code, unexpected_cfgs)]
+    harness = '''#![allow(dead_code, unexpected_cfgs, unused_macros, unused_imports)]
+CRATE_MACROS
+mod util { UTIL_FUNCTIONS }
 #[path = SHADER_SOURCES] mod shader_sources;
 #[path = INTERACTIVE] mod interactive;
 #[path = SDF_SPECIALIZER] mod sdf_scene;
@@ -87,11 +140,16 @@ fn specialized_sdf_source() -> String {
 }
 mod core {
   pub mod error {
-    #[derive(Debug)] pub enum RenderError { Render(String) }
-    impl RenderError { pub fn render(message: String) -> Self { Self::Render(message) } }
+    #[derive(Debug)] pub enum RenderError { Render(String), Budget(String) }
+    impl RenderError {
+      pub fn render<T: ToString>(message: T) -> Self { Self::Render(message.to_string()) }
+      pub fn budget<T: ToString>(message: T) -> Self { Self::Budget(message.to_string()) }
+    }
     pub type RenderResult<T> = Result<T, RenderError>;
+    OR_ERROR
   }
   pub mod screen_space_effects {
+    use crate::core::error::OrError as _;
     const GTAO_SHADER_SRC: &str = GTAO;
     RECONSTRUCTION
     pub mod hzb { const HZB_BUILD_SOURCE: &str = HZB; HZB_FUNCTION }
@@ -107,7 +165,7 @@ mod core {
     const TAA_SHADER_SRC: &str = TAA;
     pub struct TaaRenderer; impl TaaRenderer { TAA_FUNCTION }
   }
-  pub mod overlays { use super::error::RenderResult; OVERLAY_FUNCTION }
+  pub mod overlays { use super::error::{OrError as _, RenderResult}; OVERLAY_FUNCTION }
 }
 mod point {
   use crate::core::error::RenderError;
@@ -118,6 +176,7 @@ mod terrain_forward {
   use super::shadow::ShadowTechnique;
   type Result<T> = anyhow::Result<T>;
   mod wgpu { pub struct Device(pub bool); }
+  use wgpu::Device;
   struct TerrainScene;
   impl TerrainScene {
     // The device only supplies its atlas capability to the production source assembly.
@@ -176,6 +235,7 @@ fn main() {
     ("taa", core::taa::TaaRenderer::shared_geometry_source().unwrap()),
     ("points", point::PointRenderer::shared_depth_source().unwrap()),
     ("fog-legacy", FOG.to_owned()),
+    ("fused-kernel", shader_sources::fused_kernel().unwrap()),
   ];
   for (name, source) in records { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
   for (name, source) in terrain_forward::sources() { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
@@ -194,7 +254,8 @@ fn main() {
   }
 }
 '''
-    substitutions = dict(SHADER_SOURCES=json.dumps((root/'src/shader_sources.rs').as_posix()),
+    substitutions = dict(CRATE_MACROS=crate_macros, UTIL_FUNCTIONS=util, OR_ERROR=or_error,
+                         SHADER_SOURCES=json.dumps((root/'src/shader_sources.rs').as_posix()),
                          INTERACTIVE=json.dumps((root/'src/terrain/renderer/interactive/shaders.rs').as_posix()),
                          SHADOW_TYPES=json.dumps((root/'src/lighting/shadow.rs').as_posix()),
                          FORWARD_PREPROCESS=forward_preprocess, FORWARD_SPECIALIZE=forward_specialize,
@@ -224,8 +285,10 @@ fn main() {
         manifest = '[package]\nname="nephele_builder_sources"\nversion="0.0.0"\nedition="2021"\n[dependencies]\n'
         manifest += ''.join(f'{name} = "={versions[name]}"\n' for name in ('anyhow', 'glam'))
         manifest += f'bytemuck = {{ version = "={versions["bytemuck"]}", features = ["derive"] }}\n'
+        # The published wheel enables splat-fusion, so its fused kernel is a live assembly.
+        manifest += '[features]\nsplat-fusion = []\n'
         (temporary/'Cargo.toml').write_text(manifest, encoding='utf-8')
-        completed = subprocess.run(['cargo','run','--offline','--quiet','--manifest-path',str(temporary/'Cargo.toml'),'--',str(temporary)], cwd=temporary, capture_output=True, text=True)
+        completed = subprocess.run(['cargo','run','--offline','--quiet','--features','splat-fusion','--manifest-path',str(temporary/'Cargo.toml'),'--',str(temporary)], cwd=temporary, capture_output=True, text=True)
         if completed.returncode:
             raise ValueError('pure Rust shader builders failed: '+completed.stderr)
         sources={p.stem:p.read_text(encoding='utf-8') for p in temporary.glob('*.wgsl')}
@@ -233,7 +296,7 @@ fn main() {
         'terrain_source': ['terrain-false','terrain-true'],
         'forward_terrain_source': [f'terrain-forward-{atlas}-{variant}' for atlas in ('false', 'true')
                                    for variant in ('general', 'off', 'Hard', 'PCF', 'PCSS', 'VSM', 'EVSM', 'MSM')],
-        'scatter_source':['scatter'],
+        'scatter_source':['scatter'], 'fused_kernel':['fused-kernel'],
         'atmosphere_source':['atmosphere'], 'concordia_height_ao':['height-ao'],
         'shared_contacts_source':['contacts'], 'concordia_gtao_source':['gtao'],
         'shared_geometry_source':['taa'], 'shared_depth_source':['points'],
@@ -320,10 +383,11 @@ def builder_variants(expr, path, text, before, assignment, sources, balanced, sp
     if (path.as_posix().endswith('/src/core/overlays.rs')
             and re.fullmatch(r'overlay_shader_source\s*\(\s*shared_depth\s*,\s*linear_light\s*\)\s*\?', bare)):
         return sources['overlay_shader_source']
-    factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|scatter_source|atmosphere_source|concordia_height_ao|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
+    factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|fused_kernel|scatter_source|atmosphere_source|concordia_height_ao|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
     if factory:
         owners = {
             'terrain_source':'src/terrain/renderer/pipeline_cache.rs',
+            'fused_kernel':'src/path_tracing/hybrid_compute/render_fused.rs',
             'scatter_source':'src/render/mesh_instanced.rs',
             'atmosphere_source':'src/terrain/renderer/interactive.rs',
             'concordia_height_ao':'src/terrain/renderer/interactive.rs',
@@ -339,7 +403,9 @@ def builder_variants(expr, path, text, before, assignment, sources, balanced, sp
         if factory[1] != 'terrain_source' and factory[2].strip():
             return []
         return sources[factory[1]]
-    if path.as_posix().endswith('/src/core/screen_space_effects/hzb.rs') and re.fullmatch(r'if\s+linear\s*\{\s*linear_depth_source\(\)\s*\}\s*else\s*\{\s*HZB_BUILD_SOURCE\.to_owned\(\)\s*\}',bare,re.S):
+    if path.as_posix().endswith('/src/core/screen_space_effects/hzb.rs') and (
+            re.fullmatch(r'if\s+linear\s*\{\s*linear_depth_source\(\)\s*\}\s*else\s*\{\s*HZB_BUILD_SOURCE\.to_owned\(\)\s*\}',bare,re.S)
+            or re.fullmatch(r'select_value!\(\s*linear\s*=>\s*linear_depth_source\(\)\s*;\s*otherwise\s+HZB_BUILD_SOURCE\.to_owned\(\)\s*\)',bare,re.S)):
         return sources['hzb_sources']
     if path.as_posix().endswith('/src/core/overlays.rs') and re.fullmatch(r'if\s+shared_depth\s*\{\s*shared_depth_source\(\)\?\s*\}\s*else\s*\{\s*include_str!\("../shaders/overlays.wgsl"\)\.to_owned\(\)\s*\}',bare,re.S):
         return sources['overlay_sources']

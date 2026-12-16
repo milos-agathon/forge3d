@@ -8,6 +8,7 @@ from typing import Any
 FN_RE=re.compile(r"(?P<attrs>(?:@\w+(?:\([^)]*\))?\s*)*)fn\s+(?P<name>[A-Za-z_]\w*)\s*\(")
 CALL_RE=re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 RAW_STRING_RE=re.compile(r'r(?P<marks>#{0,8})"(?P<body>.*)"(?P=marks)',re.DOTALL)
+RAW_OPEN_RE=re.compile(r'r(#{0,8})"')
 STRING_RE=re.compile(r'"(?:\\.|[^"\\])*"',re.DOTALL)
 INCLUDE_RE=re.compile(r'^include_str!\(\s*"([^"]+)"\s*\)$',re.DOTALL)
 STAGE_RE=re.compile(r"@(compute|fragment|vertex)\b")
@@ -38,8 +39,8 @@ def _balanced(text:str,opening:int,left:str="(",right:str=")")->tuple[str,int]:
             closing=text.find("*/",index+2)
             if closing<0: raise ValueError("unterminated block comment")
             index=closing+2; continue
-        raw=re.match(r'r(#{0,8})"',text[index:])
-        if raw: raw_marks=raw.group(1); index+=raw.end(); continue
+        raw=RAW_OPEN_RE.match(text,index)
+        if raw: raw_marks=raw.group(1); index=raw.end(); continue
         if char == "\"": quote=char; index+=1; continue
         if char==left: depth+=1
         elif char==right:
@@ -60,8 +61,8 @@ def _split_args(value:str)->list[str]:
             if char=="\\": index+=2; continue
             if char==quote: quote=None
             index+=1; continue
-        raw=re.match(r'r(#{0,8})"',value[index:])
-        if raw: raw_marks=raw.group(1); index+=raw.end(); continue
+        raw=RAW_OPEN_RE.match(value,index)
+        if raw: raw_marks=raw.group(1); index=raw.end(); continue
         if char == "\"": quote=char
         elif char in depths: depths[char]+=1
         elif char in pairs: depths[pairs[char]]-=1
@@ -78,6 +79,14 @@ def _rust_string(value:str)->str|None:
         try: return json.loads(value)
         except json.JSONDecodeError: return None
     return None
+
+def _mask_strings(text:str)->str:
+    """Blank string-literal contents while preserving every offset."""
+    out=list(text)
+    for match in re.finditer(r'r(#{0,8})"(.*?)"\1|"(?:\\.|[^"\\])*"',text,re.DOTALL):
+        for index in range(match.start()+1,match.end()-1):
+            if out[index]!="\n": out[index]=" "
+    return "".join(out)
 
 def _assignment(text:str,name:str,before:int)->str|None:
     matches=list(re.finditer(rf"\b(?:let|const|static)\s+(?:mut\s+)?{re.escape(name)}(?:\s*:[^=;]+)?\s*=",text[:before]))
@@ -239,10 +248,14 @@ def _resolve(expr:str,path:Path,text:str,before:int,constants:dict[str,tuple[Pat
                 if base is None: return None
                 pieces.insert(0,base)
             if pieces: return "\n".join(pieces)
-            nested=list(re.finditer(r"(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s*\(([^;{}]*)\)",body,re.DOTALL))
+            # Calls written inside string literals (WGSL text) are not Rust calls.
+            masked=_mask_strings(body)
+            nested=list(re.finditer(r"(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s*\(([^;{}]*)\)",masked,re.DOTALL))
             for nested_call in reversed(nested):
+                # A method call (`.replace(...)`) is not the free function of the same name.
+                if masked[:nested_call.start()].rstrip().endswith("."): continue
                 if nested_call.group(1) in _RUST_FUNCTIONS and nested_call.group(1) not in stack:
-                    value=_resolve(nested_call.group(0),function_path,function_text,len(function_text),constants,stack|{call.group(1)})
+                    value=_resolve(body[nested_call.start():nested_call.end()],function_path,function_text,len(function_text),constants,stack|{call.group(1)})
                     if value is not None: return value
     identifier=expr.split("::")[-1]
     if re.fullmatch(r"[A-Za-z_]\w*",identifier):
@@ -281,6 +294,268 @@ def _locally_assembled_variants(path:Path,text:str,assignment:str,constants:dict
     entry=_resolve(entry_name,path,text,len(text),constants,set())
     if determinism is None or shader is None or barrier is None or entry is None or not selected: return []
     return [f"{determinism}\n{shader.replace('__DD_TWO_PROD_CALL__',choice).replace('__DD_BARRIER_BODY__',barrier)}\n{entry}" for choice in selected]
+
+# ---------------------------------------------------------------------------
+# Callable wrappers. A shader constructor may receive its WGSL through a
+# function or method parameter, a `let NAME = |...|` closure parameter or a
+# `macro_rules!` metavariable. Each wrapper is expanded at every live use; a
+# use the analyzer cannot read is reported as unresolved, never skipped.
+# ---------------------------------------------------------------------------
+
+def _strip_comments(text:str)->str:
+    """Blank `//` and `/* */` comments outside string literals, preserving offsets."""
+    out=list(text); quote=False; index=0
+    while index<len(text):
+        char=text[index]
+        if quote:
+            if char=="\\": index+=2; continue
+            if char=='"': quote=False
+            index+=1; continue
+        if char=='"': quote=True; index+=1; continue
+        if text.startswith("//",index):
+            end=text.find("\n",index); end=len(text) if end<0 else end
+            for position in range(index,end): out[position]=" "
+            index=end; continue
+        if text.startswith("/*",index):
+            end=text.find("*/",index+2); end=len(text) if end<0 else end+2
+            for position in range(index,end):
+                if out[position]!="\n": out[position]=" "
+            index=end; continue
+        index+=1
+    return "".join(out)
+
+def _split_top(value:str,separators:str)->list[str]:
+    """Split at depth zero on any separator; strings and brackets are opaque."""
+    parts=[]; start=0; depth=0; quote=False; index=0
+    while index<len(value):
+        char=value[index]
+        if quote:
+            if char=="\\": index+=2; continue
+            if char=='"': quote=False
+        elif char=='"': quote=True
+        elif char in "([{": depth+=1
+        elif char in ")]}": depth-=1
+        elif char in separators and depth==0: parts.append(value[start:index].strip()); start=index+1
+        index+=1
+    parts.append(value[start:].strip())
+    return parts
+
+def _expression_end(text:str,start:int,terminators:str)->int:
+    """Index of the first depth-zero terminator, or of an unmatched closing bracket."""
+    depth=0; quote=False; index=start
+    while index<len(text):
+        char=text[index]
+        if quote:
+            if char=="\\": index+=2; continue
+            if char=='"': quote=False
+        elif char=='"': quote=True
+        elif char in "([{": depth+=1
+        elif char in ")]}":
+            if depth==0: return index
+            depth-=1
+        elif char in terminators and depth==0: return index
+        index+=1
+    return len(text)
+
+def _param_names(parameters:str)->list[str|None]:
+    names=[]
+    for parameter in _split_args(parameters):
+        found=re.fullmatch(r"(?:mut\s+)?([A-Za-z_]\w*)\s*(?::.*)?",parameter,re.S)
+        names.append(found.group(1) if found else None)
+    return names
+
+def _closure_spans(text:str)->list[dict[str,Any]]:
+    spans=[]
+    for match in re.finditer(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*=\s*(?:move\s+)?\|",text):
+        opening=match.end()-1; depth=0; index=opening+1
+        while index<len(text):
+            char=text[index]
+            if char in "([{<": depth+=1
+            elif char in ")]}>" and not (char==">" and text[index-1]=="-"): depth-=1
+            elif char=="|" and depth==0: break
+            index+=1
+        else: continue
+        parameters=text[opening+1:index]; body_start=index+1
+        while body_start<len(text) and text[body_start].isspace(): body_start+=1
+        if text.startswith("{",body_start):
+            try: _,body_end=_balanced(text,body_start,"{","}")
+            except ValueError: continue
+        else: body_end=_expression_end(text,body_start,";")
+        spans.append({"kind":"closure","name":match.group(1),"start":match.start(),"parameters":parameters,
+                      "names":_param_names(parameters),"body_start":body_start,"body_end":body_end})
+    return spans
+
+def _macro_spans(text:str)->list[dict[str,Any]]:
+    spans=[]
+    for match in re.finditer(r"\bmacro_rules!\s*([A-Za-z_]\w*)\s*\{",text):
+        opening=text.find("{",match.start())
+        try: _,definition_end=_balanced(text,opening,"{","}")
+        except ValueError: continue
+        index=opening+1
+        while True:
+            while index<definition_end and (text[index].isspace() or text[index]==";"): index+=1
+            if index>=definition_end-1 or text[index] not in "([{": break
+            pairs={"(":")","[":"]","{":"}"}
+            try:
+                matcher,after=_balanced(text,index,text[index],pairs[text[index]])
+                arrow=text.index("=>",after); body_start=arrow+2
+                while text[body_start].isspace(): body_start+=1
+                _,body_end=_balanced(text,body_start,text[body_start],pairs[text[body_start]])
+            except (ValueError,KeyError): break
+            spans.append({"kind":"macro","name":match.group(1),"start":match.start(),"matcher":matcher,
+                          "body_start":body_start,"body_end":body_end,"definition_end":definition_end})
+            index=body_end
+    return spans
+
+def _callable_spans(text:str)->list[dict[str,Any]]:
+    functions=[dict(span,kind="fn",names=_param_names(span["parameters"])) for span in _function_spans(text)]
+    return functions+_closure_spans(text)+_macro_spans(text)
+
+def _enclosing(spans:list[dict[str,Any]],position:int,kinds:tuple[str,...]=("fn","closure","macro"))->list[dict[str,Any]]:
+    """Callables containing `position`, innermost first."""
+    # Expression-bodied closures start at their first token, so the start is inclusive.
+    found=[span for span in spans if span["kind"] in kinds and span["body_start"]<=position<span["body_end"]]
+    return sorted(found,key=lambda span:span["body_end"]-span["body_start"])
+
+def _wrapper_for(path:Path,relative:str,text:str,spans:list[dict[str,Any]],position:int,expression:str,label:str)->dict[str,Any]|None:
+    """The wrapper whose parameter supplies `expression` at `position`, if any."""
+    bare=expression.strip().lstrip("&").strip().removesuffix(".into()")
+    for span in _enclosing(spans,position):
+        if span["kind"]=="macro":
+            variable=re.fullmatch(r"\$([A-Za-z_]\w*)",bare)
+            if variable and re.search(r"\$"+re.escape(variable.group(1))+r"\s*:\s*\w+",span["matcher"]):
+                return {"kind":"macro","path":path,"relative":relative,"function":span["name"],"variable":variable.group(1),
+                        "matcher":span["matcher"],"definition":(span["start"],span["definition_end"])}
+            continue
+        if not re.fullmatch(r"[A-Za-z_]\w*",bare) or bare not in span["names"]: continue
+        index=span["names"].index(bare)
+        parents=[outer for outer in _enclosing(spans,span["start"],("fn",)) if outer is not span]
+        parent=parents[0] if parents else None
+        if span["kind"]=="closure":
+            if parent is None: return None
+            return {"kind":"closure","path":path,"relative":relative,"function":span["name"],"source_parameter_index":index,
+                    "scope":(span["body_end"],parent["body_end"])}
+        method=bool(re.match(r"\s*&?\s*(?:'\w+\s+)?(?:mut\s+)?self\b",span["parameters"]))
+        return {"kind":"fn","path":path,"relative":relative,"function":span["name"],"source_parameter_index":index,"method":method,
+                "scope":(parent["body_start"],parent["body_end"]) if parent else None}
+    return None
+
+def _repeat_calls_arguments(body:str,function:str)->list[list[str]]|None:
+    """Argument lists that `repeat_calls! { bind|run [function NAME]; ... }` passes to NAME."""
+    header=re.match(r"\s*(bind|run)\s*\[\s*function\s+"+re.escape(function)+r"\s*\]\s*;",body)
+    if not header: return None
+    calls=[]
+    for item in _split_top(body[header.end():],","):
+        if not item: continue
+        if header.group(1)=="bind":
+            entry=re.match(r"[A-Za-z_]\w*\s*(?::[^=]+)?=>\s*\(",item)
+            if not entry: return None
+            arguments,end=_balanced(item,entry.end()-1)
+        else:
+            if not item.startswith("("): return None
+            arguments,end=_balanced(item,0)
+        if item[end:].strip(): return None
+        calls.append(_split_args(arguments))
+    return calls
+
+def _macro_arguments(matcher:str,invocation:str,variable:str)->list[str]|None:
+    """Fragments bound to `$variable` by one macro invocation."""
+    matcher=_strip_comments(matcher); invocation=_strip_comments(invocation)
+    if "$(" in re.sub(r"\$\(\s*[,;]\s*\)\s*[?*+]","",matcher):
+        key=re.search(r"([A-Za-z_]\w*)\s*:\s*\$"+re.escape(variable)+r"\s*:\s*expr\b",matcher)
+        if not key: return None
+        values=[]
+        for found in re.finditer(r"\b"+re.escape(key.group(1))+r"\s*:",invocation):
+            end=_expression_end(invocation,found.end(),",")
+            values.append(invocation[found.end():end].strip())
+        first=re.search(r"([A-Za-z_]\w*)\s*:\s*\$[A-Za-z_]\w*\s*:",matcher)
+        if not values or (first and len(re.findall(r"\b"+re.escape(first.group(1))+r"\s*:",invocation))!=len(values)): return None
+        return values
+    pattern=[segment for segment in _split_top(re.sub(r"\$\(\s*[,;]\s*\)\s*[?*+]","",matcher),",;") if segment]
+    values=[segment for segment in _split_top(invocation,",;") if segment]
+    if len(pattern)!=len(values): return None
+    for template,value in zip(pattern,values):
+        bound=re.fullmatch(r"(.*?)\$"+re.escape(variable)+r"\s*:\s*\w+",template,re.S)
+        if bound is None: continue
+        prefix=bound.group(1).split()
+        if prefix:
+            literal=re.match(r"\s*".join(re.escape(token) for token in prefix),value)
+            if literal is None: return None
+            value=value[literal.end():].strip()
+        return [value]
+    return None
+
+def _wrapper_calls(spec:dict[str,Any],rust:dict[Path,str],repo_root:Path,test_ranges,spans_of=None)->list[tuple[Path,str,int,str,list[str]|str]]:
+    """(path, text, position, label, source expressions or an error) for each live use of a wrapper."""
+    calls=[]
+    def label_at(path,text,position,name): return f"{path.relative_to(repo_root).as_posix()}:{text.count(chr(10),0,position)+1}:{name}"
+    name=spec["function"]
+    if spec["kind"]=="macro":
+        text=rust[spec["path"]]; start,end=spec["definition"]
+        for use in re.finditer(r"\b"+re.escape(name)+r"!\s*([\(\[\{])",text):
+            if start<=use.start()<end or use.start()<start: continue
+            if any(a<=use.start()<b for a,b in test_ranges(text)): continue
+            opening=use.end()-1; pairs={"(":")","[":"]","{":"}"}
+            label=label_at(spec["path"],text,use.start(),name+"!")
+            try: body,_=_balanced(text,opening,text[opening],pairs[text[opening]])
+            except ValueError: calls.append((spec["path"],text,use.start(),label,"unterminated macro invocation")); continue
+            values=_macro_arguments(spec["matcher"],body,spec["variable"])
+            calls.append((spec["path"],text,use.start(),label,values if values is not None else f"macro fragment ${spec['variable']} is not readable"))
+        return calls
+    if spec["kind"]=="closure":
+        text=rust[spec["path"]]; start,end=spec["scope"]
+        shadow=re.search(r"\blet\s+(?:mut\s+)?"+re.escape(name)+r"\b",text[start:end])
+        if shadow: end=start+shadow.start()
+        accounted=set()
+        for use in re.finditer(r"\brepeat_calls!\s*([\(\{])",text[start:end]):
+            opening=start+use.end()-1
+            try: body,_=_balanced(text,opening,text[opening],")" if text[opening]=="(" else "}")
+            except ValueError: continue
+            references=[m.start() for m in re.finditer(r"\b"+re.escape(name)+r"\b",body)]
+            if not references: continue
+            label=label_at(spec["path"],text,start+use.start(),"repeat_calls!")
+            arguments=_repeat_calls_arguments(_strip_comments(body),name)
+            for reference in references: accounted.add(opening+1+reference)
+            if arguments is None: calls.append((spec["path"],text,start+use.start(),label,f"closure {name} passed to an unreadable repeat_calls! form")); continue
+            index=spec["source_parameter_index"]
+            for number,values in enumerate(arguments):
+                if index>=len(values): calls.append((spec["path"],text,start+use.start(),f"{label}#{number}","missing closure source argument")); continue
+                calls.append((spec["path"],text,start+use.start(),f"{label}#{number}",[values[index]]))
+        # Another callable may rebind the name as its own parameter.
+        rebinding=[(span["start"],span["body_end"]) for span in (spans_of(spec["path"]) if spans_of else [])
+                   if span["kind"] in ("fn","closure") and start<=span["start"]<end and name in span["names"]]
+        for use in re.finditer(r"\b"+re.escape(name)+r"\b",text[start:end]):
+            position=start+use.start()
+            if position in accounted or any(a<=position<b for a,b in test_ranges(text)): continue
+            if any(a<=position<b for a,b in rebinding): continue
+            if re.match(r"\s*:(?!:)",text[position+len(name):]): continue
+            after=re.match(r"\s*\(",text[position+len(name):])
+            before=text[max(0,position-2):position]
+            if not after or before.endswith(".") or before.endswith("::"):
+                calls.append((spec["path"],text,position,label_at(spec["path"],text,position,name),f"closure {name} used other than by a direct call")); continue
+            try: body,_=_balanced(text,position+len(name)+after.end()-1)
+            except ValueError: calls.append((spec["path"],text,position,label_at(spec["path"],text,position,name),"unterminated closure call")); continue
+            values=_split_args(body); index=spec["source_parameter_index"]
+            label=label_at(spec["path"],text,position,name)
+            calls.append((spec["path"],text,position,label,[values[index]] if index<len(values) else "missing closure source argument"))
+        return calls
+    defined=len(_RUST_FUNCTIONS.get(name,[]))
+    candidate_paths=list(rust) if name=="create_labeled_shader_module" or defined==1 else [spec["path"]]
+    for path in candidate_paths:
+        if path.stem.endswith("tests"): continue
+        text=rust[path]; ranges=test_ranges(text)
+        for use in re.finditer(r"\b"+re.escape(name)+r"\s*\(",text):
+            if any(a<=use.start()<b for a,b in ranges): continue
+            if re.search(r"\bfn\s+$",text[max(0,use.start()-12):use.start()]): continue
+            if path==spec["path"] and spec.get("scope") and not spec["scope"][0]<use.start()<spec["scope"][1]: continue
+            label=label_at(path,text,use.start(),name)
+            try: body,_=_balanced(text,text.find("(",use.start()))
+            except ValueError: calls.append((path,text,use.start(),label,"unterminated wrapper call")); continue
+            values=_split_args(body); index=spec["source_parameter_index"]
+            if spec.get("method") and re.search(r"\.\s*$",text[max(0,use.start()-8):use.start()]): index-=1
+            calls.append((path,text,use.start(),label,[values[index]] if 0<=index<len(values) else "missing wrapper source argument"))
+    return calls
+
 
 def _naga_analyze(assemblies:dict[str,str])->tuple[int,list[str]]:
     if not assemblies: return 0,[]
@@ -322,6 +597,10 @@ def analyze_shaders(repo_root:Path)->dict[str,Any]:
         builder_sources = execute_builders(repo_root, _balanced, _assignment)
     def executed_variants(expression, path, text, before):
         return builder_variants(expression,path,text,before,_assignment,builder_sources,_balanced,_split_args) if builder_sources else []
+    span_cache={}
+    def spans_of(path):
+        if path not in span_cache: span_cache[path]=_callable_spans(rust[path])
+        return span_cache[path]
     include_edges=[]; embedded_sources={}; shader_source_files=[]; naga_files=[]; construction_files=set(); wrapper_specs={}; wrapper_calls=set(); wrapper_delegations=[]; self_naga=[]; sites=[]; assemblies={}; unresolved=[]
     for path,text in rust.items():
         relative=path.relative_to(repo_root).as_posix()
@@ -352,17 +631,11 @@ def analyze_shaders(repo_root:Path)->dict[str,Any]:
                 if expression is None: continue
                 construction_files.add(relative); line=text.count("\n",0,match.start())+1; label=f"{relative}:{line}:{name}"; sites.append(label)
                 bare=expression.strip().lstrip("&").removesuffix(".into()")
-                functions=[function for function in _function_spans(text) if function["body_start"]<match.start()<function["body_end"]]
-                enclosing=min(functions,key=lambda function:function["body_end"]-function["body_start"]) if functions else None
-                parameter_index=_source_parameter(enclosing,bare) if enclosing and re.fullmatch(r"[A-Za-z_]\w*",bare) else None
-                if relative=="src/core/shader_registry.rs" or parameter_index is not None:
-                    if relative=="src/core/shader_registry.rs":
-                        enclosing=min(functions,key=lambda function:function["body_end"]-function["body_start"]) if functions else None
-                        parameter_index=_source_parameter(enclosing,"source") if enclosing else None
-                    if enclosing is None or parameter_index is None: unresolved.append(f"{label}:wrapper source parameter is not identifiable"); continue
-                    parents=[function for function in functions if function is not enclosing and function["body_start"]<enclosing["start"]<function["body_end"]]
-                    parent=min(parents,key=lambda function:function["body_end"]-function["body_start"]) if parents else None
-                    wrapper_specs[label]={"path":path,"relative":relative,"function":enclosing["name"],"source_parameter_index":parameter_index,"scope":(parent["body_start"],parent["body_end"]) if parent else None}
+                registry=relative=="src/core/shader_registry.rs"
+                spec=_wrapper_for(path,relative,text,spans_of(path),match.start(),"source" if registry else expression,label)
+                if registry and (spec is None or spec["kind"]!="fn"): unresolved.append(f"{label}:wrapper source parameter is not identifiable"); continue
+                if spec is not None:
+                    wrapper_specs[label]=spec
                     continue
                 executed = executed_variants(expression,path,text,match.start())
                 if executed:
@@ -388,63 +661,50 @@ def analyze_shaders(repo_root:Path)->dict[str,Any]:
                         continue
                 if resolved is None: unresolved.append(f"{label}:{' '.join(expression.split())[:160]}")
                 else: assemblies[label]=resolved
-    wrapper_sites=set(wrapper_specs)
+    wrapper_sites=set(wrapper_specs); wrapper_uses={label:0 for label in wrapper_specs}
     pending_wrappers=list(wrapper_specs.items())
     while pending_wrappers:
         wrapper_label,spec=pending_wrappers.pop(0)
-        candidate_paths=rust_paths if spec["function"]=="create_labeled_shader_module" else [spec["path"]]
-        for caller_path in candidate_paths:
-            caller_text=rust[caller_path]; caller_relative=caller_path.relative_to(repo_root).as_posix()
-            if caller_path.stem.endswith("tests"): continue
-            caller_test_ranges=_cfg_test_ranges(caller_text)
-            for call in re.finditer(rf"\b{re.escape(spec['function'])}\s*\(",caller_text):
-                if any(start<=call.start()<end for start,end in caller_test_ranges): continue
-                if re.search(r"\bfn\s+$",caller_text[max(0,call.start()-12):call.start()]): continue
-                if caller_path==spec["path"] and spec["scope"] and not spec["scope"][0]<call.start()<spec["scope"][1]: continue
-                try: body,_=_balanced(caller_text,caller_text.find("(",call.start()))
-                except ValueError: unresolved.append(f"{caller_relative}:{caller_text.count(chr(10),0,call.start())+1}:{spec['function']}:unterminated wrapper call"); continue
-                arguments=_split_args(body); index=spec["source_parameter_index"]
-                call_label=f"{caller_relative}:{caller_text.count(chr(10),0,call.start())+1}:{spec['function']}"
-                if index>=len(arguments): unresolved.append(f"{call_label}:missing wrapper source argument"); continue
-                expression=arguments[index]
-                executed = executed_variants(expression,caller_path,caller_text,call.start())
+        for caller_path,caller_text,position,call_label,expressions in _wrapper_calls(spec,rust,repo_root,_cfg_test_ranges,spans_of):
+            wrapper_uses[wrapper_label]+=1
+            if isinstance(expressions,str): unresolved.append(f"{call_label}:{expressions}"); continue
+            caller_relative=caller_path.relative_to(repo_root).as_posix()
+            for expression_index,expression in enumerate(expressions):
+                use_label=call_label if len(expressions)==1 else f"{call_label}#{expression_index}"
+                executed = executed_variants(expression,caller_path,caller_text,position)
                 if executed:
                     for index,source in enumerate(executed):
-                        assemblies[f"{wrapper_label}<-{call_label}#executed-builder-{index}"]=source
-                    wrapper_calls.add(f"{wrapper_label}<-{call_label}")
+                        assemblies[f"{wrapper_label}<-{use_label}#executed-builder-{index}"]=source
+                    wrapper_calls.add(f"{wrapper_label}<-{use_label}")
                     continue
-                resolved=_resolve(expression,caller_path,caller_text,call.start(),constants,set())
+                resolved=_resolve(expression,caller_path,caller_text,position,constants,set())
                 if resolved is not None:
-                    assembly_label=f"{wrapper_label}<-{call_label}"; assemblies[assembly_label]=resolved; wrapper_calls.add(f"{wrapper_label}<-{call_label}"); continue
-                bare=expression.strip().lstrip("&").removesuffix(".into()"); assignment=_assignment(caller_text,bare,call.start()) if re.fullmatch(r"[A-Za-z_]\w*",bare) else None
+                    assemblies[f"{wrapper_label}<-{use_label}"]=resolved; wrapper_calls.add(f"{wrapper_label}<-{use_label}"); continue
+                bare=expression.strip().lstrip("&").removesuffix(".into()"); assignment=_assignment(caller_text,bare,position) if re.fullmatch(r"[A-Za-z_]\w*",bare) else None
                 variants=[]
                 if assignment and "include_str!" in assignment:
                     for included in re.finditer(r'include_str!\(\s*"([^"]+\.wgsl)"\s*\)',assignment):
-                        variant=_resolve(included.group(0),caller_path,caller_text,call.start(),constants,set())
+                        variant=_resolve(included.group(0),caller_path,caller_text,position,constants,set())
                         if variant is not None: variants.append(variant)
                 if variants:
                     for variant_index,variant in enumerate(variants):
-                        assembly_label=f"{wrapper_label}<-{call_label}#variant-{variant_index}"; assemblies[assembly_label]=variant; wrapper_calls.add(f"{wrapper_label}<-{call_label}")
+                        assemblies[f"{wrapper_label}<-{use_label}#variant-{variant_index}"]=variant; wrapper_calls.add(f"{wrapper_label}<-{use_label}")
                     continue
                 if assignment and re.fullmatch(r"[A-Za-z_]\w*",bare):
                     local_variants=_locally_assembled_variants(caller_path,caller_text,assignment,constants)
                     if local_variants:
                         for variant_index,variant in enumerate(local_variants):
-                            assembly_label=f"{wrapper_label}<-{call_label}#locally-parsed-variant-{variant_index}"; assemblies[assembly_label]=variant; wrapper_calls.add(f"{wrapper_label}<-{call_label}")
+                            assemblies[f"{wrapper_label}<-{use_label}#locally-parsed-variant-{variant_index}"]=variant; wrapper_calls.add(f"{wrapper_label}<-{use_label}")
                         continue
-                if call_label in wrapper_sites:
-                    wrapper_delegations.append((wrapper_label,call_label)); continue
-                if re.fullmatch(r"[A-Za-z_]\w*",bare):
-                    caller_functions=[function for function in _function_spans(caller_text) if function["body_start"]<call.start()<function["body_end"]]
-                    caller_enclosing=min(caller_functions,key=lambda function:function["body_end"]-function["body_start"]) if caller_functions else None
-                    forwarded=_source_parameter(caller_enclosing,bare) if caller_enclosing else None
-                    if forwarded is not None:
-                        caller_parents=[function for function in caller_functions if function is not caller_enclosing and function["body_start"]<caller_enclosing["start"]<function["body_end"]]
-                        caller_parent=min(caller_parents,key=lambda function:function["body_end"]-function["body_start"]) if caller_parents else None
-                        wrapper_specs[call_label]={"path":caller_path,"relative":caller_relative,"function":caller_enclosing["name"],"source_parameter_index":forwarded,"scope":(caller_parent["body_start"],caller_parent["body_end"]) if caller_parent else None}
-                        wrapper_sites.add(call_label); pending_wrappers.append((call_label,wrapper_specs[call_label]))
-                        wrapper_delegations.append((wrapper_label,call_label)); continue
-                unresolved.append(f"{call_label}:unresolved wrapper source argument {' '.join(expression.split())[:160]}")
+                if use_label in wrapper_sites:
+                    wrapper_delegations.append((wrapper_label,use_label)); continue
+                forwarded=_wrapper_for(caller_path,caller_relative,caller_text,spans_of(caller_path),position,expression,use_label)
+                if forwarded is not None:
+                    wrapper_specs[use_label]=forwarded; wrapper_sites.add(use_label); wrapper_uses[use_label]=0
+                    pending_wrappers.append((use_label,forwarded)); wrapper_delegations.append((wrapper_label,use_label)); continue
+                unresolved.append(f"{use_label}:unresolved wrapper source argument {' '.join(expression.split())[:160]}")
+    for wrapper_label,uses in wrapper_uses.items():
+        if not uses: unresolved.append(f"{wrapper_label}:wrapper {wrapper_specs[wrapper_label]['function']} has no live use")
     resolved_delegations=set(); changed=True
     while changed:
         changed=False
