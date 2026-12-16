@@ -773,6 +773,8 @@ enum PhysicalAdapterIdentity {
     Vulkan([u8; 16], [u8; 16]),
     #[cfg(windows)]
     Dx12(u32, i32),
+    #[cfg(target_os = "macos")]
+    Metal(u64),
 }
 
 fn physical_adapter_identity(adapter: &wgpu::Adapter) -> Option<PhysicalAdapterIdentity> {
@@ -795,8 +797,22 @@ fn physical_adapter_identity(adapter: &wgpu::Adapter) -> Option<PhysicalAdapterI
                 })
             }
         }
+        #[cfg(target_os = "macos")]
+        wgpu::Backend::Metal => {
+            metal_registry_id(&adapter.get_info().name).map(PhysicalAdapterIdentity::Metal)
+        }
         _ => None,
     }
+}
+
+/// wgpu-hal names each Metal adapter after its `MTLDevice` and exposes nothing
+/// else, so a name that exactly one device carries identifies that GPU by its
+/// IORegistry ID. Two GPUs with the same name leave the adapter unverified.
+#[cfg(target_os = "macos")]
+fn metal_registry_id(name: &str) -> Option<u64> {
+    let mut devices = metal::Device::all().into_iter().filter(|device| device.name() == name);
+    let device = devices.next()?;
+    devices.next().is_none().then(|| device.registry_id())
 }
 
 fn reopen_adapter(previous: &GpuGeneration) -> RenderResult<(Arc<wgpu::Instance>, Arc<wgpu::Adapter>)> {
