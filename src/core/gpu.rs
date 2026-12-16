@@ -331,11 +331,12 @@ pub fn wait_for_device_idle(device: &wgpu::Device) {
     refuse_ignored_metal_work(device);
 }
 
-/// Confirm that the GPU is still executing this process's work.
+/// Confirm that the GPU is still executing this device's work.
 ///
-/// After the macOS GPU watchdog kills a process's command buffers, Metal
-/// ignores every later one, and wgpu 0.19 reports them as complete without
-/// error, so a readback returns whatever its buffer held before (see
+/// After the macOS GPU watchdog kills command buffers on a queue, Metal
+/// ignores every later one on that queue, and wgpu 0.19 reports them as
+/// complete without error, so a readback returns whatever its buffer held
+/// before (see
 /// [`crate::core::metal_watchdog`]). Readers call this once their transfer
 /// has completed and before they use its bytes. On Metal it copies a nonce
 /// through the device's own queue; when Metal did not execute the copy, the
@@ -347,7 +348,7 @@ pub(crate) fn confirm_gpu_work_executed(device: &wgpu::Device) -> RenderResult<(
     #[cfg(target_os = "macos")]
     if let Some(detail) = crate::core::metal_watchdog::ignored_work(device) {
         let message = format!(
-            "Metal is not executing this process's GPU work after a GPU error: {detail}; \
+            "Metal is not executing this device's GPU work after GPU errors: {detail}; \
              results would be stale or blank"
         );
         // The holder lock may already be held on this thread; the caller's
