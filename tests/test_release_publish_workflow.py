@@ -315,6 +315,7 @@ def test_destinations_upload_only_the_smoke_tested_files(workflow):
         uploads = [s for s in steps if s.get("uses", "").startswith(action)]
         assert uploads and all(steps.index(check) < steps.index(u) for u in uploads)
         assert '--sha "$RELEASE_SHA"' in check["run"]
+        _assert_explicit_mode(check)
         if name == "release-assets":
             assert "--upload-dir upload" in check["run"]
             assert uploads[0]["if"] == "steps.destinations.outputs.github_missing != '0'"
@@ -329,6 +330,13 @@ def test_destinations_upload_only_the_smoke_tested_files(workflow):
     assert {"release-assets", "publish"} <= set(final["needs"])
     check = next(s for s in final["steps"] if "release_bundle.py destinations" in s.get("run", ""))
     assert "--require-complete" in check["run"]
+    _assert_explicit_mode(check)
+
+
+def _assert_explicit_mode(step):
+    """Only the explicit rebuild input selects recovery; a lost manifest cannot."""
+    assert '--mode "$RELEASE_MODE"' in step["run"]
+    assert step["env"]["RELEASE_MODE"] == "${{ inputs.rebuild == 'true' && 'rebuild' || 'prepared' }}"
 
 
 def test_destinations_require_live_publish_and_use_the_gated_tag(workflow):

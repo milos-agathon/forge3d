@@ -122,6 +122,16 @@ def classify(name: str) -> str | None:
     return None
 
 
+def filename_version(name: str) -> str | None:
+    """The version a release filename declares (``forge3d-<version>-...``)."""
+    if name.endswith(".tar.gz"):
+        return name[len("forge3d-"):-len(".tar.gz")] or None
+    if name.endswith(".whl"):
+        parts = name[:-len(".whl")].split("-")
+        return parts[1] if len(parts) >= 5 else None
+    return None
+
+
 def wheel_facts(path: Path, sha: str | None = None) -> dict[str, Any]:
     with zipfile.ZipFile(path) as archive:
         meta_name = next(n for n in archive.namelist()
@@ -177,6 +187,12 @@ def inventory(dist: Path, sha: str, *, versions: dict[str, str | None] | None = 
             problems.append(f"two {platform} files: {seen[platform]} and {path.name}")
             continue
         seen[platform] = path.name
+        named = filename_version(path.name)
+        if named is None:
+            problems.append(f"{path.name} does not name a version")
+        else:
+            # Installers and indexes read the filename; it must agree with the metadata.
+            found_versions.add(named)
         record = {"name": path.name, "platform": platform, "size": path.stat().st_size,
                   "sha256": sha256_file(path)}
         if inspect:
@@ -188,6 +204,8 @@ def inventory(dist: Path, sha: str, *, versions: dict[str, str | None] | None = 
             if facts["name"] != "forge3d":
                 problems.append(f"{path.name} declares distribution {facts['name']!r}")
             found_versions.add(facts["version"])
+            if named is not None and named != facts["version"]:
+                problems.append(f"{path.name} names version {named}, its metadata declares {facts['version']}")
             if platform == "sdist" and facts.get("cargo_version") != facts["version"]:
                 problems.append(f"sdist Cargo.toml {facts.get('cargo_version')} != PKG-INFO {facts['version']}")
             if platform != "sdist" and not facts["embeds_commit"]:
@@ -320,6 +338,9 @@ def verify_manifest(manifest: dict[str, Any], dist: Path, *, repository: str,
     for entry in expected.values():
         if classify(entry["name"]) != entry.get("platform"):
             blockers.append(f"{entry['name']} is not a {entry.get('platform')} file")
+        if filename_version(entry["name"]) != manifest.get("version"):
+            blockers.append(f"{entry['name']} names version {filename_version(entry['name'])}, "
+                            f"the manifest declares {manifest.get('version')}")
         if entry.get("platform") in WHEEL_PLATFORMS and entry.get("engine_sha") != commit:
             blockers.append(f"{entry['name']} smoke engine SHA {entry.get('engine_sha')} != {commit}")
     blockers += source_blockers(manifest)
@@ -640,19 +661,30 @@ def remote_inventory(repository: str, tag: str, package: str, version: str,
     return {"github": github, "pypi": pypi}
 
 
-def destination_files(dist: Path, sha: str | None = None,
-                      repository: str | None = None) -> tuple[dict[str, Any], list[str]]:
+DESTINATION_MODES = ("prepared", "rebuild")
+
+
+def destination_files(dist: Path, sha: str | None = None, repository: str | None = None, *,
+                      mode: str) -> tuple[dict[str, Any], list[str]]:
     """The release files a destination must hold, re-hashed from disk.
 
-    A prepared bundle carries its manifest; an explicit protected-main rebuild
-    has only the assembled files and is inventoried against its commit.
+    The caller states the mode. A prepared bundle must carry its manifest, so
+    a lost manifest can never pass as a rebuild. Only explicit protected-main
+    recovery (``rebuild``) inventories bare files against their commit.
     """
+    if mode not in DESTINATION_MODES:
+        return {}, [f"unknown destination mode {mode!r}"]
     manifest_path = dist / MANIFEST
-    if manifest_path.exists():
+    if mode == "prepared":
+        if not manifest_path.exists():
+            return {}, [f"prepared release files have no {MANIFEST}; only explicit protected-main "
+                        "recovery (--mode rebuild) publishes files without one"]
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         problems = verify_manifest(manifest, dist, repository=repository or manifest.get("repository", ""),
                                    sha=sha)
         return manifest, problems
+    if manifest_path.exists():
+        return {}, [f"rebuilt release files carry a prepared {MANIFEST}; a rebuild must not mix in a bundle"]
     if not sha:
         return {}, ["a rebuilt release needs --sha to inventory its files"]
     records, problems, version = inventory(dist, sha)
@@ -722,6 +754,8 @@ def main(argv: list[str] | None = None) -> int:
     dest.add_argument("--repository", required=True)
     dest.add_argument("--package", default="forge3d")
     dest.add_argument("--pypi-base", default="https://pypi.org")
+    dest.add_argument("--mode", required=True, choices=DESTINATION_MODES,
+                      help="prepared: the bundle's manifest is required; rebuild: explicit recovery files only")
     dest.add_argument("--sha", help="Commit of a rebuilt release without a manifest")
     dest.add_argument("--upload-dir", type=Path, help="Copy files missing from GitHub here")
     dest.add_argument("--pypi-dir", type=Path, help="Copy files missing from PyPI here")
@@ -799,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
             with open(out, "a", encoding="utf-8") as handle:
                 handle.write(f"version={result['version']}\nartifact_id={result['artifact_id']}\n")
         return 0
-    manifest, problems = destination_files(args.dist, args.sha, args.repository)
+    manifest, problems = destination_files(args.dist, args.sha, args.repository, mode=args.mode)
     for problem in problems:
         print(f"::error::Release files: {problem}")
     if problems:

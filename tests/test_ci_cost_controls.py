@@ -1309,14 +1309,18 @@ def test_python_wheel_checkout_proof_is_native_and_rejects_wrong_head(tmp_path) 
 def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> None:
     import json
     import subprocess
-    import sys
+
+    from tests._base_python import base_interpreter
 
     job = _workflow_data("test-python-wheel.yml")["jobs"]["test"]
+    # A virtual environment never enables user site-packages, so the control
+    # and the job probes use the base interpreter the job itself starts from.
+    python = str(base_interpreter())
     baseline = {**os.environ, "PYTHONUSERBASE": str(tmp_path / "user-base")}
     baseline.pop("PYTHONNOUSERSITE", None)
     baseline.pop("PYTHONPATH", None)
     user_site = Path(subprocess.check_output(
-        [sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+        [python, "-c", "import site; print(site.getusersitepackages())"],
         env=baseline, cwd=tmp_path, text=True,
     ).strip())
     assert user_site.is_relative_to(tmp_path)
@@ -1330,13 +1334,13 @@ def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> N
     # The control proves the temporary user package is discoverable; the job's
     # real environment must prevent discovery in each step and its children.
     control = subprocess.check_output(
-        [sys.executable, "-c", probe], env=baseline, cwd=tmp_path, text=True,
+        [python, "-c", probe], env=baseline, cwd=tmp_path, text=True,
     )
     assert json.loads(control) == [True, True]
     for step in job["steps"]:
         environment = {**baseline, **job.get("env", {}), **step.get("env", {})}
         result = subprocess.check_output(
-            [sys.executable, "-c", probe], env=environment, cwd=tmp_path, text=True,
+            [python, "-c", probe], env=environment, cwd=tmp_path, text=True,
         )
         assert json.loads(result) == [False, False], step.get("name", step.get("uses"))
 

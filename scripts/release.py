@@ -259,7 +259,7 @@ def run(args: argparse.Namespace, say: Callable[[str], None] = print) -> tuple[i
             record[key] = prior[key]
 
     def save() -> None:
-        if args.record and not (args.check and prior):  # a check never replaces a live request
+        if args.record and not args.check:  # a check writes nothing, not even a new record
             args.record.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     def finish(code: int, verified: datetime | None = None) -> tuple[int, dict[str, Any]]:

@@ -23,12 +23,43 @@ def test_failures_are_classified_host_gpu_or_other():
     assert cmt.classify("AssertionError", "pop detected") == "other"
 
 
+# The trace runs only in the Windows TESSELLA job; Linux /proc also works.
+# macOS has neither counter set, and the plugin refuses to trace there.
+needs_counters = pytest.mark.skipif(not cmt.supported(), reason=f"{sys.platform} has no Win32 or /proc memory counters")
+
+
+def _run_suite(tmp_path, trace):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")  # no inherited addopts
+    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    return subprocess.run([sys.executable, "-m", "pytest", str(tmp_path / "test_suite.py"), "-q",
+                           "-p", "no:cacheprovider", "-p", "scripts.ci_memory_trace",
+                           f"--forge3d-memory-trace={trace}",
+                           "-c", str(tmp_path / "pytest.ini"), "--rootdir", str(tmp_path)],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_tracing_on_a_host_without_counters_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(cmt, "supported", lambda: False)
+
+    class Config:
+        @staticmethod
+        def getoption(name):
+            return str(tmp_path / "trace.jsonl")
+
+    with pytest.raises(pytest.UsageError, match="memory counters"):
+        cmt.pytest_configure(Config())
+    assert not (tmp_path / "trace.jsonl").exists() and cmt._TRACE is None
+
+
+@needs_counters
 def test_sample_reports_process_and_system_memory():
     values = cmt.sample()
     for key in ("process_working_set", "process_private", "system_commit", "system_available"):
         assert values[key] > 0, key
 
 
+@needs_counters
 def test_plugin_records_boundaries_retention_and_failures(tmp_path):
     suite = tmp_path / "test_suite.py"
     suite.write_text(
@@ -38,13 +69,7 @@ def test_plugin_records_boundaries_retention_and_failures(tmp_path):
         "def test_host_oom():\n    raise MemoryError('Unable to allocate 20.8 MiB')\n"
         "def test_fine():\n    pass\n", encoding="utf-8")
     trace = tmp_path / "trace.jsonl"
-    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")  # no inherited addopts
-    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
-    run = subprocess.run([sys.executable, "-m", "pytest", str(suite), "-q", "-p", "no:cacheprovider",
-                          "-p", "scripts.ci_memory_trace", f"--forge3d-memory-trace={trace}",
-                          "-c", str(tmp_path / "pytest.ini"), "--rootdir", str(tmp_path)],
-                         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    run = _run_suite(tmp_path, trace)
     assert run.returncode == 1, run.stdout + run.stderr
     events = [json.loads(line)["event"] for line in trace.read_text().splitlines()]
     assert events[0] == "session_start" and events[-1] == "session_end"
