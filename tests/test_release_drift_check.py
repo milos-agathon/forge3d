@@ -70,7 +70,7 @@ def _certs(tmp_path, recorded):
     return folder
 
 
-def test_changed_shader_include_fails_with_pixel_review_guidance(tmp_path):
+def test_shader_coverage_separates_covered_and_uncovered_labels(tmp_path):
     assembled = {"terrain.shadow_depth.shader": ["a" * 64], "terrain_pbr_pom.shader": ["b" * 64, "c" * 64]}
     clean = _certs(tmp_path, {"terrain.shadow_depth.shader": "a" * 64, "terrain_pbr_pom.shader": "c" * 64,
                               "text_overlay_shader": "d" * 64})
@@ -78,10 +78,6 @@ def test_changed_shader_include_fails_with_pixel_review_guidance(tmp_path):
     assert problems == []
     assert coverage == {"covered": {"terrain.shadow_depth.shader": 1, "terrain_pbr_pom.shader": 1},
                         "uncovered": {"text_overlay_shader": 1}}
-    # An include edit changes the assembled hash of every module using it.
-    changed = {"terrain.shadow_depth.shader": ["e" * 64], "terrain_pbr_pom.shader": ["b" * 64, "c" * 64]}
-    problems, _ = rdc.shader_problems(clean, changed)
-    assert len(problems) == 1 and "terrain.shadow_depth.shader" in problems[0]
     assert "certificate-refresh.yml" in rdc.PIXEL_REVIEW
 
 
@@ -117,47 +113,64 @@ def test_installed_build_reproduces_its_own_assembly_hashes(tmp_path):
     assert coverage["covered"]["terrain.shadow_depth.shader"] >= 1
 
 
-# Hashes a physical render recorded (RTX 3070, Vulkan, run 49004640038 at
-# a09beed7; the shader inputs at e8c01931 assemble identical WGSL). They are independent of the device-free assembly:
-# the renderer registered them while compiling real pipelines.
-OBSERVED_AT_E8C01931 = {
-    "terrain.shadow_depth.shader": "8e9a74fc50117eed6bb829391598c8ca2a2bbb9c7d569056f2c94a672aea6173",
-    "terrain_pbr_pom.aov.shader": "d9fdb3a986721d5ac824412200d9dc35cf575ef4d879e533a29ee1651919152a",
-    "terrain_pbr_pom.shader": "2dff1c644168062df471fa5049f33945cc5608127f15b19118ebd080bf259c1b",
-    "concordia.geometry.shader": "df0090512ccb01dd04c5f3f1a3dce4994acaedf2078908dddc88f601f5cdbd7f",
-}
-SHADER_TREE_AT_E8C01931 = "b332ba19261b1d4c3bc7fe77adde2daaf566b5605a337948ed0dc3a5ef13bc33"
+# The geometry shader the CONCORDIA certificate records, and one include it
+# uses. The pure Rust builders (scripts/nephele_shader_builders.py) compile and
+# execute the production assembly functions of a source tree, so an edited
+# include is assembled exactly as a rebuilt wheel would assemble it.
+GEOMETRY = "concordia.geometry.shader"
+GEOMETRY_INCLUDE = Path("src/shaders/concordia_surface.wgsl")
 
 
-# Inputs that decide the assembled WGSL text. When any changes, the recorded
-# physical hashes below no longer describe this tree and the test skips.
-SHADER_INPUTS = ("src/shaders", "src/shader_sources.rs", "src/shader_sources",
-                 "src/terrain/renderer/interactive/shaders.rs")
-
-
-def _shader_tree_hash() -> str:
-    """Line-ending-independent hash of the shader assembly inputs."""
+def _shader_hash(source: str) -> str:
+    """``shader_registry::shader_source_hash``: SHA-256 of LF-normalised WGSL."""
     import hashlib
 
-    files = []
-    for entry in SHADER_INPUTS:
-        path = ROOT / entry
-        files += sorted(path.rglob("*.*")) if path.is_dir() else [path] if path.exists() else []
-    digest = hashlib.sha256()
-    for path in sorted({f for f in files if f.suffix in (".wgsl", ".rs")},
-                       key=lambda f: f.relative_to(ROOT).as_posix()):
-        digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
-        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    return digest.hexdigest()
+    return hashlib.sha256(source.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
-def test_device_free_assembly_matches_hashes_a_physical_render_recorded():
+def _assemble_geometry(root: Path) -> list[str]:
+    from scripts.nephele_shader_analyzer import _assignment, _balanced
+    from scripts.nephele_shader_builders import execute_builders
+
+    # terrain_source(false), terrain_source(true): the two certificate variants.
+    return [_shader_hash(source) for source in execute_builders(root, _balanced, _assignment)["terrain_source"]]
+
+
+@pytest.mark.slow
+def test_real_include_edit_fails_the_shader_check_with_pixel_review_guidance(tmp_path, monkeypatch, capsys):
+    """Edit an include in a copy of the tree, rerun the production assembly, run the check."""
+    clean = _assemble_geometry(ROOT)
+    certificates = ROOT / rdc.CERTIFICATES
+    # Current, independent comparison: the signed certificates hold hashes a
+    # physical render registered while compiling real pipelines. This tree's
+    # production assembly must reproduce every one of them.
+    problems, coverage = rdc.shader_problems(certificates, {GEOMETRY: clean})
+    assert coverage["covered"].get(GEOMETRY, 0) >= 1, coverage
+    assert problems == [], problems
+
+    tree = tmp_path / "tree"
+    shutil.copytree(ROOT / "src", tree / "src")
+    shutil.copy2(ROOT / "Cargo.lock", tree / "Cargo.lock")
+    include = tree / GEOMETRY_INCLUDE
+    include.write_text(include.read_text(encoding="utf-8")
+                       + "\nfn release_drift_probe() -> f32 {\n    return 0.5;\n}\n", encoding="utf-8")
+    edited = _assemble_geometry(tree)
+    assert set(edited).isdisjoint(clean), "the include edit must change both assembled variants"
+
+    problems, _ = rdc.shader_problems(certificates, {GEOMETRY: edited})
+    assert problems and all(GEOMETRY in problem for problem in problems), problems
+    monkeypatch.setattr(rdc, "assembled_hashes", lambda: {GEOMETRY: edited})
+    assert rdc.main(["shaders"]) == 1
+    output = capsys.readouterr().out
+    assert f"::error::shaders: mapscene_concordia.json: {GEOMETRY} recorded" in output
+    assert f"::error::shaders: {rdc.PIXEL_REVIEW}" in output
+    assert "shaders: FAIL" in output
+
+
+@pytest.mark.slow
+def test_installed_build_assembles_what_the_source_builders_assemble():
+    """The exact-head wheel's assembly and the source builders agree on this tree."""
     native = _native_hashes()
     if native is None:
         pytest.skip("needs the native extension that exposes _certificate_shader_hashes")
-    tree = _shader_tree_hash()
-    if tree != SHADER_TREE_AT_E8C01931:
-        pytest.skip("shader sources changed since the recorded physical render")
-    hashes = native()
-    for label, observed in OBSERVED_AT_E8C01931.items():
-        assert observed in hashes[label], label
+    assert sorted(native()[GEOMETRY]) == sorted(_assemble_geometry(ROOT))

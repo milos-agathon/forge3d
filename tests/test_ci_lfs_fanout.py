@@ -21,11 +21,19 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW  # noqa: E402
 
 
-def _gpu_needs_line(needs: str, job: str) -> bool:
+def _gpu_needs_line(needs: str, job: str, gate: str = "gpu-lease") -> bool:
     """GPU jobs also need the release-reservation lease (legacy form only during migration)."""
-    if f"needs: [{needs}, gpu-lease]" in job:
+    if f"needs: [{needs}, {gate}]" in job:
         return True
     return ACCEPT_LEGACY_RELEASE_WORKFLOW and f"needs: [{needs}]" in job
+
+
+def _full_suite_jobs(python_workflow: str) -> int:
+    """Each full-suite job restores the shared fixtures once, the hosted split included."""
+    split = "\n  test-hosted-split:\n" in python_workflow
+    assert split or ACCEPT_LEGACY_RELEASE_WORKFLOW
+    return 1 + split
+
 
 def _workflow() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
@@ -87,7 +95,7 @@ def test_ci_downloads_verified_lfs_media_once_and_shares_one_artifact() -> None:
         "  terrain-golden-paths:", 1
     )[0]
     assert prepare.count("name: lfs-fixture-bundles") == 1
-    assert python_workflow.count("name: lfs-fixture-bundles") == 1
+    assert python_workflow.count("name: lfs-fixture-bundles") == _full_suite_jobs(python_workflow)
     assert "if: inputs.restore_lfs" in python_workflow
     assert workflow.count("uses: actions/upload-artifact@v4") >= 1
     assert "retention-days: 1" in workflow
@@ -142,10 +150,10 @@ def test_python_nvidia_golden_and_m06_use_only_their_fixtures() -> None:
         "\n  # ============================================================================\n  # COMPENDIUM F3DZ", 1
     )[0]
 
-    assert python_workflow.count("python-tiffs.zip") == 1
+    assert python_workflow.count("python-tiffs.zip") == _full_suite_jobs(python_workflow)
     assert "m06-dem.zip" not in python_workflow
     assert "forge3d.pdb" not in python_workflow
-    assert "needs: [build-wheel-linux, prepare-lfs-fixtures]" in slow_job
+    assert _gpu_needs_line("build-wheel-linux, prepare-lfs-fixtures", slow_job, "release-drift")
     assert slow_job.count(".zip") == 1
     assert "python-tiffs.zip" in slow_job
     assert "m06-dem.zip" not in slow_job
