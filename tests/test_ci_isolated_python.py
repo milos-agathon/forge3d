@@ -29,23 +29,30 @@ def _site_packages(env_dir: Path) -> Path:
     return env_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
 
 
-def _user_site(home: Path) -> Path:
-    tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
-    if os.name == "nt":
-        return home / "appdata" / "Python" / tag / "site-packages"
-    return home / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+def _user_site(env: dict[str, str]) -> Path:
+    """The base interpreter's own user site under ``env``.
+
+    Asked rather than derived: macOS framework builds use
+    ``~/Library/Python/X.Y/lib/python/site-packages``, not ``~/.local``.
+    """
+    probe = subprocess.run([BASE_PYTHON, "-c", "import site; print(site.getusersitepackages())"],
+                           env=env, capture_output=True, text=True, check=True)
+    return Path(probe.stdout.strip())
 
 
 @pytest.fixture
 def broken_global(tmp_path):
     """Environment whose global (user-site) NumPy raises on import, like the runner."""
     home = tmp_path / "home"
-    user_numpy = _user_site(home) / "numpy"
+    env = {k: v for k, v in os.environ.items() if k not in iso.LEAKY_VARIABLES
+           and k not in {"VIRTUAL_ENV", "PYTHONNOUSERSITE", "PYTHONUSERBASE",
+                         "FORGE3D_ISOLATED_PYTHON_RECEIPT"}}
+    env.update(APPDATA=str(home / "appdata"), HOME=str(home), USERPROFILE=str(home))
+    user_site = _user_site(env)
+    assert user_site.is_relative_to(home), f"user site {user_site} is outside the fixture home {home}"
+    user_numpy = user_site / "numpy"
     user_numpy.mkdir(parents=True)
     (user_numpy / "__init__.py").write_text(BROKEN, encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k not in iso.LEAKY_VARIABLES
-           and k not in {"VIRTUAL_ENV", "PYTHONNOUSERSITE", "FORGE3D_ISOLATED_PYTHON_RECEIPT"}}
-    env.update(APPDATA=str(home / "appdata"), HOME=str(home), USERPROFILE=str(home))
     probe = subprocess.run([BASE_PYTHON, "-c", "import numpy"], env=env,
                            capture_output=True, text=True)
     assert "broken global numpy fixture" in probe.stderr, probe.stderr
