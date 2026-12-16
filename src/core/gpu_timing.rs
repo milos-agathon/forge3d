@@ -1040,7 +1040,7 @@ mod tests {
         let mut inert = OneShotTiming::inert();
         let encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
         let submitted = inert.submit(&queue, encoder);
-        device.poll(Maintain::WaitForSubmissionIndex(submitted));
+        crate::core::gpu::wait_for_submission(&device, submitted);
         assert!(!inert.record_into_certificate());
 
         // Request a real device without optional features: requested timestamps

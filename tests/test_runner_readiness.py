@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from scripts import runner_readiness as rr
 
 REPO = "owner/repo"
-LABELS = [{"name": n} for n in ("self-hosted", "Windows", "X64", "gpu-nvidia")]
+LABELS = [{"name": n} for n in ("self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia")]
 
 
 def fake_get(runners, runs=(), jobs=None):
@@ -39,6 +40,29 @@ def runner(status="online", busy=False, labels=LABELS, name="gpu-1"):
 def test_status_states(runners, state):
     assert rr.status(REPO, get=fake_get(runners))["state"] == state
     assert state in rr.EXIT
+
+
+@pytest.mark.parametrize("parent", ["pending", "waiting", "requested", "queued", "in_progress"])
+def test_busy_finds_a_job_whose_parent_run_is_in_any_unfinished_state(parent):
+    jobs = [{"name": "Windows 3.11 shard", "status": "in_progress", "runner_name": "gpu-1",
+             "started_at": "2026-12-16T09:01:00Z", "html_url": "u"}]
+    runs = [{"id": 7, "status": parent, "name": "CI", "head_sha": "b" * 40}]
+    report = rr.status(REPO, get=fake_get([runner(busy=True)], runs, {7: jobs}))
+    assert report["assignment"]["job"] == "Windows 3.11 shard"
+
+
+def test_required_labels_are_exactly_what_physical_jobs_request():
+    import yaml
+
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    requested = {tuple(job["runs-on"]) for path in root.glob("*.yml")
+                 for job in (yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}).values()
+                 if isinstance(job.get("runs-on"), list) and "self-hosted" in job["runs-on"]}
+    assert requested == {rr.REQUIRED_LABELS}
+    # A runner missing any one requested label never matches.
+    for missing in rr.REQUIRED_LABELS:
+        labels = [{"name": n} for n in rr.REQUIRED_LABELS if n != missing]
+        assert rr.status(REPO, get=fake_get([runner(labels=labels)]))["state"] == "MISSING"
 
 
 def test_busy_names_the_current_assignment_beyond_the_first_page():

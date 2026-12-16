@@ -80,7 +80,7 @@ impl CoverageFrameResources {
         // Metal needs the initialization writes committed before the first
         // dispatch consumes these buffers. A reused frame has no pending uploads.
         let upload = queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(upload));
+        crate::core::gpu::wait_for_submission(&device, upload);
 
         Ok(Self {
             binner,
@@ -233,7 +233,7 @@ fn render_prepared_coverage(
     );
     timing.end(&mut bin_encoder, bin_scope, 1);
     let bin_submission = queue.submit(Some(bin_encoder.finish()));
-    device.poll(wgpu::Maintain::WaitForSubmissionIndex(bin_submission));
+    crate::core::gpu::wait_for_submission(&device, bin_submission);
     let mut tile_counts =
         read_bin_counts(device, queue, bins, &tile_count_readback, tile_count_bytes)?;
     let mut written_memberships = tile_counts.iter().map(|&count| u64::from(count)).sum();
@@ -248,7 +248,7 @@ fn render_prepared_coverage(
                 .or_budget_error("vector_coverage_render: primitive count exceeds u32")?,
         );
         let retry_submission = queue.submit(Some(retry_encoder.finish()));
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(retry_submission));
+        crate::core::gpu::wait_for_submission(&device, retry_submission);
         tile_counts =
             read_bin_counts(device, queue, bins, &tile_count_readback, tile_count_bytes)?;
         written_memberships = tile_counts.iter().map(|&count| u64::from(count)).sum();
@@ -282,7 +282,7 @@ fn render_prepared_coverage(
         rasterizer.encode(&mut raster_encoder, raster, geometry);
         apply_if!(raster_retry_count == 0 => timing.end(&mut raster_encoder, raster_scope, 1));
         let raster_submission = queue.submit(Some(raster_encoder.finish()));
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(raster_submission));
+        crate::core::gpu::wait_for_submission(&device, raster_submission);
         let stage_words = read_error_words(device, queue, bins, &error_readback)?;
         break_if!(raster.active_pixel_count == 0 || stage_words[3] & 1 != 0);
         raster_retry_count += 1;
@@ -300,7 +300,7 @@ fn render_prepared_coverage(
         resolver.encode(&mut resolve_encoder, resolved);
         apply_if!(resolve_retry_count == 0 => timing.end(&mut resolve_encoder, resolve_scope, 1));
         let resolve_submission = queue.submit(Some(resolve_encoder.finish()));
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(resolve_submission));
+        crate::core::gpu::wait_for_submission(&device, resolve_submission);
         let stage_words = read_error_words(device, queue, bins, &error_readback)?;
         break_if!(resolved.active_pixel_count == 0 || stage_words[3] & 2 != 0);
         resolve_retry_count += 1;
@@ -337,7 +337,7 @@ fn render_prepared_coverage(
     };
     readback_encoder.copy_buffer_to_buffer(&bins.overflow, 0, &error_readback, 0, 16);
     let readback_submission = timing.submit(&queue, readback_encoder);
-    device.poll(wgpu::Maintain::WaitForSubmissionIndex(readback_submission));
+    crate::core::gpu::wait_for_submission(&device, readback_submission);
 
     if !timing.record_into_certificate() {
         crate::core::certificate::record_pass("vector.coverage.bin", 0.0, 1);
@@ -401,7 +401,7 @@ fn read_bin_counts(
     let mut encoder = labeled_encoder(device, "vf.Vector.Coverage.BinVerifyEncoder");
     encoder.copy_buffer_to_buffer(&bins.tile_counts, 0, readback, 0, byte_count);
     let submission = queue.submit(Some(encoder.finish()));
-    device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+    crate::core::gpu::wait_for_submission(&device, submission);
     map_buffer::<u32>(device, readback)
 }
 
@@ -414,7 +414,7 @@ fn read_error_words(
     let mut encoder = labeled_encoder(device, "vf.Vector.Coverage.StageVerifyEncoder");
     encoder.copy_buffer_to_buffer(&bins.overflow, 0, readback, 0, 16);
     let submission = queue.submit(Some(encoder.finish()));
-    device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+    crate::core::gpu::wait_for_submission(&device, submission);
     map_buffer::<u32>(device, readback)?
         .try_into()
         .map_err(|_| RenderError::readback("LIMES stage block is not four words"))

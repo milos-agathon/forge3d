@@ -107,6 +107,11 @@ proj = { version = "0.27", optional = true }
 # G-002c C4.1: pure-Rust polygon boolean operations, feature-gated.
 geo = { version = "0.33.1", default-features = false, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already in the graph through wgpu-hal; device recovery reads the Metal GPU's
+# registry ID to reopen the same GPU (src/core/gpu.rs).
+metal = "0.27"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 

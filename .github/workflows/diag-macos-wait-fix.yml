@@ -1,0 +1,117 @@
+name: Diag macOS wait fix
+
+# Temporary check of the P0.5c fix on hosted macOS: builds the candidate wheel
+# on this branch and runs the macOS quarters with a compute canary after every
+# test. No per-test garbage collection. Not merged anywhere.
+on:
+  push:
+    branches: [diag/macos-wait-fix]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  wheel:
+    name: wheel
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build the arm64 wheel
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          rustup default 1.97.1
+          python -m pip install --upgrade maturin
+          cargo fetch
+          python diag/patch_hal.py
+          maturin build --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/*.whl
+          retention-days: 3
+
+  quarter:
+    name: q${{ matrix.shard }} ${{ matrix.python }} ${{ matrix.mode }}
+    needs: wheel
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10']
+        shard: [1, 3]
+        mode: [log]
+
+    env:
+      FORGE3D_NO_BOOTSTRAP: '1'
+      PYTHONPATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: vtpack-fixture-macOS-e20bb23778accc259fdfbe345882616e523eb6b3
+          path: ci-fixture-tools/
+          run-id: 49753625242
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: lfs-fixture-bundles
+          path: lfs-fixture-bundles
+          run-id: 49753625242
+          github-token: ${{ github.token }}
+      - name: Install the candidate wheel in a venv
+        run: |
+          python -m venv "$RUNNER_TEMP/v"
+          echo "$RUNNER_TEMP/v/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/v/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/v/bin/python" -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
+          chmod +x ci-fixture-tools/forge3d-vtpack
+          echo "FORGE3D_TEST_VTPACK=$PWD/ci-fixture-tools/forge3d-vtpack" >> "$GITHUB_ENV"
+          python -m zipfile -e lfs-fixture-bundles/python-tiffs.zip .
+      - name: Adapter
+        run: python diag/adapter.py
+      - name: The quarter in its CI order, canary after every test
+        env:
+          RUST_LOG: wgpu_core=warn,wgpu_hal=warn,wgpu=warn,forge3d=warn
+        run: |
+          date -u +%Y-%m-%dT%H:%M:%S > "$RUNNER_TEMP/started"
+          if [ "${{ matrix.mode }}" = "mtlnslog" ]; then
+            export METAL_DEVICE_WRAPPER_TYPE=1 MTL_DEBUG_LAYER=1
+            export MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_DEBUG_LAYER_WARNING_MODE=nslog
+          fi
+          if [ "${{ matrix.mode }}" = "probe" ]; then
+            DIAG_CMDBUF_S=0.02 python diag/scale_probe.py
+            exit 0
+          fi
+          python scripts/ci_pytest_lane.py --profile full -v -s --tb=short -rfE --junitxml=shard-junit.xml --deselect=tests/test_cinema_solver.py --deselect=tests/test_mapscene_buildings.py --deselect=tests/test_mapscene_building_anchoring.py --deselect=tests/test_mapscene_furniture.py --deselect=tests/test_mapscene_render_png.py --deselect=tests/test_mapscene_screen_space_settings.py --deselect=tests/test_categoria_gpu.py --deselect=tests/test_littera_surface_agreement.py --deselect=tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity --deselect=tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation --deselect=tests/test_c01_review_gpu.py::test_visible_ridge_classes_use_native_pixel_centre_cells --deselect=tests/test_terrain_material_recipes_gpu.py --deselect=tests/test_geospatial_materials_gpu.py --deselect=tests/test_curved_labels.py::test_physical_mapscene_consumes_curved_arabic_plan_without_mutation  \
+            -p scripts.ci_pytest_shards --forge3d-hosted-shard=${{ matrix.shard }}-of-4 \
+            --forge3d-pinned-shard=tests/ci_macos_first_quarter.json -p diag.canary || echo "pytest exit $?"
+      - name: Kernel and Metal GPU messages from the run
+        if: always()
+        run: |
+          log show --start "$(cat "$RUNNER_TEMP/started" | tr T ' ')" --style compact \
+            --predicate 'eventMessage CONTAINS[c] "kIOGPU" OR eventMessage CONTAINS[c] "GPU Timeout" OR eventMessage CONTAINS[c] "for causing" OR eventMessage CONTAINS[c] "GPU Hang" OR eventMessage CONTAINS[c] "page fault" OR eventMessage CONTAINS[c] "Paravirt" OR eventMessage CONTAINS[c] "IOGPU" OR eventMessage CONTAINS[c] "MTLCommandBuffer" OR (process == "Python" AND messageType == error)' \
+            > gpu-syslog.txt 2>&1 || true
+          wc -l gpu-syslog.txt
+          grep -v "^Timestamp" gpu-syslog.txt | cut -c1-300 | sed -E 's/^[0-9-]+ [0-9:.]+ //' | sort | uniq -c | sort -rn | head -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: q${{ matrix.shard }}-${{ matrix.python }}-${{ matrix.mode }}
+          path: |
+            shard-junit.xml
+            canary.jsonl
+            gpu-syslog.txt
+          retention-days: 3

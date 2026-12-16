@@ -38,8 +38,7 @@ impl UploadedVectorScene {
     /// instance/uniform buffers.
     pub(super) fn flush_uploads(&self) {
         let upload = self.queue.submit(std::iter::empty());
-        self.device
-            .poll(wgpu::Maintain::WaitForSubmissionIndex(upload));
+        crate::core::gpu::wait_for_submission(&self.device, upload);
     }
 }
 
@@ -263,9 +262,7 @@ cfg_items! { feature = "weighted-oit";
             render_oit_scene(scene, &mut pass);
         }
         let submission = scene.queue.submit(Some(encoder.finish()));
-        scene
-            .device
-            .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        crate::core::gpu::wait_for_submission(&scene.device, submission);
     }
 
     pub(super) fn encode_oit_composition(

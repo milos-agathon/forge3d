@@ -545,7 +545,7 @@ def test_cli_destinations_stage_only_what_each_destination_lacks(dist, tmp_path,
     output = tmp_path / "github-output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     upload, pypi = tmp_path / "upload", tmp_path / "pypi"
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO,
+    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared",
                     "--upload-dir", str(upload), "--pypi-dir", str(pypi)]) == 0
     assert sorted(p.name for p in upload.iterdir()) == sorted(n for p, n in NAMES.items() if p != "sdist")
     # The manifest itself is never a distribution file.
@@ -556,7 +556,7 @@ def test_cli_destinations_stage_only_what_each_destination_lacks(dist, tmp_path,
     for inventory, expected in ((partial, [NAMES["linux-x64"]]), (digests, [])):
         _remote(monkeypatch, inventory, inventory)
         folders = [tmp_path / f"{kind}-{len(expected)}" for kind in ("github", "pypi")]
-        assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO,
+        assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared",
                         "--upload-dir", str(folders[0]), "--pypi-dir", str(folders[1])]) == 0
         assert [[p.name for p in folder.iterdir()] for folder in folders] == [expected, expected]
     assert output.read_text().count("pypi_missing=0") == 1
@@ -566,14 +566,14 @@ def test_cli_destinations_stop_before_upload_on_conflict_or_changed_files(dist, 
     manifest = produce(dist, created=rb._now())
     _remote(monkeypatch, {}, {NAMES["linux-x64"]: "0" * 64})
     upload = tmp_path / "upload"
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO,
+    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared",
                     "--upload-dir", str(upload)]) == 1
     assert not upload.exists()
     # A byte changed after verification is caught before comparing destinations.
     _remote(monkeypatch, {}, {})
     target = dist / NAMES["sdist"]
     target.write_bytes(target.read_bytes() + b"\x00")
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO,
+    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared",
                     "--upload-dir", str(upload)]) == 1
     assert not upload.exists()
     assert manifest["files"]
@@ -583,13 +583,70 @@ def test_cli_destinations_require_complete_inventories(dist, monkeypatch):
     manifest = produce(dist, created=rb._now())
     digests = {f["name"]: f["sha256"] for f in manifest["files"]}
     _remote(monkeypatch, digests, {k: v for k, v in digests.items() if k != NAMES["sdist"]})
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--require-complete"]) == 1
+    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared", "--require-complete"]) == 1
     _remote(monkeypatch, digests, digests)
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--require-complete"]) == 0
+    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared", "--require-complete"]) == 0
 
 
 def test_cli_destinations_inventory_a_rebuilt_release_by_commit(dist, monkeypatch):
     _remote(monkeypatch, {}, {})
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO]) == 1
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--sha", SHA]) == 0
-    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--sha", OTHER]) == 1
+    rebuild = ["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "rebuild"]
+    assert rb.main(rebuild) == 1
+    assert rb.main([*rebuild, "--sha", SHA]) == 0
+    assert rb.main([*rebuild, "--sha", OTHER]) == 1
+
+
+def test_destinations_require_the_mode_to_be_stated(dist):
+    with pytest.raises(SystemExit):
+        rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--sha", SHA])
+
+
+def test_a_lost_manifest_never_passes_as_a_rebuild(dist, monkeypatch):
+    """A prepared bundle without its manifest is blocked, not inventoried by commit."""
+    _remote(monkeypatch, {}, {})
+    manifest = produce(dist, created=rb._now())
+    assert rb.destination_files(dist, SHA, REPO, mode="prepared")[1] == []
+    (dist / rb.MANIFEST).unlink()
+    _, problems = rb.destination_files(dist, SHA, REPO, mode="prepared")
+    assert problems and "no release-manifest.json" in problems[0]
+    assert rb.main(["destinations", "--dist", str(dist), "--repository", REPO, "--mode", "prepared",
+                    "--sha", SHA]) == 1
+    # Explicit recovery inventories the same bare files by commit...
+    assert rb.destination_files(dist, SHA, REPO, mode="rebuild")[1] == []
+    # ...but never a directory that still carries a prepared manifest.
+    (dist / rb.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    _, problems = rb.destination_files(dist, SHA, REPO, mode="rebuild")
+    assert problems and "must not mix in a bundle" in problems[0]
+    assert rb.destination_files(dist, SHA, REPO, mode="other")[1] == ["unknown destination mode 'other'"]
+
+
+def _rename_windows_wheel(dist, version):
+    renamed = dist / NAMES["windows-x64"].replace(VERSION, version)
+    (dist / NAMES["windows-x64"]).rename(renamed)
+    return renamed
+
+
+def test_a_wheel_filename_must_name_the_metadata_version(dist):
+    renamed = _rename_windows_wheel(dist, "1.55.0")
+    _, problems, version = rb.inventory(dist, SHA)
+    assert f"{renamed.name} names version 1.55.0, its metadata declares {VERSION}" in problems
+    assert any("versions disagree" in p for p in problems) and version is None
+    # Without inspecting archives, the filenames alone still disagree.
+    _, problems, _ = rb.inventory(dist, SHA, inspect=False)
+    assert any("versions disagree" in p for p in problems)
+
+
+def test_a_manifest_row_must_name_the_manifest_version(dist):
+    manifest = produce(dist)
+    renamed = _rename_windows_wheel(dist, "1.55.0")
+    row = next(f for f in manifest["files"] if f["platform"] == "windows-x64")
+    row["name"] = renamed.name
+    blockers = verify(manifest, dist, sha=SHA, version=VERSION)
+    assert f"{renamed.name} names version 1.55.0, the manifest declares {VERSION}" in blockers
+
+
+def test_filename_versions():
+    assert rb.filename_version(NAMES["sdist"]) == VERSION
+    assert {rb.filename_version(NAMES[p]) for p in rb.WHEEL_PLATFORMS} == {VERSION}
+    assert rb.filename_version("forge3d-1.54.0-win_amd64.whl") is None  # too few wheel fields
+    assert rb.filename_version("forge3d.zip") is None
