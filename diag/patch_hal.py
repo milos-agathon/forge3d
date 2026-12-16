@@ -13,7 +13,7 @@ new = """            for cmd_buffer in command_buffers {
                     let start: f64 = unsafe { msg_send![cb, GPUStartTime] };
                     let end: f64 = unsafe { msg_send![cb, GPUEndTime] };
                     let status = cb.status();
-                    if end - start > 0.5 || status != metal::MTLCommandBufferStatus::Completed {
+                    if end - start > std::env::var("DIAG_CMDBUF_S").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5) || status != metal::MTLCommandBufferStatus::Completed {
                         eprintln!("DIAG CMDBUF gpu_ms={:.0} status={:?} label={:?}",
                                   (end - start) * 1000.0, status, cb.label());
                     }
