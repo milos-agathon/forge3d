@@ -61,6 +61,22 @@ def _write_receipt(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def loader_path_lines(facts: dict[str, Any], env: dict[str, str],
+                      platform: str = sys.platform) -> list[str]:
+    """Export the interpreter's shared-library directory on Linux.
+
+    ``actions/setup-python`` normally prepends a shared build's ``LIBDIR`` to
+    ``LD_LIBRARY_PATH``. The isolated action turns its environment updates off,
+    so a Rust test binary that links ``libpython`` (PyO3 without
+    ``extension-module``) could not load it. Restore only that directory.
+    """
+    libdir = facts.get("libdir")
+    if not platform.startswith("linux") or not facts.get("shared") or not libdir:
+        return []
+    current = [part for part in env.get("LD_LIBRARY_PATH", "").split(":") if part]
+    return ["LD_LIBRARY_PATH=" + ":".join([libdir, *(part for part in current if part != libdir)])]
+
+
 def create(base_python: Path, root: Path, key: str, *, github_env: str | None,
            github_path: str | None, receipt: Path | None, env: dict[str, str]) -> Path:
     leaks = {name: env[name] for name in LEAKY_VARIABLES if env.get(name)}
@@ -77,9 +93,11 @@ def create(base_python: Path, root: Path, key: str, *, github_env: str | None,
                    check=True, env=clean_env)
     python = _python(env_dir)
     probe = subprocess.run(
-        [str(python), "-c", "import json, sys, site; print(json.dumps({'prefix': sys.prefix, "
+        [str(python), "-c", "import json, sys, site, sysconfig; print(json.dumps({'prefix': sys.prefix, "
          "'base_prefix': sys.base_prefix, 'version': sys.version, 'executable': sys.executable, "
-         "'user_site_enabled': bool(site.ENABLE_USER_SITE)}))"],
+         "'user_site_enabled': bool(site.ENABLE_USER_SITE), "
+         "'libdir': sysconfig.get_config_var('LIBDIR'), "
+         "'shared': bool(sysconfig.get_config_var('Py_ENABLE_SHARED'))}))"],
         check=True, capture_output=True, text=True, env=clean_env,
     )
     facts = json.loads(probe.stdout)
@@ -89,7 +107,8 @@ def create(base_python: Path, root: Path, key: str, *, github_env: str | None,
         raise SystemExit("User site-packages remain enabled inside the isolated environment")
     _append(github_path, str(_bin_dir(env_dir)))
     for line in (f"VIRTUAL_ENV={env_dir}", "PYTHONNOUSERSITE=1", "PIP_REQUIRE_VIRTUALENV=1",
-                 "PIP_DISABLE_PIP_VERSION_CHECK=1", f"FORGE3D_ISOLATED_PYTHON={python}"):
+                 "PIP_DISABLE_PIP_VERSION_CHECK=1", f"FORGE3D_ISOLATED_PYTHON={python}",
+                 *loader_path_lines(facts, env)):
         _append(github_env, line)
     data = {"status": "created", "key": key, "env_dir": str(env_dir), "python": str(python),
             "base_python": str(base_python), **facts}
