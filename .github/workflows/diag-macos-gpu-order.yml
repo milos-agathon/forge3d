@@ -19,10 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.10', '3.13']
-        mode: [fixed-shard3, fixed-pinned]
-        include:
-          - python: '3.13'
-            mode: fresh30
+        mode: [fixed-shard2, fixed-shard4]
     env:
       FORGE3D_NO_BOOTSTRAP: '1'
       PYTHONPATH: ${{ github.workspace }}
@@ -67,8 +64,11 @@ jobs:
         if: matrix.mode != 'fresh30'
         run: |
           # The candidate's own conftest collects after each test on macOS; no diag plugin.
-          shard=3-of-4; extra=""
-          if [ "${{ matrix.mode }}" = "fixed-pinned" ]; then shard=1-of-4; fi
+          extra=""
+          case "${{ matrix.mode }}" in
+            fixed-pinned) shard=1-of-4 ;; fixed-shard2) shard=2-of-4 ;;
+            fixed-shard3) shard=3-of-4 ;; fixed-shard4) shard=4-of-4 ;;
+          esac
           python scripts/ci_pytest_lane.py --profile full -v --tb=line -rfE --junitxml=shard-junit.xml --deselect=tests/test_cinema_solver.py --deselect=tests/test_mapscene_buildings.py --deselect=tests/test_mapscene_building_anchoring.py --deselect=tests/test_mapscene_furniture.py --deselect=tests/test_mapscene_render_png.py --deselect=tests/test_mapscene_screen_space_settings.py --deselect=tests/test_categoria_gpu.py --deselect=tests/test_littera_surface_agreement.py --deselect=tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity --deselect=tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation --deselect=tests/test_c01_review_gpu.py::test_visible_ridge_classes_use_native_pixel_centre_cells --deselect=tests/test_terrain_material_recipes_gpu.py --deselect=tests/test_geospatial_materials_gpu.py --deselect=tests/test_curved_labels.py::test_physical_mapscene_consumes_curved_arabic_plan_without_mutation  \
             -p scripts.ci_pytest_shards --forge3d-hosted-shard=$shard \
             --forge3d-pinned-shard=tests/ci_macos_first_quarter.json $extra || echo "pytest exit $?"
