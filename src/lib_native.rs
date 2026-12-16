@@ -807,6 +807,58 @@ pub const NATIVE_CONTRACTS: &[&str] = &[
     "ibl-intensity/1",
 ];
 
+/// DIAG ONLY (diag/macos-wait-fix): queue a compute dispatch that runs past
+/// the Metal watchdog, without waiting for it.
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+fn _diag_hang_gpu(iterations: u32) -> PyResult<()> {
+    let ctx = crate::core::gpu::try_ctx().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let source = r#"
+@group(0) @binding(0) var<storage, read_write> sink: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var x = id.x;
+    for (var i = 0u; i < ITERu; i = i + 1u) { x = x * 1664525u + 1013904223u; }
+    sink[id.x] = x;
+}"#
+    .replace("ITER", &iterations.to_string());
+    let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("diag.hang"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let sink = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("diag.hang.sink"),
+        size: 65536 * 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let pipeline = ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("diag.hang"),
+        layout: None,
+        module: &module,
+        entry_point: "main",
+    });
+    let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("diag.hang"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: sink.as_entire_binding() }],
+    });
+    let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("diag.hang"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("diag.hang"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1024, 1, 1);
+    }
+    ctx.queue.submit(Some(encoder.finish()));
+    Ok(())
+}
+
 // PyO3 module entry point so Python can `import forge3d._forge3d`
 // This must be named exactly `_forge3d` to match [tool.maturin].module-name in pyproject.toml
 #[cfg(feature = "extension-module")]
@@ -816,6 +868,7 @@ fn _forge3d(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
         .format_timestamp_millis()
         .try_init();
+    m.add_function(wrap_pyfunction!(_diag_hang_gpu, m)?)?;
     m.add("__doc__", "forge3d native module")?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // The Python<->native contracts this binary implements. The Python package

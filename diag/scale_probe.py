@@ -37,13 +37,15 @@ def run(tag, size=128, aovs=("normal",)):
     say(f"PROBE END {tag} {time.perf_counter() - start:.2f}s mean={pixels[..., :3].mean():.3f}")
 
 run("warm")
-run("fresh1")
 with ms._shared_terrain_render_context():
-    for index in range(4):
+    for index in range(3):
         run(f"shared{index}")
-run("fresh2")
-for attempt in range(4):
-    run(f"force{attempt}", size=4096, aovs=())
+from forge3d import _forge3d as native
+for attempt in range(2):
+    say(f"PROBE HANG {attempt}")
+    native._diag_hang_gpu(2_000_000_000)
+    time.sleep(14)
 for index in range(3):
     run(f"after{index}")
-say("degradations", f3d.native_degradations() if hasattr(f3d, "native_degradations") else "n/a")
+say("degradations", [d for d in f3d.native_degradations() if d.get("kind") in ("device_lost", "device_recovered")]
+    if hasattr(f3d, "native_degradations") else "n/a")
