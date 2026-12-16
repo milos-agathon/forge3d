@@ -890,17 +890,37 @@ jobs:
           python scripts/release_drift_check.py physical
           python scripts/release_drift_check.py shaders
 
+  # The lease is taken after the drift checks, which can take many minutes.
+  # It evaluates the reservation again at that moment instead of trusting the
+  # admission decision: a reservation set, pinned or taken by another run in
+  # the meantime defers this run before any GPU job is queued.
   gpu-lease:
     name: GPU Lease
     needs: [gpu-reservation, release-drift]
     if: needs.gpu-reservation.outputs.decision == 'run' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: Record the GPU lease
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Re-evaluate the reservation and take the GPU lease
         env:
-          REASON: ${{ needs.gpu-reservation.outputs.reason }}
-        run: echo "GPU lease granted for $GITHUB_SHA ($REASON)" >> "$GITHUB_STEP_SUMMARY"
+          GH_TOKEN: ${{ github.token }}
+          FORGE3D_RELEASE_RESERVATION: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          ACCEPTANCE_SCOPE: ${{ inputs.scope }}
+          ADMITTED: ${{ needs.gpu-reservation.outputs.reason }}
+        run: |
+          python -m scripts.gpu_reservation evaluate --require-run \
+            --event "$GITHUB_EVENT_NAME" --scope "$ACCEPTANCE_SCOPE" \
+            --sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID"
+          echo "GPU lease granted for $GITHUB_SHA (admitted: $ADMITTED; rechecked at lease time)" >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================================
   # Exact-head platform wheels. Each named job is independently consumable, so
@@ -1779,6 +1799,20 @@ jobs:
         run: |
           $junit = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "visual-junit.xml"
           python scripts/run_nvidia_visual_acceptance.py --suite visual --junit "$junit"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/assert_junit_zero_skips.py "$junit"
+          exit $LASTEXITCODE
+
+      # All 23 catalog recipes in verification mode: canonical pixels, the
+      # committed signed certificate and its shader hashes. Nothing is written.
+      - name: Verify every recipe certificate
+        shell: pwsh
+        env:
+          FORGE3D_RUN_TERRAIN_GOLDENS: '1'
+          FORGE3D_UPDATE_RECIPE_CERTIFICATES: '0'
+        run: |
+          $junit = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "recipe-certificates-junit.xml"
+          python scripts/run_nvidia_visual_acceptance.py --suite recipe-certificates --junit "$junit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/assert_junit_zero_skips.py "$junit"
           exit $LASTEXITCODE
@@ -3925,6 +3959,18 @@ jobs:
         run: |
           printf 'scope=%s\ncandidate_head_sha=%s\n' \
             "$ACCEPTANCE_SCOPE" "$CANDIDATE_HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+      # GitHub expressions have no clock, so an expired reservation that is
+      # still set keeps refusing reruns before assignment. Name the cause and
+      # the fix instead of leaving only skipped jobs.
+      - name: Explain a rerun refused by an expired reservation
+        if: github.run_attempt != '1' && vars.FORGE3D_RELEASE_RESERVATION != ''
+        shell: bash
+        env:
+          EXPIRES_AT: ${{ vars.FORGE3D_RELEASE_RESERVATION != '' && fromJSON(vars.FORGE3D_RELEASE_RESERVATION).expires_at || '' }}
+        run: |
+          if [ -n "$EXPIRES_AT" ] && [ "$(date -u +%s)" -ge "$(date -u -d "$EXPIRES_AT" +%s)" ]; then
+            echo "::error::The release reservation expired at $EXPIRES_AT but is still set, so this rerun's GPU jobs were refused before assignment. Clear it with 'python -m scripts.gpu_reservation release --repository $GITHUB_REPOSITORY' and re-run the failed jobs."
+          fi
       - name: Enforce every selected acceptance family
         shell: bash
         run: |

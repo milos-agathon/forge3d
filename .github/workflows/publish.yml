@@ -339,9 +339,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.release-full-ci.outputs.release_sha }}
+          # Recovery is only ever the explicit rebuild input; everything else is the prepared bundle.
+          RELEASE_MODE: ${{ inputs.rebuild == 'true' && 'rebuild' || 'prepared' }}
         run: |
           python scripts/release_bundle.py destinations --dist dist --repository "$GITHUB_REPOSITORY" \
-            --sha "$RELEASE_SHA" --upload-dir upload
+            --mode "$RELEASE_MODE" --sha "$RELEASE_SHA" --upload-dir upload
 
       - name: Create GitHub release assets
         if: steps.destinations.outputs.github_missing != '0'
@@ -422,9 +424,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.release-full-ci.outputs.release_sha }}
+          # Recovery is only ever the explicit rebuild input; everything else is the prepared bundle.
+          RELEASE_MODE: ${{ inputs.rebuild == 'true' && 'rebuild' || 'prepared' }}
         run: |
           python scripts/release_bundle.py destinations --dist dist --repository "$GITHUB_REPOSITORY" \
-            --sha "$RELEASE_SHA" --pypi-dir pypi
+            --mode "$RELEASE_MODE" --sha "$RELEASE_SHA" --pypi-dir pypi
 
       - name: Publish to PyPI with API token
         if: env.HAS_PYPI_API_TOKEN == 'true' && steps.destinations.outputs.pypi_missing != '0'
@@ -469,6 +473,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.release-full-ci.outputs.release_sha }}
+          # Recovery is only ever the explicit rebuild input; everything else is the prepared bundle.
+          RELEASE_MODE: ${{ inputs.rebuild == 'true' && 'rebuild' || 'prepared' }}
         run: |
           python scripts/release_bundle.py destinations --dist dist --repository "$GITHUB_REPOSITORY" \
-            --sha "$RELEASE_SHA" --require-complete --wait 600
+            --mode "$RELEASE_MODE" --sha "$RELEASE_SHA" --require-complete --wait 600

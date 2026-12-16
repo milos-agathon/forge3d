@@ -22,11 +22,11 @@ To keep the scheduled run out of a planned release window, set a reservation fir
 python -m scripts.gpu_reservation reserve --repository milos-agathon/forge3d --sha <commit> --owner <you> --version 1.54.0 --hours 4
 ```
 
-While the reservation is active, only one GPU run is admitted: a run on the reserved commit, when no other admitted run is still active. Every other GPU run is deferred, including manual runs and certificate refreshes on other commits. A deferred run uses no GPU time and cannot pass `Full Acceptance Summary`. Hosted `core` runs are unaffected.
+While the reservation is active, only one GPU run is admitted: a run on the reserved commit, when no other admitted run is still active. Every other GPU run is deferred, including manual runs and certificate refreshes on other commits. A deferred run uses no GPU time and cannot pass `Full Acceptance Summary`. Hosted `core` runs are unaffected. A run is admitted when it starts and checked again when it takes the GPU lease after the drift checks, so a reservation set in between still defers it.
 
 `reserve` lists runs that already hold the machine. Wait for them or cancel them before you dispatch the release run, or it is deferred too. "Re-run failed jobs" keeps a run's earlier admission, so reruns are admitted twice more:
 
-- Before assignment. Every GPU job's condition requires, on a rerun while the reservation variable is set, the reserved commit and a run created after the reservation (`reserve` records the newest run ID). GitHub evaluates the condition before it routes the job to a runner, so a stale rerun is skipped and never reaches the machine. An expired reservation keeps blocking such reruns until `release` clears it.
+- Before assignment. Every GPU job's condition requires, on a rerun while the reservation variable is set, the reserved commit and a run created after the reservation (`reserve` records the newest run ID). GitHub evaluates the condition before it routes the job to a runner, so a stale rerun is skipped and never reaches the machine. An expired reservation keeps blocking such reruns until `release` clears it; the rerun's `Full Acceptance Summary` names the expired reservation and that command. GitHub expressions have no clock, and `GITHUB_TOKEN` cannot clear a repository variable.
 - On the machine. Each GPU job first repeats the full admission check, which also covers expiry and a run already holding the machine. A rerun that fails it stops before any GPU work.
 
 Pin the reservation to the release run as soon as you dispatch it:
@@ -72,7 +72,7 @@ Labels the assembly does not cover are listed as `uncovered`; the recipe golden 
 python scripts/release.py --version 1.54.0 --check
 ```
 
-Check mode makes no changes. It reports the source run, the bundle expiry and every blocker. Blockers include a missing green summary, an expired, tampered or ambiguous bundle, a conflicting tag, and a file already published with a different digest.
+Check mode makes no changes and writes no file, even with `--record`. It reports the source run, the bundle expiry and every blocker. Blockers include a missing green summary, an expired, tampered or ambiguous bundle, a file whose name declares a different version from its metadata or the manifest, a conflicting tag, and a file already published with a different digest.
 
 ```powershell
 python scripts/release.py --version 1.54.0 --candidate-first-push-utc <push time> --record release-1.54.0.json
@@ -91,7 +91,7 @@ A live release needs `--record`, and the UTC time of the candidate's first push 
 If the bundle is missing or expired, the release stops with its blockers. It does not rebuild silently. To recover:
 
 - Dispatch `ci.yml` with `scope=full` on protected `main` to prepare a new bundle, or
-- Dispatch `publish.yml` on protected `main` with `release_tag=v1.54.0`, `rebuild=true` and `dry_run=false`. This rebuilds and smoke-tests the files at the tagged commit and keeps the same destination checks.
+- Dispatch `publish.yml` on protected `main` with `release_tag=v1.54.0`, `rebuild=true` and `dry_run=false`. This rebuilds and smoke-tests the files at the tagged commit and keeps the same destination checks. Only this input selects rebuild mode for those checks (`release_bundle.py destinations --mode rebuild`). Every other publish runs them in `prepared` mode, which requires the bundle's manifest, so files that lost their manifest are refused instead of being treated as a rebuild.
 
 A failed or partially published release resumes with the same command, including the same `--record` file. The command reruns the failed jobs of the existing `publish.yml` run. Files that already exist are checked by digest, and only missing files are uploaded. The record keeps the first request time, so the failed attempt counts towards the ten minutes. If GitHub or the package index cannot be read, the command stops instead of assuming nothing is published.
 

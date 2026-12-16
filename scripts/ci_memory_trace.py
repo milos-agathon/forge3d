@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 GPU_MEMORY = re.compile(r"out of memory|OutOfMemory|device lost|DeviceLost|VK_ERROR_OUT_OF_DEVICE_MEMORY",
                         re.IGNORECASE)
 HOST_ERRORS = ("MemoryError", "_ArrayMemoryError")
@@ -89,6 +91,11 @@ def _posix_memory() -> dict[str, int]:
             "system_available": meminfo.get("MemAvailable", 0)}
 
 
+def supported() -> bool:
+    """Whether this host exposes the counters the trace records (Win32 or /proc)."""
+    return os.name == "nt" or Path("/proc/self/status").exists()
+
+
 def sample() -> dict[str, int]:
     return _windows_memory() if os.name == "nt" else _posix_memory()
 
@@ -116,6 +123,10 @@ def pytest_configure(config):
     global _TRACE
     path = config.getoption("--forge3d-memory-trace")
     if path:
+        if not supported():
+            # A trace of zeros would read as "no growth"; refuse instead.
+            raise pytest.UsageError(f"--forge3d-memory-trace needs Win32 or /proc memory counters, "
+                                    f"which {sys.platform} does not provide")
         _TRACE = _Trace(Path(path))
         _TRACE.write({"event": "session_start", "time": time.time(), **sample()})
 
