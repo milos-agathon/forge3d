@@ -100,11 +100,17 @@ def test_incomplete_candidate_reports_blockers_before_any_tag(monkeypatch, tmp_p
     assert record["request_utc"] == "2026-12-13T12:00:00Z"
 
 
-def test_check_mode_makes_no_changes(monkeypatch):
+def test_check_mode_makes_no_changes(monkeypatch, tmp_path):
     fake = Fake(monkeypatch)
     code, record = release("--check")
     assert code == 0 and record["would"] == "create tag"
     assert fake.writes == []
+    # Not even a local record: a check with a new --record path writes nothing.
+    for blockers in ([], ["bundle expired"]):
+        fake = Fake(monkeypatch, blockers=blockers)
+        path = tmp_path / f"check-{len(blockers)}.json"
+        release("--check", record=path)
+        assert not path.exists() and fake.writes == []
 
 
 def test_authorized_release_tags_the_verified_commit_and_records_both_clocks(monkeypatch):

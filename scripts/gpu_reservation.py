@@ -26,7 +26,10 @@ deferral, consumes no GPU time and cannot emit a passing Full Acceptance
 Summary. Without a reservation, manual runs are admitted and share the queue.
 
 Admission is read from GitHub: a run whose ``GPU Lease`` job succeeded holds the
-runner until it completes. Of two runs that are both still undecided, the older
+runner until it completes. The lease is taken after the drift checks, so it runs
+``evaluate --require-run`` again at that moment rather than copying the earlier
+admission: a reservation set, pinned or taken by another run in between still
+defers the run before any GPU job is queued. Of two runs that are both still undecided, the older
 one wins. If GitHub cannot be read while a reservation is active, the evaluation
 fails and the run gets no lease.
 
@@ -50,7 +53,10 @@ passes through the hosted admission jobs again. Two checks replace it:
 
 GitHub expressions have no clock, so an expired reservation that is still set
 keeps refusing other reruns before assignment. ``evaluate`` refuses them too
-and reports ``stale=true``; ``release`` or ``resume`` clears the variable.
+and reports ``stale=true``; ``release`` or ``resume`` clears the variable. The
+Full Acceptance Summary of such a rerun names the expired reservation and the
+command that clears it. Clearing it automatically would need a token that can
+write repository variables, which ``GITHUB_TOKEN`` cannot.
 
 Subcommands:
 

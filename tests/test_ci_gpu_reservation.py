@@ -868,3 +868,68 @@ def test_resume_without_a_reservation_only_dispatches(monkeypatch):
     variable = _Variable(monkeypatch, None)
     assert _resume() == 0
     assert not [c for c in variable.calls if c[:2] == ("variable", "delete")] and len(variable.dispatched()) == 1
+
+
+# ---------------------------------------------------------------------------
+# The lease is decided when it is taken, not copied from admission
+# ---------------------------------------------------------------------------
+
+def test_the_lease_reevaluates_the_reservation_when_it_is_taken(workflows):
+    jobs = workflows["ci.yml"]["jobs"]
+    lease = jobs.get("gpu-lease", {"steps": []})
+    run = "\n".join(step.get("run", "") for step in lease["steps"])
+    if "scripts.gpu_reservation evaluate" not in run:
+        assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "the GPU lease must evaluate the reservation again"
+        pytest.skip("legacy workflow: the lease records the admission decision")
+    step = next(s for s in lease["steps"] if "scripts.gpu_reservation evaluate" in s.get("run", ""))
+    assert "--require-run" in step["run"] and '--run-id "$GITHUB_RUN_ID"' in step["run"]
+    assert step["env"]["FORGE3D_RELEASE_RESERVATION"] == "${{ vars.FORGE3D_RELEASE_RESERVATION }}"
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert lease["permissions"] == {"contents": "read", "actions": "read"}
+    assert "continue-on-error" not in step and "continue-on-error" not in lease
+    # The grant is written only after the evaluation succeeded.
+    assert step["run"].index("evaluate") < step["run"].index("GPU lease granted")
+
+
+def test_a_reservation_set_after_admission_defers_the_lease(monkeypatch, capsys):
+    """Admission ran before any reservation; the lease, taken later, sees it and fails."""
+    assert gr.evaluate("workflow_dispatch", "full", OTHER_SHA, None, NOW)["decision"] == "run"
+    monkeypatch.setenv(gr.VARIABLE, reservation())
+    monkeypatch.setattr(gr, "competing_runs", lambda *args: [])
+    code = gr.main(["evaluate", "--require-run", "--event", "workflow_dispatch", "--scope", "full",
+                    "--sha", OTHER_SHA, "--repository", "r", "--run-id", "9", "--now", "2026-12-13T12:00:00Z"])
+    assert code == 1 and "::error::GPU work deferred" in capsys.readouterr().out
+    # Another run that took the runner meanwhile defers the reserved commit too.
+    holder = [{"id": 5, "html_url": "https://example.invalid/runs/5"}]
+    monkeypatch.setattr(gr, "competing_runs", lambda *args: holder)
+    code = gr.main(["evaluate", "--require-run", "--event", "workflow_dispatch", "--scope", "full",
+                    "--sha", RELEASE_SHA, "--repository", "r", "--run-id", "9", "--now", "2026-12-13T12:00:00Z"])
+    assert code == 1 and "runs/5" in capsys.readouterr().out
+
+
+def _explain_step(workflows):
+    steps = workflows["ci.yml"]["jobs"]["full-acceptance-summary"]["steps"]
+    return next((s for s in steps if s.get("name") == "Explain a rerun refused by an expired reservation"), None)
+
+
+@pytest.mark.parametrize(("expires", "explained"), [("2000-01-01T00:00:00Z", True),
+                                                     ("2999-01-01T00:00:00Z", False), ("", False)])
+def test_a_rerun_refused_by_an_expired_reservation_is_explained(workflows, expires, explained, tmp_path):
+    step = _explain_step(workflows)
+    if step is None:
+        assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "the summary must explain a rerun refused by an expired reservation"
+        pytest.skip("legacy workflow: no expired-reservation explanation")
+    assert step["if"] == "github.run_attempt != '1' && vars.FORGE3D_RELEASE_RESERVATION != ''"
+    assert "fromJSON(vars.FORGE3D_RELEASE_RESERVATION).expires_at" in step["env"]["EXPIRES_AT"]
+    import shutil
+
+    bash = shutil.which("bash")
+    if bash is None or subprocess.run([bash, "-c", "date -u -d 2000-01-01T00:00:00Z +%s"],
+                                      capture_output=True).returncode != 0:
+        pytest.skip("needs bash with GNU date, as on the hosted Ubuntu runner")
+    run = subprocess.run([bash, "-c", step["run"]], capture_output=True, text=True,
+                         env={**os.environ, "EXPIRES_AT": expires, "GITHUB_REPOSITORY": "o/r"})
+    assert run.returncode == 0, run.stderr
+    assert ("expired at" in run.stdout) is explained
+    if explained:
+        assert "python -m scripts.gpu_reservation release --repository o/r" in run.stdout

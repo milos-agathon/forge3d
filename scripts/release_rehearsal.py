@@ -69,12 +69,12 @@ def staging_workflow(text: str, *, upload_url: str, index_base: str, environment
          f"      name: {environment}\n      url: {index_base.rstrip('/')}/project/forge3d/\n", 1),
         ("          packages-dir: pypi/\n",
          f"          packages-dir: pypi/\n          repository-url: {upload_url}\n", 2),
-        ('            --sha "$RELEASE_SHA" --pypi-dir pypi\n',
-         f'            --sha "$RELEASE_SHA" --pypi-dir pypi --pypi-base {index_base}\n', 1),
-        ('            --sha "$RELEASE_SHA" --upload-dir upload\n',
-         f'            --sha "$RELEASE_SHA" --upload-dir upload --pypi-base {index_base}\n', 1),
-        ('            --sha "$RELEASE_SHA" --require-complete --wait 600\n',
-         f'            --sha "$RELEASE_SHA" --require-complete --wait 600 --pypi-base {index_base}\n', 1),
+        ('--sha "$RELEASE_SHA" --pypi-dir pypi\n',
+         f'--sha "$RELEASE_SHA" --pypi-dir pypi --pypi-base {index_base}\n', 1),
+        ('--sha "$RELEASE_SHA" --upload-dir upload\n',
+         f'--sha "$RELEASE_SHA" --upload-dir upload --pypi-base {index_base}\n', 1),
+        ('--sha "$RELEASE_SHA" --require-complete --wait 600\n',
+         f'--sha "$RELEASE_SHA" --require-complete --wait 600 --pypi-base {index_base}\n', 1),
     ]
     for old, new, count in replacements:
         found = text.count(old)
