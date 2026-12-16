@@ -57,7 +57,8 @@ mod dd_tests;
 pub mod device_caps;
 pub mod error;
 pub mod gpu;
-#[cfg(target_os = "macos")]
+// Plain wgpu, so every target compiles and lints it; only macOS calls it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod metal_watchdog;
 #[cfg(feature = "extension-module")]
 pub mod session;

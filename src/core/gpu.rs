@@ -337,10 +337,12 @@ pub fn wait_for_device_idle(device: &wgpu::Device) {
 /// ignores every later one, and wgpu 0.19 reports them as complete without
 /// error, so a readback returns whatever its buffer held before (see
 /// [`crate::core::metal_watchdog`]). Readers call this once their transfer
-/// has completed and before they use its bytes. On Metal it commits one
-/// sentinel blit; when Metal did not execute it, the current generation is
-/// marked lost and a `device_lost` error is returned. Other backends report
-/// such faults through wgpu as device loss, so this is a no-op there.
+/// has completed and before they use its bytes. On Metal it copies a nonce
+/// through the device's own queue; when Metal did not execute the copy, the
+/// current generation is marked lost and a `device_lost` error is returned,
+/// so the next lease builds a device whose queue executes again. Other
+/// backends report such faults through wgpu as device loss, so this is a
+/// no-op there.
 pub(crate) fn confirm_gpu_work_executed(device: &wgpu::Device) -> RenderResult<()> {
     #[cfg(target_os = "macos")]
     if let Some(detail) = crate::core::metal_watchdog::ignored_work(device) {
@@ -1085,11 +1087,15 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
         device: Arc::downgrade(&device),
         hybrid_dummy_storage: OnceCell::new(),
     });
+    let queue = Arc::new(queue);
+    #[cfg(target_os = "macos")]
+    apply_if!(adapter_info.backend == wgpu::Backend::Metal =>
+        crate::core::metal_watchdog::watch(&device, &queue));
     let context = GpuGeneration {
         context: GpuContext {
             instance,
             device,
-            queue: Arc::new(queue),
+            queue,
             adapter,
             software_fallback,
             capabilities,
