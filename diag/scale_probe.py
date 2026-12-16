@@ -1,4 +1,4 @@
-"""Time the terrain render of the C01 normal-map test at several sizes."""
+"""Pipeline reuse, forced watchdog kills, detection and recovery."""
 import sys, time, tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -6,49 +6,44 @@ sys.path.insert(0, "tests")
 import numpy as np
 from PIL import Image
 import forge3d as f3d
+from forge3d import map_scene as ms
 from test_c01_review_gpu import _scene
 
 out = Path(tempfile.mkdtemp())
-normal_png = out / "n.png"
-Image.fromarray(np.full((2, 2, 3), 128, np.uint8)).save(normal_png)
 
-def run(tag, width, height, dem=64, aovs=("normal",), normal_map=True, presentation="physical", mode="mesh:zup:north"):
+def say(*parts):
+    print(*parts, file=sys.stderr, flush=True)
+
+def run(tag, size=128, aovs=("normal",)):
     grid, base = _scene()
     base = replace(base, camera=replace(base.camera, distance=110, elevation_deg=35),
         lighting=replace(base.lighting, sun_direction=(0, .6, .8),
-            settings={"cli_params": {"camera_mode": mode},
+            settings={"cli_params": {"camera_mode": "mesh:zup:north"},
                       "renderer_config": {"shadows": {"enabled": False}},
                       "height_ao": {"enabled": False}, "sun_visibility": {"enabled": False},
                       "fog": {"density": 0}, "pom": False}),
-        output=replace(base.output, width=width, height=height, aovs=aovs))
-    texture = (f3d.MaterialTexture(str(normal_png), (16, 16), "linear", "normal",
-                                   normal_convention="opengl") if normal_map else None)
-    layer = (f3d.TerrainMaterialLayer("ground", (150, 150, 150), normal=texture, roughness=1)
-             if texture else f3d.TerrainMaterialLayer("ground", (150, 150, 150), roughness=1))
-    material = f3d.TerrainMaterialRecipe((layer,), presentation=presentation)
-    grid = f3d.MaterialGrid("EPSG:32632", (500000, 4600000), (64 / dem, 64 / dem), "m", "m")
-    recipe = material.bind(replace(base, terrain=replace(base.terrain,
-                                                         data=np.zeros((dem, dem), np.float32))), grid)
+        output=replace(base.output, width=size, height=size, aovs=aovs))
+    layer = f3d.TerrainMaterialLayer("ground", (150, 150, 150), roughness=1)
+    recipe = f3d.TerrainMaterialRecipe((layer,), presentation="physical").bind(base, grid)
     scene = f3d.MapScene(recipe=replace(recipe, map_furniture=None))
-    print(f"PROBE BEGIN {tag}", file=sys.stderr, flush=True)
+    say(f"PROBE BEGIN {tag}")
     start = time.perf_counter()
-    scene.render(out / f"{tag}.png")
-    print(f"PROBE END {tag} {time.perf_counter() - start:.2f}s", file=sys.stderr, flush=True)
-
-run("warm", 128, 128)
-run("grid512", 128, 128)
-for dem in (64, 128, 256, 512):
-    run(f"demgrid{dem}", 128, 128, dem=dem, mode="mesh:zup:north:dem")
-run("grid512again", 128, 128)
-run("demgrid64again", 128, 128, mode="mesh:zup:north:dem")
-# Force the watchdog: a 2048 grid is 16x the default vertex count.
-for attempt in range(3):
     try:
-        run(f"force{attempt}", 64, 64, dem=2048, mode="mesh:zup:north:dem")
+        scene.render(out / f"{tag}.png")
     except Exception as error:
-        print(f"PROBE RAISED force{attempt}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
-try:
-    run("after", 64, 64, dem=64, mode="mesh:zup:north:dem")
-    print("PROBE AFTER: no error", file=sys.stderr, flush=True)
-except Exception as error:
-    print(f"PROBE RAISED after: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        say(f"PROBE RAISED {tag} after {time.perf_counter() - start:.2f}s: {type(error).__name__}: {error}")
+        return
+    pixels = np.asarray(Image.open(out / f"{tag}.png")).astype(float)
+    say(f"PROBE END {tag} {time.perf_counter() - start:.2f}s mean={pixels[..., :3].mean():.3f}")
+
+run("warm")
+run("fresh1")
+with ms._shared_terrain_render_context():
+    for index in range(4):
+        run(f"shared{index}")
+run("fresh2")
+for attempt in range(4):
+    run(f"force{attempt}", size=4096, aovs=())
+for index in range(3):
+    run(f"after{index}")
+say("degradations", f3d.native_degradations() if hasattr(f3d, "native_degradations") else "n/a")
