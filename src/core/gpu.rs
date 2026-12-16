@@ -329,6 +329,26 @@ pub fn wait_for_device_idle(device: &wgpu::Device) {
     }
 }
 
+/// Block until `submission`, and everything submitted before it, has actually
+/// completed.
+///
+/// Use this instead of `device.poll(wgpu::Maintain::WaitForSubmissionIndex(_))`.
+/// wgpu-core 0.19 caps that wait at the same 5 s as `Maintain::Wait` and then
+/// treats the submission as complete: it resolves pending `map_async`
+/// readbacks, which then read buffers the GPU has not written yet, and it frees
+/// resources the GPU may still be executing. The Metal backend records command
+/// buffers with unretained references, so on a slow device (the paravirtual
+/// GPU of hosted macOS runners) that early retirement corrupted the queue and
+/// every later compute readback in the process came back zero. `Poll` reads the
+/// real fence value, so waiting for an empty queue never retires unfinished
+/// work. The GL backend keeps the index wait for the reason given in
+/// [`wait_for_device_idle`].
+pub fn wait_for_submission(device: &wgpu::Device, submission: wgpu::SubmissionIndex) {
+    exit_if!(device_is_gl(device) =>
+        device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission)); return);
+    wait_for_device_idle(device);
+}
+
 /// wgpu-core 0.19.4 stores the backend in the top 3 bits of every id
 /// (`id.rs` `BACKEND_SHIFT`, value 4 = GL), and native `Device::global_id` is
 /// that raw id. `Device::as_hal::<Gles>` is not usable here: it looks the id up

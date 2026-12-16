@@ -208,9 +208,7 @@ fn render_oit_image(
     let (edl_pipeline, edl_bind_group);
     let output = if let Some(((strength, radius_px), (edl_tex, edl_view))) = &edl {
         let submission = scene.queue.submit(Some(compose_encoder.finish()));
-        scene
-            .device
-            .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        crate::core::gpu::wait_for_submission(&scene.device, submission);
         (edl_pipeline, edl_bind_group) = oit
             .create_edl_pipeline(
                 &scene.device,

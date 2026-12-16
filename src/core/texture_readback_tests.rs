@@ -29,7 +29,7 @@ impl GpuFixture {
 
 impl Drop for GpuFixture {
     fn drop(&mut self) {
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&self.device);
         apply_if!(!std::thread::panicking() => self.assert_clean())
     }
 }
@@ -412,7 +412,7 @@ fn mapping_failure_and_discarded_callback_release_tracked_staging() {
         .submit(device, queue, &texture, request);
     drop(transfer.start_mapping());
     drop(transfer);
-    device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&device);
     assert_eq!(ledger_snapshot().by_label.get(label).copied(), before);
     // A later transfer on the same device remains usable after failure.
     assert_eq!(
@@ -481,7 +481,7 @@ async fn pooled_mapping_failure_and_cancellation_return_an_unmapped_lease() {
         .submit(&context.device, &context.queue, &texture, request);
     let receiver = transfer.start_mapping();
     transfer.staging.resources.buffer.unmap();
-    context.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&context.device);
     assert!(transfer.mapped_bytes(receiver.recv().unwrap()).is_err());
     drop(transfer);
     assert_eq!(pool.stats(), (1, 0, request.layout.transfer_bytes));
@@ -495,7 +495,7 @@ async fn pooled_mapping_failure_and_cancellation_return_an_unmapped_lease() {
     // future does. The real callback still retires the lease without a runtime.
     drop(receiver);
     drop(transfer);
-    context.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&context.device);
     assert_eq!(pool.stats(), (1, 0, request.layout.transfer_bytes));
     context.assert_clean();
     let transfer = pool

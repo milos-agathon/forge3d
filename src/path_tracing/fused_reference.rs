@@ -498,9 +498,9 @@ pub fn render_fused_reference(
                 frame_timing,
             )
             .map_err(|e| RenderError::Render(format!("fused reference frame {frame}: {e}")))?;
-        apply_if!(frame % 16 == 15 => device.poll(wgpu::Maintain::Wait))
+        apply_if!(frame % 16 == 15 => crate::core::gpu::wait_for_device_idle(&device))
     }
-    device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&device);
     apply_if!(!timing.record_into_certificate() =>
         crate::core::certificate::record_pass(REFERENCE_PASS_LABEL, 0.0, desc.spp_frames));
 
@@ -533,7 +533,7 @@ pub fn render_fused_reference(
 
     let slice = staging.slice(..);
     let rx = crate::core::gpu::map_read_channel(&slice);
-    device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&device);
     rx.recv().or_message(RenderError::Readback, "fused reference map channel closed")?
         .map_err(|e| RenderError::Readback(format!("fused reference map failed: {e:?}")))?;
     let all: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()).to_vec();

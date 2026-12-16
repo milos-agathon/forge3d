@@ -346,7 +346,7 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
         &gbuffer.depth_view
     ));
     viewer.queue.submit(Some(encoder.finish()));
-    viewer.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&viewer.device);
     terrain.attach_test_taa(terrain_taa);
     assert!(terrain.taa_history_valid());
     let terrain_ids = terrain.taa_history_allocation_ids();
@@ -452,7 +452,7 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
     viewer
         .reexecute_gi(None)
         .expect("resized GI baseline, split, composition, debug");
-    viewer.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&viewer.device);
     let error = pollster::block_on(viewer.device.pop_error_scope());
     assert!(
         error.is_none(),
@@ -550,7 +550,7 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
     assert!(sky_frame
         .pixels()
         .any(|pixel| pixel.0 != sky_frame.get_pixel(0, 0).0));
-    viewer.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&viewer.device);
     let error = pollster::block_on(viewer.device.pop_error_scope());
     assert!(
         error.is_none(),
@@ -590,7 +590,7 @@ fn render_checked(viewer: &mut Viewer) {
         )
         .unwrap();
     viewer.queue.submit(Some(encoder.finish()));
-    viewer.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&viewer.device);
     let error = pollster::block_on(viewer.device.pop_error_scope());
     assert!(error.is_none(), "frame GPU validation failed: {error:?}");
 }

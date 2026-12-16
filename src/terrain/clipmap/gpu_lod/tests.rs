@@ -676,7 +676,7 @@ fn gpu_and_cpu_select_identical_tile_sets_for_1000_cameras() {
             .expect("a readback slot must be available after the prior result completes");
         context.queue.submit(Some(encoder.finish()));
         assert!(resources.mark_selection_submitted(ticket));
-        context.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&context.device);
         let gpu_result = resources
             .try_read_selection(&context.device)
             .expect("flat selection readback")
