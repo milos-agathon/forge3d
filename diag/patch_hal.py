@@ -9,8 +9,9 @@ old = """            for cmd_buffer in command_buffers {
             }"""
 new = """            for cmd_buffer in command_buffers {
                 let diag = block::ConcreteBlock::new(|cb: &metal::CommandBufferRef| {
-                    let start: f64 = unsafe { objc::msg_send![cb, GPUStartTime] };
-                    let end: f64 = unsafe { objc::msg_send![cb, GPUEndTime] };
+                    use objc::{msg_send, sel, sel_impl};
+                    let start: f64 = unsafe { msg_send![cb, GPUStartTime] };
+                    let end: f64 = unsafe { msg_send![cb, GPUEndTime] };
                     let status = cb.status();
                     if end - start > 0.5 || status != metal::MTLCommandBufferStatus::Completed {
                         eprintln!("DIAG CMDBUF gpu_ms={:.0} status={:?} label={:?}",
