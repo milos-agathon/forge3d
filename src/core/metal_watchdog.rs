@@ -1,74 +1,116 @@
-//! Detect Metal refusing this process's GPU work.
+//! Detect Metal refusing a queue's GPU work.
 //!
-//! When the macOS GPU watchdog kills a command buffer that ran too long
+//! When the macOS GPU watchdog kills command buffers that run too long
 //! ("command timeout detected", then "GPU hang ... HardwareDiagnosisReport"),
-//! Metal aborts every later command buffer of the process with
+//! Metal aborts every later command buffer on that queue with
 //! `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`. wgpu-hal 0.19 never
-//! reads a command buffer's status, so wgpu reports those submissions as
-//! complete and every readback returns whatever the buffer held before:
-//! blank frames and zero counts, without an error. Hosted macOS runners hit
-//! this on their paravirtual GPU (P0.5c).
+//! reads a command buffer's status, so wgpu reports that work as complete and
+//! every readback returns whatever its buffer held before: blank frames and
+//! zero counts, with no error. Hosted macOS runners hit this on their
+//! paravirtual GPU (P0.5c). The refusal belongs to the queue: a new device's
+//! queue executes normally, so marking the generation lost lets the next
+//! lease recover.
 //!
-//! After each completed wait the engine commits one blit that fills a
-//! four-byte shared buffer on the same `MTLDevice`, through a queue of its own,
-//! and checks that it completed and wrote the value. Nothing else touches the
-//! sentinel queue or buffer, so it never interferes with wgpu's resources.
+//! The sentinel copies a fresh nonce through the device's own queue and reads
+//! it back. Metal executed the queue's work only if the nonce arrives.
 
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex, Weak};
 
-const FILL: u8 = 0xA5;
+const WORD: u64 = std::mem::size_of::<u32>() as u64;
 
 struct Sentinel {
-    device: usize,
-    queue: metal::CommandQueue,
-    word: metal::Buffer,
+    device: Weak<wgpu::Device>,
+    queue: Weak<wgpu::Queue>,
+    state: Arc<Mutex<SentinelState>>,
 }
 
-static SENTINEL: Mutex<Option<Sentinel>> = Mutex::new(None);
+struct SentinelState {
+    source: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    nonce: u32,
+}
 
-/// Describe why Metal did not execute a sentinel blit on `device`'s
-/// `MTLDevice`, or `None` when it did (or `device` is not a Metal device).
-pub(crate) fn ignored_work(device: &wgpu::Device) -> Option<String> {
-    // SAFETY: the HAL borrow is used only inside the callback, which reads the
-    // raw MTLDevice to create the sentinel's own queue and buffer. No wgpu
-    // object is created, retained or destroyed through it.
-    unsafe {
-        device.as_hal::<wgpu::hal::api::Metal, _, _>(|hal| {
-            let hal = hal?;
-            let raw = hal.raw_device().lock();
-            probe(&raw)
+static SENTINELS: Mutex<Vec<Sentinel>> = Mutex::new(Vec::new());
+
+fn sentinels() -> std::sync::MutexGuard<'static, Vec<Sentinel>> {
+    SENTINELS.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Check this Metal device's queue from now on.
+pub(crate) fn watch(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
+    let buffer = |label, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: WORD,
+            usage,
+            mapped_at_creation: false,
         })
-    }
-    .flatten()
+    };
+    let state = SentinelState {
+        source: buffer(
+            "forge3d.metal_watchdog.source",
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        ),
+        readback: buffer(
+            "forge3d.metal_watchdog.readback",
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        ),
+        nonce: 0,
+    };
+    let mut all = sentinels();
+    all.retain(|sentinel| sentinel.device.strong_count() > 0);
+    all.push(Sentinel {
+        device: Arc::downgrade(device),
+        queue: Arc::downgrade(queue),
+        state: Arc::new(Mutex::new(state)),
+    });
 }
 
-fn probe(raw: &metal::Device) -> Option<String> {
-    metal::objc::rc::autoreleasepool(|| {
-        let key = &**raw as *const metal::DeviceRef as usize;
-        let mut slot = SENTINEL.lock().unwrap_or_else(|poison| poison.into_inner());
-        if slot.as_ref().map(|sentinel| sentinel.device) != Some(key) {
-            *slot = Some(Sentinel {
-                device: key,
-                queue: raw.new_command_queue(),
-                word: raw.new_buffer(4, metal::MTLResourceOptions::StorageModeShared),
-            });
+/// Describe why the queue of `device` did not execute a sentinel copy, or
+/// `None` when it did. Devices that are not watched, and a check already
+/// running on this sentinel (including re-entry from a mapping callback),
+/// report `None`.
+pub(crate) fn ignored_work(device: &wgpu::Device) -> Option<String> {
+    let (queue, state) = {
+        let all = sentinels();
+        let sentinel = all.iter().find(|sentinel| {
+            sentinel.device.upgrade().is_some_and(|watched| std::ptr::eq(&*watched, device))
+        })?;
+        (sentinel.queue.upgrade()?, Arc::clone(&sentinel.state))
+    };
+    let mut state = state.try_lock().ok()?;
+    state.nonce = state.nonce.wrapping_add(1).max(1);
+    let nonce = state.nonce;
+    queue.write_buffer(&state.source, 0, &nonce.to_ne_bytes());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("forge3d.metal_watchdog.copy"),
+    });
+    encoder.copy_buffer_to_buffer(&state.source, 0, &state.readback, 0, WORD);
+    queue.submit(Some(encoder.finish()));
+    let (sender, receiver) = mpsc::channel();
+    state.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let mapped = loop {
+        // wgpu reports Metal-ignored work as complete, so this returns.
+        device.poll(wgpu::Maintain::Poll);
+        match receiver.try_recv() {
+            Ok(result) => break result,
+            Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Some("the sentinel mapping callback was lost".to_owned());
+            }
         }
-        let sentinel = slot.as_ref().expect("the sentinel was created above");
-        let word = sentinel.word.contents().cast::<u32>();
-        // SAFETY: a four-byte shared-storage buffer owned by the sentinel. The
-        // lock serializes its use, and no GPU work on it is in flight here.
-        unsafe { word.write_volatile(0) };
-        let command = sentinel.queue.new_command_buffer();
-        let blit = command.new_blit_command_encoder();
-        blit.fill_buffer(&sentinel.word, metal::NSRange::new(0, 4), FILL);
-        blit.end_encoding();
-        command.commit();
-        command.wait_until_completed();
-        let status = command.status();
-        // SAFETY: as above; the blit has completed or failed.
-        let value = unsafe { word.read_volatile() };
-        (status != metal::MTLCommandBufferStatus::Completed
-            || value != u32::from_ne_bytes([FILL; 4]))
-        .then(|| format!("a sentinel blit ended {status:?} and left {value:#010x}"))
+    };
+    if let Err(error) = mapped {
+        return Some(format!("the sentinel mapping failed: {error:?}"));
+    }
+    let value = {
+        let bytes = state.readback.slice(..).get_mapped_range();
+        u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    };
+    state.readback.unmap();
+    (value != nonce).then(|| {
+        format!("a sentinel copy of {nonce:#010x} through the queue read back {value:#010x}")
     })
 }
