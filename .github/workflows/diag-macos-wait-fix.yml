@@ -46,9 +46,7 @@ jobs:
         python: ['3.10']
         shard: [1]
         mode: [probe]
-        include:
-          - {python: '3.10', shard: 2, mode: log}
-          - {python: '3.10', shard: 3, mode: log}
+
     env:
       FORGE3D_NO_BOOTSTRAP: '1'
       PYTHONPATH: ${{ github.workspace }}
