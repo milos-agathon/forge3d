@@ -1,0 +1,76 @@
+name: Diag macOS GPU order
+
+# Temporary diagnosis of the hosted-macOS render failures (P0.5c). Uses the
+# exact wheel and fixtures of run 49753625242 (e20bb237). Not merged anywhere.
+on:
+  push:
+    branches: [diag/macos-gpu-order]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diag:
+    name: diag ${{ matrix.python }} ${{ matrix.mode }}
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+        mode: [fresh, shard, shard-gc]
+    env:
+      FORGE3D_NO_BOOTSTRAP: '1'
+      PYTHONPATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist/
+          run-id: 49753625242
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: vtpack-fixture-macOS-e20bb23778accc259fdfbe345882616e523eb6b3
+          path: ci-fixture-tools/
+          run-id: 49753625242
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: lfs-fixture-bundles
+          path: lfs-fixture-bundles
+          run-id: 49753625242
+          github-token: ${{ github.token }}
+      - name: Install the exact wheel in a venv
+        run: |
+          python -m venv "$RUNNER_TEMP/v"
+          echo "$RUNNER_TEMP/v/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/v/bin/python" scripts/install_compatible_wheel.py dist
+          "$RUNNER_TEMP/v/bin/python" -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
+          chmod +x ci-fixture-tools/forge3d-vtpack
+          echo "FORGE3D_TEST_VTPACK=$PWD/ci-fixture-tools/forge3d-vtpack" >> "$GITHUB_ENV"
+          python -m zipfile -e lfs-fixture-bundles/python-tiffs.zip .
+      - name: Adapter
+        run: python diag/adapter.py
+      - name: Each failing node in a fresh process
+        if: matrix.mode == 'fresh'
+        run: python diag/fresh.py diag/nodes.txt
+      - name: The shard in its CI order
+        if: matrix.mode != 'fresh'
+        run: |
+          extra=""
+          if [ "${{ matrix.mode }}" = "shard-gc" ]; then extra="-p diag.gc_each"; fi
+          python scripts/ci_pytest_lane.py --profile full -v --tb=line -rfE --junitxml=shard-junit.xml --deselect=tests/test_cinema_solver.py --deselect=tests/test_mapscene_buildings.py --deselect=tests/test_mapscene_building_anchoring.py --deselect=tests/test_mapscene_furniture.py --deselect=tests/test_mapscene_render_png.py --deselect=tests/test_mapscene_screen_space_settings.py --deselect=tests/test_categoria_gpu.py --deselect=tests/test_littera_surface_agreement.py --deselect=tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity --deselect=tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation --deselect=tests/test_c01_review_gpu.py::test_visible_ridge_classes_use_native_pixel_centre_cells --deselect=tests/test_terrain_material_recipes_gpu.py --deselect=tests/test_geospatial_materials_gpu.py --deselect=tests/test_curved_labels.py::test_physical_mapscene_consumes_curved_arabic_plan_without_mutation  \
+            -p scripts.ci_pytest_shards --forge3d-hosted-shard=3-of-4 \
+            --forge3d-pinned-shard=tests/ci_macos_first_quarter.json $extra || echo "pytest exit $?"
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.mode != 'fresh'
+        with:
+          name: diag-${{ matrix.python }}-${{ matrix.mode }}
+          path: shard-junit.xml
+          retention-days: 7
