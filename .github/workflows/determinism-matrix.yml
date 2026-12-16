@@ -63,6 +63,8 @@ on:
 
 permissions:
   contents: read
+  # GPU jobs recheck their lease on reruns (.github/actions/gpu-lease-recheck).
+  actions: read
 
 env:
   SCENE: terra_determinata_v1
@@ -228,15 +230,24 @@ jobs:
 
   render-nvidia:
     name: render (nvidia)
-    if: inputs.run_render
+    if: >-
+      (inputs.run_render) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: actions/setup-python@v5
+      - name: Isolate job Python
+        uses: ./.github/actions/isolated-python
         with:
           python-version: '3.11'
+          leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - uses: actions/download-artifact@v4
         with:
           name: wheels-windows
@@ -247,6 +258,11 @@ jobs:
           python scripts/install_compatible_wheel.py dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install numpy
+          exit $LASTEXITCODE
+      - name: Verify isolated Python before expensive work
+        shell: pwsh
+        run: |
+          python scripts/ci_isolated_python.py verify --module numpy --module forge3d --expect-sha '${{ inputs.ref }}'
           exit $LASTEXITCODE
       - name: Initialize NVIDIA determinism evidence
         shell: pwsh

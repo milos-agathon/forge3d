@@ -15,4 +15,4 @@ change therefore lands in two steps:
 ``scripts/check_contract_migration.py`` builds the phase-one tree and proves
 both directions.
 """
-ACCEPT_LEGACY_RELEASE_WORKFLOW = True
+ACCEPT_LEGACY_RELEASE_WORKFLOW = False

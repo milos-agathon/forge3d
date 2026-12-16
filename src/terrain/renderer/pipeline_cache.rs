@@ -1,4 +1,5 @@
 use super::aov::AovPipelineKey;
+use super::shared_pipelines::{shared_render_pipeline, SharedPipelineKey};
 use super::*;
 use crate::core::gpu_types::{descriptor, DeviceSetup as _};
 use crate::lighting::types::ShadowTechnique;
@@ -78,6 +79,7 @@ impl ForwardShader {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ForwardGeometry {
     Grid(ForwardShader),
     Clipmap,
@@ -386,7 +388,22 @@ impl TerrainScene {
         }
     }
 
+    /// The forward pipeline for this variant, shared by every terrain scene
+    /// on `device` (see `shared_pipelines`).
     pub(super) fn create_forward_pipeline(
+        device: &Arc<wgpu::Device>,
+        layouts: TerrainLayouts<'_>,
+        color_format: wgpu::TextureFormat,
+        sample_count: u32,
+        geometry: ForwardGeometry,
+    ) -> Result<Arc<wgpu::RenderPipeline>> {
+        let key = SharedPipelineKey::Forward { geometry, color_format, sample_count };
+        shared_render_pipeline(device, key, || {
+            Self::build_forward_pipeline(device, layouts, color_format, sample_count, geometry)
+        })
+    }
+
+    fn build_forward_pipeline(
         device: &wgpu::Device,
         layouts: TerrainLayouts<'_>,
         color_format: wgpu::TextureFormat,
@@ -653,8 +670,19 @@ impl TerrainScene {
     /// VERITAS: with `include_source_id` a 5th `R32Uint` target carries the
     /// per-pixel VT source-id map (requires sample_count == 1 — R32Uint is
     /// not multisample-capable).
-    #[allow(clippy::too_many_arguments)]
+    /// The AOV pipeline for `key`, shared by every terrain scene on `device`
+    /// (see `shared_pipelines`).
     pub(super) fn create_aov_render_pipeline(
+        device: &Arc<wgpu::Device>,
+        layouts: TerrainLayouts<'_>,
+        key: AovPipelineKey,
+    ) -> Result<Arc<wgpu::RenderPipeline>> {
+        shared_render_pipeline(device, SharedPipelineKey::Aov(key), || {
+            Self::build_aov_render_pipeline(device, layouts, key)
+        })
+    }
+
+    fn build_aov_render_pipeline(
         device: &wgpu::Device,
         layouts: TerrainLayouts<'_>,
         AovPipelineKey {

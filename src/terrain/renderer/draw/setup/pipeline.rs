@@ -145,7 +145,7 @@ impl TerrainScene {
         {
             let light_buffer = self.lock_light_buffer()?;
             pipeline_cache.pipeline = Some(Self::create_forward_pipeline(
-                self.device.as_ref(),
+                &self.device,
                 self.terrain_layouts(light_buffer.bind_group_layout()),
                 color_format,
                 effective_msaa,
@@ -163,7 +163,7 @@ impl TerrainScene {
         if needs_clipmap && pipeline_cache.clipmap_pipeline.is_none() {
             let light_buffer = self.lock_light_buffer()?;
             pipeline_cache.clipmap_pipeline = Some(Self::create_forward_pipeline(
-                self.device.as_ref(),
+                &self.device,
                 self.terrain_layouts(light_buffer.bind_group_layout()),
                 color_format,
                 effective_msaa,

@@ -30,7 +30,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-REQUIRED_LABELS = ("self-hosted", "Windows", "gpu-nvidia")
+# Exactly the labels every physical job requests (runs-on in the workflows).
+REQUIRED_LABELS = ("self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia")
+# Every run state that can hold a job already assigned to the runner. A run
+# whose later jobs wait on concurrency reports itself as pending or waiting.
+ACTIVE_RUN_STATES = ("in_progress", "queued", "pending", "waiting", "requested")
 TASK_NAME = "GitHub Actions Runner (forge3d-rtx3070)"
 RECOVERY_BUDGET_MINUTES = 5
 EXIT = {"READY": 0, "BUSY": 10, "OFFLINE": 20, "MISSING": 21, "AMBIGUOUS": 22}
@@ -47,10 +51,13 @@ def gh_json(endpoint: str) -> Any:
 # ---------------------------------------------------------------------------
 
 def current_assignment(repository: str, runner: str, get: Callable[[str], Any]) -> dict[str, Any] | None:
-    # A run whose later jobs still wait reports itself as queued while one job runs.
-    runs = [run for state in ("in_progress", "queued")
-            for run in get(f"repos/{repository}/actions/runs?status={state}&per_page=25").get("workflow_runs", [])]
-    for run in runs:
+    # A run whose later jobs still wait reports itself as queued, pending or
+    # waiting while one of its jobs runs here: search every non-final state.
+    runs: dict[int, dict[str, Any]] = {}
+    for state in ACTIVE_RUN_STATES:
+        for run in get(f"repos/{repository}/actions/runs?status={state}&per_page=25").get("workflow_runs", []):
+            runs.setdefault(run["id"], run)
+    for run in runs.values():
         jobs: list[dict[str, Any]] = []
         for page in range(1, 41):  # the full run has a few hundred jobs; 25-item pages are reliable
             batch = get(f"repos/{repository}/actions/runs/{run['id']}/jobs"

@@ -767,7 +767,7 @@ impl FusedGpu {
         queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..bytes);
         let rx = crate::core::gpu::map_read_channel(&slice);
-        device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&device);
         rx.recv().or_message(RenderError::Readback, "page-table map channel closed")?
             .map_err(|e| RenderError::Readback(format!("page-table map failed: {e:?}")))?;
         Ok(read_mapped_vec(&self.readback, &slice))

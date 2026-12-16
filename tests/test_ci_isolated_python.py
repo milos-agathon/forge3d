@@ -13,10 +13,13 @@ import pytest
 import yaml
 
 from scripts import ci_isolated_python as iso
+from tests._base_python import base_interpreter
 from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
 
 ROOT = Path(os.environ.get("FORGE3D_CI_CONTRACT_ROOT", Path(__file__).resolve().parents[1]))
 SCRIPT = Path(iso.__file__).resolve()
+# The action runs create with the selected base interpreter, never a venv's.
+BASE_PYTHON = str(base_interpreter())
 BROKEN = "raise ImportError('broken global numpy fixture')\n"
 
 
@@ -26,24 +29,31 @@ def _site_packages(env_dir: Path) -> Path:
     return env_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
 
 
-def _user_site(home: Path) -> Path:
-    tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
-    if os.name == "nt":
-        return home / "appdata" / "Python" / tag / "site-packages"
-    return home / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+def _user_site(env: dict[str, str]) -> Path:
+    """The base interpreter's own user site under ``env``.
+
+    Asked rather than derived: macOS framework builds use
+    ``~/Library/Python/X.Y/lib/python/site-packages``, not ``~/.local``.
+    """
+    probe = subprocess.run([BASE_PYTHON, "-c", "import site; print(site.getusersitepackages())"],
+                           env=env, capture_output=True, text=True, check=True)
+    return Path(probe.stdout.strip())
 
 
 @pytest.fixture
 def broken_global(tmp_path):
     """Environment whose global (user-site) NumPy raises on import, like the runner."""
     home = tmp_path / "home"
-    user_numpy = _user_site(home) / "numpy"
+    env = {k: v for k, v in os.environ.items() if k not in iso.LEAKY_VARIABLES
+           and k not in {"VIRTUAL_ENV", "PYTHONNOUSERSITE", "PYTHONUSERBASE",
+                         "FORGE3D_ISOLATED_PYTHON_RECEIPT"}}
+    env.update(APPDATA=str(home / "appdata"), HOME=str(home), USERPROFILE=str(home))
+    user_site = _user_site(env)
+    assert user_site.is_relative_to(home), f"user site {user_site} is outside the fixture home {home}"
+    user_numpy = user_site / "numpy"
     user_numpy.mkdir(parents=True)
     (user_numpy / "__init__.py").write_text(BROKEN, encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k not in iso.LEAKY_VARIABLES
-           and k not in {"VIRTUAL_ENV", "PYTHONNOUSERSITE", "FORGE3D_ISOLATED_PYTHON_RECEIPT"}}
-    env.update(APPDATA=str(home / "appdata"), HOME=str(home), USERPROFILE=str(home))
-    probe = subprocess.run([sys.executable, "-c", "import numpy"], env=env,
+    probe = subprocess.run([BASE_PYTHON, "-c", "import numpy"], env=env,
                            capture_output=True, text=True)
     assert "broken global numpy fixture" in probe.stderr, probe.stderr
     return env
@@ -63,7 +73,7 @@ def _create(tmp_path, env, key="1-1-job-leg"):
     github_path = tmp_path / "github_path"
     receipt = tmp_path / "receipt.json"
     result = subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), "create", "--base-python", sys.executable,
+        [BASE_PYTHON, "-I", str(SCRIPT), "create", "--base-python", BASE_PYTHON,
          "--root", str(tmp_path / "runner-temp"), "--key", key, "--receipt", str(receipt)],
         env={**env, "GITHUB_ENV": str(github_env), "GITHUB_PATH": str(github_path)},
         capture_output=True, text=True)
@@ -123,6 +133,26 @@ def test_a_rerun_with_the_same_key_rebuilds_the_environment(tmp_path, broken_glo
     marker.write_text("", encoding="utf-8")
     again, *_ = _create(tmp_path, broken_global)
     assert again == env_dir and not marker.exists()
+
+
+def test_shared_linux_builds_export_their_library_directory():
+    facts = {"libdir": "/opt/py/3.10/lib", "shared": True}
+    assert iso.loader_path_lines(facts, {}, "linux") == ["LD_LIBRARY_PATH=/opt/py/3.10/lib"]
+    kept = {"LD_LIBRARY_PATH": "/usr/local/lib:/opt/py/3.10/lib"}
+    assert iso.loader_path_lines(facts, kept, "linux") == ["LD_LIBRARY_PATH=/opt/py/3.10/lib:/usr/local/lib"]
+    assert iso.loader_path_lines({**facts, "shared": False}, {}, "linux") == []
+    assert iso.loader_path_lines({**facts, "libdir": None}, {}, "linux") == []
+    assert iso.loader_path_lines(facts, {}, "win32") == []
+    assert iso.loader_path_lines(facts, {}, "darwin") == []
+
+
+def test_create_records_the_loader_facts_of_the_selected_interpreter(tmp_path):
+    env = {k: v for k, v in os.environ.items() if k not in iso.LEAKY_VARIABLES}
+    _, exported, _, receipt = _create(tmp_path, env)
+    facts = json.loads(receipt.read_text())
+    assert {"libdir", "shared"} <= set(facts)
+    expected = iso.loader_path_lines(facts, env)
+    assert [f"{name}={exported[name]}" for name in ("LD_LIBRARY_PATH",) if name in exported] == expected
 
 
 @pytest.mark.parametrize("variable", iso.LEAKY_VARIABLES)
