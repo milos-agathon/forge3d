@@ -482,7 +482,7 @@ async fn pooled_mapping_failure_and_cancellation_return_an_unmapped_lease() {
     let receiver = transfer.start_mapping();
     transfer.staging.resources.buffer.unmap();
     crate::core::gpu::wait_for_device_idle(&context.device);
-    assert!(transfer.mapped_bytes(receiver.recv().unwrap()).is_err());
+    assert!(transfer.mapped_bytes(&context.device, receiver.recv().unwrap()).is_err());
     drop(transfer);
     assert_eq!(pool.stats(), (1, 0, request.layout.transfer_bytes));
 
