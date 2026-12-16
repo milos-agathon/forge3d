@@ -46,23 +46,36 @@ fn dd_barrier(value: f32) -> f32 {
 fn two_sum_subnormal(a: f32, b: f32, a_bits: u32, b_bits: u32, a_sub: bool, b_sub: bool) -> DD {
     if a_sub && b_sub {
         let mut a_signed = (a_bits & 0x007f_ffff) as i32;
-        apply_if!(a_bits & 0x8000_0000 != 0 => a_signed = -a_signed);
+        if a_bits & 0x8000_0000 != 0 {
+            a_signed = -a_signed;
+        }
         let mut b_signed = (b_bits & 0x007f_ffff) as i32;
-        apply_if!(b_bits & 0x8000_0000 != 0 => b_signed = -b_signed);
+        if b_bits & 0x8000_0000 != 0 {
+            b_signed = -b_signed;
+        }
         let total = a_signed + b_signed;
-        return_if!(total == 0 => DD::ZERO);
+        if total == 0 {
+            return DD::ZERO;
+        }
         let mut sign = 0;
         let mut magnitude = total;
-        apply_if!(all magnitude < 0; sign = 0x8000_0000, magnitude = -magnitude);
+        if magnitude < 0 {
+            sign = 0x8000_0000;
+            magnitude = -magnitude;
+        }
         return DD {
             hi: f32::from_bits(sign | magnitude as u32),
             lo: 0.0,
         };
     }
-    return_if! {
-        a_sub && b_bits & 0x7fff_ffff == 0 => DD { hi: a, lo: 0.0 },
-        b_sub && a_bits & 0x7fff_ffff == 0 => DD { hi: b, lo: 0.0 },
-        a_sub => DD { hi: b, lo: a },
+    if a_sub && b_bits & 0x7fff_ffff == 0 {
+        return DD { hi: a, lo: 0.0 };
+    }
+    if b_sub && a_bits & 0x7fff_ffff == 0 {
+        return DD { hi: b, lo: 0.0 };
+    }
+    if a_sub {
+        return DD { hi: b, lo: a };
     }
     DD { hi: a, lo: b }
 }
@@ -72,7 +85,9 @@ pub fn two_sum(a: f32, b: f32) -> DD {
     let b_bits = b.to_bits();
     let a_sub = a_bits & 0x007f_ffff != 0 && a_bits & 0x7f80_0000 == 0;
     let b_sub = b_bits & 0x007f_ffff != 0 && b_bits & 0x7f80_0000 == 0;
-    return_if!(a_sub || b_sub => two_sum_subnormal(a, b, a_bits, b_bits, a_sub, b_sub));
+    if a_sub || b_sub {
+        return two_sum_subnormal(a, b, a_bits, b_bits, a_sub, b_sub);
+    }
     let hi = dd_barrier(a + b);
     let b_virtual = dd_barrier(hi - a);
     let a_virtual = dd_barrier(hi - b_virtual);
@@ -96,14 +111,20 @@ pub fn dd_renorm(value: DD) -> DD {
 fn dd_canonicalize_tie(value: DD) -> DD {
     let bits = value.hi.to_bits();
     let biased = (bits >> 23) & 0xff;
-    return_if!(biased <= 24 || bits & 1 == 0 => value);
+    if biased <= 24 || bits & 1 == 0 {
+        return value;
+    }
     let half_ulp = f32::from_bits((biased - 24) << 23);
     let lo_bits = value.lo.abs().to_bits();
     let half_bits = half_ulp.to_bits();
-    return_if!(lo_bits > half_bits || half_bits - lo_bits > 1 => value);
+    if lo_bits > half_bits || half_bits - lo_bits > 1 {
+        return value;
+    }
     let increment = (value.lo > 0.0) != (value.hi < 0.0);
     let mut adjacent_bits = bits - 1;
-    apply_if!(increment => adjacent_bits = bits + 1);
+    if increment {
+        adjacent_bits = bits + 1;
+    }
     DD {
         hi: f32::from_bits(adjacent_bits),
         lo: -value.lo,
@@ -153,7 +174,9 @@ pub fn dd_reciprocal_refine(x: f32) -> f32 {
     y = dd_barrier(y * (2.0 - dd_barrier(ax * y)));
     y = dd_barrier(y * (2.0 - dd_barrier(ax * y)));
     y = dd_barrier(y * (2.0 - dd_barrier(ax * y)));
-    return_if!(x < 0.0 => -y);
+    if x < 0.0 {
+        return -y;
+    }
     y
 }
 
@@ -222,16 +245,20 @@ pub fn dd_inverse_sqrt_refine(x: f32, seed: f32) -> f32 {
     let above_bits = y.to_bits() + 1;
     let above = f32::from_bits(above_bits);
     let above_error = inverse_sqrt_residual(x, above);
-    apply_if!(inverse_sqrt_residual_better(above_error, best_error)
-        || (inverse_sqrt_residual_equal(above_error, best_error) && above_bits < best_bits) =>
-        best = above);
+    if inverse_sqrt_residual_better(above_error, best_error)
+        || (inverse_sqrt_residual_equal(above_error, best_error) && above_bits < best_bits)
+    {
+        best = above;
+    }
     best
 }
 
 /// Newton inverse-square-root refinement plus two residual corrections; <= 15u² gate.
 pub fn dd_sqrt(a: DD) -> DD {
     debug_assert!(a.hi.is_finite() && a.hi >= 0.0);
-    return_if!(a.hi == 0.0 => DD::ZERO);
+    if a.hi == 0.0 {
+        return DD::ZERO;
+    }
     let inverse = dd_inverse_sqrt_refine(a.hi, dd_inverse_sqrt_seed(a.hi));
     let root_hi = dd_barrier(a.hi * inverse);
     let root = DD {
