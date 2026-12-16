@@ -5,6 +5,7 @@
 #    - Outside a virtualenv we build a wheel and extract `_forge3d` into
 #      `python/forge3d/` so the repo-local package can import it.
 # Set FORGE3D_NO_BOOTSTRAP=1 to disable autobuild (e.g., in CI with preinstalled wheel).
+import gc
 import importlib
 import os
 import shutil
@@ -204,6 +205,30 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "pro_license" in item.fixturenames:
             item.add_marker(pytest.mark.pro)
+
+
+_COLLECT_BETWEEN_TESTS = sys.platform == "darwin"
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Release what the finished test left in reference cycles.
+
+    Native GPU objects that only a reference cycle keeps alive are freed when
+    the cycle collector next runs, not when their test ends. On the
+    paravirtual Metal device of hosted macOS runners that memory built up
+    across hundreds of render tests until later renders came back blank
+    (P0.5c): 28 render tests failed in shard order, every one passed in a
+    fresh process, and the same shard passed with a collection after each
+    test. ``trylast`` runs after pytest has torn down the test's fixtures.
+
+    A full collection after every test costs tens of milliseconds with this
+    suite's heap, so it runs only on macOS, where it also made the affected
+    shard twice as fast by ending the memory pressure.
+    """
+    del item, nextitem
+    if _COLLECT_BETWEEN_TESTS:
+        gc.collect()
 
 
 # Track P5.7 test results for artifact generation
