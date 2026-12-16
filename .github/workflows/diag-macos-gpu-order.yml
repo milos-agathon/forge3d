@@ -12,14 +12,15 @@ permissions:
 
 jobs:
   diag:
-    name: diag ${{ matrix.python }} ${{ matrix.mode }}
+    name: diag ${{ matrix.python }} ${{ matrix.mode }} ${{ matrix.rep }}
     runs-on: macos-latest
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.11', '3.12', '3.13']
+        python: ['3.10', '3.13']
         mode: [canary-pinned]
+        rep: [1, 2]
     env:
       FORGE3D_NO_BOOTSTRAP: '1'
       PYTHONPATH: ${{ github.workspace }}
@@ -75,7 +76,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && matrix.mode != 'fresh30'
         with:
-          name: diag-${{ matrix.python }}-${{ matrix.mode }}
+          name: diag-${{ matrix.python }}-${{ matrix.mode }}-${{ matrix.rep }}
           path: |
             shard-junit.xml
             mem-probe.jsonl
