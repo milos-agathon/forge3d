@@ -19,8 +19,21 @@ concurrency:
   queue: max
 
 jobs:
+  # A release reservation also covers certificate refreshes.
+  gpu-lease:
+    name: GPU Lease
+    if: inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/gpu-lease.yml
+    with:
+      ref: ${{ github.sha }}
+      scope: certificate-refresh
+
   build-wheel-windows:
     name: Build exact-ref Windows wheel
+    needs: gpu-lease
     # Signing authority is never exposed to candidate-controlled branch code.
     if: inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected
     uses: ./.github/workflows/build-wheel.yml
@@ -34,10 +47,15 @@ jobs:
 
   refresh:
     name: Render and sign on NVIDIA Vulkan
-    needs: build-wheel-windows
-    if: inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: [build-wheel-windows, gpu-lease]
+    if: >-
+      (inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     environment: production-signing
+    permissions:
+      contents: read
+      actions: read  # the rerun lease recheck lists active runs
     timeout-minutes: 30
     env:
       WGPU_BACKEND: vulkan
@@ -55,6 +73,12 @@ jobs:
         with:
           python-version: '3.11'
           leg: single
+
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: certificate-refresh
 
       - name: Prove exact-head checkout
         shell: pwsh

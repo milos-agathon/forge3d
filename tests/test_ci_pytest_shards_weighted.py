@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from scripts import ci_pytest_shards as cps
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
 
 ROOT = Path(os.environ.get("FORGE3D_CI_CONTRACT_ROOT", Path(__file__).resolve().parents[1]))
 
@@ -32,7 +33,7 @@ def test_weighted_split_isolates_the_long_node_and_balances_the_rest():
     assert cps.partition(list(reversed(nodes)), 2, weights) == shards
 
 
-def _run_suite(tmp_path, weights_file, count=2):
+def _run_suite(tmp_path, weights_file, count=2, pinned=None):
     sample = tmp_path / "test_sample.py"
     sample.write_text("".join(f"def test_{i}(): pass\n" for i in range(9)), encoding="utf-8")
     config = tmp_path / "pytest.ini"
@@ -48,6 +49,8 @@ def _run_suite(tmp_path, weights_file, count=2):
                 f"--junitxml={cps.JUNIT}", "-q", "-p", "no:cacheprovider"]
         if weights_file:
             args.append(f"--forge3d-shard-weights={weights_file}")
+        if pinned:
+            args.append(f"--forge3d-pinned-shard={pinned}")
         run = subprocess.run(args, cwd=checkout, env=env, capture_output=True, text=True)
         assert run.returncode == 0, run.stdout + run.stderr
         collection = reports / f"{index}-collection"
@@ -114,4 +117,60 @@ def test_committed_weights_and_workflow_wiring():
     assert seconds["tests/test_flythrough_popping.py::test_600_frame_streaming_flythrough_has_no_pop_or_crack"] > 1800
     assert all(node.startswith("tests/test_") and "::" in node for node in seconds)
     workflow = (ROOT / ".github/workflows/test-python-wheel.yml").read_text(encoding="utf-8")
-    assert "--forge3d-shard-weights=tests/ci_shard_weights.json" in workflow
+    if "--forge3d-shard-weights=tests/ci_shard_weights.json" not in workflow:
+        assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "full runs must use the committed shard weights"
+        # Round-robin shards still cover every node once.
+        assert "--forge3d-hosted-shard={0}" in workflow and "--forge3d-shard-weights" not in workflow
+
+
+def test_pinned_shard_keeps_the_recorded_nodes_when_tests_are_added():
+    original = [f"t.py::test_{i:02d}" for i in range(12)]
+    recorded = cps.partition(original, 4)[0]
+    grown = sorted(original + ["a.py::test_new"])
+    assert cps.partition(grown, 4)[0] != recorded  # round-robin shifts
+    shards = cps.partition(grown, 4, pinned=set(recorded))
+    assert shards[0] == recorded
+    assert sorted(node for shard in shards for node in shard) == grown
+    assert max(map(len, shards[1:])) - min(map(len, shards[1:])) <= 1
+    for bad in ({"count": 1}, {"count": 4, "weights": {}}):
+        with pytest.raises(ValueError, match="at least two shards and no weights"):
+            cps.partition(grown, pinned=set(recorded), **bad)
+
+
+def test_pinned_receipts_cover_the_suite_and_report_missing_nodes(tmp_path, capsys):
+    recorded = ["test_sample.py::test_1", "test_sample.py::test_5", "test_sample.py::test_gone"]
+    path = tmp_path / "pinned.json"
+    path.write_text(json.dumps({"nodes": recorded}), encoding="utf-8")
+    reports = _run_suite(tmp_path, None, count=4, pinned=path)
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    cps.verify_coverage(reports, [version], pinned=recorded)
+    assert "2 of 3 recorded nodes; gone: ['test_sample.py::test_gone']" in capsys.readouterr().out
+    receipts = [json.loads(p.read_text()) for p in _receipts(reports)]
+    assert receipts[0]["selected"] == recorded[:2] and {r["partition"] for r in receipts} == {cps.PINNED}
+    # The verifier follows the reviewed record, not what a receipt claims.
+    with pytest.raises(ValueError, match="pinned to different nodes"):
+        cps.verify_coverage(reports, [version], pinned=recorded[:2])
+    receipts[0]["pinned_missing"] = []
+    _receipts(reports)[0].write_text(json.dumps(receipts[0]))
+    with pytest.raises(ValueError, match="pinned to different nodes"):
+        cps.verify_coverage(reports, [version], pinned=recorded)
+
+
+def test_committed_macos_record_is_the_original_failing_quarter():
+    data = json.loads((ROOT / "tests/ci_macos_first_quarter.json").read_text(encoding="utf-8"))
+    assert "job 150736812100 of run 49004640038" in data["source"]
+    # 6456 selected tests, round-robin shard 1 of 4: 1375 passed, 209 skipped, 30 failed.
+    assert len(data["nodes"]) == len(set(data["nodes"])) == 6456 // 4 == 1375 + 209 + 30
+    assert data["nodes"] == sorted(data["nodes"])
+    assert len(data["failed"]) == 30 and set(data["failed"]) <= set(data["nodes"])
+
+
+def test_only_macos_full_runs_keep_the_recorded_quarter():
+    workflow = (ROOT / ".github/workflows/test-python-wheel.yml").read_text(encoding="utf-8")
+    if "--forge3d-pinned-shard" not in workflow:
+        assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "macOS full runs must keep the failing quarter reproducible"
+        pytest.skip("legacy workflow: macOS shard not pinned yet")
+    # macos-part is nonzero only for macOS full runs; every other leg is balanced by weights.
+    assert workflow.count("(matrix.macos-part != 0 && '--forge3d-pinned-shard=tests/ci_macos_first_quarter.json' "
+                          "|| '--forge3d-shard-weights=tests/ci_shard_weights.json')") == 1
+    assert workflow.count("--forge3d-pinned-shard") == 1

@@ -1,4 +1,6 @@
 name: Publish to PyPI
+# scripts/release.py finds a protected recovery dispatch for a tag by this title.
+run-name: "Publish ${{ inputs.release_tag || github.ref_name }}${{ inputs.dry_run == 'true' && ' (dry run)' || '' }}"
 
 on:
   push:
@@ -83,11 +85,13 @@ jobs:
             git fetch --no-tags origin "refs/tags/$release_tag"
             tag_object=$(git rev-parse --verify FETCH_HEAD)
             tagged_sha=$(git rev-parse --verify "$tag_object^{commit}")
+            # Tag pushes and recovery alike: a lightweight tag names no tagger
+            # or message, and its object ID is the commit, not a tag object.
+            if [[ $(git cat-file -t "$tag_object") != tag ]]; then
+              echo '::error::A release requires an annotated release tag.'
+              exit 1
+            fi
             if [[ -n "$REQUESTED_RELEASE_TAG" ]]; then
-              if [[ $(git cat-file -t "$tag_object") != tag ]]; then
-                echo '::error::Recovery requires an existing annotated release tag.'
-                exit 1
-              fi
               if ! git merge-base --is-ancestor "$tagged_sha" "$GITHUB_SHA"; then
                 echo '::error::The release tag must point to a commit on protected main history.'
                 exit 1
@@ -413,7 +417,8 @@ jobs:
               raise SystemExit(f'Package version {version} does not match release tag {tag}.')
           PY
 
-      - name: Check existing PyPI files before upload
+      - name: Check existing PyPI files and stage only missing ones
+        id: destinations
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.release-full-ci.outputs.release_sha }}
@@ -422,7 +427,7 @@ jobs:
             --sha "$RELEASE_SHA" --pypi-dir pypi
 
       - name: Publish to PyPI with API token
-        if: env.HAS_PYPI_API_TOKEN == 'true'
+        if: env.HAS_PYPI_API_TOKEN == 'true' && steps.destinations.outputs.pypi_missing != '0'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi/
@@ -431,7 +436,7 @@ jobs:
           skip-existing: true
 
       - name: Publish to PyPI with trusted publishing
-        if: env.HAS_PYPI_API_TOKEN != 'true'
+        if: env.HAS_PYPI_API_TOKEN != 'true' && steps.destinations.outputs.pypi_missing != '0'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi/

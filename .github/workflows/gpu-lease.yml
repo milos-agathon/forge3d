@@ -1,0 +1,42 @@
+name: GPU Lease (reusable)
+
+# Admits or refuses a caller that renders on the NVIDIA runner while a release
+# reservation is active. Runs on a hosted runner and never takes the GPU lock.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit of the caller.
+        required: true
+        type: string
+      scope:
+        description: Name of the work that needs the runner.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  lease:
+    name: GPU Lease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Require the NVIDIA runner to be free for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORGE3D_RELEASE_RESERVATION: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          LEASE_REF: ${{ inputs.ref }}
+          LEASE_SCOPE: ${{ inputs.scope }}
+        run: >-
+          python -m scripts.gpu_reservation evaluate --require-run
+          --event "$GITHUB_EVENT_NAME" --scope "$LEASE_SCOPE"
+          --sha "$LEASE_REF" --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID"

@@ -1,4 +1,7 @@
 name: CI
+# Names manual runs after their scope: the Actions API does not expose dispatch
+# inputs, and the GPU reservation must tell a hosted core run from a GPU run.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.scope) || '' }}
 
 on:
   push:
@@ -29,6 +32,8 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  # GPU jobs recheck their lease on reruns (.github/actions/gpu-lease-recheck).
+  actions: read
 
 # Pull requests and hosted core dispatches stay cancellable per PR/ref without
 # queue: max (GitHub rejects queue: max with cancel-in-progress: true). The
@@ -36,8 +41,10 @@ permissions:
 # cancel-in-progress: false and queue: max), so hosted work does not hold the
 # GPU lock and reusable children never wait on their own caller. Release
 # priority comes from the reservation evaluated by gpu-reservation below.
+# Only core dispatches share a cancellable group: a new core run must never
+# cancel an acceptance run on the same ref.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.ref_name) || format('run-{0}', github.run_id) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && inputs.scope == 'core' && format('manual-{0}', github.ref_name) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'core') }}
 
 env:
@@ -154,6 +161,12 @@ jobs:
             -k "not determinism_record_persists_strict_adapter_identity" \
             -q
 
+      # Every build and test job waits for preflight, so version drift stops an
+      # acceptance run before it builds anything.
+      - name: Check declared versions before any acceptance build
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: python scripts/release_drift_check.py versions
+
   # Stable routine branch-protection lane. Expensive platform, rendering,
   # signing, and physical evidence remain in the acceptance scopes below.
   test-fast-contract:
@@ -195,7 +208,7 @@ jobs:
   # one explicit, zero-skip hosted lane.
   test-orbis-wasm:
     name: ORBIS Wasm Artifact
-    needs: preflight
+    needs: [preflight, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -652,7 +665,7 @@ jobs:
   # ============================================================================
   test-rust:
     name: Test Rust (${{ matrix.os }})
-    needs: preflight
+    needs: [preflight, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     # Keep system PROJ on the image with passing full Rust acceptance.
     runs-on: ${{ matrix.runner || matrix.os }}
@@ -756,7 +769,7 @@ jobs:
   # ============================================================================
   test-interactive-viewer-macos:
     name: Interactive Viewer (macOS)
-    needs: build-wheel-macos
+    needs: [build-wheel-macos, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     runs-on: macos-latest
     timeout-minutes: 15
@@ -829,11 +842,12 @@ jobs:
         run: >-
           python -m scripts.gpu_reservation evaluate
           --event "$GITHUB_EVENT_NAME" --scope "$ACCEPTANCE_SCOPE"
-          --sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
+          --sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID"
 
-  # Cheap drift checks (versions, the reviewed physical case inventory and
-  # committed certificate shader hashes) gate the lease, so drift fails in
-  # minutes instead of after the physical matrix. Full scope requires the
+  # Cheap drift checks gate the lease and the hosted acceptance matrix, so drift
+  # fails in minutes. Preflight already checked the versions of the merged tree
+  # before any build. The exact head is checked here, with the reviewed physical
+  # case inventory and certificate shader hashes that need a wheel. Full scope requires the
   # exact-head Linux wheel and all three checks.
   release-drift:
     name: Release Drift Checks
@@ -998,6 +1012,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1032,6 +1047,21 @@ jobs:
           path: dist/
       - name: Check exactly five release files for this commit
         run: python scripts/release_bundle.py assemble --dist dist --sha "$GITHUB_SHA" --output release-inventory.json
+      - name: Bind each file to the artifact and attempt that built it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The source artifacts expire after one day, before full acceptance ends.
+        run: |
+          python scripts/release_bundle.py sources --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --dist dist --output sources.json
+      - name: Retain the source bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-sources
+          path: sources.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Retain the assembled release files
         uses: actions/upload-artifact@v4
         with:
@@ -1080,15 +1110,16 @@ jobs:
         with:
           pattern: release-smoke-*
           path: smoke/
+      - name: Download the source bindings
+        uses: actions/download-artifact@v4
+        with:
+          name: release-sources
+          path: sources/
       - name: Write and verify the release manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          python scripts/release_bundle.py sources --repository "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" --output sources.json
           python scripts/release_bundle.py assemble --dist dist --sha "$GITHUB_SHA" --output inventory.json
           python scripts/release_bundle.py produce --dist dist --inventory inventory.json \
-            --smoke-dir smoke --source-artifacts sources.json \
+            --smoke-dir smoke --source-artifacts sources/sources.json \
             --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME" \
             --ref "$GITHUB_REF" --workflow .github/workflows/ci.yml \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
@@ -1184,7 +1215,7 @@ jobs:
 
   test-python-full-linux:
     name: Python Full Matrix (Linux)
-    needs: [build-wheel-linux, prepare-lfs-fixtures, build-vtpack-fixture]
+    needs: [build-wheel-linux, prepare-lfs-fixtures, build-vtpack-fixture, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     uses: ./.github/workflows/test-python-wheel.yml
     with:
@@ -1203,7 +1234,9 @@ jobs:
       cancel-in-progress: false
       queue: max
     needs: [build-wheel-windows, prepare-lfs-fixtures, build-vtpack-fixture, gpu-lease]
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
+    if: >-
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     uses: ./.github/workflows/test-python-wheel.yml
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -1217,7 +1250,7 @@ jobs:
 
   test-python-full-macos:
     name: Python Full Matrix (macOS)
-    needs: [build-wheel-macos, prepare-lfs-fixtures, build-vtpack-fixture]
+    needs: [build-wheel-macos, prepare-lfs-fixtures, build-vtpack-fixture, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     uses: ./.github/workflows/test-python-wheel.yml
     with:
@@ -1234,7 +1267,7 @@ jobs:
   # ============================================================================
   test-python-slow:
     name: Test Python Slow (ubuntu, 3.11)
-    needs: [build-wheel-linux, prepare-lfs-fixtures]
+    needs: [build-wheel-linux, prepare-lfs-fixtures, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -1290,7 +1323,7 @@ jobs:
   # ============================================================================
   test-terminus-fuzz:
     name: TERMINUS 10k Deterministic Fuzzer (CPU)
-    needs: build-wheel-linux
+    needs: [build-wheel-linux, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1343,7 +1376,7 @@ jobs:
   # ============================================================================
   test-python-linux-arm:
     name: Install Smoke (linux-arm)
-    needs: build-wheel-linux-arm
+    needs: [build-wheel-linux-arm, release-drift]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
     runs-on: ubuntu-latest
 
@@ -1553,8 +1586,8 @@ jobs:
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     # Full Acceptance consumes explicit RAN outputs in addition to job success.
     outputs:
       lane: ${{ steps.golden-pass.outputs.golden_lane || 'unknown' }}
@@ -1584,6 +1617,12 @@ jobs:
         with:
           python-version: '3.11'
           leg: single
+
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
 
       - name: Initialize isolated visual evidence directory
         shell: pwsh
@@ -2127,8 +2166,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 30
     outputs:
@@ -2153,6 +2192,12 @@ jobs:
         with:
           python-version: '3.11'
           leg: single
+
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
 
       - name: Initialize isolated SUBSTRATIA evidence directory
         shell: pwsh
@@ -2253,8 +2298,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'm06'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'm06'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     # A cold isolated release build exceeded the former 35-minute envelope;
     # keep the required physical acceptance intact while allowing cleanup.
@@ -2320,6 +2365,12 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
 
       - name: Download shared LFS fixture artifact
         uses: actions/download-artifact@v4
@@ -2535,8 +2586,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'f3dz'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'f3dz'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     # Full acceptance also builds the source benchmark in a fresh target tree.
     # Leave time for that cold build before the benchmark and evidence upload.
@@ -2555,6 +2606,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Initialize exact-head evidence
         shell: pwsh
         run: |
@@ -2672,8 +2728,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 20
     env:
@@ -2691,6 +2747,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Prove exact-head checkout
         shell: pwsh
         run: |
@@ -2763,8 +2824,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, test-anamnesis-portability-seed, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 20
     env:
@@ -2782,6 +2843,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Prove exact-head checkout
         shell: pwsh
         run: |
@@ -2870,8 +2936,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 50
     env:
@@ -2903,6 +2969,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Prove exact-head checkout
         shell: pwsh
         run: |
@@ -2935,13 +3006,23 @@ jobs:
         env:
           FORGE3D_ANAMNESIS_RESULT_PATH: ${{ runner.temp }}/anamnesis-production-result.json
         run: |
-          python -m pytest tests/test_anamnesis_incremental.py::test_real_gpu_600_frame_acceptance -v --tb=short --basetemp="$env:FORGE3D_ANAMNESIS_BASE_TEMP"
+          $junit = Join-Path $env:RUNNER_TEMP "anamnesis-production-junit.xml"
+          python -m pytest tests/test_anamnesis_incremental.py::test_real_gpu_600_frame_acceptance -v --tb=short --basetemp="$env:FORGE3D_ANAMNESIS_BASE_TEMP" --junitxml="$junit"
+          $pytestCode = $LASTEXITCODE
+          python scripts/assert_junit_zero_skips.py "$junit"
+          $skipCode = $LASTEXITCODE
+          if ($pytestCode -ne 0) { exit $pytestCode }
+          if ($skipCode -ne 0) { exit $skipCode }
+          if (-not (Test-Path -LiteralPath $env:FORGE3D_ANAMNESIS_RESULT_PATH)) {
+            throw "the 600-frame gate left no result at $env:FORGE3D_ANAMNESIS_RESULT_PATH"
+          }
       - name: Upload ANAMNESIS production evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: anamnesis-production-evidence
           path: |
+            ${{ runner.temp }}/anamnesis-production-junit.xml
             ${{ runner.temp }}/anamnesis-production-result.json
             ${{ runner.temp }}/anamnesis-p0-adapter.json
             ${{ runner.temp }}/anamnesis-checked-out-head.txt
@@ -2976,8 +3057,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 30
     env:
@@ -3009,6 +3090,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Prove exact-head checkout
         shell: pwsh
         run: |
@@ -3095,8 +3181,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'anamnesis'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     env:
       WGPU_BACKEND: vulkan
@@ -3128,6 +3214,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Prove exact-head checkout
         shell: pwsh
         run: |
@@ -3230,8 +3321,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'tessella'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'tessella'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 90
     env:
@@ -3250,6 +3341,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Initialize exact-head evidence
         shell: pwsh
         run: |
@@ -3359,7 +3455,7 @@ jobs:
   # ============================================================================
   test-helios-rust-conservative:
     name: HELIOS Conservative Descent (Rust)
-    needs: terrain-golden-paths
+    needs: [terrain-golden-paths, release-drift]
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.scope == 'helios' || inputs.scope == 'full')) ||
@@ -3415,9 +3511,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths, test-helios-rust-conservative, gpu-lease]
     if: >-
-      (github.event_name == 'workflow_dispatch' &&
-       (inputs.scope == 'helios' || inputs.scope == 'full')) ||
-      (github.event_name == 'schedule' && needs.terrain-golden-paths.outputs.helios == 'true')
+      ((github.event_name == 'workflow_dispatch' && (inputs.scope == 'helios' || inputs.scope == 'full')) || (github.event_name == 'schedule' && needs.terrain-golden-paths.outputs.helios == 'true')) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 20
     outputs:
@@ -3445,6 +3540,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Initialize exact-candidate HELIOS evidence
         shell: pwsh
         run: |
@@ -3551,9 +3651,8 @@ jobs:
       queue: max
     needs: [build-wheel-windows, terrain-golden-paths, prepare-lfs-fixtures, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' &&
-       (inputs.scope == 'full' || inputs.scope == 'nephele'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'nephele'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     timeout-minutes: 90
     outputs:
@@ -3579,6 +3678,11 @@ jobs:
         with:
           python-version: '3.13.17'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - name: Restore committed LF bytes in the reused workspace
         shell: pwsh
         run: |
@@ -3735,8 +3839,8 @@ jobs:
       queue: max
     needs: [build-wheel-linux, build-wheel-windows, build-wheel-macos, terrain-golden-paths, gpu-lease]
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'determinism'))
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'determinism'))) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     uses: ./.github/workflows/determinism-matrix.yml
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -3744,7 +3848,7 @@ jobs:
 
   determinism-f3dz:
     name: Hosted F3DZ Determinism
-    needs: [build-wheel-linux, build-wheel-windows, terrain-golden-paths]
+    needs: [build-wheel-linux, build-wheel-windows, terrain-golden-paths, release-drift]
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'determinism' || inputs.scope == 'f3dz'))
@@ -3755,7 +3859,7 @@ jobs:
 
   determinism-anamnesis:
     name: Hosted ANAMNESIS Determinism
-    needs: [build-wheel-linux, build-wheel-windows, terrain-golden-paths]
+    needs: [build-wheel-linux, build-wheel-windows, terrain-golden-paths, release-drift]
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || inputs.scope == 'determinism' || inputs.scope == 'anamnesis'))

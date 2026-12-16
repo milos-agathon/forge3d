@@ -1,5 +1,5 @@
 {
-  "description": "Reviewed CPU-only Windows nodes that may run on a hosted runner instead of the NVIDIA machine. Unknown, GPU-dependent and adapter-sensitive tests stay physical. The split runs only when enabled is true and evidence lists two runs whose results matched the original routing with less physical time (scripts/ci_pytest_shards.py split_problems). The hosted leg does not restore the shared TIFF fixtures, so allowlisted nodes must not need them.",
+  "description": "Reviewed CPU-only Windows nodes that may run on a hosted runner instead of the NVIDIA machine. Unknown, GPU-dependent and adapter-sensitive tests stay physical. The split runs only when enabled is true and evidence lists two runs whose results matched the original routing with less physical time (scripts/ci_pytest_shards.py split_problems). The hosted leg restores the same shared TIFF fixtures as the physical one. Collect evidence with FORGE3D_HOSTED_SPLIT=trial and copy each verified record here.",
   "enabled": false,
   "evidence": [],
   "nodes": [
@@ -9,10 +9,6 @@
     "tests/test_msdf_fidelity.py::test_bake_metadata_is_typed_deterministic_and_measured",
     "tests/test_msdf_fidelity.py::test_msdf_range_is_independent_of_glyph_identity_and_batch",
     "tests/test_msdf_fidelity.py::test_packaged_atlas_glyph_borders_are_saturated_background",
-    "tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity[12]",
-    "tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity[96]",
-    "tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation[A]",
-    "tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation[V]",
     "tests/test_msdf_fidelity.py::test_single_channel_ablation_loses_the_sharp_corner[A]",
     "tests/test_msdf_fidelity.py::test_single_channel_ablation_loses_the_sharp_corner[V]",
     "tests/test_msdf_fidelity.py::test_text_overlay_shader_keeps_msdf_decode_and_derivative_smoothing",
@@ -21,5 +17,5 @@
     "tests/test_msdf_fidelity.py::test_true_rgb_msdf_printable_latin_matches_pillow_freetype_oracle",
     "tests/test_msdf_fidelity.py::test_true_rgb_msdf_representative_scripts_match_pillow_freetype_oracle"
   ],
-  "review": "2026-12-13: tests/test_bidi_conformance.py runs a cargo subprocess with no device; tests/test_msdf_fidelity.py bakes and rasterizes MSDF text on the CPU. test_msdf_fidelity.py::test_live_gpu_shader_readback_matches_independent_quad_oracle creates a Scene and stays physical. Timings: run 49004640038 (all four Windows versions)."
+  "review": "2026-12-13: tests/test_bidi_conformance.py runs a cargo subprocess with no device; tests/test_msdf_fidelity.py bakes and rasterizes MSDF text on the CPU, except test_live_gpu_shader_readback_matches_independent_quad_oracle, test_physical_gpu_msdf_outline_fidelity and test_physical_magnified_msdf_sharp_corner_ablation, which render on the device and stay physical. Timings: run 49004640038 (all four Windows versions)."
 }

@@ -38,6 +38,12 @@ FAILED_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out"})
 ALERT_SECONDS = 8 * 60
 BUDGET_SECONDS = 10 * 60
 UNKNOWN = "unknown"
+# Only the operator's final remote check observes verification. An upload
+# timestamp is an earlier lower bound: it can prove a miss but never a pass.
+OBSERVED_VERIFICATION = "operator-verification"
+ESTIMATED_VERIFICATION = "last-upload-estimate"
+READY_OBSERVED = "release-bundle-ready"
+READY_PROXY = "full-summary-proxy"
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +58,14 @@ def parse_time(value: str | None) -> datetime | None:
 
 def iso(value: datetime | None) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ") if value else UNKNOWN
+
+
+def iso_precise(value: datetime | None) -> str:
+    """UTC timestamp that keeps microseconds, so a 600.001 s release is not stored as 600 s."""
+    if not value:
+        return UNKNOWN
+    value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.isoformat(timespec="microseconds" if value.microsecond else "seconds") + "Z"
 
 
 def hms(seconds: float | None) -> str:
@@ -235,8 +249,10 @@ def analyse_publication(raw: dict[str, Any]) -> dict[str, Any]:
     last_pypi = max((parse_time(item.get("upload_time")) for item in pypi_files), default=None)
     last_asset = max((parse_time(item.get("updated_at")) for item in github_assets), default=None)
     verified = parse_time(raw.get("verified_at"))
+    source = OBSERVED_VERIFICATION if verified else UNKNOWN
     if verified is None and last_pypi and last_asset:
         verified = max(last_pypi, last_asset)
+        source = ESTIMATED_VERIFICATION
     return {
         "tag_pushed": iso(tag_pushed),
         "publish_attempts": len(raw.get("publish_runs", [])),
@@ -247,26 +263,39 @@ def analyse_publication(raw: dict[str, Any]) -> dict[str, Any]:
         "pypi_files": len(pypi_files),
         "github_assets": len(github_assets),
         "verified": iso(verified),
+        "verification_source": source,
         "_verified": verified,
     }
 
 
 def clocks(request: datetime | None, candidate: datetime | None, ready: datetime | None,
-           verified: datetime | None) -> dict[str, Any]:
+           verified: datetime | None, *, verification_source: str = UNKNOWN,
+           ready_source: str = UNKNOWN) -> dict[str, Any]:
+    """Both clocks. Only an observed final verification can meet the budget.
+
+    An estimated end (the last upload) precedes the real verification, so an
+    estimate above the budget is a miss and one within it stays unverified.
+    """
+    observed = verification_source == OBSERVED_VERIFICATION
     target_a = elapsed(request, verified)
     status = UNKNOWN
     if target_a is not None:
-        status = "met" if target_a <= BUDGET_SECONDS else "missed"
+        status = "missed" if target_a > BUDGET_SECONDS else ("met" if observed else "unverified")
+    basis = UNKNOWN if verified is None else ("observed" if observed else "estimated")
     return {
         "request": iso(request),
         "candidate_first_push": iso(candidate),
         "candidate_ready": iso(ready),
+        "candidate_ready_source": ready_source if ready else UNKNOWN,
+        "verification_source": verification_source if verified else UNKNOWN,
         "target_a": hms(target_a),
         "target_a_seconds": target_a,
         "target_a_status": status,
+        "target_a_basis": basis if target_a is not None else UNKNOWN,
         "target_a_alert": target_a is not None and target_a >= ALERT_SECONDS,
         "target_b": hms(elapsed(candidate, verified)),
         "target_b_seconds": elapsed(candidate, verified),
+        "target_b_basis": basis if elapsed(candidate, verified) is not None else UNKNOWN,
         "ready_to_request": hms(elapsed(ready, request)),
     }
 
@@ -275,9 +304,14 @@ def analyse(raw: dict[str, Any]) -> dict[str, Any]:
     runs = [analyse_run(item["run"], item["jobs"], item.get("reasons"))
             for item in raw.get("candidate_runs", [])]
     publication = analyse_publication(raw)
-    ready_times = [parse_time(run["readiness"]) or parse_time(run["full_summary"])
-                   for run in runs if run["full_summary"] != UNKNOWN]
-    ready = min(filter(None, ready_times), default=None)
+    observed_ready = [parse_time(run["readiness"]) for run in runs]
+    proxy_ready = [parse_time(run["full_summary"]) for run in runs]
+    ready = min(filter(None, observed_ready), default=None)
+    ready_source = READY_OBSERVED
+    if ready is None:
+        # Without the bundle job the green summary is only a readiness proxy.
+        ready = min(filter(None, proxy_ready), default=None)
+        ready_source = READY_PROXY
     report = {
         "repository": raw.get("repository"),
         "version": raw.get("version") or UNKNOWN,
@@ -285,7 +319,9 @@ def analyse(raw: dict[str, Any]) -> dict[str, Any]:
         "publication": {k: v for k, v in publication.items() if not k.startswith("_")},
         "clocks": clocks(parse_time(raw.get("request_utc")),
                          parse_time(raw.get("candidate_first_push_utc")),
-                         ready, publication["_verified"]),
+                         ready, publication["_verified"],
+                         verification_source=publication["verification_source"],
+                         ready_source=ready_source),
     }
     return report
 
@@ -407,9 +443,10 @@ def render_text(report: dict[str, Any]) -> str:
     clock = report["clocks"]
     lines += [
         f"Request {clock['request']}; first candidate push {clock['candidate_first_push']}; "
-        f"ready {clock['candidate_ready']}",
-        f"Target A (request to verified): {clock['target_a']} [{clock['target_a_status']}]",
-        f"Target B (first push to verified): {clock['target_b']}",
+        f"ready {clock['candidate_ready']} ({clock['candidate_ready_source']})",
+        f"Verification {clock['verification_source']}",
+        f"Target A (request to verified): {clock['target_a']} [{clock['target_a_status']}, {clock['target_a_basis']}]",
+        f"Target B (first push to verified): {clock['target_b']} [{clock['target_b_basis']}]",
         f"Ready to request wait: {clock['ready_to_request']}",
         f"Publication: {json.dumps(report['publication'], sort_keys=True)}",
     ]

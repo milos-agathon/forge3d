@@ -44,7 +44,12 @@ def test_replay_reports_both_clocks_and_unknown_request(raw):
     assert clocks["target_a_status"] == timing.UNKNOWN
     assert clocks["ready_to_request"] == timing.UNKNOWN
     assert clocks["candidate_ready"] == "2026-12-06T20:50:34Z"
+    # 1.53.1 predates the bundle job: readiness is the green-summary proxy and
+    # the end is the last upload, so Target B is an estimate, not an observation.
+    assert clocks["candidate_ready_source"] == timing.READY_PROXY
+    assert clocks["verification_source"] == timing.ESTIMATED_VERIFICATION
     assert clocks["target_b"] == "31h 26m 43s"
+    assert clocks["target_b_basis"] == "estimated"
     publication = report["publication"]
     assert publication["pypi_files"] == 5 and publication["github_assets"] == 5
     assert publication["tag_pushed"] == "2026-12-06T20:54:37Z"
@@ -80,10 +85,36 @@ def test_interval_union_counts_overlap_once():
 @pytest.mark.parametrize(("minutes", "status", "alert"), [
     (7.9, "met", False), (8.0, "met", True), (10.0, "met", True), (10.02, "missed", True)])
 def test_target_a_budget_status(minutes, status, alert):
-    result = timing.clocks(_t(0), _t(-600), _t(-30), _t(minutes))
+    result = timing.clocks(_t(0), _t(-600), _t(-30), _t(minutes),
+                           verification_source=timing.OBSERVED_VERIFICATION)
     assert result["target_a_status"] == status
+    assert result["target_a_basis"] == "observed"
     assert result["target_a_alert"] is alert
     assert result["ready_to_request"] == "0h 30m 00s"
+
+
+@pytest.mark.parametrize(("minutes", "status"), [(1.0, "unverified"), (10.0, "unverified"),
+                                                 (10.02, "missed")])
+def test_an_estimated_end_never_meets_target_a(minutes, status):
+    # The last upload precedes the final remote check: it can only prove a miss.
+    result = timing.clocks(_t(0), _t(-600), _t(-30), _t(minutes),
+                           verification_source=timing.ESTIMATED_VERIFICATION)
+    assert result["target_a_status"] == status
+    assert result["target_a_basis"] == "estimated"
+    assert timing.clocks(_t(0), None, None, _t(1))["target_a_status"] == "unverified"
+
+
+def test_historical_uploads_without_verification_cannot_report_a_pass(raw):
+    quick = copy.deepcopy(raw)
+    quick["request_utc"] = "2026-12-06T20:54:00Z"
+    report = timing.analyse(quick)
+    assert report["publication"]["verification_source"] == timing.ESTIMATED_VERIFICATION
+    assert report["clocks"]["target_a_status"] in {"unverified", "missed"}
+    observed = copy.deepcopy(quick)
+    observed["verified_at"] = "2026-12-06T20:55:00Z"
+    report = timing.analyse(observed)
+    assert report["clocks"]["verification_source"] == timing.OBSERVED_VERIFICATION
+    assert report["clocks"]["target_a_status"] == "met"
 
 
 def test_collection_reads_every_attempt_in_25_item_pages(monkeypatch):

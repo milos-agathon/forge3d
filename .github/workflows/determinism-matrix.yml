@@ -63,6 +63,8 @@ on:
 
 permissions:
   contents: read
+  # GPU jobs recheck their lease on reruns (.github/actions/gpu-lease-recheck).
+  actions: read
 
 env:
   SCENE: terra_determinata_v1
@@ -228,7 +230,9 @@ jobs:
 
   render-nvidia:
     name: render (nvidia)
-    if: inputs.run_render
+    if: >-
+      (inputs.run_render) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     steps:
       - uses: actions/checkout@v4
@@ -239,6 +243,11 @@ jobs:
         with:
           python-version: '3.11'
           leg: single
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
       - uses: actions/download-artifact@v4
         with:
           name: wheels-windows

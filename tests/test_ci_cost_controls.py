@@ -13,6 +13,38 @@ ROOT = Path(
 )
 from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW  # noqa: E402
 
+
+def _unwrap(text: str) -> str:
+    """Drop one pair of parentheses that encloses the whole expression."""
+    if not (text.startswith("(") and text.endswith(")")):
+        return text
+    depth = 0
+    for index, char in enumerate(text):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0 and index < len(text) - 1:
+            return text
+    return text[1:-1]
+
+
+def _gpu_scope(condition: str) -> str:
+    """The scope selection of a GPU job condition.
+
+    A GPU job must also end with the rerun admission of
+    ``scripts/gpu_reservation.py`` (``&& (RERUN_ADMISSION)``); only the legacy
+    phase of a contract migration accepts a condition without it.
+    """
+    text = " ".join(str(condition).split())
+    try:
+        from scripts.gpu_reservation import RERUN_ADMISSION
+    except ImportError:
+        RERUN_ADMISSION = None
+    if RERUN_ADMISSION:
+        suffix = f" && ({' '.join(RERUN_ADMISSION.split())})"
+        if text.endswith(suffix):
+            return _unwrap(text[: -len(suffix)])
+    assert ACCEPT_LEGACY_RELEASE_WORKFLOW, f"GPU job condition lacks the rerun admission: {text}"
+    return text
+
 ISOLATED_PYTHON_ACTION = "./.github/actions/isolated-python"
 UPLOAD_STEP = re.compile(
     r"(?ms)^      - (?:name|uses):.*?"
@@ -42,6 +74,11 @@ def _gpu_needs(needs: list[str]) -> list[list[str]]:
     if ACCEPT_LEGACY_RELEASE_WORKFLOW:
         accepted.append(needs)
     return accepted
+
+
+def _drift_needs(needs: str) -> list:
+    """Expensive hosted jobs also wait for the drift checks; preflight alone only during migration."""
+    return [[needs, "release-drift"], *([needs] if ACCEPT_LEGACY_RELEASE_WORKFLOW else [])]
 
 
 def _workflow(name: str) -> str:
@@ -187,8 +224,6 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     for job_name in (
         "prepare-lfs-fixtures",
         "terrain-golden-paths",
-        "test-rust",
-        "test-orbis-wasm",
         "build-wheel-windows",
         "build-wheel-linux",
         "build-wheel-macos",
@@ -196,6 +231,8 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
         "build-docs",
     ):
         assert "needs: preflight" in _job(workflow, job_name)
+    for job_name in ("test-rust", "test-orbis-wasm"):
+        assert _workflow_data("ci.yml")["jobs"][job_name]["needs"] in _drift_needs("preflight"), job_name
 
     for platform in ("windows", "linux", "macos", "linux-arm"):
         job = _job(workflow, f"build-wheel-{platform}")
@@ -586,7 +623,7 @@ def test_tessella_acceptance_is_absent_or_exactly_scoped() -> None:
          (inputs.scope == 'full' || inputs.scope == 'tessella'))
         """.split()
     )
-    assert " ".join(lane["if"].split()) == expected_condition
+    assert _gpu_scope(lane["if"]) == expected_condition
     assert lane["needs"] in _gpu_needs(["build-wheel-windows", "terrain-golden-paths"])
     assert lane["runs-on"] == [
         "self-hosted",
@@ -712,7 +749,7 @@ def test_physical_selection_truth_table_and_job_conditions() -> None:
     if "test-tessella-gpu" in jobs:
         expected["test-tessella-gpu"] = expected_condition("tessella")
     for job_name, condition in expected.items():
-        assert normalize(jobs[job_name]["if"]) == condition
+        assert _gpu_scope(jobs[job_name]["if"]) == condition
 
     def selected(
         event: str,
@@ -832,7 +869,8 @@ def test_full_python_matrix_uses_the_required_exact_head_vtpack_fixture() -> Non
     assert "build-vtpack-fixture" in jobs["full-acceptance-summary"]["needs"]
     for platform in ("linux", "windows", "macos"):
         matrix = jobs[f"test-python-full-{platform}"]
-        assert matrix["if"] == fixture["if"]
+        condition = _gpu_scope(matrix["if"]) if platform == "windows" else " ".join(matrix["if"].split())
+        assert condition == " ".join(fixture["if"].split())
         assert "build-vtpack-fixture" in matrix["needs"]
         assert matrix["with"]["prebuilt_vtpack"] == "true"
     assert "prebuilt_vtpack" not in jobs["test-python-core"]["with"]
@@ -1332,3 +1370,17 @@ def test_python_wheel_install_stops_before_dependencies_when_wheel_fails() -> No
                 else:
                     raise AssertionError("Installation failure must stop the workflow step")
                 assert check_call.call_count == failing_call
+
+
+def test_gpu_scope_requires_the_rerun_admission() -> None:
+    from scripts.gpu_reservation import RERUN_ADMISSION
+
+    scope = "github.event_name == 'schedule' || (a && b)"
+    assert _gpu_scope(f"({scope}) &&\n ({RERUN_ADMISSION})") == scope
+    assert _unwrap("(a) || (b)") == "(a) || (b)"  # not one enclosing pair
+    if not ACCEPT_LEGACY_RELEASE_WORKFLOW:
+        import pytest
+
+        for bypass in (scope, f"({scope}) || ({RERUN_ADMISSION})", f"({scope}) && ({RERUN_ADMISSION} || true)"):
+            with pytest.raises(AssertionError, match="lacks the rerun admission"):
+                _gpu_scope(bypass)

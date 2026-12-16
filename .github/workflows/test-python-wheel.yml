@@ -41,11 +41,17 @@ on:
 
 permissions:
   contents: read
+  # GPU jobs recheck their lease on reruns (.github/actions/gpu-lease-recheck).
+  actions: read
 
 jobs:
   test:
     name: Python ${{ inputs.test_mode }} (${{ inputs.physical_windows_gpu && 'Windows NVIDIA Vulkan' || inputs.runner }}, ${{ matrix.python-version }})${{ matrix.shard != 'all' && format(' {0}', matrix.shard) || '' }}${{ matrix.macos-part != 0 && format(' part {0}', matrix.macos-part) || '' }}
     runs-on: ${{ inputs.physical_windows_gpu && fromJSON('["self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia"]') || inputs.runner }}
+    # Reruns reach the NVIDIA runner only when admitted (scripts/gpu_reservation.py).
+    if: >-
+      (!inputs.physical_windows_gpu) ||
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     # Physical full runs include the 600-frame TESSELLA test (34m23s measured).
     # Reuse TESSELLA's 90-minute physical allowance; hosted runs use the owner-approved 45-minute allowance.
     timeout-minutes: ${{ inputs.physical_windows_gpu && 90 || 45 }}
@@ -65,6 +71,8 @@ jobs:
             '["all"]') }}
         # Half-suite Metal processes failed OBLIQUA renders that passed in the
         # corresponding quarter-suite processes on the same wheel.
+        # Part 1 of shard 1 keeps the node IDs of the failing 3.13 quarter of run
+        # 49004640038 (tests/ci_macos_first_quarter.json) so it stays reproducible.
         macos-part: >-
           ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
             startsWith(inputs.runner, 'macos-') && '[1,2]' || '[0]') }}
@@ -80,6 +88,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           leg: ${{ matrix.python-version }}-${{ matrix.shard }}-${{ matrix.macos-part }}
+
+      - name: Recheck the GPU lease on a rerun
+        if: inputs.physical_windows_gpu
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: full
 
       # The full Python suite also invokes Cargo for its Unicode and VT-store
       # contracts. Use the same reviewed compiler as the Rust acceptance lane.
@@ -327,7 +342,8 @@ jobs:
           ${{ steps.physical-test-routing.outputs.args }}
           ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
-          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0} --forge3d-shard-weights=tests/ci_shard_weights.json', steps.python-shard.outputs.shard) || '' }}
+          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
+          ${{ matrix.shard != 'all' && (matrix.macos-part != 0 && '--forge3d-pinned-shard=tests/ci_macos_first_quarter.json' || '--forge3d-shard-weights=tests/ci_shard_weights.json') || '' }}
           ${{ inputs.physical_windows_gpu && vars.FORGE3D_HOSTED_SPLIT == '1' && '--forge3d-route=physical' || '' }}
 
       - name: Record full Python timings and explicit skips
@@ -353,11 +369,14 @@ jobs:
           retention-days: 1
 
   # P1.4: reviewed CPU-only nodes (tests/ci_hosted_allowlist.json) on hosted
-  # Windows with the same wheel, fixtures and Python versions. Runs only when
-  # FORGE3D_HOSTED_SPLIT is '1'; the shard plugin also refuses to route until the
-  # allowlist records two equivalent runs with less physical time.
+  # Windows with the same wheel, fixtures and Python versions.
+  # FORGE3D_HOSTED_SPLIT 'trial' repeats them here while the NVIDIA machine still
+  # runs the complete suite, and only collects evidence: a failed trial never
+  # changes acceptance. '1' moves them; the shard plugin refuses that until the
+  # allowlist records two equivalent trials with less physical time.
   test-hosted-split:
-    if: inputs.test_mode == 'full' && inputs.physical_windows_gpu && vars.FORGE3D_HOSTED_SPLIT == '1'
+    if: inputs.test_mode == 'full' && inputs.physical_windows_gpu && (vars.FORGE3D_HOSTED_SPLIT == '1' || vars.FORGE3D_HOSTED_SPLIT == 'trial')
+    continue-on-error: ${{ vars.FORGE3D_HOSTED_SPLIT == 'trial' }}
     name: Python full hosted CPU split (${{ inputs.runner }}, ${{ matrix.python-version }})
     runs-on: ${{ inputs.runner }}
     # The owner-approved hosted allowance.
@@ -439,6 +458,17 @@ jobs:
               tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
           with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
               env.write(f"FORGE3D_TEST_VTPACK={tool}\n")
+
+      - name: Download shared LFS fixture artifact
+        if: inputs.restore_lfs
+        uses: actions/download-artifact@v4
+        with:
+          name: lfs-fixture-bundles
+          path: lfs-fixture-bundles
+
+      - name: Restore Python TIFF fixtures
+        if: inputs.restore_lfs
+        run: python -m zipfile -e lfs-fixture-bundles/python-tiffs.zip .
 
       - name: Download exact platform wheel
         uses: actions/download-artifact@v4
@@ -586,6 +616,7 @@ jobs:
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
           ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0} --forge3d-shard-weights=tests/ci_shard_weights.json', steps.python-shard.outputs.shard) || '' }}
           --forge3d-route=hosted
+          ${{ vars.FORGE3D_HOSTED_SPLIT == 'trial' && '--forge3d-trial' || '' }}
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
@@ -650,3 +681,37 @@ jobs:
         env:
           PYTHON_VERSIONS: ${{ inputs.python_versions }}
         run: python scripts/ci_pytest_shards.py split python-split "$PYTHON_VERSIONS"
+
+  verify-hosted-trial:
+    name: Compare hosted trial with the physical reference
+    if: ${{ !cancelled() && inputs.test_mode == 'full' && inputs.physical_windows_gpu && vars.FORGE3D_HOSTED_SPLIT == 'trial' }}
+    needs: [test, test-hosted-split]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Evidence only: acceptance rests on the complete physical suite above.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-full-Windows-*-*-of-*
+          path: python-trial
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-full-split-hosted-Windows-*
+          path: python-trial
+      - name: Reconcile both runs and record the physical time saved
+        env:
+          PYTHON_VERSIONS: ${{ inputs.python_versions }}
+        run: |
+          python scripts/ci_pytest_shards.py trial python-trial "$PYTHON_VERSIONS" "$GITHUB_RUN_ID" hosted-trial-evidence.json
+          cat hosted-trial-evidence.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the evidence record for the reviewed allowlist
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-hosted-trial-evidence-attempt-${{ github.run_attempt }}
+          path: hosted-trial-evidence.json
+          if-no-files-found: error
+          retention-days: 14
