@@ -1,0 +1,29 @@
+name: GPU lease recheck
+description: >-
+  "Re-run failed jobs" keeps the GPU Lease job of the first attempt, so a rerun
+  never passes through admission again. On any later attempt this re-evaluates
+  the release reservation before the job uses the NVIDIA runner: an older
+  admitted run cannot compete with a reserved release, and a deferred rerun
+  fails before any GPU work.
+inputs:
+  reservation:
+    description: Value of vars.FORGE3D_RELEASE_RESERVATION.
+    required: false
+    default: ''
+  scope:
+    description: Work that needs the runner; never "core".
+    required: false
+    default: full
+runs:
+  using: composite
+  steps:
+    - name: Re-evaluate the release reservation for this attempt
+      if: github.run_attempt != '1'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FORGE3D_RELEASE_RESERVATION: ${{ inputs.reservation }}
+        LEASE_SCOPE: ${{ inputs.scope }}
+      run: |
+        python -m scripts.gpu_reservation evaluate --require-run --event "$env:GITHUB_EVENT_NAME" --scope "$env:LEASE_SCOPE" --sha "$env:GITHUB_SHA" --repository "$env:GITHUB_REPOSITORY" --run-id "$env:GITHUB_RUN_ID"
+        exit $LASTEXITCODE

@@ -23,6 +23,10 @@ Subcommands:
 
 * ``assemble`` (CI): check a dist directory holds exactly the five release
   files with agreeing versions and embedded commit; write the inventory.
+* ``sources`` (CI, with ``assemble``): bind every assembled file to the immutable
+  artifact, digest and run attempt that built it, by comparing bytes. GitHub drops
+  an expired artifact from the run, and these live one day, so this cannot wait
+  for full acceptance.
 * ``produce`` (CI): write ``release-manifest.json`` for an assembled dist.
 * ``verify`` (offline): verify a downloaded bundle directory against a manifest.
 * ``readiness`` (operator/CI): find, download and verify the bundle for a version
@@ -52,6 +56,9 @@ from email.parser import Parser
 from pathlib import Path
 from typing import Any, Callable
 
+# ``python scripts/release_bundle.py`` puts scripts/ on the path, not its parent.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 SCHEMA = "forge3d-release-bundle/1"
 MANIFEST = "release-manifest.json"
 TRUSTED_WORKFLOW = ".github/workflows/ci.yml"
@@ -62,8 +69,26 @@ LIFETIME_DAYS = 7
 PLATFORMS = ("windows-x64", "linux-x64", "linux-arm64", "macos-universal2", "sdist")
 WHEEL_PLATFORMS = PLATFORMS[:4]
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 API_PAGE_SIZE = 25
+# Artifact names the protected full run gives each release file's source build.
+SOURCE_ARTIFACT_NAMES = {
+    "windows-x64": "wheels-windows",
+    "linux-x64": "wheels-linux",
+    "linux-arm64": "wheels-linux-arm",
+    "macos-universal2": "wheels-macos",
+    "sdist": "sdist-candidate",
+}
+
+
+# The assembly job's record of those artifacts, kept longer than the bundle.
+SOURCES_ARTIFACT = "release-sources"
+SOURCES_FILE = "sources.json"
+
+
+class LookupFailed(RuntimeError):
+    """A destination could not be read, which is not the same as holding no files."""
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +235,9 @@ def build_manifest(records: list[dict[str, Any]], *, repository: str, sha: str, 
         source = source_artifacts.get(record["platform"], {})
         files.append({**record, "source_artifact_id": source.get("id"),
                       "source_artifact_name": source.get("name"),
+                      "source_artifact_digest": source.get("digest"),
+                      "source_run_attempt": source.get("run_attempt"),
+                      "source_sha256": source.get("sha256"),
                       "engine_sha": smoke.get(record["platform"]) if record["platform"] != "sdist" else None})
     return {
         "schema": SCHEMA, "repository": repository, "workflow": workflow, "ref": ref,
@@ -218,6 +246,39 @@ def build_manifest(records: list[dict[str, Any]], *, repository: str, sha: str, 
         "created_at": _iso(created), "expires_at": _iso(created + timedelta(days=LIFETIME_DAYS)),
         "files": sorted(files, key=lambda item: PLATFORMS.index(item["platform"])),
     }
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def source_blockers(manifest: dict[str, Any]) -> list[str]:
+    """Every file must name the artifact and attempt that built exactly its bytes."""
+    blockers = []
+    attempt = manifest.get("run_attempt")
+    for field in ("run_id", "run_attempt"):
+        if not _positive_int(manifest.get(field)):
+            blockers.append(f"manifest {field} {manifest.get(field)!r} is not a positive integer")
+    owners: dict[int, str] = {}
+    for entry in manifest.get("files", []):
+        name, source = entry["name"], entry.get("source_artifact_id")
+        if not _positive_int(source):
+            blockers.append(f"{name} has no source artifact ID")
+        elif source in owners:
+            blockers.append(f"{name} and {owners[source]} name the same source artifact {source}")
+        else:
+            owners[source] = name
+        expected = SOURCE_ARTIFACT_NAMES.get(entry.get("platform"))
+        if entry.get("source_artifact_name") != expected:
+            blockers.append(f"{name} source artifact {entry.get('source_artifact_name')!r} is not {expected!r}")
+        if not DIGEST_RE.match(str(entry.get("source_artifact_digest"))):
+            blockers.append(f"{name} has no source artifact digest")
+        built = entry.get("source_run_attempt")
+        if not _positive_int(built) or (_positive_int(attempt) and built > attempt):
+            blockers.append(f"{name} source attempt {built!r} is not an attempt up to {attempt}")
+        if entry.get("source_sha256") != entry.get("sha256"):
+            blockers.append(f"{name} differs from the file in its source artifact")
+    return blockers
 
 
 def verify_manifest(manifest: dict[str, Any], dist: Path, *, repository: str,
@@ -248,8 +309,12 @@ def verify_manifest(manifest: dict[str, Any], dist: Path, *, repository: str,
             blockers.append(f"bundle expired at {manifest['expires_at']}")
     except (KeyError, ValueError):
         blockers.append("manifest has no valid expiry")
-    expected = {f["name"]: f for f in manifest.get("files", [])}
-    platforms = sorted(f.get("platform") for f in expected.values())
+    # Count rows before keying them by name: a repeated row must not disappear.
+    rows = manifest.get("files", [])
+    expected = {f["name"]: f for f in rows}
+    if len(rows) != len(PLATFORMS) or len(expected) != len(rows):
+        blockers.append(f"manifest has {len(rows)} rows for {len(expected)} files, not {len(PLATFORMS)} distinct files")
+    platforms = sorted(str(f.get("platform")) for f in rows)
     if platforms != sorted(PLATFORMS):
         blockers.append(f"manifest platforms {platforms} != {sorted(PLATFORMS)}")
     for entry in expected.values():
@@ -257,6 +322,7 @@ def verify_manifest(manifest: dict[str, Any], dist: Path, *, repository: str,
             blockers.append(f"{entry['name']} is not a {entry.get('platform')} file")
         if entry.get("platform") in WHEEL_PLATFORMS and entry.get("engine_sha") != commit:
             blockers.append(f"{entry['name']} smoke engine SHA {entry.get('engine_sha')} != {commit}")
+    blockers += source_blockers(manifest)
     present = {p.name: p for p in dist.iterdir() if p.is_file() and p.name != MANIFEST}
     for name in sorted(set(present) - set(expected)):
         blockers.append(f"extra file {name}")
@@ -346,11 +412,58 @@ def artifact_identity_blockers(artifact: dict[str, Any], run: dict[str, Any], sh
     return blockers
 
 
+def bundle_origin_blockers(manifest: dict[str, Any], run: dict[str, Any], artifact: dict[str, Any],
+                           artifacts: list[dict[str, Any]]) -> list[str]:
+    """Bind a verified manifest to the run, attempt and artifact GitHub reports."""
+    blockers = []
+    attempt = manifest["run_attempt"]
+    if manifest["run_id"] != run["id"]:
+        blockers.append(f"manifest names run {manifest['run_id']}, artifact came from {run['id']}")
+    if artifact["name"] != f"{BUNDLE_PREFIX}{manifest['commit']}-attempt-{attempt}":
+        blockers.append(f"manifest names attempt {attempt}, artifact is {artifact['name']}")
+    if attempt > run.get("run_attempt", 0):
+        blockers.append(f"manifest names attempt {attempt}, run {run['id']} has {run.get('run_attempt')}")
+    # Source artifacts expire long before the bundle and GitHub then stops listing
+    # them, so retained_source_blockers checks the assembly record. Any source
+    # still listed must agree as well.
+    listed = {item["id"]: item for item in artifacts}
+    for entry in manifest["files"]:
+        source = listed.get(entry["source_artifact_id"])
+        if source and (source.get("name"), source.get("digest")) != (
+                entry["source_artifact_name"], entry["source_artifact_digest"]):
+            blockers.append(f"{entry['name']} source artifact {source['id']} does not match GitHub")
+    return blockers
+
+
+def retained_source_blockers(repository: str, manifest: dict[str, Any], run: dict[str, Any],
+                             artifacts: list[dict[str, Any]], scratch: Path, now: datetime) -> list[str]:
+    """Match every source claim to the record the assembly job kept in the same run."""
+    kept = [a for a in artifacts if a.get("name") == SOURCES_ARTIFACT and not a.get("expired")]
+    if not kept:
+        return [f"run {run['id']} has no live {SOURCES_ARTIFACT} record"]
+    record = max(kept, key=lambda a: a["id"])
+    problems = artifact_identity_blockers(record, run, manifest["commit"], now)
+    problems = problems or download_artifact(repository, record, scratch)
+    if problems:
+        return problems
+    sources = json.loads((scratch / SOURCES_FILE).read_text(encoding="utf-8"))
+    blockers = []
+    for entry in manifest["files"]:
+        claimed = {"id": entry["source_artifact_id"], "name": entry["source_artifact_name"],
+                   "digest": entry["source_artifact_digest"], "run_attempt": entry["source_run_attempt"],
+                   "sha256": entry["source_sha256"]}
+        if claimed != sources.get(entry["platform"]):
+            blockers.append(f"{entry['name']} source does not match the assembly record")
+    return blockers
+
+
 def download_artifact(repository: str, artifact: dict[str, Any], destination: Path) -> list[str]:
     """Download an artifact zip, check GitHub's digest, extract. Returns blockers."""
     data = gh_bytes(f"repos/{repository}/actions/artifacts/{artifact['id']}/zip")
     digest = artifact.get("digest")
-    if digest and digest != f"sha256:{hashlib.sha256(data).hexdigest()}":
+    if not digest:
+        return [f"artifact {artifact['id']} has no GitHub digest to verify"]
+    if digest != f"sha256:{hashlib.sha256(data).hexdigest()}":
         return [f"artifact {artifact['id']} download does not match GitHub digest {digest}"]
     destination.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -417,8 +530,9 @@ def readiness(repository: str, *, version: str | None = None, sha: str | None = 
                     manifest = json.loads((target / MANIFEST).read_text(encoding="utf-8"))
                     problems = verify_manifest(manifest, target, repository=repository, sha=sha,
                                                version=version, now=now)
-                    if not problems and (manifest["run_id"] != run["id"]):
-                        problems = [f"manifest names run {manifest['run_id']}, artifact came from {run['id']}"]
+                    problems = problems or bundle_origin_blockers(manifest, run, artifact, artifacts)
+                    problems = problems or retained_source_blockers(
+                        repository, manifest, run, artifacts, scratch / f"sources-{artifact['id']}", now)
                 if problems:
                     rejected += [f"artifact {artifact['id']}: {p}" for p in problems]
                 else:
@@ -436,6 +550,7 @@ def readiness(repository: str, *, version: str | None = None, sha: str | None = 
         run, artifact, manifest, target = max(eligible, key=lambda item: item[2]["run_attempt"])
         result.update(version=manifest["version"], sha=sha, source_run=run.get("html_url", run["id"]),
                       run_attempt=manifest["run_attempt"], artifact_id=artifact["id"],
+                      created_at=manifest["created_at"],
                       expires_at=min(manifest["expires_at"], artifact.get("expires_at") or manifest["expires_at"]),
                       files=[{k: f[k] for k in ("name", "platform", "size", "sha256")} for f in manifest["files"]])
         if download:
@@ -447,22 +562,22 @@ def readiness(repository: str, *, version: str | None = None, sha: str | None = 
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-# Artifact names the protected full run gives each release file's source build.
-SOURCE_ARTIFACT_NAMES = {
-    "windows-x64": "wheels-windows",
-    "linux-x64": "wheels-linux",
-    "linux-arm64": "wheels-linux-arm",
-    "macos-universal2": "wheels-macos",
-    "sdist": "sdist-candidate",
-}
+def attempt_starts(repository: str, run_id: int, run_attempt: int) -> list[datetime]:
+    """Start time of each attempt of a run, first attempt first."""
+    return [_parse(gh_json(f"repos/{repository}/actions/runs/{run_id}/attempts/{n}")["run_started_at"])
+            for n in range(1, run_attempt + 1)]
 
 
-def source_artifacts(repository: str, run_id: int) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Resolve each platform's immutable source artifact in this run.
+def source_artifacts(repository: str, run_id: int, run_attempt: int,
+                     dist: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Bind each assembled file to the immutable artifact of this run that built it.
 
-    A retried build job uploads a new artifact under the same name, so the
-    newest unexpired one is the build whose files were assembled.
+    A retried build job uploads a new artifact under the same name and the
+    download step takes the newest, so the newest unexpired one must hold
+    exactly the assembled bytes. Anything else is ambiguous and stops.
     """
+    files = {classify(p.name): p for p in dist.iterdir() if p.is_file()}
+    starts = attempt_starts(repository, run_id, run_attempt)
     artifacts = _pages(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page={API_PAGE_SIZE}",
                        "artifacts")
     resolved: dict[str, dict[str, Any]] = {}
@@ -473,8 +588,23 @@ def source_artifacts(repository: str, run_id: int) -> tuple[dict[str, dict[str, 
             problems.append(f"run {run_id} has no live {name} artifact for {platform}")
             continue
         newest = max(matches, key=lambda a: (a.get("created_at") or "", a["id"]))
-        resolved[platform] = {"id": newest["id"], "name": name,
-                              "digest": newest.get("digest")}
+        digest, created = newest.get("digest"), newest.get("created_at")
+        attempt = sum(start <= _parse(created) for start in starts) if created else 0
+        if not digest or not attempt:
+            problems.append(f"{name} artifact {newest['id']} has no digest or producing attempt")
+            continue
+        if platform not in files:
+            problems.append(f"no assembled {platform} file to match with {name}")
+            continue
+        with tempfile.TemporaryDirectory(prefix="release-source-") as scratch:
+            issues = download_artifact(repository, newest, Path(scratch))
+            built = {p.name: sha256_file(p) for p in Path(scratch).iterdir()}
+        expected = {files[platform].name: sha256_file(files[platform])}
+        if issues or built != expected:
+            problems += issues or [f"{files[platform].name} is not the file in {name} artifact {newest['id']}"]
+            continue
+        resolved[platform] = {"id": newest["id"], "name": name, "digest": digest,
+                              "run_attempt": attempt, "sha256": expected[files[platform].name]}
     return resolved, problems
 
 
@@ -489,8 +619,12 @@ def remote_inventory(repository: str, tag: str, package: str, version: str,
         release = gh_json(f"repos/{repository}/releases/tags/{tag}")
         for asset in release.get("assets", []):
             github[asset["name"]] = (asset.get("digest") or "").removeprefix("sha256:")
-    except subprocess.CalledProcessError:
-        pass
+    except subprocess.CalledProcessError as exc:
+        # Only a missing release is an empty inventory. Treating an outage or an
+        # expired login as "nothing published" would hide a conflicting file.
+        detail = f"{exc.stdout or ''}{exc.stderr or ''}".strip()
+        if "HTTP 404" not in detail:
+            raise LookupFailed(f"GitHub release {tag} lookup failed: {detail or exc}") from exc
     pypi: dict[str, str] = {}
     try:
         request = urllib.request.Request(f"{pypi_base}/pypi/{package}/{version}/json",
@@ -500,7 +634,9 @@ def remote_inventory(repository: str, tag: str, package: str, version: str,
                 pypi[item["filename"]] = item["digests"]["sha256"]
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
-            raise
+            raise LookupFailed(f"{pypi_base} lookup failed: HTTP {exc.code}") from exc
+    except (OSError, ValueError) as exc:
+        raise LookupFailed(f"{pypi_base} lookup failed: {exc}") from exc
     return {"github": github, "pypi": pypi}
 
 
@@ -567,6 +703,8 @@ def main(argv: list[str] | None = None) -> int:
     src = sub.add_parser("sources")
     src.add_argument("--repository", required=True)
     src.add_argument("--run-id", type=int, required=True)
+    src.add_argument("--run-attempt", type=int, required=True)
+    src.add_argument("--dist", type=Path, required=True)
     src.add_argument("--output", type=Path, required=True)
     ver = sub.add_parser("verify")
     ver.add_argument("--dist", type=Path, required=True)
@@ -586,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
     dest.add_argument("--pypi-base", default="https://pypi.org")
     dest.add_argument("--sha", help="Commit of a rebuilt release without a manifest")
     dest.add_argument("--upload-dir", type=Path, help="Copy files missing from GitHub here")
-    dest.add_argument("--pypi-dir", type=Path, help="Copy every release file here for PyPI")
+    dest.add_argument("--pypi-dir", type=Path, help="Copy files missing from PyPI here")
     dest.add_argument("--require-complete", action="store_true",
                       help="Fail unless both destinations hold every file with matching digests")
     dest.add_argument("--wait", type=int, default=0,
@@ -626,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
               f"expires {manifest['expires_at']}")
         return 0
     if args.command == "sources":
-        resolved, problems = source_artifacts(args.repository, args.run_id)
+        resolved, problems = source_artifacts(args.repository, args.run_id, args.run_attempt, args.dist)
         for problem in problems:
             print(f"::error::Release sources: {problem}")
         if problems:
@@ -642,7 +780,13 @@ def main(argv: list[str] | None = None) -> int:
         print("Bundle verified." if not blockers else f"Bundle rejected: {len(blockers)} blocker(s).")
         return 1 if blockers else 0
     if args.command == "readiness":
-        result = readiness(args.repository, version=args.version, sha=args.sha, download=args.download)
+        try:
+            result = readiness(args.repository, version=args.version, sha=args.sha, download=args.download)
+        except (subprocess.SubprocessError, OSError) as exc:
+            detail = getattr(exc, "stderr", None) or exc
+            detail = detail.decode(errors="replace") if isinstance(detail, bytes) else detail
+            result = {"version": args.version, "sha": args.sha,
+                      "blockers": [f"GitHub could not be read: {str(detail).strip()}"]}
         if args.json:
             _write_json(args.json, result)
         print(json.dumps({k: v for k, v in result.items() if k != "files"}, indent=2, sort_keys=True))
@@ -662,8 +806,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     deadline = time.monotonic() + max(args.wait, 0)
     while True:
-        remote = remote_inventory(args.repository, manifest["tag"], args.package, manifest["version"],
-                                  args.pypi_base)
+        try:
+            remote = remote_inventory(args.repository, manifest["tag"], args.package, manifest["version"],
+                                      args.pypi_base)
+        except LookupFailed as exc:
+            if args.require_complete and time.monotonic() < deadline:
+                time.sleep(15)
+                continue
+            print(f"::error::{exc}")
+            return 1
         report = compare_destinations(manifest, remote)
         incomplete = any(report["missing"].values())
         if report["conflicts"] or not (args.require_complete and incomplete) or time.monotonic() >= deadline:
@@ -685,8 +836,8 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copy2(args.dist / name, args.upload_dir / name)
     if args.pypi_dir:
         args.pypi_dir.mkdir(parents=True, exist_ok=True)
-        for item in manifest["files"]:
-            shutil.copy2(args.dist / item["name"], args.pypi_dir / item["name"])
+        for name in report["missing"]["pypi"]:
+            shutil.copy2(args.dist / name, args.pypi_dir / name)
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a", encoding="utf-8") as handle:

@@ -152,6 +152,20 @@ def test_existing_tag_event_keeps_its_source(workflow, release_repo, event, dry_
     assert release_repo.args.read_text().splitlines()[-4:] == ["--event", event, "--dry-run", dry_run]
 
 
+@pytest.mark.parametrize(("event", "dry_run"), [("push", ""), ("workflow_dispatch", "false")])
+def test_tag_event_rejects_a_lightweight_tag(workflow, release_repo, event, dry_run):
+    if _legacy_publish(workflow):
+        pytest.skip("legacy workflow: only explicit recovery requires an annotated tag")
+    # v1.53.2 is a lightweight tag on the same commit as the annotated v1.53.1.
+    result = _gate(workflow, release_repo, REQUESTED_RELEASE_TAG="", GITHUB_SHA=release_repo.tagged_sha,
+                   GITHUB_REF="refs/tags/v1.53.2", GITHUB_REF_NAME="v1.53.2", GITHUB_EVENT_NAME=event,
+                   RELEASE_DRY_RUN=dry_run)
+    assert result.returncode != 0
+    assert "annotated" in result.stdout + result.stderr
+    assert not release_repo.args.exists()
+    assert not release_repo.output.exists()
+
+
 def _legacy_publish(workflow) -> bool:
     """The pre-bundle publish workflow builds and smoke-tests inline."""
     legacy = "prepared-bundle" not in workflow["jobs"]
@@ -308,6 +322,8 @@ def test_destinations_upload_only_the_smoke_tested_files(workflow):
         else:
             assert "--pypi-dir pypi" in check["run"]
             assert all(u["with"]["packages-dir"] == "pypi/" for u in uploads)
+            assert check["id"] == "destinations"
+            assert all("steps.destinations.outputs.pypi_missing != '0'" in u["if"] for u in uploads)
             assert all(u["with"]["skip-existing"] == "true" for u in uploads)
     final = jobs["verify-publication"]
     assert {"release-assets", "publish"} <= set(final["needs"])
@@ -412,8 +428,17 @@ def test_bundle_is_the_assembled_accepted_files_with_a_seven_day_lifetime(ci_job
     assert smoke["with"]["artifact"] == "release-dist"
     ready = ci_jobs["release-bundle-ready"]
     run = next(s["run"] for s in ready["steps"] if "release_bundle.py produce" in s.get("run", ""))
-    for command in ("sources", "assemble", "produce", "verify"):
+    for command in ("assemble", "produce", "verify"):
         assert f"release_bundle.py {command}" in run
+    # Source artifacts expire before full acceptance ends: bind them while assembling.
+    assert "release_bundle.py sources" not in run
+    assert assemble["permissions"] == {"contents": "read", "actions": "read"}
+    bind = next(s["run"] for s in assemble["steps"] if "release_bundle.py sources" in s.get("run", ""))
+    assert '--run-attempt "$GITHUB_RUN_ATTEMPT" --dist dist --output sources.json' in bind
+    kept = next(s["with"] for s in assemble["steps"] if s.get("with", {}).get("path") == "sources.json")
+    assert kept["name"] == "release-sources" and int(kept["retention-days"]) > 7  # outlives the bundle
+    assert any(s.get("with", {}).get("name") == "release-sources" for s in ready["steps"])
+    assert "--source-artifacts sources/sources.json" in run
     assert "--workflow .github/workflows/ci.yml" in run and '--ref "$GITHUB_REF"' in run
     upload = next(s for s in ready["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
     assert upload["with"]["name"] == "release-bundle-${{ github.sha }}-attempt-${{ github.run_attempt }}"
@@ -463,3 +488,38 @@ def test_release_smoke_records_each_engine_commit(ci_jobs):
     assert upload["with"]["if-no-files-found"] == "error"
     from scripts import release_bundle
     assert [i["name"] for i in job["strategy"]["matrix"]["platform"]] == list(release_bundle.WHEEL_PLATFORMS)
+
+
+def _source_binding_problems(ci_jobs) -> list[str]:
+    """Source records are bound while assembling and outlive the seven-day bundle."""
+    problems = []
+    assemble, ready = ci_jobs["assemble-release-dist"], ci_jobs["release-bundle-ready"]
+    if not any("release_bundle.py sources" in s.get("run", "") for s in assemble["steps"]):
+        problems.append("assembly does not bind the source artifacts")
+    if any("release_bundle.py sources" in s.get("run", "") for s in ready["steps"]):
+        problems.append("source artifacts are looked up only after full acceptance")
+    kept = [s["with"] for s in assemble["steps"] if s.get("with", {}).get("path") == "sources.json"]
+    bundle = [s["with"] for s in ready["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    if len(kept) != 1 or len(bundle) != 1:
+        return problems + ["expected one source record and one bundle upload"]
+    if int(kept[0].get("retention-days", 0)) <= int(bundle[0].get("retention-days", 0)):
+        problems.append("the source record expires no later than the bundle")
+    return problems
+
+
+def test_source_binding_contract_has_negative_controls(ci_jobs):
+    import copy
+
+    if not _prepares(ci_jobs) or ACCEPT_LEGACY_RELEASE_WORKFLOW and not any(
+            "release_bundle.py sources" in s.get("run", "") for s in ci_jobs["assemble-release-dist"]["steps"]):
+        return
+    assert _source_binding_problems(ci_jobs) == []
+    late = copy.deepcopy(ci_jobs)
+    step = next(s for s in late["assemble-release-dist"]["steps"] if "release_bundle.py sources" in s.get("run", ""))
+    late["assemble-release-dist"]["steps"].remove(step)
+    late["release-bundle-ready"]["steps"].insert(0, step)
+    assert "source artifacts are looked up only after full acceptance" in _source_binding_problems(late)
+    short = copy.deepcopy(ci_jobs)
+    next(s["with"] for s in short["assemble-release-dist"]["steps"]
+         if s.get("with", {}).get("path") == "sources.json")["retention-days"] = "7"
+    assert "the source record expires no later than the bundle" in _source_binding_problems(short)

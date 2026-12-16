@@ -157,6 +157,14 @@ def test_p1_portability_and_production_lanes_fail_closed():
     assert "--runner-name '${{ runner.name }}'" in physical_seed
     assert "--runner-name '${{ runner.name }}'" in physical_consumer
     assert "test_real_gpu_600_frame_acceptance" in production
+    # The 600-frame gate must run, not skip, and must leave its own result: a
+    # skipped test exits 0 and would otherwise pass the job without evidence.
+    gate = production.split("- name: Gate 600/600 bytes", 1)[1].split("\n      - name:", 1)[0]
+    assert '--junitxml="$junit"' in gate
+    assert 'python scripts/assert_junit_zero_skips.py "$junit"' in gate
+    assert "Test-Path -LiteralPath $env:FORGE3D_ANAMNESIS_RESULT_PATH" in gate
+    assert gate.index("assert_junit_zero_skips.py") < gate.index("if ($pytestCode -ne 0)")
+    assert "anamnesis-production-junit.xml" in production.split("Upload ANAMNESIS production evidence", 1)[1]
     assert "test_public_gpu_graph_cache_restores_intermediate_texture" in restoration
     assert "test_public_gpu_graph_cache_restores_intermediate_texture" not in production
     assert "scripts/assert_junit_zero_skips.py" in restoration

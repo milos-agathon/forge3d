@@ -15,6 +15,7 @@ import pytest
 from PIL import Image
 
 import forge3d as f3d
+from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
 from tests._ssim import ssim
 from _terrain_runtime import _running_on_unsupported_hosted_windows_ci
 
@@ -705,13 +706,16 @@ def test_orbis_evidence_writer_records_runtime_sha_and_measured_payload(tmp_path
 
 
 def test_orbis_ci_contract_is_lfs_restored_zero_skip_and_evidence_bound():
-    workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml").read_text(
-        encoding="utf-8"
-    )
+    root = Path(os.environ.get("FORGE3D_CI_CONTRACT_ROOT", Path(__file__).parents[1]))
+    workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     job = workflow.split("  test-golden-images-nvidia:", 1)[1].split(
         "\n  # ============================================================================", 1
     )[0]
-    assert "needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]" in job
+    assert "needs: [build-wheel-windows, terrain-golden-paths, gpu-lease]" in job or (
+        ACCEPT_LEGACY_RELEASE_WORKFLOW
+        and "\n  gpu-lease:" not in workflow
+        and "needs: [build-wheel-windows, terrain-golden-paths]" in job
+    )
     assert "prepare-lfs-fixtures" not in job
     assert "lfs-fixture-bundles" not in job and "python-tiffs.zip" not in job
     assert (

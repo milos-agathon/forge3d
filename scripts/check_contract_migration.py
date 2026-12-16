@@ -45,11 +45,15 @@ RELEASE_TESTS = (
     "tests/test_release_full_ci.py",
     "tests/test_ci_memory_trace.py",
     "tests/test_ci_pytest_shards_routing.py",
+    "tests/test_ci_pytest_shards_weighted.py",
+    "tests/test_release_rehearsal.py",
     # The checker's trees hold no src/ or python/: select the workflow tests only.
     "tests/test_no_silent_degradation.py::test_e_anamnesis_physical_jobs_are_acceptance_scoped_honestly",
     "tests/test_no_silent_degradation.py::test_f_pr_core_is_lightweight_and_full_profiles_are_acceptance_only",
     "tests/test_anamnesis_p1.py::test_p1_portability_and_production_lanes_fail_closed",
+    "tests/test_globe_floating_origin.py::test_orbis_ci_contract_is_lfs_restored_zero_skip_and_evidence_bound",
     "tests/test_anamnesis_inertness.py::test_native_recompute_control_is_required_on_physical_gpu_ci",
+    "tests/test_f3dz_ci_contract.py",
 )
 DESELECT = "not determinism_record_persists_strict_adapter_identity"
 SWITCH = "ACCEPT_LEGACY_RELEASE_WORKFLOW = False"
