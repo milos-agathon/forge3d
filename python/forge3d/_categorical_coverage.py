@@ -244,9 +244,42 @@ def _classify_footprints(shape, classify):
         yield result
 
 
+def _count_priority_blocks(indices, block, result, bins, priority, minimum):
+    """Pack each (block, class) pair into a separate histogram bin."""
+    # Keep both the source IDs and the histogram at most 2**18 entries per
+    # tile. Partial blocks on the right and bottom have no padded votes.
+    side = int(sqrt((1 << 18) // max(bins, block * block)))
+    for row in range(0, result.shape[0], side):
+        for col in range(0, result.shape[1], side):
+            tile = result[row:row + side, col:col + side]
+            source = indices[row * block:(row + side) * block, col * block:(col + side) * block]
+            rows = np.arange(source.shape[0]) // block
+            cols = np.arange(source.shape[1]) // block
+            offsets = (rows[:, None] * tile.shape[1] + cols) * bins
+            counts = np.bincount((offsets + source).ravel(), minlength=tile.size * bins)
+            counts = counts.reshape(tile.size, bins)
+            counts[:, 0] = 0
+            # argmax keeps the first class on ties and returns zero for an
+            # empty block. Write the first declared priority last so it wins.
+            winners = counts.argmax(axis=1)
+            valid = np.maximum(counts.sum(axis=1), 1)
+            for index in reversed(priority):
+                if 0 < index < bins:
+                    votes = counts[:, index]
+                    winners[(votes > 0) & (votes / valid >= minimum)] = index
+            tile[:] = winners.reshape(tile.shape)
+
+
 def aligned_priority_levels(indices, priority, minimum):
     """Reduce blocks of original cells above the aligned base level."""
+    bins = int(indices.max(initial=0)) + 1
     for block, result in _level_grids(indices.shape, start=1):
+        # Dense palette indices are normally small. Retain the sparse
+        # reduction for large IDs or a block larger than one tile.
+        if indices.dtype == np.uint32 and bins <= 257 and block <= 512:
+            _count_priority_blocks(indices, block, result, bins, priority, minimum)
+            yield result
+            continue
         for row, column in np.ndindex(result.shape):
             top, left = row * block, column * block
             classes, counts = np.unique(indices[top:top + block, left:left + block], return_counts=True)
@@ -268,13 +301,14 @@ def _axis_edges(scale, offset, source_size, terrain_size, step, denominator):
     return index, np.minimum(index + 1, source_size), remainder
 
 
-def _axis_categorical_levels(indices, shape, transform, denominators):
+def _axis_categorical_levels(indices, shape, transform, denominators, priority=(), minimum=None):
     """Integrate axis-parallel rectangles in integer multiples of source-cell area."""
     a, _, c, _, e, f = transform
     dx, dy = denominators
     height, width = indices.shape
     classes = np.unique(indices)
     classes = classes[classes != 0]
+    ranks = {index: rank for rank, index in enumerate(priority)}
     prefix = np.zeros((height + 1, width + 1), dtype=np.int64)
     for step, result in _level_grids(shape):
         x0, x1, rx = _axis_edges(a, c, width, shape[1], step, dx)
@@ -288,13 +322,28 @@ def _axis_categorical_levels(indices, shape, transform, denominators):
             right = prefix[rows[:, None], x1]
             return left * dx + (right - left) * rx
 
-        for index in classes:
-            np.cumsum(indices == index, axis=0, dtype=np.int64, out=prefix[1:, 1:])
+        def areas(mask):
+            np.cumsum(mask, axis=0, dtype=np.int64, out=prefix[1:, 1:])
             np.cumsum(prefix[1:, 1:], axis=1, out=prefix[1:, 1:])
             lower, upper = at_rows(y0), at_rows(y1)
             cumulative = lower * dy + (upper - lower) * ry[:, None]
-            covered = np.abs(np.diff(np.diff(cumulative, axis=1), axis=0))
+            return np.abs(np.diff(np.diff(cumulative, axis=1), axis=0))
+
+        if priority:
+            valid = areas(indices != 0)
+            valid[valid == 0] = 1  # Empty cells cannot have a positive class area.
+            rank = np.full(result.shape, len(priority), dtype=np.intp)
+        for index in classes:
+            covered = areas(indices == index)
             better = covered > best
+            if priority:
+                # Ordinary ties retain the lowest ID. A qualifying priority
+                # class wins in declaration order, independent of ID order.
+                better &= rank == len(priority)
+                if index in ranks:
+                    wins = (covered > 0) & (rank > ranks[index]) & (covered / valid >= minimum)
+                    rank[wins] = ranks[index]
+                    better |= wins
             result[better] = index
             best[better] = covered[better]
         yield result
@@ -303,13 +352,24 @@ def _axis_categorical_levels(indices, shape, transform, denominators):
 def affine_categorical_levels(indices, shape, transform, priority=(), minimum=None):
     """Reduce each terrain level independently against the original source."""
     a, b, c, d, e, f = transform
-    if not (b or d or priority):
+    if not (b or d) and all(hasattr(value, "denominator") for value in (a, c, e, f)):
         dx = lcm(a.denominator, c.denominator)
         dy = lcm(e.denominator, f.denominator)
         # The prefix can include the entire source, even for a tiny target
         # footprint. Use arbitrary-precision overlap if its bound is too large.
-        if indices.size * dx * dy <= np.iinfo(np.int64).max:
-            yield from _axis_categorical_levels(indices, shape, transform, (dx, dy))
+        bound = indices.size * dx * dy
+        # A priority threshold compares a correctly rounded ratio. Both
+        # integer operands must convert to binary64 without rounding first.
+        eligible = bound <= np.iinfo(np.int64).max
+        if priority:
+            # Keep clipping for very large grids or palettes. Prefixes use
+            # one source table and several destination-sized corner arrays.
+            source_cells = (indices.shape[0] + 1) * (indices.shape[1] + 1)
+            target_cells = (shape[0] + 1) * (shape[1] + 1)
+            eligible = (bound <= 2**53 and 16 * source_cells + 96 * target_cells <= 128 * 1024**2
+                        and indices.max(initial=0) <= 128)
+        if eligible:
+            yield from _axis_categorical_levels(indices, shape, transform, (dx, dy), priority, minimum)
             return
 
     def source_corner(x, y):

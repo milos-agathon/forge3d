@@ -10,38 +10,29 @@ in various contexts, including matplotlib integration for visualization
 and analysis workflows.
 """
 
-# Optional matplotlib display helpers
-try:
-    from .mpl_display import (
-        imshow_rgba,
-        setup_matplotlib_backend,
-        validate_rgba_array,
-        is_matplotlib_display_available
-    )
-    _HAS_MATPLOTLIB_DISPLAY = True
-except ImportError:
-    _HAS_MATPLOTLIB_DISPLAY = False
-    
-    def _matplotlib_display_unavailable(*args, **kwargs):
-        del args, kwargs
-        raise ImportError(
-            "Matplotlib is required for display helpers. "
-            "Install with: pip install matplotlib"
-        )
-    
-    # Stub functions that provide helpful error messages
-    imshow_rgba = _matplotlib_display_unavailable
-    setup_matplotlib_backend = _matplotlib_display_unavailable
-    validate_rgba_array = _matplotlib_display_unavailable
-    is_matplotlib_display_available = lambda: False
-
-
 __all__ = [
     'imshow_rgba',
     'setup_matplotlib_backend', 
     'validate_rgba_array',
     'is_matplotlib_display_available'
 ]
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__, {"mpl_display"}))
+
+
+def __getattr__(name: str):
+    # Keep PNG, frame dumping and notebook use independent of pyplot. The
+    # display module itself provides the missing-Matplotlib diagnostics.
+    if name not in __all__ and name != "mpl_display":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module = import_module(".mpl_display", __name__)
+    value = module if name == "mpl_display" else getattr(module, name)
+    globals()[name] = value
+    return value
 
 
 def check_display_support(backend: str = 'matplotlib') -> bool:
@@ -55,7 +46,11 @@ def check_display_support(backend: str = 'matplotlib') -> bool:
         True if backend is available, False otherwise
     """
     if backend == 'matplotlib':
-        return _HAS_MATPLOTLIB_DISPLAY
+        try:
+            from . import mpl_display
+        except ImportError:
+            return False
+        return mpl_display is not None
     else:
         raise ValueError(f"Unknown backend: {backend}")
 
@@ -67,15 +62,16 @@ def get_display_info() -> dict:
     Returns:
         Dictionary with backend availability and versions
     """
+    available = check_display_support()
     info = {
         'matplotlib': {
-            'available': _HAS_MATPLOTLIB_DISPLAY,
+            'available': available,
             'version': None,
             'backends': []
         }
     }
     
-    if _HAS_MATPLOTLIB_DISPLAY:
+    if available:
         try:
             import matplotlib
             import matplotlib.pyplot as plt
