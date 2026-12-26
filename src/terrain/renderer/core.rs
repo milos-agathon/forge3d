@@ -85,7 +85,8 @@ pub struct TerrainScene {
     pub(super) water_reflection_depth_view: Mutex<wgpu::TextureView>,
     pub(super) water_reflection_size: Mutex<(u32, u32)>,
     pub(super) water_reflection_fallback_view: wgpu::TextureView,
-    pub(super) water_reflection_pipeline: once_cell::sync::OnceCell<wgpu::RenderPipeline>,
+    // Both the default grid and its mirrored view use this immutable pipeline.
+    pub(super) shared_grid_pipeline: once_cell::sync::OnceCell<Arc<wgpu::RenderPipeline>>,
     pub(super) material_layer_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) visibility_resolve_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) material_layer_uniform_buffer: TrackedBuffer,
@@ -326,7 +327,7 @@ pub(super) struct PipelineCache {
     pub(super) sample_count: u32,
     pub(super) color_format: wgpu::TextureFormat,
     pub(super) forward_shader: super::pipeline_cache::ForwardShader,
-    pub(super) pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) pipeline: Option<Arc<wgpu::RenderPipeline>>,
     pub(super) clipmap_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) visibility_write_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) visibility_resolve_pipeline: Option<wgpu::RenderPipeline>,

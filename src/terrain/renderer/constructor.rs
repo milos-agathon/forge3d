@@ -233,10 +233,13 @@ impl TerrainScene {
             1,
             super::pipeline_cache::ForwardGeometry::Grid(super::pipeline_cache::ForwardShader::General),
         );
-        let pipeline = eager_forward.then(make_forward).transpose()?;
+        // The reflection pass uses the same layouts, grid shader, color format
+        // and single-sample depth state. Keep that pipeline across MSAA edits.
+        let pipeline = eager_forward.then(make_forward).transpose()?.map(Arc::new);
+        let shared_grid_pipeline = pipeline.clone()
+            .map(once_cell::sync::OnceCell::with_value)
+            .unwrap_or_default();
         let clipmap_pipeline = None;
-        let water_reflection_pipeline = once_cell::sync::OnceCell::new();
-        apply_if!(eager_forward => water_reflection_pipeline.get_or_try_init(make_forward)?);
 
         let blit_pipeline =
             Self::create_blit_pipeline(device.as_ref(), &blit_bind_group_layout, color_format, 1);
@@ -364,11 +367,6 @@ impl TerrainScene {
             ("src/terrain/renderer/constructor.rs:670", 256, 1, wgpu::TextureFormat::R32Float),
             ("src/terrain/renderer/constructor.rs:671", 1, 1, wgpu::TextureFormat::R8Unorm),
             ("src/terrain/renderer/constructor.rs:672", 1, 1, wgpu::TextureFormat::R32Float),
-            ("src/terrain/renderer/constructor.rs:673", 512, 512, color_format),
-            (
-                "src/terrain/renderer/constructor.rs:674", 512, 512,
-                wgpu::TextureFormat::Depth32Float,
-            ),
             ("src/terrain/renderer/constructor.rs:679", 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb),
             ("src/terrain/renderer/constructor.rs:684", 1, 1, wgpu::TextureFormat::Rgba32Float),
             ("src/terrain/renderer/constructor.rs:685", 1, 1, wgpu::TextureFormat::Rgba16Float),
@@ -463,7 +461,7 @@ impl TerrainScene {
             water_reflection_depth_view: Mutex::new(water_reflection_depth_view),
             water_reflection_size: Mutex::new(water_reflection_size),
             water_reflection_fallback_view,
-            water_reflection_pipeline,
+            shared_grid_pipeline,
             material_layer_bind_group_layout,
             visibility_resolve_bind_group_layout,
             material_layer_uniform_buffer,

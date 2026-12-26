@@ -326,22 +326,20 @@ impl TerrainScene {
         source
     }
 
-    /// True when the compiled module indexes the atlas `binding_array`. The
-    /// compatibility path is a capability fallback, so the pipeline that
-    /// compiled it records one — this covers renders that never build a
-    /// virtual-texture runtime, which is what the other two sites
-    /// (`core::capabilities::record_bindless_bc_fallbacks` and the VT runtime
-    /// constructor) key off. `record_degradation` dedups on `(kind, name)`, so
-    /// the identical triple collapses to a single certificate entry.
     fn terrain_atlas_is_bindless(device: &wgpu::Device) -> bool {
-        let bindless = super::virtual_texture::bindless_bc_supported(device);
-        apply_if!(!bindless =>
-        crate::core::degradation::record_degradation(
-            "rendering_fallback",
-            "terrain_vt_bindless_atlas",
-            "adapter lacks descriptor indexing; using the single-atlas compatibility path",
-        ));
-        bindless
+        super::virtual_texture::bindless_bc_supported(device)
+    }
+
+    /// Record the atlas variant and shader used by this draw, including cached pipelines.
+    pub(super) fn record_terrain_pipeline_use(granted: wgpu::Features, label: &str) {
+        if !crate::core::capabilities::bindless_bc_atlas_supported(granted) {
+            crate::core::degradation::record_degradation(
+                "rendering_fallback",
+                "terrain_vt_bindless_atlas",
+                "adapter lacks descriptor indexing; using the single-atlas compatibility path",
+            );
+        }
+        crate::core::shader_registry::record_shader_use(label);
     }
 
     /// TESSELLA pass 1 module: terrain + `terrain_visbuffer_write.wgsl`.
@@ -384,6 +382,24 @@ impl TerrainScene {
         } else {
             ForwardShader::General
         }
+    }
+
+    pub(super) fn shared_grid_pipeline(
+        &self,
+        light: &BindGroupLayout,
+    ) -> Result<&Arc<wgpu::RenderPipeline>> {
+        // Deterministic DX12 can first draw a specialized variant. Never let
+        // that variant stand in for the general shader in the mirrored view.
+        self.shared_grid_pipeline.get_or_try_init(|| {
+            Self::create_forward_pipeline(
+                &self.device,
+                self.terrain_layouts(light),
+                self.color_format,
+                1,
+                ForwardGeometry::Grid(ForwardShader::General),
+            )
+            .map(Arc::new)
+        })
     }
 
     pub(super) fn create_forward_pipeline(
@@ -820,7 +836,31 @@ pub(crate) fn certificate_shader_sources() -> Result<Vec<(&'static str, Vec<Stri
 
 #[cfg(test)]
 mod forward_shader_tests {
-    use super::{ForwardShader, ShadowTechnique};
+    use super::{ForwardShader, ShadowTechnique, TerrainScene};
+
+    #[test]
+    fn terrain_pipeline_use_records_atlas_fallback_in_each_capture() {
+        use crate::core::degradation::{begin_degradation_capture, finish_degradation_capture};
+        use wgpu::Features;
+
+        let label = ForwardShader::General.label();
+        let fallback = Features::TEXTURE_COMPRESSION_BC;
+        for _ in 0..2 {
+            begin_degradation_capture();
+            TerrainScene::record_terrain_pipeline_use(fallback, label);
+            let captured = finish_degradation_capture();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].kind, "rendering_fallback");
+            assert_eq!(captured[0].name, "terrain_vt_bindless_atlas");
+        }
+
+        let bindless = fallback
+            | Features::TEXTURE_BINDING_ARRAY
+            | Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+        begin_degradation_capture();
+        TerrainScene::record_terrain_pipeline_use(bindless, label);
+        assert!(finish_degradation_capture().is_empty());
+    }
 
     #[test]
     fn local_shadow_variants_validate_for_both_material_atlases() {
