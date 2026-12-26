@@ -70,11 +70,11 @@ def _median(values, axis=None):
         return np.nanmedian(values, axis=axis)
 
 
-def _surface(z):
+def _surface(z, *, with_spread=True):
     """Median opposing-pair interpolation reproduces a plane, even on a slope."""
     p = np.pad(z, 1, constant_values=np.nan)
     surface = np.empty_like(z)
-    spread = np.empty_like(z)
+    spread = np.empty_like(z) if with_spread else None
     for row in range(z.shape[0]):
         above, center, below = p[row : row + 3]
         neighbors = np.stack(
@@ -90,14 +90,16 @@ def _surface(z):
             ]
         )
         surface[row] = _median((neighbors[:4] + neighbors[:3:-1]) / 2, axis=0)
-        spread[row] = _median(np.abs(neighbors - surface[row]), axis=0)
+        if with_spread:
+            spread[row] = _median(np.abs(neighbors - surface[row]), axis=0)
     # A corner has no opposite pair. Three inward samples determine a plane.
     if min(z.shape) >= 2:
         for r, dr in ((0, 1), (-1, -1)):
             for c, dc in ((0, 1), (-1, -1)):
                 inward = np.array([z[r + dr, c], z[r, c + dc], z[r + dr, c + dc]])
                 surface[r, c] = inward[0] + inward[1] - inward[2]
-                spread[r, c] = np.median(abs(inward - surface[r, c]))
+                if with_spread:
+                    spread[r, c] = np.median(abs(inward - surface[r, c]))
     return surface, spread
 
 

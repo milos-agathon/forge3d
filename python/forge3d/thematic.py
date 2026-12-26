@@ -43,18 +43,8 @@ def _quantile_bins(valid: np.ndarray, k: int) -> np.ndarray:
     return bins.astype(np.float64)
 
 
-def _jenks_bins(valid: np.ndarray, k: int) -> np.ndarray:
-    data = np.sort(valid.astype(np.float64))
+def _jenks_fill_small(data: np.ndarray, k: int, lower: np.ndarray, variance: np.ndarray) -> None:
     n = data.size
-    lower = np.zeros((n + 1, k + 1), dtype=np.int32)
-    variance = np.full((n + 1, k + 1), np.inf, dtype=np.float64)
-
-    for classes in range(1, k + 1):
-        lower[1, classes] = 1
-        variance[1, classes] = 0.0
-        for row in range(2, n + 1):
-            variance[row, classes] = np.inf
-
     for end in range(2, n + 1):
         sum_values = 0.0
         sum_squares = 0.0
@@ -76,6 +66,40 @@ def _jenks_bins(valid: np.ndarray, k: int) -> np.ndarray:
                     variance[end, classes] = candidate
         lower[end, 1] = 1
         variance[end, 1] = group_variance
+
+
+
+def _jenks_bins(valid: np.ndarray, k: int) -> np.ndarray:
+    data = np.sort(valid.astype(np.float64))
+    n = data.size
+    lower = np.zeros((n + 1, k + 1), dtype=np.int32)
+    variance = np.full((n + 1, k + 1), np.inf, dtype=np.float64)
+
+    lower[1, 1:] = 1
+    variance[1, 1:] = 0.0
+    # Per-prefix array setup dominates short classifications.
+    if n <= 48:
+        _jenks_fill_small(data, k, lower, variance)
+    else:
+        squares = data * data
+        weights = np.arange(1, n + 1, dtype=np.float64)
+        for end in range(2, n + 1):
+            # Sum from the right, in the same order as the scalar recurrence.
+            # Subtracting prefix sums can change breaks for nearly tied groups.
+            sums = np.cumsum(data[:end][::-1])
+            sums_sq = np.cumsum(squares[:end][::-1])
+            costs = (sums_sq - sums * sums / weights[:end])[::-1]
+            lower[end, 1] = 1
+            variance[end, 1] = costs[0]
+            for classes in range(2, k + 1):
+                candidates = costs[1:] + variance[1:end, classes - 1]
+                # The earliest split wins ties. A NaN from overflow never
+                # improves a candidate, even when the incumbent is infinity.
+                best = np.fmin.reduce(candidates)
+                if np.isnan(best):
+                    continue
+                lower[end, classes] = np.argmax(candidates == best) + 2
+                variance[end, classes] = best
 
     bins = np.zeros(k - 1, dtype=np.float64)
     end = n
@@ -143,6 +167,24 @@ def apply_palette(
 ) -> np.ndarray:
     """Map 0-based nodata and 1-based thematic classes to RGBA8 colors."""
     class_array = np.asarray(classes)
+    if class_array.dtype.kind in "iu":
+        # Index a compact palette once, independent of the number of classes.
+        # Unknown IDs stay transparent, distinct from a custom nodata color.
+        palette = np.asarray([_rgba(nodata_color), *map(_rgba, colors)], dtype=np.uint8)
+        # Gather four bytes as a unit. The view back to bytes preserves
+        # channel order on either endianness without a second output copy.
+        packed = palette.view(np.uint32)
+        # Keep the output C-contiguous even for transposed input.
+        ids = class_array.ravel()
+        if not ids.size or (ids.min() >= 0 and ids.max() < len(palette)):
+            rgba = packed[ids].view(np.uint8)
+        else:
+            unknown = (ids < 0) | (ids >= len(palette))
+            rgba = packed[np.where(unknown, 0, ids)].view(np.uint8)
+            rgba[unknown] = 0
+        return rgba.reshape(class_array.shape + (4,))
+
+    # Keep equality semantics for e.g. fractional values and NaNs.
     rgba = np.zeros(class_array.shape + (4,), dtype=np.uint8)
     rgba[class_array == 0] = _rgba(nodata_color)
     for class_id, color in enumerate(colors, start=1):
