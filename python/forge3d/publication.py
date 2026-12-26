@@ -696,7 +696,15 @@ def _publication_scene(classes, style, bounds, size, description, *, values=None
 
 def _check_frame_palette(pixels, palette):
     palette = np.array(list(palette), np.int16)
-    colours = np.unique(pixels.reshape(-1, 4), axis=0).astype(np.int16)
+    rgba = pixels.reshape(-1, 4)
+    if rgba.dtype == np.uint8:
+        # Compare whole pixels as integers. Viewing the same bytes back as
+        # RGBA preserves alpha and channel order on either endianness.
+        packed = np.ascontiguousarray(rgba).view(np.uint32)
+        colours = np.unique(packed).view(np.uint8).reshape(-1, 4)
+    else:
+        colours = np.unique(rgba, axis=0)
+    colours = colours.astype(np.int16)
     deviation = int(np.abs(colours[:, None] - palette[None]).max(axis=2).min(axis=1).max())
     if deviation > _LEGEND_TOLERANCE:
         raise ValueError(f"Native map colours differ from the legend by {deviation} levels")

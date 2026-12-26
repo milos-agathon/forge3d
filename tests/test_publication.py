@@ -19,6 +19,20 @@ from forge3d.publication import PublicationSource, PublicationExtent, Publicatio
 pytestmark = pytest.mark.usefixtures("pro_license")
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.int16])
+def test_frame_palette_checks_all_channels_on_strided_pixels(dtype):
+    from forge3d.publication import _check_frame_palette
+
+    palette = [(255, 0, 8, 255), (0, 251, 128, 50)]
+    pixels = np.array([palette, palette], dtype=dtype)[:, ::-1]
+    assert _check_frame_palette(pixels, palette) == 0
+    pixels[0, 1, 0] = 254
+    assert _check_frame_palette(pixels, palette) == 1
+    pixels[1, 0, 3] = 48
+    with pytest.raises(ValueError, match="differ from the legend by 2 levels"):
+        _check_frame_palette(pixels, palette)
+
+
 @pytest.mark.parametrize("fault", [None, "tampered", "native-failure"])
 def test_flyover_cache_forwarding_and_failed_delivery(publication, fake_render, tmp_path, monkeypatch, fault):
     import json
