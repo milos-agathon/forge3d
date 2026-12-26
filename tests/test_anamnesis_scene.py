@@ -331,7 +331,10 @@ def test_scene_joins_context_before_synchronous_capability_query(tmp_path, monke
     monkeypatch.setattr(native_boundary, "get_native_module", lambda: SimpleNamespace(
         _anamnesis_prepare_context=time.monotonic))
     monkeypatch.setattr(an, "_signature_executor", lambda: SimpleNamespace(submit=lambda fn: pending))
-    monkeypatch.setattr(an, "_preload_packed_store", lambda root: nullcontext())
+    def preload(root, *, single_frame):
+        assert single_frame
+        return nullcontext()
+    monkeypatch.setattr(an, "_preload_packed_store", preload)
     monkeypatch.setattr(adapter_module, "_scenes", lambda recipe, frames: {0: object()})
     monkeypatch.setattr(adapter_module, "_SceneExecution", lambda *args, **kwargs: SimpleNamespace(
         cache_eligible=True, executors={}, fingerprints={}, contexts={}))
