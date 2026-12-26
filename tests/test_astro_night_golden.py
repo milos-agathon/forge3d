@@ -30,7 +30,7 @@ if not f3d.has_gpu():
     )
 
 
-def _adapter_is_hardware() -> bool:
+def _adapter_is_hardware(probe: object) -> bool:
     """True only for a non-software adapter.
 
     ``has_gpu()`` is satisfied by WARP/lavapipe, which rasterise the blended
@@ -41,13 +41,9 @@ def _adapter_is_hardware() -> bool:
     in-process determinism coverage, while cross-process and committed-byte
     claims are ABSENT because deterministic mode intentionally refuses them.
     """
-    try:
-        probe = f3d.device_probe(os.environ.get("WGPU_BACKEND"))
-    except Exception:  # pragma: no cover - probe failure means "cannot prove"
+    if not isinstance(probe, dict) or probe.get("status") != "ok":
         return False
-    if not isinstance(probe, dict):
-        return False
-    if bool(probe.get("software_fallback", False)):
+    if probe.get("software_fallback") is not False:
         return False
     device_type = str(probe.get("device_type", "")).lower()
     name = str(probe.get("name", "")).lower()
@@ -59,6 +55,10 @@ def _adapter_is_hardware() -> bool:
         "llvmpipe",
         "swiftshader",
         "paravirtual",
+        "virtio",
+        "vmware",
+        "virtualbox",
+        "qxl",
     )
     if any(marker in name for marker in software_markers):
         return False
@@ -135,7 +135,7 @@ _REFERENCE_SESSION = (
 )
 REFERENCE_ADAPTER_INFO = f3d.device_probe("vulkan")
 _assert_expected_adapter(REFERENCE_ADAPTER_INFO)
-HARDWARE_ADAPTER = _adapter_is_hardware()
+HARDWARE_ADAPTER = _adapter_is_hardware(f3d.device_probe(_determinism_backend()))
 REFERENCE_ADAPTER = _adapter_is_nvidia_vulkan(REFERENCE_ADAPTER_INFO)
 requires_hardware = pytest.mark.skipif(
     not HARDWARE_ADAPTER,
@@ -148,10 +148,11 @@ requires_reference_hardware = pytest.mark.skipif(
 )
 
 
-def _render_in_subprocess(destination: Path) -> str:
-    """Render the night golden in a fresh, backend-pinned process; return its SHA."""
+def _render_in_subprocess(destination: Path, *, reference: bool = False) -> str:
+    """Return the SHA of a night render from a fresh backend-pinned process."""
+    backend = _determinism_backend().strip().lower()
     env = dict(os.environ)
-    env.update(FORGE3D_DETERMINISTIC="1", WGPU_BACKENDS=_determinism_backend())
+    env.update(FORGE3D_DETERMINISTIC="1", WGPU_BACKENDS=backend)
     env.pop(UPDATE_ENV, None)
     adapter_path = destination.with_suffix(".adapter.json")
     script = (
@@ -160,7 +161,7 @@ def _render_in_subprocess(destination: Path) -> str:
         "import forge3d as f3d;"
         "from forge3d import _forge3d as native;"
         "session=f3d.Session(window=False);"
-        "probe=f3d.device_probe('vulkan');"
+        "probe=f3d.device_probe();"
         f"Path({str(adapter_path)!r}).write_text(json.dumps(probe, sort_keys=True));"
         f"native._astro_night_golden_frame().save({str(destination)!r})"
     )
@@ -168,7 +169,11 @@ def _render_in_subprocess(destination: Path) -> str:
         [sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True
     )
     subprocess_probe = json.loads(adapter_path.read_text(encoding="utf-8"))
-    assert _adapter_is_nvidia_vulkan(subprocess_probe), subprocess_probe
+    assert str(subprocess_probe.get("backend", "")).lower() == backend, subprocess_probe
+    if reference:
+        assert _adapter_is_nvidia_vulkan(subprocess_probe), subprocess_probe
+    else:
+        assert _adapter_is_hardware(subprocess_probe), subprocess_probe
     _assert_expected_adapter(subprocess_probe)
     artifact_dir = os.environ.get("FORGE3D_SIDERA_ARTIFACT_DIR")
     if artifact_dir:
@@ -317,7 +322,7 @@ def test_night_golden_matches_committed_vulkan_bytes(tmp_path):
     reproduce the protected NVIDIA/Vulkan reference.
     """
     first_png = tmp_path / "process_a.png"
-    first = _render_in_subprocess(first_png)
+    first = _render_in_subprocess(first_png, reference=True)
 
     if _update_goldens_enabled():
         # Refreshing happens here, from the pinned NVIDIA/Vulkan render, so the
