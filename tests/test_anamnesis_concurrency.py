@@ -239,6 +239,141 @@ def test_native_clock_update_reuses_python_payload_segments(tmp_path, monkeypatc
     assert store.verify() == {"valid": 2, "quarantined": 0, "bytes_checked": 8}
 
 
+@pytest.mark.parametrize("source", ["resident", "preload"])
+def test_foreign_appends_read_only_the_new_payload(tmp_path, monkeypatch, source):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    seed = b"S" * 65536
+    store.put_leaf(an.leaf_key(seed), seed, label="seed")
+    writer = an._Store(tmp_path, store.max_bytes, True)
+    data = tmp_path / store.DATA
+    reads = []
+    original = Path.open
+
+    def observe(path, mode="r", *args, **kwargs):
+        stream = original(path, mode, *args, **kwargs)
+        if path == data and mode == "rb":
+            read = stream.read
+
+            def counted(*args):
+                start = stream.tell()
+                result = read(*args)
+                reads.append((start, len(result)))
+                return result
+
+            stream.read = counted
+        return stream
+
+    with an._preload_packed_store(tmp_path) if source == "preload" else nullcontext():
+        if source == "preload":
+            assert an._PACKED_PRELOADS.pending[os.path.abspath(tmp_path)].result() is not None
+        writer.put_leaf(an.leaf_key(b"first"), b"first", label="other")
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", observe)
+            if source == "preload":
+                store = an._Store(tmp_path, store.max_bytes, True)
+            with store.protect_reads([]):
+                store.put_leaf(an.leaf_key(b"ours"), b"ours", label="local")
+                writer.put_leaf(an.leaf_key(b"second"), b"second", label="other")
+                store.put_leaf(an.leaf_key(b"last"), b"last", label="local")
+        assert reads == [(len(seed), 5), (len(seed) + 5, 4), (len(seed) + 9, 6)]
+        reads.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", observe)
+            assert store.verify()["valid"] == 5
+        # Verification checks each live range in the reused prefix once.
+        assert sorted(reads) == [(0, len(seed)), (len(seed), 5), (len(seed) + 5, 4)]
+        for blob in (seed, b"first", b"ours", b"second", b"last"):
+            assert store.get(an.leaf_key(blob))[0] == blob
+    assert an._Store(tmp_path, store.max_bytes, True).verify() == {
+        "valid": 5, "quarantined": 0, "bytes_checked": len(seed) + 19,
+    }
+
+
+def test_verify_skips_records_evicted_to_reserve_quarantine_space(tmp_path):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    store.put_leaf(an.leaf_key(b"seed"), b"seed", label="first")
+    other = b"x" * (2 * store._index_bytes())
+    store.put_leaf(an.leaf_key(other), other, label="later")
+    (tmp_path / "quarantine" / "prior").write_bytes(b"old")
+    (tmp_path / store.DATA).write_bytes(b"bad!" + other)
+    store = an._Store(tmp_path, store.disk_bytes(), True)
+    # Reserving the first packet's directory entry evicts the later key.
+    assert store.verify() == {"valid": 0, "quarantined": 1, "bytes_checked": 4}
+    assert not store.entries()
+    assert store.disk_bytes() <= store.max_bytes
+
+
+def test_short_tail_read_is_retried_without_quarantine(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    reader = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    reader.put_leaf(an.leaf_key(b"seed"), b"seed", label="seed")
+    writer = an._Store(tmp_path, reader.max_bytes, True)
+    key = an.leaf_key(b"tail")
+    writer.put_leaf(key, b"tail", label="other")
+    original = Path.open
+
+    def short(path, mode="r", *args, **kwargs):
+        if path == tmp_path / reader.DATA and mode == "rb":
+            return BytesIO(b"seedta")
+        return original(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", short)
+        with pytest.raises(OSError, match="short read"):
+            reader.get(key)
+    assert reader.get(key)[0] == b"tail"
+    assert not list((tmp_path / "quarantine").iterdir())
+
+
+@pytest.mark.parametrize("operation", ["get", "verify", "gc", "prefetch"])
+def test_foreign_repair_then_append_does_not_restore_stale_corruption(tmp_path, operation):
+    seed = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    key = an.leaf_key(b"good")
+    seed.put_leaf(key, b"good", label="seed")
+    data = tmp_path / seed.DATA
+    data.write_bytes(b"bad!")
+    reader = an._Store(tmp_path, seed.max_bytes, True)
+    writer = an._Store(tmp_path, seed.max_bytes, True)
+    assert writer.get(key) is None
+    writer.put_leaf(key, b"good", label="seed")
+    writer.put_leaf(an.leaf_key(b"tail"), b"tail", label="new")
+    # The repaired record has its old key, digest, length and offset.
+    assert data.read_bytes() == b"goodtail"
+    if operation == "verify":
+        assert reader.verify() == {"valid": 2, "quarantined": 0, "bytes_checked": 8}
+    elif operation == "gc":
+        reader._active_plan_keys.add(key)
+        assert reader.gc(reader.disk_bytes() - 1) > 0
+        assert data.read_bytes() == b"good"
+    elif operation == "prefetch":
+        with reader.protect_reads([key]), reader.prefetch_reads([key]):
+            assert reader.get(key)[0] == b"good"
+    assert reader.get(key)[0] == b"good"
+    assert an._Store(tmp_path, seed.max_bytes, True).get(key)[0] == b"good"
+
+
+def test_growth_after_reclaiming_orphan_tail_reloads_old_range(tmp_path):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    seed = an.leaf_key(b"seed")
+    store.put_leaf(seed, b"seed", label="seed")
+    data = tmp_path / store.DATA
+    # A writer died after appending bytes, before publishing its index.
+    with data.open("ab") as stream:
+        stream.write(b"orphan")
+    reader = an._Store(tmp_path, store.max_bytes, True)
+    writer = an._Store(tmp_path, store.max_bytes, True)
+    with writer._transaction():
+        writer._rewrite(writer._records)
+    replacement = b"new long record"
+    key = an.leaf_key(replacement)
+    writer.put_leaf(key, replacement, label="new")
+    assert data.stat().st_size > len(reader._data)
+    assert reader.get(key)[0] == replacement
+    assert reader.get(seed)[0] == b"seed"
+    assert not list((tmp_path / "quarantine").iterdir())
+
+
 @pytest.mark.parametrize("filename", [an._Store.INDEX, an._Store.DATA])
 def test_transient_refresh_failure_does_not_quarantine_valid_data(tmp_path, monkeypatch, filename):
     import errno
@@ -248,15 +383,15 @@ def test_transient_refresh_failure_does_not_quarantine_valid_data(tmp_path, monk
     store.put_leaf(key, b"original", label="test")
     other = an._Store(tmp_path, store.max_bytes, True)
     other.put_leaf(an.leaf_key(b"new"), b"new", label="test")
-    read = Path.read_bytes
+    original = Path.open
 
-    def fail_once(path):
+    def fail_once(path, *args, **kwargs):
         if path == tmp_path / filename:
             raise OSError(errno.EMFILE, "temporary descriptor exhaustion")
-        return read(path)
+        return original(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_bytes", fail_once)
+        patch.setattr(Path, "open", fail_once)
         with pytest.raises(OSError, match="temporary descriptor exhaustion"):
             store.get(key)
     assert store.get(key)[0] == b"original"
@@ -328,3 +463,44 @@ def test_same_size_compaction_reloads_relocated_payload(tmp_path, monkeypatch, s
         assert data.read_bytes() == b"CD"
     assert an.verify(tmp_path) == {"valid": 2, "quarantined": 0, "bytes_checked": 2}
     assert not list((tmp_path / "quarantine").iterdir())
+
+
+@pytest.mark.parametrize("operation", ["explain", "verify", "verify_python"])
+def test_diagnostics_preserve_store_larger_than_default(tmp_path, monkeypatch, operation):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    key = an.leaf_key(b"cached")
+    store.put_leaf(key, b"cached", label="seed")
+    manifest = json.dumps({"entries": {"frame": key}}).encode()
+    store.write_control(an._LAST_MANIFEST, manifest)
+    paths = [tmp_path / name for name in (store.DATA, store.INDEX, an._LAST_MANIFEST)]
+    saved = [path.read_bytes() for path in paths]
+    # Model a cache created with a larger explicit render budget, without
+    # needing multi-gigabyte fixtures. Any eviction also drops the manifest.
+    monkeypatch.setattr(an, "_DEFAULT_MAX_BYTES", store.disk_bytes() - 1)
+    if operation == "verify_python":
+        monkeypatch.setattr(an, "get_native_module", lambda: None)
+    if operation == "explain":
+        assert an.explain(key, tmp_path)["kind"] == "leaf"
+    else:
+        assert an.verify(tmp_path) == {"valid": 1, "quarantined": 0, "bytes_checked": 6}
+    assert [path.read_bytes() for path in paths] == saved
+
+
+@pytest.mark.parametrize("target", ["partial", "zero"])
+def test_python_gc_reports_bytes_reclaimed_at_the_requested_target(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(an, "get_native_module", lambda: None)
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    for blob in (b"one", b"two"):
+        store.put_leaf(an.leaf_key(blob), blob, label="seed")
+    before = store.disk_bytes()
+    removed = an.gc(0 if target == "zero" else before - 1, tmp_path)
+    assert removed == before - store.disk_bytes() > 0
+    assert len(an._Store(tmp_path, store.max_bytes, True).entries()) == (0 if target == "zero" else 1)
+
+
+@pytest.mark.parametrize("target", [-1, 1 << 64])
+def test_python_gc_rejects_out_of_range_targets_before_open(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(an, "get_native_module", lambda: None)
+    with pytest.raises(OverflowError):
+        an.gc(target, tmp_path / "cache")
+    assert not (tmp_path / "cache").exists()

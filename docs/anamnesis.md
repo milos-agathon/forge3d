@@ -52,9 +52,14 @@ retains each payload's exact offset, length, self-hash and complete derivation.
 A fresh Python process reads the pair once, then independently verifies every
 entry it restores. After a native access clock update, Python rereads the
 index and keeps the existing payload only when its file signature and every
-record's key, offset, length and content hash still match. A new index with
-relocated records forces a reload even if the payload file's size and
-timestamps match. Verified protected reads remain scoped to their run.
+record's key, offset, length and content hash still match. When another worker
+appends to the same file, Python reads just the added bytes if all previous
+records retain their ranges and hashes and every new record starts beyond
+the previous contents. It still parses the whole index. Compaction that
+relocates records or reuses an orphaned range forces a full payload reload.
+After a shared append, locked reads and compaction check the live ranges
+of older records so that a repaired entry survives. Verified protected
+reads remain scoped to their run.
 GC invalidates the manifest and index before relocating bytes and publishes
 the replacement index after the payload. A torn
 index is a miss. Reservations cover the payload and index growth before writes.
@@ -114,7 +119,15 @@ python -m forge3d.anamnesis render-sequence recipe.json --frames 600 --reference
 
 `explain` reconstructs and checks each pass key and recursively follows its
 named inputs. `verify` uses the native store reader when the extension is
-present; bidirectional interoperability is contract-tested.
+present. Both commands inspect the existing store without applying the
+default 10 GiB render budget. They can still quarantine corrupt records.
+`gc` applies its byte target during eviction and reports the bytes it
+reclaims. A zero target clears the entries and can leave directories and
+control files behind.
+
+Renderers still enforce their own budgets on open. The native terrain
+renderer uses 512 MiB. Give it a separate directory if you want to keep
+a larger sequence cache.
 
 Eviction and quarantine invalidate `last_manifest.json` in both store
 implementations. Python sequences publish only the portion of the plan
@@ -403,10 +416,11 @@ already-frozen recompute prediction. Scoped preservation ends on failure too.
 After eviction, the saved manifest lists only resident entries, so later calls
 can reuse the remaining work. A store checks the packed files on open and
 before reading the previous manifest. A changed signature refreshes the
-index. Only a matching payload signature and record layout allow reuse of the
-payload bytes. This includes external eviction and public
-native `gc`/`verify` even when the root inode is unchanged. There are two file
-signature queries, without per-entry filesystem calls. In-run publication,
+index, including after external eviction or native `gc` and `verify`. Python
+can keep its payload after a clock edit or extend it after a validated
+append as described in [Store and diagnostics](#store-and-diagnostics).
+The inventory check queries two file signatures even when the root inode
+is unchanged. In-run publication,
 eviction, quarantine and missing reads maintain the inventory; manifest
 filtering makes no filesystem queries. Protected in-memory reads never restore
 disk residency. Fresh-process acceptance records refresh/filter cost inside
