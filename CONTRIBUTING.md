@@ -65,3 +65,23 @@ with another conclusion, and 2 means the command could not check it.
 - Include tests for public API changes.
 - Update docs when behavior or packaging changes.
 - Do not revert unrelated user work in the tree.
+
+### Following CI
+
+From the PR branch, run `gh pr checks --watch --interval 20` to follow the
+checks in one command. Look for `PR Core Success` on the current commit.
+If CI never appears, check `gh workflow list --all` before waiting longer.
+A missing check gives no evidence that the branch passed.
+
+For several searches of one completed job, download its log once. In
+PowerShell, set `$jobId` to the number after `/job/` in the job URL and
+run the searches in the same shell.
+
+```powershell
+$log = gh api "repos/milos-agathon/forge3d/actions/jobs/$jobId/logs"
+if ($LASTEXITCODE -ne 0 -or -not $log) { throw "Could not read the job log" }
+$log | Select-String -CaseSensitive -Pattern '\bFAILED\b' -Context 2,3
+$log | Select-String -SimpleMatch "test_publication.py"
+```
+
+The variable holds a snapshot. Use the new job ID after a rerun.
