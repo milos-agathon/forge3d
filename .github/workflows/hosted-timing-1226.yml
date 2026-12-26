@@ -9,7 +9,7 @@ env:
   RUST_BACKTRACE: 1
 jobs:
   test-fast-contract:
-    name: Hosted trial (${{ matrix.lane }})
+    name: Parallel only (${{ matrix.lane }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5652c08115be880d9fb4c8b5241a0c20de34496d
+          ref: a311f6b3829118cdc524340988ea673266c81447
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -58,81 +58,82 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
-  inventory:
-    name: Compare inventories
+  combined:
+    name: With inventory reuse (${{ matrix.lane }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [python]
     env:
-      FORGE3D_NO_BOOTSTRAP: '1'
+      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 5652c08115be880d9fb4c8b5241a0c20de34496d
-          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest
-      - name: Time the parent inventory scans
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.lane }}
+          shared-key: test-fast-contract
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/hosted-timing-1226' }}
+      - name: Install system dependencies
         run: |
-          test "$(git rev-parse HEAD^)" = a311f6b3829118cdc524340988ea673266c81447
-          git restore --source HEAD^ --worktree -- tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py
-          python -m pytest -q tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py -k 'not test_public_camera_helper_preserves_earth_scale_offset' --junitxml="$RUNNER_TEMP/before.xml"
-      - name: Time the candidate inventory scans
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev pkg-config
+      - name: Check formatting and routine Rust contracts
+        if: matrix.lane == 'rust'
         run: |
-          git restore --worktree -- tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py
-          git diff --exit-code
-          python -m pytest -q tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py -k 'not test_public_camera_helper_preserves_earth_scale_offset' --junitxml="$RUNNER_TEMP/after.xml"
-      - name: Compare case identities and pass counts
-        shell: python
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Install focused build and test dependencies
+        if: matrix.lane == 'python'
         run: |
-          from xml.etree import ElementTree as ET
-          from pathlib import Path
-          import os
-          def cases(stem):
-              tree = ET.parse(Path(os.environ["RUNNER_TEMP"]) / f"{stem}.xml")
-              print(stem, tree.find('.//testsuite').attrib)
-              rows = list(tree.iter('testcase'))
-              assert rows and all(len(row) == 0 for row in rows)
-              return sorted((row.attrib["classname"],row.attrib["name"]) for row in rows)
-          assert cases("before") == cases("after")
-      - name: Confirm an unreviewed narrowing still fails
-        run: |
-          echo 'fn extra(v: f64) -> f32 { v as f32 }' > src/extra_timing_probe.rs
-          if python -m pytest -q tests/test_world_coord_f32_gate.py::test_exact_production_conversion_inventory_is_frozen > "$RUNNER_TEMP/probe.txt"; then
-            exit 1
-          fi
-          grep -m1 -E 'inventory drift|conversion inventory changed|inventory mismatch|AssertionError:' "$RUNNER_TEMP/probe.txt" | cut -c1-160
-  docs:
-    name: Compare clean documentation builds
-    runs-on: ubuntu-latest
-    env:
-      FORGE3D_DOCS_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
+      - name: Build the development extension once
+        if: matrix.lane == 'python'
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
+  atmosphere:
+    name: Compare atmosphere test targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           ref: a311f6b3829118cdc524340988ea673266c81447
+      - uses: dtolnay/rust-toolchain@1.97.1
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - run: python -m pip install --upgrade pip sphinx myst-parser sphinx-rtd-theme
-      - name: Parallel Sphinx
-        run: python -m sphinx -q -j auto -b html docs "$RUNNER_TEMP/parallel" -w "$RUNNER_TEMP/parallel.log"
-      - name: Serial Sphinx
-        run: python -m sphinx -q -b html docs "$RUNNER_TEMP/serial" -w "$RUNNER_TEMP/serial.log"
-      - name: Verify the pages, warnings and links
-        shell: python
+          python-version: '3.12'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev pkg-config
+          echo "PYO3_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Time library target
+        shell: bash
         run: |
-          from collections import Counter
-          from pathlib import Path
-          import hashlib, os
-          base = Path(os.environ["RUNNER_TEMP"])
-          def pages(folder):
-              root = base / folder
-              return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*.html")}
-          left, right = pages("serial"), pages("parallel")
-          print(len(left), len(right), [p for p in left if right.get(p) != left[p]][:10])
-          assert left and left == right
-          def warns(name):
-              return Counter((base / name).read_text().splitlines())
-          assert warns("parallel.log") == warns("serial.log")
+          cargo test --workspace --lib --features atmosphere-bake core::atmosphere -- --test-threads=1 | tee "$RUNNER_TEMP/targeted.txt"
+      - name: Measure extra target builds and check for additional tests
+        shell: bash
+        run: |
+          cargo test --workspace --features atmosphere-bake core::atmosphere -- --test-threads=1 | tee "$RUNNER_TEMP/all.txt"
+          grep '^test .* [.][.][.] ' "$RUNNER_TEMP/targeted.txt" | sort > "$RUNNER_TEMP/targeted-cases.txt"
+          grep '^test .* [.][.][.] ' "$RUNNER_TEMP/all.txt" | sort > "$RUNNER_TEMP/all-cases.txt"
+          diff -u "$RUNNER_TEMP/targeted-cases.txt" "$RUNNER_TEMP/all-cases.txt"
+          wc -l "$RUNNER_TEMP/targeted-cases.txt"
