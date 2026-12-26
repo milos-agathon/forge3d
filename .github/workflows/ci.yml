@@ -220,7 +220,7 @@ jobs:
   # Hosted matrix jobs start on fresh machines. Fetching LFS in every checkout
   # multiplied the same download across all 12 Python jobs plus visual/M-06
   # lanes. Resolve the exact union once, package lane-specific subsets, and let
-  # consumers restore those subsets from one short-lived Actions artifact.
+  # consumers download only the short-lived artifact for their lane.
   # ============================================================================
   prepare-lfs-fixtures:
     name: Prepare LFS Fixtures
@@ -292,11 +292,33 @@ jobs:
         shell: bash
         run: zip -q lfs-fixture-bundles/nephele-dem.zip assets/tif/Gore_Range_Albers_1m.tif
 
-      - name: Upload shared LFS fixture bundles
+      # Each consumer needs just one ZIP. Store these already compressed
+      # archives separately so matrix legs only download their own inputs.
+      - name: Upload Python TIFF fixtures
         uses: actions/upload-artifact@v4
         with:
           name: lfs-fixture-bundles
-          path: lfs-fixture-bundles/*.zip
+          path: lfs-fixture-bundles/python-tiffs.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload M-06 DEM
+        uses: actions/upload-artifact@v4
+        with:
+          name: lfs-m06-dem
+          path: lfs-fixture-bundles/m06-dem.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload NEPHELE DEM
+        if: github.event_name == 'schedule' || inputs.scope == 'full' || inputs.scope == 'nephele'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lfs-nephele-dem
+          path: lfs-fixture-bundles/nephele-dem.zip
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
@@ -2037,10 +2059,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      - name: Download shared LFS fixture artifact
+      - name: Download the M-06 DEM
         uses: actions/download-artifact@v4
         with:
-          name: lfs-fixture-bundles
+          name: lfs-m06-dem
           path: lfs-fixture-bundles
 
       - name: Restore the M-06 DEM only
@@ -3130,10 +3152,10 @@ jobs:
           $dirty = (git status --porcelain | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $dirty) { throw "NEPHELE source is dirty before capture: $dirty" }
           $actual | Set-Content "$artifactDir/checked-out-head.txt"
-      - name: Download the shared DEM fixture bundle
+      - name: Download the NEPHELE DEM
         uses: actions/download-artifact@v4
         with:
-          name: lfs-fixture-bundles
+          name: lfs-nephele-dem
           path: ${{ runner.temp }}/nephele-lfs-fixtures
       - name: Restore the full-resolution DEM
         shell: pwsh

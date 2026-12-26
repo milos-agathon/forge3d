@@ -101,6 +101,43 @@ def test_ci_downloads_verified_lfs_media_once_and_shares_one_artifact() -> None:
     assert "retention-days: 1" in workflow
 
 
+def test_fixture_downloads_are_scoped_to_the_archive_used_by_each_lane() -> None:
+    jobs = yaml.safe_load(_workflow())["jobs"]
+    steps = jobs["prepare-lfs-fixtures"]["steps"]
+    uploads = {
+        step["with"]["name"]: step
+        for step in steps if step.get("uses") == "actions/upload-artifact@v4"
+    }
+    expected = {
+        "lfs-fixture-bundles": "python-tiffs.zip",
+        "lfs-m06-dem": "m06-dem.zip",
+        "lfs-nephele-dem": "nephele-dem.zip",
+    }
+    for artifact, filename in expected.items():
+        options = uploads[artifact]["with"]
+        assert options["path"] == f"lfs-fixture-bundles/{filename}"
+        assert options["compression-level"] == 0
+        assert options["if-no-files-found"] == "error"
+        assert options["retention-days"] == 1
+    package = next(step for step in steps if "nephele-dem.zip" in step.get("run", ""))
+    assert uploads["lfs-nephele-dem"]["if"] == package["if"]
+
+    for job, artifact in {
+        "test-python-slow": "lfs-fixture-bundles",
+        "test-helios-gpu": "lfs-fixture-bundles",
+        "test-m06-full-geospatial-viewer": "lfs-m06-dem",
+        "test-nephele-gpu": "lfs-nephele-dem",
+    }.items():
+        steps = jobs[job]["steps"]
+        downloads = [
+            step["with"]["name"] for step in steps
+            if step.get("uses") == "actions/download-artifact@v4"
+            and step.get("with", {}).get("name") in expected
+        ]
+        assert downloads == [artifact]
+        assert any(expected[artifact] in step.get("run", "") for step in steps)
+
+
 def test_ci_lfs_manifest_contains_only_lane_fixtures() -> None:
     workflow = _workflow()
     prepare = workflow.split("  prepare-lfs-fixtures:", 1)[1].split(
