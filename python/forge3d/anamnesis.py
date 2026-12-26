@@ -298,20 +298,47 @@ def _packed_signature(root):
         return None
 
 
-def _same_payload_layout(previous, current):
-    # Equal-sized files can be rewritten within one timestamp tick. A clock
-    # edit leaves every key, byte range and content digest unchanged.
-    if not isinstance(previous, dict) or previous.keys() != current.keys():
+def _in_payload(record, start, end):
+    offset, length = record["offset"], record["length"]
+    return (type(offset) is int and type(length) is int
+            and start <= offset <= offset + length <= end)
+
+
+def _keeps_payload_prefix(before, after, previous, current):
+    # A clock edit leaves the payload alone. An append must grow the same
+    # file, retain every previous range and put all new records in the tail.
+    if not isinstance(previous, dict):
+        return False
+    if before == after:
+        if previous.keys() != current.keys():
+            return False
+    elif (after.size <= before.size or not before.inode
+          or (before.device, before.inode) != (after.device, after.inode)
+          or len(current) <= len(previous)):
         return False
     try:
         for key, old in previous.items():
             new = current[key]
-            if (old["offset"] != new["offset"] or old["length"] != new["length"]
+            if (not _in_payload(old, 0, before.size) or not _in_payload(new, 0, before.size)
+                    or old["offset"] != new["offset"] or old["length"] != new["length"]
                     or old["metadata"]["self_hash"] != new["metadata"]["self_hash"]):
                 return False
+        if before != after:
+            # Compaction may reclaim an unindexed tail before the file grows.
+            for key, record in current.items():
+                if key not in previous and not _in_payload(record, before.size, after.size):
+                    return False
     except (KeyError, TypeError):
         return False
     return True
+
+
+def _read_payload_range(stream, offset, length):
+    stream.seek(offset)
+    blob = stream.read(length)
+    if len(blob) != length:
+        raise OSError("ANAMNESIS short read of packed payload")
+    return blob
 
 
 def _native_packed_snapshot(index, data):
@@ -410,10 +437,11 @@ def _preload_packed_store(root):
 
 class _PackedBytes:
     """Own immutable payload segments; appending never copies resident bytes."""
-    __slots__ = ("chunks", "ends", "length")
+    __slots__ = ("chunks", "ends", "length", "reused_until")
 
     def __init__(self, initial=b""):
         self.chunks, self.ends, self.length = [], [], 0
+        self.reused_until = 0
         self.extend(initial)
 
     def __len__(self):
@@ -557,12 +585,10 @@ class _Store:
         signature = self._packed_signature()
         if signature is not None and signature == self._signature:
             return
-        # A native access-time patch changes only the index. Keep the owned
-        # segments, but revalidate every lookup against the new metadata.
-        payload = previous = None
+        payload = previous = before = None
         if (signature is not None and self._signature is not None and not self._invalid_index
-                and signature.data == self._signature.data and signature.data.size == len(self._data)):
-            payload, previous = self._data, self._records
+                and self._signature.data.size == len(self._data)):
+            payload, previous, before = self._data, self._records, self._signature.data
         # Never leave a failed read marked as current. A transient I/O error
         # must surface and be retried, not turn into evidence of corruption.
         self._signature = None
@@ -585,17 +611,26 @@ class _Store:
                 else:
                     self._bad_index_bytes = (self.root / self.INDEX).read_bytes()
                     index = json.loads(self._bad_index_bytes)
-                    if (payload is None and snapshot is not None and snapshot[0].data == signature.data
-                            and isinstance(snapshot[2], dict)):
+                    if (payload is None and snapshot is not None and len(snapshot[3]) == snapshot[0].data.size
+                            and isinstance(snapshot[2], dict)
+                            and snapshot[2].get("schema") == self.SCHEMA):
                         payload, previous = _PackedBytes(snapshot[3]), snapshot[2].get("entries")
+                        before = snapshot[0].data
                 if (not isinstance(index, dict) or index.get("schema") != self.SCHEMA
                         or not isinstance(index.get("entries"), dict)):
                     raise ValueError("unsupported packed index")
-                if not complete and not _same_payload_layout(previous, index["entries"]):
+                if not complete and _keeps_payload_prefix(before, signature.data, previous, index["entries"]):
+                    if signature.data.size > before.size:
+                        with (self.root / self.DATA).open("rb") as stream:
+                            added = signature.data.size - before.size
+                            payload.extend(_read_payload_range(stream, before.size, added))
+                        payload.reused_until = before.size
+                elif not complete:
                     payload = previous = None  # Release the stale copy before loading the new one.
                     data = (self.root / self.DATA).read_bytes()
                     payload = _PackedBytes(data)
-                    self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
+                    if not self._batch_depth:
+                        self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
                 if signature != self._packed_signature():
                     raise RuntimeError("ANAMNESIS packed store changed while opening")
                 self._records, self._data = index["entries"], payload
@@ -691,7 +726,16 @@ class _Store:
             offset, length = record["offset"], record["length"]
             if type(offset) is not int or type(length) is not int or offset < 0 or length < 0 or offset + length > len(self._data):
                 return None
-            return self._data[offset:offset + length], dict(record["metadata"])
+            # A repair can restore the same key and digest at the original
+            # offset before appending. Locked reads must check the live range
+            # before deciding to quarantine it. Unlocked prefetch verifies its
+            # frozen bytes and sends any failed check through _get_current.
+            if offset < self._data.reused_until and getattr(self._locking, "held", False):
+                with (self.root / self.DATA).open("rb") as stream:
+                    blob = _read_payload_range(stream, offset, length)
+            else:
+                blob = self._data[offset:offset + length]
+            return blob, dict(record["metadata"])
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -973,9 +1017,16 @@ class _Store:
     def _rewrite(self, records):
         self._native_snapshot = None
         data, rewritten = _PackedBytes(), {}
-        for key, record in sorted(records.items(), key=lambda item: item[1]["offset"]):
-            rewritten[key] = {**record, "offset": len(data)}
-            data.extend(self._data[record["offset"]:record["offset"] + record["length"]])
+        # Never compact a stale prefix over another worker's repairs. Read
+        # only surviving ranges and close the handle before truncation.
+        with ((self.root / self.DATA).open("rb") if self._data.reused_until else nullcontext()) as stream:
+            for key, record in sorted(records.items(), key=lambda item: item[1]["offset"]):
+                rewritten[key] = {**record, "offset": len(data)}
+                offset, length = record["offset"], record["length"]
+                if stream is not None and offset < self._data.reused_until:
+                    data.extend(_read_payload_range(stream, offset, length))
+                else:
+                    data.extend(self._data[offset:offset + length])
         index = self._encoded_index(rewritten)
         self._invalidate_manifest()
         # Invalidate the index before relocating bytes. Truncate first so
