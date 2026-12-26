@@ -959,6 +959,25 @@ class TestViewerCommandTransport:
         assert send(sock, {"cmd": "second"}) == {"ok": True, "id": 2}
         assert sock.recv_count == 130
 
+    def test_disconnect_after_buffered_prefix_does_not_poison_next_reply(self, command_client):
+        name, send = command_client
+        sock = _ScriptedSocket([
+            b'{"ok":true,"id":1}\n  {"ok":true,"data":"',
+            *([b"x" * 4096] * 16),
+            ConnectionResetError("lost connection"),
+            b'{"ok":true,"id":3}\n',
+        ])
+        assert send(sock, {"cmd": "first"}) == {"ok": True, "id": 1}
+        if name == "handle":
+            with pytest.raises(ConnectionResetError, match="lost connection"):
+                send(sock, {"cmd": "second"})
+        else:
+            assert send(sock, {"cmd": "second"}) == {
+                "ok": False, "error": "Receive failed: lost connection"
+            }
+        assert send(sock, {"cmd": "third"}) == {"ok": True, "id": 3}
+        assert sock.recv_count == 19
+
     def test_fragmented_utf8_reply_and_ndjson_request(self, command_client):
         _, send = command_client
         sock = _ScriptedSocket([b'{"ok":', b'true,"text":"caf\xc3', b'\xa9"}', b'\n'])
