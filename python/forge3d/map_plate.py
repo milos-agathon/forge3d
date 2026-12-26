@@ -244,6 +244,10 @@ class MapPlate:
     def _blit_legacy(canvas: np.ndarray, src: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> None:
         dst = canvas[y0:y1, x0:x1]
         if src.shape[2] == 4:
+            # At full coverage the source replaces all four destination bytes.
+            if src.dtype == dst.dtype == np.uint8 and src[..., 3].min(initial=255) == 255:
+                dst[...] = src
+                return
             alpha = src[..., 3:4].astype(np.float32) / 255.0
             dst_rgb = dst[..., :3].astype(np.float32)
             src_rgb = src[..., :3].astype(np.float32)
