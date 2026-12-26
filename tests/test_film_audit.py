@@ -62,6 +62,50 @@ def test_injected_defect_recall_and_region(tmp_path, story, defect, expected):
         assert finding["context_roles"]["at"] == INJECT_AT + (defect == "drop_numbered")
 
 
+def test_repeat_reuses_analysis_but_reads_every_source_and_resets_at_cuts(monkeypatch):
+    from forge3d import film_audit as impl
+
+    rgba = np.full((32, 384, 4), 255, dtype=np.uint8)
+    changed = rgba.copy()
+    changed[7, 18, 3] = 0  # One transparent pixel in the full-size source.
+    decoded = [rgba, rgba, rgba, changed, changed]
+    sources = [impl._Source(i, Path(str(i))) for i in range(len(decoded))]
+    reads, analyzed = [], []
+    luminance = impl.source_luminance
+
+    def read(source):
+        reads.append(source.index)
+        return decoded[source.index].copy()
+
+    def analyze(pixels):
+        analyzed.append(pixels.shape)
+        return luminance(pixels)
+
+    monkeypatch.setattr(impl, "_read", read)
+    monkeypatch.setattr(impl, "source_luminance", analyze)
+    _, measures = impl._measure(sources, [0, 2, 5], set(), impl.AuditSettings())
+    assert reads == list(range(5))
+    assert len(analyzed) == 3  # First image in each shot, then the alpha edit.
+    assert [row.exact_repeat for row in measures] == [None, True, None, False, True]
+    assert measures[2].pair_difference is None
+    assert measures[3].changed_fraction == 1 / (32 * 384)
+    for i in (1, 4):
+        row = measures[i]
+        assert row.decoded_sha256 == measures[i - 1].decoded_sha256
+        assert row.pair_difference == row.mean_absolute_luminance_change == 0
+        assert row.changed_fraction == 0
+        assert not row.tile_absolute_luminance_change.any()
+        np.testing.assert_array_equal(row.tile_luminance, measures[i - 1].tile_luminance)
+
+
+def test_repeat_with_same_bytes_still_validates_dimensions():
+    rgba = np.full((4, 8, 4), 255, dtype=np.uint8)
+    grid = _Grid.for_shape(rgba.shape)
+    previous = _preview(rgba, grid)
+    with pytest.raises(ValueError, match="same|size"):
+        _preview(rgba.reshape(8, 4, 4), grid, previous)
+
+
 def test_declared_one_transition_hold_suppresses_duplicate(tmp_path):
     write(tmp_path, "orbit", "duplicate")
     assert audit(tmp_path)["findings"][0]["class"] == "duplicate"
