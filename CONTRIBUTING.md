@@ -47,6 +47,19 @@ checkout's Python sources, put `python/` on `PYTHONPATH` and make sure a built
 FORGE3D_NO_BOOTSTRAP=1 PYTHONPATH=python python -m pytest tests/test_install_smoke.py -v
 ```
 
+### Finding the first failure in a long CI run
+
+With the GitHub CLI signed in, run `python scripts/watch_ci.py RUN_ID`.
+Use the number after `/actions/runs/` in the workflow URL. The command
+follows the current attempt, checks once a minute and prints a link to
+the first failed or timed-out job. Set `--interval` to change the delay
+in seconds. Start the command again for a rerun.
+
+Exit 3 means a job failed while CI continues. An optional job can fail
+even if the workflow succeeds. Check the final result before merging
+or releasing. Exit 0 means the workflow succeeded, 1 means it finished
+with another conclusion, and 2 means the command could not check it.
+
 ## Code Style
 
 - Python: keep public signatures typed and match the existing module layout.
@@ -59,3 +72,23 @@ FORGE3D_NO_BOOTSTRAP=1 PYTHONPATH=python python -m pytest tests/test_install_smo
 - Include tests for public API changes.
 - Update docs when behavior or packaging changes.
 - Do not revert unrelated user work in the tree.
+
+### Following CI
+
+From the PR branch, run `gh pr checks --watch --interval 20` to follow the
+checks in one command. Look for `PR Core Success` on the current commit.
+If CI never appears, check `gh workflow list --all` before waiting longer.
+A missing check gives no evidence that the branch passed.
+
+For several searches of one completed job, download its log once. In
+PowerShell, set `$jobId` to the number after `/job/` in the job URL and
+run the searches in the same shell.
+
+```powershell
+$log = gh api "repos/milos-agathon/forge3d/actions/jobs/$jobId/logs"
+if ($LASTEXITCODE -ne 0 -or -not $log) { throw "Could not read the job log" }
+$log | Select-String -CaseSensitive -Pattern '\bFAILED\b' -Context 2,3
+$log | Select-String -SimpleMatch "test_publication.py"
+```
+
+The variable holds a snapshot. Use the new job ID after a rerun.
