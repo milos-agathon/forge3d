@@ -178,6 +178,28 @@ def apply_repair(dem, operation, *, region, **parameters):
         raise _invalid(str(exc)) from exc
 
 
+def _interpolate_selected(z, target, step=None):
+    """Interpolate selected cells in the private float64 working copy."""
+    rows = np.flatnonzero(target.any(axis=1))
+    if not rows.size:
+        return z
+    # Each estimate needs only its eight immediate neighbours. Leave one
+    # cell of context on every side, clipped only at actual grid edges. This
+    # also keeps the one-sided corner rule confined to true grid corners.
+    # Split where the padded bands are disjoint so writes cannot feed back
+    # into the next interpolation.
+    for band in np.split(rows, np.flatnonzero(np.diff(rows) > 2) + 1):
+        y = slice(max(0, band[0] - 1), band[-1] + 2)
+        cols = np.flatnonzero(target[y].any(axis=0))
+        x = slice(max(0, cols[0] - 1), cols[-1] + 2)
+        local = z[y, x]
+        estimate, _ = _surface(local, with_spread=False)
+        if step is not None:
+            estimate = local + np.clip(estimate - local, -step / 2, step / 2)
+        np.copyto(local, estimate, where=target[y, x])
+    return z
+
+
 def _apply(dem, operation, region, parameters):
     a = np.ma.asarray(dem)
     if a.ndim != 2 or a.dtype.kind not in "iuf":
@@ -205,7 +227,7 @@ def _apply(dem, operation, region, parameters):
     else:
         target &= valid
         if operation == "remove_spikes":
-            candidate, _ = _surface(z)
+            candidate = _interpolate_selected(z, target)
         elif operation == "notch_filter":
             candidate = _notch(z, target, **parameters)
         elif operation == "dequantize":
@@ -214,8 +236,7 @@ def _apply(dem, operation, region, parameters):
                 raise ValueError(
                     "dequantize requires a floating DEM and a positive height step"
                 )
-            surface, _ = _surface(z)
-            candidate = z + np.clip(surface - z, -step / 2, step / 2)
+            candidate = _interpolate_selected(z, target, step)
         else:
             raise ValueError(f"unknown operation or parameters for {operation!r}")
         target &= np.isfinite(candidate)
