@@ -8,76 +8,82 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  test-fast-contract:
-    name: Combined (${{ matrix.sample }}, ${{ matrix.lane }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        sample: [warm, cold, repeat]
-        lane: [rust, python]
+  linux-reuse:
+    name: Wheel (linux, reuse)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
-          fetch-depth: 0
+          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
           persist-credentials: false
-      - name: Materialize and fingerprint the reviewed combination
+      - name: Pin wheel provenance to the exact source revision
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
-          git -c user.name='CI dry run' -c user.email='ci-check@localhost' merge --no-ff --no-commit a551b235ed0d8b652068513d2ab338c8b7526205 3013365c956649e4dee4340095a8ea1e78430468 fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1 00fc369597291b3bacce45dd83ed5810e3f43e83
-          test "$(git write-tree)" = 99c1b75aa265701262ba099ebfb11df13d2a469d
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-x86_64-unknown-linux-gnu
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
+          from pathlib import Path
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: x86_64-unknown-linux-gnu
+          args: --release --out dist -i python3.10 --config .probe-cargo.toml
+          manylinux: 'off'
+      - name: Control with empty Rust and registry directories
+        env:
+          CARGO_HOME: ${{ runner.temp }}/clean-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/clean-target
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: x86_64-unknown-linux-gnu
+          args: --release --out control -i python3.10 --config .probe-cargo.toml
+          manylinux: 'off'
+      - name: Compare module inventory and Python inputs
+        shell: python
+        run: |
+          from pathlib import Path
+          from zipfile import ZipFile
+          def wheel(folder):
+              path, = list(Path(folder).glob("*.whl"))
+              print(path)
+              with ZipFile(path) as z:
+                  assert z.testzip() is None
+                  return path.name, set(z.namelist()), {n:z.read(n) for n in z.namelist() if n.endswith(('.py','.pyi','METADATA'))}
+          assert wheel("dist") == wheel("control")
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        if: matrix.sample != 'cold'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ${{ matrix.lane }}-test-fast-contract
-          save-if: 'false'
-      - name: Install system and lane dependencies
+      - name: Check the embedded commit and compatibility contracts
         shell: bash
-        env:
-          LANE: ${{ matrix.lane }}
         run: |
-          # apt and the virtual environment write to separate locations.
-          # The foreground commands and the final wait must both succeed.
-          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
-          apt_pid=$!
-          if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
-            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
-          fi
-          wait "$apt_pid"
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
+          python -m pip install pytest numpy
+          python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+      - name: Repeat smoke on the cold build
+        shell: bash
         run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Build the development extension once
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=8
-      - name: Run the native label solver and its evidence tests
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
-          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
+          python scripts/install_compatible_wheel.py control
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
