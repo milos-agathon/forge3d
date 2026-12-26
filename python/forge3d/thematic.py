@@ -143,6 +143,24 @@ def apply_palette(
 ) -> np.ndarray:
     """Map 0-based nodata and 1-based thematic classes to RGBA8 colors."""
     class_array = np.asarray(classes)
+    if class_array.dtype.kind in "iu":
+        # Index a compact palette once, independent of the number of classes.
+        # Unknown IDs stay transparent, distinct from a custom nodata color.
+        palette = np.asarray([_rgba(nodata_color), *map(_rgba, colors)], dtype=np.uint8)
+        # Gather four bytes as a unit. The view back to bytes preserves
+        # channel order on either endianness without a second output copy.
+        packed = palette.view(np.uint32)
+        # Keep the output C-contiguous even for transposed input.
+        ids = class_array.ravel()
+        if not ids.size or (ids.min() >= 0 and ids.max() < len(palette)):
+            rgba = packed[ids].view(np.uint8)
+        else:
+            unknown = (ids < 0) | (ids >= len(palette))
+            rgba = packed[np.where(unknown, 0, ids)].view(np.uint8)
+            rgba[unknown] = 0
+        return rgba.reshape(class_array.shape + (4,))
+
+    # Keep equality semantics for e.g. fractional values and NaNs.
     rgba = np.zeros(class_array.shape + (4,), dtype=np.uint8)
     rgba[class_array == 0] = _rgba(nodata_color)
     for class_id, color in enumerate(colors, start=1):
