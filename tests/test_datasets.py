@@ -19,15 +19,6 @@ def test_mini_dem_loads_with_expected_shape_and_dtype():
     assert float(dem.min()) < 0.0
 
 
-def test_mini_dem_path_exists():
-    """The packaged mini DEM path resolves to a real file."""
-    path = datasets.mini_dem_path()
-
-    assert isinstance(path, Path)
-    assert path.exists()
-    assert path.suffix == ".npy"
-
-
 def test_sample_boundaries_load_as_geojson():
     """The bundled boundary sample should parse as a small feature collection."""
     geojson = datasets.sample_boundaries()

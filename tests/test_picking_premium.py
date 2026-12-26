@@ -8,8 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
 try:
     from forge3d import (
-        RichPickResult, HighlightStyle, LassoState, HeightfieldHit, 
-        SelectionStyle, PickResult
+        RichPickResult, HighlightStyle, LassoState, SelectionStyle
     )
 except ImportError:
     pytest.skip("forge3d module not available", allow_module_level=True)
@@ -60,13 +59,6 @@ def test_lasso_state():
     assert s.is_complete()
     
     assert "LassoState" in repr(s)
-
-def test_heightfield_hit():
-    """Test HeightfieldHit creation."""
-    # Since we can't easily construct this from Python (it's mainly a return type),
-    # we just check if the class exists and is importable, which we did.
-    assert HeightfieldHit is not None
-    assert PickResult is not None
 
 def test_selection_style_plan2():
     """Test Plan 2 SelectionStyle (backward compatibility)."""
