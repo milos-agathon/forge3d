@@ -1306,6 +1306,36 @@ def test_python_wheel_checkout_proof_is_native_and_rejects_wrong_head(tmp_path) 
             assert "runner.os == 'Linux'" in step.get("if", "")
 
 
+def _wheel_probe_environments(job: dict):
+    # The executable, probe, working directory and parent environment stay fixed.
+    # All job and step variables matter, including overrides on later steps.
+    seen = set()
+    for step in job["steps"]:
+        env = {**job.get("env", {}), **step.get("env", {})}
+        key = tuple(env.items())
+        if key not in seen:
+            seen.add(key)
+            yield step.get("name", step.get("uses")), env
+
+
+def test_wheel_probes_keep_distinct_step_overrides():
+    job = {
+        "env": {"PYTHONNOUSERSITE": "1"},
+        "steps": [
+            {"name": "inherit"},
+            {"name": "same", "env": {"PYTHONNOUSERSITE": "1"}},
+            {"name": "override", "env": {"PYTHONNOUSERSITE": ""}},
+            {"uses": "action", "env": {"PYTHONPATH": "src"}},
+            {"name": "inherit again"},
+        ],
+    }
+    assert list(_wheel_probe_environments(job)) == [
+        ("inherit", {"PYTHONNOUSERSITE": "1"}),
+        ("override", {"PYTHONNOUSERSITE": ""}),
+        ("action", {"PYTHONNOUSERSITE": "1", "PYTHONPATH": "src"}),
+    ]
+
+
 def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> None:
     import json
     import subprocess
@@ -1337,12 +1367,11 @@ def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> N
         [python, "-c", probe], env=baseline, cwd=tmp_path, text=True,
     )
     assert json.loads(control) == [True, True]
-    for step in job["steps"]:
-        environment = {**baseline, **job.get("env", {}), **step.get("env", {})}
+    for name, overrides in _wheel_probe_environments(job):
         result = subprocess.check_output(
-            [python, "-c", probe], env=environment, cwd=tmp_path, text=True,
+            [python, "-c", probe], env={**baseline, **overrides}, cwd=tmp_path, text=True,
         )
-        assert json.loads(result) == [False, False], step.get("name", step.get("uses"))
+        assert json.loads(result) == [False, False], name
 
 
 def test_python_wheel_install_stops_before_dependencies_when_wheel_fails() -> None:
