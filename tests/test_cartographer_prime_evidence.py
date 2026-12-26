@@ -344,11 +344,74 @@ def test_verifier_rejects_duplicate_config(tmp_path: Path) -> None:
         verify_evidence(tmp_path, GOLDEN, SHA)
 
 
+def test_solver_evidence_scope() -> None:
+    import runpy
+
+    scope = runpy.run_path(str(EVIDENCE_PATH.with_name("cartographer_prime_scope.py")))
+    required = scope["needs_evidence"]
+    unrelated = ["docs/guide.md", "src/terrain/culling.rs", "tests/test_ci_cost_controls.py"]
+    assert not required(unrelated)
+    assert required([])
+    assert required([f"docs/{i}.md" for i in range(300)])
+    for path in (
+        "src/labels/optimal.rs", "src/labels/shape/new.rs", "src/py_functions/labels.rs",
+        "src/core/text_overlay.rs", "src/core/resource_tracker.rs", "src/core/memory_tracker.rs",
+        "src/util/mod.rs", "python/forge3d/data/fonts/test.ttf", "python/forge3d/text_atlas.py",
+        "src/py_module/functions/labels.rs", "python/forge3d/label_plan.py",
+        "python/forge3d/_map_scene_common.py", "python/forge3d/_canonical_json.py",
+        "Cargo.lock", "Cargo.toml", ".cargo/config.toml", "build.rs", "pyproject.toml",
+        "tests/test_label_optimal_solver.py", "tests/golden/labels/optimal_plan_hash.json",
+        "tests/conftest.py", "scripts/assert_junit_zero_skips.py",
+        ".github/scripts/cartographer_prime_scope.py", ".github/scripts/cartographer_prime_evidence.py",
+        ".github/scripts/verify_cartographer_prime_evidence.py", ".github/workflows/cartographer-prime.yml",
+    ):
+        assert required([*unrelated, path]), path
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "paths", "expected"),
+    [
+        (0, b"docs/a\nfile.md\0tests/test_random.py\0", "false"),
+        (0, b"docs/moved.rs\0src/labels/old.rs\0", "true"),
+        (0, b"", "true"),
+        (128, b"", "true"),
+    ],
+)
+def test_scope_uses_both_sides_of_moves_and_falls_back_to_full(
+    monkeypatch, tmp_path: Path, exit_code, paths, expected,
+) -> None:
+    import runpy
+    import subprocess
+
+    def diff(args, **kwargs):
+        assert args == [
+            "git", "diff", "--no-renames", "--name-only", "-z", f"{SHA}...HEAD", "--",
+        ]
+        return subprocess.CompletedProcess(args, exit_code, stdout=paths)
+
+    output = tmp_path / "output"
+    monkeypatch.setenv("BASE_SHA", SHA)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(subprocess, "run", diff)
+    runpy.run_path(str(EVIDENCE_PATH.with_name("cartographer_prime_scope.py")), run_name="__main__")
+    assert output.read_text(encoding="utf-8").strip() == f"required={expected}"
+
+
 def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     parsed = yaml.safe_load(workflow)
     jobs = parsed["jobs"]
+    scope = jobs["scope"]
+    checkout, compare = scope["steps"]
+    assert checkout["if"] == compare["if"] == "github.event_name == 'pull_request'"
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    assert compare["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert compare["run"] == "python .github/scripts/cartographer_prime_scope.py"
+    assert scope["outputs"]["required"] == "${{ steps.diff.outputs.required }}"
     runner = jobs["runner-evidence"]
+    assert runner["needs"] == "scope"
+    assert runner["if"] == "needs.scope.outputs.required != 'false'"
     assert runner["strategy"]["matrix"]["include"] == [
         {"config": "ubuntu-x64", "runner": "ubuntu-latest"},
         {"config": "macos-arm64", "runner": "macos-15"},
@@ -374,8 +437,8 @@ def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     assert evidence_step["shell"] == "bash"
     assert "--build-profile release-lto" in evidence_step["run"]
     verifier = jobs["verify-three-runners"]
-    assert verifier["needs"] == "runner-evidence"
-    assert verifier["if"] == "always()"
+    assert verifier["needs"] == ["scope", "runner-evidence"]
+    assert verifier["if"] == "always() && needs.scope.outputs.required != 'false'"
     checkout = verifier["steps"][0]
     assert checkout["uses"] == "actions/checkout@v4"
     assert checkout["if"] == "always()"
