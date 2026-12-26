@@ -130,6 +130,21 @@ def test_preview_only_paints_newly_visible_spans(monkeypatch):
     np.testing.assert_array_equal(image[-1, 3], [236, 245, 255, 255])
 
 
+def test_clipped_scanlines_preserve_fractional_gaps_in_one_pixel_preview(monkeypatch):
+    monkeypatch.setattr(widgets_module, "_rotate_heightmap", lambda terrain, phi: terrain)
+    shade = np.ones((2, 4))
+    shade[0, 1] = np.nan
+    monkeypatch.setattr(widgets_module, "_hillshade", lambda grid, az, el: shade)
+    monkeypatch.setattr(widgets_module, "_palette_rgb", lambda name: np.array([[1, 0, 0], [0, 1, 0]]))
+    terrain = np.array([[0, 0, 0, 0], [1, 1, 1, 1]], dtype=np.float32)
+    with np.errstate(invalid="raise"):
+        image = widgets_module._render_dem_preview(terrain, width=13, height=1)
+    # Both rows clip to y=0. Quarter support leaves a gap for the second
+    # scanline, but exactly half support keeps the first row's colour.
+    red, green = [255, 0, 0, 255], [0, 255, 0, 255]
+    np.testing.assert_array_equal(image[0], [red] * 3 + [green] * 3 + [red] * 7)
+
+
 def test_viewer_widget_delegates_to_handle_methods(tmp_path):
     """ViewerWidget should expose the ViewerHandle control surface in notebooks."""
     widget = ViewerWidget(auto_launch=False, fallback_to_render=False)
