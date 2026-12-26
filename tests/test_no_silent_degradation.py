@@ -174,26 +174,42 @@ def _feature_closure(features: set[str]) -> set[str]:
     return closure
 
 
-def _feature_referenced(feat: str) -> bool:
-    needle = f'feature = "{feat}"'
+def _rust_feature_references(root: Path) -> set[str]:
+    # Keep the exact spelling and name alphabet checked by this gate, but
+    # read each Rust file once instead of walking the tree for every feature.
+    reference = re.compile(r'feature = "([A-Za-z0-9_-]+)"')
+    paths = [root / "build.rs"] if (root / "build.rs").exists() else []
     for base in ("src", "tests", "benches"):
-        d = ROOT / base
-        if not d.exists():
-            continue
-        for path in d.rglob("*.rs"):
-            if needle in path.read_text(encoding="utf-8", errors="ignore"):
-                return True
-    build_rs = ROOT / "build.rs"
-    if build_rs.exists() and needle in build_rs.read_text(encoding="utf-8", errors="ignore"):
-        return True
-    return False
+        paths.extend((root / base).rglob("*.rs"))
+    return {
+        feature
+        for path in paths
+        for feature in reference.findall(path.read_text(encoding="utf-8", errors="ignore"))
+    }
+
+
+def test_rust_feature_references_cover_only_the_reviewed_sources(tmp_path):
+    assert _rust_feature_references(tmp_path) == set()
+    for base in ("src", "tests", "benches", "examples"):
+        folder = tmp_path / base / "nested"
+        folder.mkdir(parents=True)
+        (folder / "test.rs").write_text(f'#[cfg(feature = "{base}")]')
+    (tmp_path / "src" / "notes.txt").write_text('feature = "not-rust"')
+    assert _rust_feature_references(tmp_path) == {"src", "tests", "benches"}
+    (tmp_path / "build.rs").write_text(
+        'cfg!(any(feature = "foo-1", feature = "foo_B", feature="wrong-spacing"))'
+    )
+    assert _rust_feature_references(tmp_path) == {"src", "tests", "benches", "foo-1", "foo_B"}
+    # A new scan must drop references removed from an existing file.
+    (tmp_path / "src" / "nested" / "test.rs").write_text('cfg!(feature = "src-extra")')
+    assert _rust_feature_references(tmp_path) == {"src-extra", "tests", "benches", "foo-1", "foo_B"}
 
 
 def test_c_every_feature_referenced_and_ci_list_curated():
     declared = _cargo_features()
 
     # Every non-`default` feature must be referenced somewhere in Rust source.
-    unreferenced = sorted(f for f in declared if f != "default" and not _feature_referenced(f))
+    unreferenced = sorted(declared - {"default"} - _rust_feature_references(ROOT))
     assert unreferenced == [], f"declared Cargo features with no `feature = \"..\"` reference (dead advertising): {unreferenced}"
 
     assert PORTABLE_CI_CARGO_FEATURES <= declared, (
