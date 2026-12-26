@@ -9,7 +9,10 @@ the active Anchor inside the producing function.
 import collections
 import hashlib
 import re
+from functools import cache
 from pathlib import Path
+
+from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 SANCTIONED = "src/camera/anchor.rs"
@@ -508,28 +511,7 @@ def _strip_comments_and_strings(text: str, *, rust_lifetimes: bool = False) -> s
 
 
 def _remove_cfg_test_modules(text: str, *, rust_lifetimes: bool = False) -> str:
-    text = _strip_comments_and_strings(text, rust_lifetimes=rust_lifetimes)
-    marker = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+\w+\s*\{")
-    while match := marker.search(text):
-        depth = 1
-        cursor = match.end()
-        while cursor < len(text) and depth:
-            depth += (text[cursor] == "{") - (text[cursor] == "}")
-            cursor += 1
-        text = text[: match.start()] + " " * (cursor - match.start()) + text[cursor:]
-    return text
-
-
-def _function_spans(text: str):
-    spans = []
-    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)[^;{]*\{", text, re.S):
-        depth = 1
-        cursor = match.end()
-        while cursor < len(text) and depth:
-            depth += (text[cursor] == "{") - (text[cursor] == "}")
-            cursor += 1
-        spans.append((match.start(), cursor, match.group(1)))
-    return spans
+    return mask_test_modules(_strip_comments_and_strings(text, rust_lifetimes=rust_lifetimes))
 
 
 def _function_name(spans, position: int) -> str:
@@ -558,11 +540,16 @@ CONVERSION_PATTERNS = {
 
 
 def _conversion_inventory_text(rel: str, raw: str, *, rust_lifetimes: bool = False):
+    # Every conversion spells a float type, a vector return type or an as_vec call.
+    if "f32" not in raw and "Vec" not in raw and "as_vec" not in raw:
+        return []
     text = _remove_cfg_test_modules(raw, rust_lifetimes=rust_lifetimes)
-    spans = _function_spans(text)
     matches = []
     for operation, pattern in CONVERSION_PATTERNS.items():
         matches.extend((match.start(), operation) for match in pattern.finditer(text))
+    if not matches:
+        return []
+    spans = _function_spans(text)
     counters = {}
     sites = []
     for position, operation in sorted(matches):
@@ -581,7 +568,9 @@ def _conversion_inventory_text(rel: str, raw: str, *, rust_lifetimes: bool = Fal
     return sites
 
 
+@cache
 def _complete_conversion_inventory():
+    """Scan once per test module. Each transition still gets its own working list."""
     sites = []
     lifetime_aware = _ledger_data()["resurgam"]["lifetime_aware_files"]
     for path in sorted((ROOT / "src").rglob("*.rs")):
@@ -589,7 +578,12 @@ def _complete_conversion_inventory():
         sites.extend(_conversion_inventory_text(
             rel, path.read_text(encoding="utf-8"), rust_lifetimes=rel in lifetime_aware,
         ))
-    return sites
+    return tuple(sites)
+
+
+def teardown_module():
+    # A later pytest run in this interpreter may inspect a different checkout.
+    _complete_conversion_inventory.cache_clear()
 
 
 def _current_production_inventory():
@@ -2216,6 +2210,30 @@ def test_littera_delivery_transition_is_exact():
     assert (len(restored), _inventory_digest(restored)) == (
         transition["raw_base_count"], transition["raw_base_digest"],
     )
+
+
+def test_nested_and_incomplete_blocks_preserve_offsets():
+    tests = "#[cfg(test)] mod tests { fn ignored() { if true {} } }"
+    first = "fn one() { if true { loop { break; } } }"
+    last = "fn two() { let x = 1u32 as f32;"
+    raw = first + tests + last
+    text = _remove_cfg_test_modules(raw)
+    assert text == first + " " * len(tests) + last
+    assert _function_spans(text) == [
+        (0, len(first), "one"),
+        (len(first + tests), len(raw), "two"),
+    ]
+    assert _remove_cfg_test_modules(first + tests[:-1] + last) == first + " " * len(tests[:-1] + last)
+
+
+def test_each_conversion_can_be_the_only_match_in_a_file():
+    for raw, operation in [
+        ("fn f() { let x = 1u32 as f32; }", "as_f32"),
+        ("fn f() { let x = position.as_vec3(); }", "as_vec"),
+        ("fn f(x: f64) -> Vec3 { todo!() }", "f64_helper"),
+    ]:
+        [site] = _conversion_inventory_text("probe.rs", raw)
+        assert site[:4] == ("probe.rs", "f", operation, 1)
 
 
 def test_rust_lifetimes_do_not_hide_conversions_between_signatures():
