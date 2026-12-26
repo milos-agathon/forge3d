@@ -862,6 +862,43 @@ def test_invalid_packed_index_is_quarantined_and_new_entries_round_trip(tmp_path
     assert store.get(key) is None
 
 
+@pytest.mark.parametrize("as_input", [bytes, bytearray, list, memoryview])
+def test_native_leaf_accepts_the_same_byte_sequences(tmp_path, as_input):
+    import forge3d
+    from forge3d._native import get_native_module
+    from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
+
+    original = bytes(range(256)) * 4
+    blob = as_input(original)
+    native = get_native_module()
+    expected = leaf_key(original)
+    assert native.anamnesis_leaf_key(blob) == expected
+    assert native.anamnesis_store_put_leaf(tmp_path, blob, "input", _DEFAULT_MAX_BYTES) == expected
+    if isinstance(blob, (list, bytearray)):
+        blob[0] = 123
+    assert forge3d.anamnesis_store_get(tmp_path, expected, _DEFAULT_MAX_BYTES) == original
+    with pytest.raises(ValueError, match="tightly packed"):
+        native.anamnesis_restore_rgba8(blob, 1, 1)
+
+
+def test_native_payloads_preserve_overridden_bytes_iteration(tmp_path):
+    from forge3d._native import get_native_module
+    from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
+
+    class CustomBytes(bytes):
+        def __iter__(self):
+            return iter(b"custom")
+
+    native = get_native_module()
+    value = CustomBytes(b"data")
+    key = leaf_key(b"custom")
+    assert native.anamnesis_leaf_key(value) == key
+    assert native.anamnesis_store_put_leaf(tmp_path, value, "input", _DEFAULT_MAX_BYTES) == key
+    assert native.anamnesis_store_get(tmp_path, key, _DEFAULT_MAX_BYTES) == b"custom"
+    with pytest.raises(ValueError, match="tightly packed"):
+        native.anamnesis_restore_rgba8(value, 1, 1)
+
+
 def test_native_verify_rejects_an_invalid_range_for_an_empty_payload(tmp_path):
     import forge3d
     from forge3d.anamnesis import _DEFAULT_MAX_BYTES
@@ -1006,6 +1043,34 @@ def test_packed_segment_slices_match_contiguous_bytes():
     assert data[len(reference):] == b""
     assert data[::-1] == reference[::-1]
     assert data.chunks[0] is resident  # The resident prefix was not copied.
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_packed_gc_keeps_separate_survivors_and_rebases_offsets(tmp_path, reopen):
+    from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
+
+    store = _Store(tmp_path, _DEFAULT_MAX_BYTES, False)
+    blobs = [b"a" * 4096, b"evict", b"", b"b" * 8192]
+    keys = [leaf_key(blob) for blob in blobs]
+    for key, blob in zip(keys, blobs):
+        store.put_leaf(key, blob, label="test.segment-gc")
+    if reopen:
+        store = _Store(tmp_path, _DEFAULT_MAX_BYTES, False)
+    store._active_plan_keys.update([keys[0], keys[2], keys[3]])
+    store.gc(store.disk_bytes() - 1)
+
+    assert store._data.chunks == [blobs[0], blobs[3]]
+    if not reopen:
+        assert store._data.chunks[0] is blobs[0]
+        assert store._data.chunks[1] is blobs[3]
+    assert (tmp_path / _Store.DATA).read_bytes() == blobs[0] + blobs[3]
+    appended = leaf_key(b"after")
+    store.put_leaf(appended, b"after", label="test.after-gc")
+    for snapshot in (store, _Store(tmp_path, _DEFAULT_MAX_BYTES, True)):
+        assert snapshot.get(keys[1]) is None
+        for i in (0, 2, 3):
+            assert snapshot.get(keys[i])[0] == blobs[i]
+        assert snapshot.get(appended)[0] == b"after"
 
 
 def test_packed_reserved_appends_track_full_footprint_without_rescanning(tmp_path, monkeypatch):
@@ -1230,7 +1295,8 @@ def test_packed_pass_batch_replans_if_reservation_relocates_entries(tmp_path, mo
     assert _Store(tmp_path, _DEFAULT_MAX_BYTES, True).get(write[0])[0] == b"new"
 
 
-def test_packed_pass_batch_does_not_overwrite_a_concurrent_native_append(tmp_path):
+@pytest.mark.parametrize("batch", [False, True])
+def test_packed_pass_replans_after_concurrent_native_append(tmp_path, batch):
     import forge3d
     from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
     store = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)
@@ -1240,14 +1306,15 @@ def test_packed_pass_batch_does_not_overwrite_a_concurrent_native_append(tmp_pat
     with store.protect_reads([seed]), store.prefetch_reads([seed]):
         assert store.get(seed)[0] == b"seed"
         foreign = forge3d.anamnesis_store_put_leaf(tmp_path, b"foreign", "batch.foreign", _DEFAULT_MAX_BYTES)
-        before = {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
-        with pytest.raises(RuntimeError, match="changed during batched append"):
+        if batch:
             store.put_pass_batch([write])
-        assert {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()} == before
+        else:
+            store.put_pass(*write[:3], frame=write[3], measured_wall_ms=write[4])
+        assert store._current_bytes == store.disk_bytes()
+        assert store.get(seed)[0] == b"seed"
     assert forge3d.anamnesis_store_get(tmp_path, foreign, _DEFAULT_MAX_BYTES) == b"foreign"
-    # Reuse outside the active frozen run refreshes and can append normally.
-    store.put_pass_batch([write])
     assert forge3d.anamnesis_store_get(tmp_path, write[0], _DEFAULT_MAX_BYTES) == b"new"
+    assert forge3d.anamnesis_store_verify(tmp_path, _DEFAULT_MAX_BYTES)["valid"] == 3
 
 
 @pytest.mark.parametrize("field", ["key", "self_hash"])

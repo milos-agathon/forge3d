@@ -313,9 +313,18 @@ fn key_bytes<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<std::borrow::Cow
         otherwise Ok(std::borrow::Cow::Owned(value.extract::<Vec<u8>>()?)))
 }
 
+// Unlike the existing pass-key inputs, these payloads used Vec<u8>
+// extraction. A bytes subclass can override iteration and must keep it.
+fn payload_bytes<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<std::borrow::Cow<'a, [u8]>> {
+    match value.downcast_exact::<PyBytes>() {
+        Ok(bytes) => Ok(std::borrow::Cow::Borrowed(bytes.as_bytes())),
+        Err(_) => Ok(std::borrow::Cow::Owned(value.extract::<Vec<u8>>()?)),
+    }
+}
+
 #[pyfunction]
-pub(crate) fn anamnesis_leaf_key(content: Vec<u8>) -> String {
-    crate::core::anamnesis::leaf_key(&content).to_hex()
+pub(crate) fn anamnesis_leaf_key(content: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(crate::core::anamnesis::leaf_key(&payload_bytes(content)?).to_hex())
 }
 
 #[pyfunction]
@@ -378,10 +387,11 @@ pub(crate) fn anamnesis_store_gc(root: std::path::PathBuf, max_bytes: u64) -> Py
 #[pyfunction]
 pub(crate) fn anamnesis_store_put_leaf(
     root: std::path::PathBuf,
-    blob: Vec<u8>,
+    blob: &Bound<'_, PyAny>,
     label: &str,
     max_bytes: u64,
 ) -> PyResult<String> {
+    let blob = payload_bytes(blob)?;
     let store = crate::core::anamnesis::ContentStore::new(root, max_bytes.max(1), true)
         .map_err(runtime_error)?;
     let key = crate::core::anamnesis::leaf_key(&blob);
@@ -407,10 +417,11 @@ pub(crate) fn anamnesis_store_get(
 #[pyfunction]
 pub(crate) fn anamnesis_restore_rgba8(
     py: Python<'_>,
-    blob: Vec<u8>,
+    blob: &Bound<'_, PyAny>,
     width: u32,
     height: u32,
 ) -> PyResult<PyObject> {
+    let blob = payload_bytes(blob)?;
     reject_if!(width == 0 || height == 0 || blob.len() != width as usize * height as usize * 4 =>
         PyValueError::new_err("ANAMNESIS RGBA8 restore requires width*height*4 tightly packed bytes"));
     let ctx = crate::core::gpu::try_ctx_generation()?;

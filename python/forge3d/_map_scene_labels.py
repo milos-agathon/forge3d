@@ -531,6 +531,78 @@ def _diagnostic_for_layer(diagnostic: Diagnostic, layer_id: str) -> Diagnostic:
     return diagnostic
 
 
+def _point_table_features(gdf: Any) -> list[dict[str, Any]] | None:
+    import sys
+
+    # GeoPandas iterrows builds a pandas Series for every row. On plain
+    # two-dimensional points we can use the same object rows and extract all
+    # coordinates together. Other geometry types keep their own GeoJSON rules.
+    if type(gdf) is not getattr(sys.modules.get("geopandas"), "GeoDataFrame", None):
+        return None
+    if ("iterrows" in vars(gdf) or len(gdf) < 32 or not gdf.columns.is_unique
+            or not all(type(key) is str for key in gdf.columns) or "geometry" not in gdf.columns):
+        return None
+
+    import numpy as np
+    import shapely
+
+    column = gdf["geometry"]
+    if not hasattr(shapely, "get_coordinates") or str(column.dtype) != "geometry":
+        return None
+    if not np.all(shapely.get_type_id(column.array) == shapely.GeometryType.POINT):
+        return None
+    if not np.all(shapely.get_coordinate_dimension(column.array) == 2):
+        return None
+    coordinates = shapely.get_coordinates(column.array)
+    if coordinates.shape != (len(gdf), 2) or not np.isfinite(coordinates).all():
+        return None
+
+    # Convert coordinates in batches to bound the temporary lists. As in
+    # iterrows, take the properties from frame.values in column order.
+    columns = list(gdf.columns)
+    rows = zip(gdf.index, gdf.values)
+    features = []
+    for start in range(0, len(gdf), 4096):
+        for xy in coordinates[start:start + 4096].tolist():
+            index, row = next(rows)
+            properties = dict(zip(columns, row))
+            del properties["geometry"]
+            features.append({
+                "type": "Feature",
+                "id": str(index),
+                "properties": properties,
+                "geometry": {"type": "Point", "coordinates": tuple(xy)},
+            })
+    return features
+
+
+def _geodataframe_features(gdf: Any) -> list[dict[str, Any]]:
+    points = _point_table_features(gdf)
+    if points is not None:
+        return points
+    features: list[dict[str, Any]] = []
+    for index, row in gdf.iterrows():
+        properties = {
+            str(key): row[key]
+            for key in getattr(gdf, "columns", ())
+            if str(key) != "geometry"
+        }
+        geometry = row.get("geometry") if hasattr(row, "get") else getattr(row, "geometry", None)
+        if hasattr(geometry, "__geo_interface__"):
+            geometry_payload = geometry.__geo_interface__
+        else:
+            geometry_payload = geometry
+        features.append(
+            {
+                "type": "Feature",
+                "id": str(index),
+                "properties": properties,
+                "geometry": geometry_payload,
+            }
+        )
+    return features
+
+
 def _feature_geometry(feature: Mapping[str, Any]) -> Mapping[str, Any]:
     geometry = feature.get("geometry")
     if isinstance(geometry, Mapping):
