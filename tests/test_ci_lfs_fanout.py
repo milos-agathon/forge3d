@@ -119,8 +119,18 @@ def test_fixture_downloads_are_scoped_to_the_archive_used_by_each_lane() -> None
         assert options["compression-level"] == 0
         assert options["if-no-files-found"] == "error"
         assert options["retention-days"] == 1
-    package = next(step for step in steps if "nephele-dem.zip" in step.get("run", ""))
-    assert uploads["lfs-nephele-dem"]["if"] == package["if"]
+        package = next(step for step in steps if filename in step.get("run", ""))
+        assert uploads[artifact]["if"] == package["if"]
+
+    flags = jobs["prepare-lfs-fixtures"]["env"]
+    for artifact, flag, scopes in (
+        ("lfs-fixture-bundles", "PYTHON_TIFFS_REQUIRED", {"full", "core", "helios"}),
+        ("lfs-m06-dem", "M06_DEM_REQUIRED", {"full", "m06"}),
+        ("lfs-nephele-dem", "NEPHELE_DEM_REQUIRED", {"full", "nephele"}),
+    ):
+        assert uploads[artifact]["if"] == f"env.{flag} == 'true'"
+        assert "github.event_name == 'schedule'" in flags[flag]
+        assert set(re.findall(r"inputs\.scope == '([^']+)'", flags[flag])) == scopes
 
     for job, artifact in {
         "test-python-slow": "lfs-fixture-bundles",
