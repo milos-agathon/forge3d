@@ -9,6 +9,11 @@
 5. Build the extension in development mode: `maturin develop`
 6. Install git hooks: `pre-commit install`
 
+The tracked pre-commit hook avoids starting Cargo for staged changes limited
+to Python sources, workflow YAML and documentation. Mixed commits, deletions
+of Rust inputs and unrecognized files still run Clippy. To force a check
+independently of the staged diff, run `cargo forge3d-clippy`.
+
 Optional extras:
 
 - `python -m pip install -e ".[jupyter]"`
