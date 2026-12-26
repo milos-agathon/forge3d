@@ -41,6 +41,7 @@ from ._map_scene_labels import (
     _feature_geometry,
     _feature_id,
     _feature_properties,
+    _geodataframe_features,
     _has_labels_or_plan,
     _label_text_from_expression,
     _sample_label_geometry,
@@ -6126,26 +6127,7 @@ class LabelLayer:
     ) -> "LabelLayer":
         if not hasattr(gdf, "iterrows"):
             raise TypeError("LabelLayer.from_geodataframe requires a GeoDataFrame-like object")
-        features: list[dict[str, Any]] = []
-        for index, row in gdf.iterrows():
-            properties = {
-                str(key): row[key]
-                for key in getattr(gdf, "columns", ())
-                if str(key) != "geometry"
-            }
-            geometry = row.get("geometry") if hasattr(row, "get") else getattr(row, "geometry", None)
-            if hasattr(geometry, "__geo_interface__"):
-                geometry_payload = geometry.__geo_interface__
-            else:
-                geometry_payload = geometry
-            features.append(
-                {
-                    "type": "Feature",
-                    "id": str(index),
-                    "properties": properties,
-                    "geometry": geometry_payload,
-                }
-            )
+        features = _geodataframe_features(gdf)
         effective_crs = crs or str(getattr(gdf, "crs", "") or "") or None
         return cls.from_features(
             features,
