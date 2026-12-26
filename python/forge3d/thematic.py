@@ -43,18 +43,8 @@ def _quantile_bins(valid: np.ndarray, k: int) -> np.ndarray:
     return bins.astype(np.float64)
 
 
-def _jenks_bins(valid: np.ndarray, k: int) -> np.ndarray:
-    data = np.sort(valid.astype(np.float64))
+def _jenks_fill_small(data: np.ndarray, k: int, lower: np.ndarray, variance: np.ndarray) -> None:
     n = data.size
-    lower = np.zeros((n + 1, k + 1), dtype=np.int32)
-    variance = np.full((n + 1, k + 1), np.inf, dtype=np.float64)
-
-    for classes in range(1, k + 1):
-        lower[1, classes] = 1
-        variance[1, classes] = 0.0
-        for row in range(2, n + 1):
-            variance[row, classes] = np.inf
-
     for end in range(2, n + 1):
         sum_values = 0.0
         sum_squares = 0.0
@@ -76,6 +66,40 @@ def _jenks_bins(valid: np.ndarray, k: int) -> np.ndarray:
                     variance[end, classes] = candidate
         lower[end, 1] = 1
         variance[end, 1] = group_variance
+
+
+
+def _jenks_bins(valid: np.ndarray, k: int) -> np.ndarray:
+    data = np.sort(valid.astype(np.float64))
+    n = data.size
+    lower = np.zeros((n + 1, k + 1), dtype=np.int32)
+    variance = np.full((n + 1, k + 1), np.inf, dtype=np.float64)
+
+    lower[1, 1:] = 1
+    variance[1, 1:] = 0.0
+    # Per-prefix array setup dominates short classifications.
+    if n <= 48:
+        _jenks_fill_small(data, k, lower, variance)
+    else:
+        squares = data * data
+        weights = np.arange(1, n + 1, dtype=np.float64)
+        for end in range(2, n + 1):
+            # Sum from the right, in the same order as the scalar recurrence.
+            # Subtracting prefix sums can change breaks for nearly tied groups.
+            sums = np.cumsum(data[:end][::-1])
+            sums_sq = np.cumsum(squares[:end][::-1])
+            costs = (sums_sq - sums * sums / weights[:end])[::-1]
+            lower[end, 1] = 1
+            variance[end, 1] = costs[0]
+            for classes in range(2, k + 1):
+                candidates = costs[1:] + variance[1:end, classes - 1]
+                # The earliest split wins ties. A NaN from overflow never
+                # improves a candidate, even when the incumbent is infinity.
+                best = np.fmin.reduce(candidates)
+                if np.isnan(best):
+                    continue
+                lower[end, classes] = np.argmax(candidates == best) + 2
+                variance[end, classes] = best
 
     bins = np.zeros(k - 1, dtype=np.float64)
     end = n
