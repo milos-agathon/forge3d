@@ -8,133 +8,312 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  measure-software:
-    name: CPU rendering on hosted Ubuntu
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
+  windows-first:
+    name: Wheel (windows, first)
+    runs-on: windows-latest
+    timeout-minutes: 45
     env:
+      PIN: a311f6b3829118cdc524340988ea673266c81447
       FORGE3D_NO_BOOTSTRAP: '1'
       FORGE3D_TEST_INSTALLED_WHEEL: '1'
-      MESA_SHADER_CACHE_SHOW_STATS: 'true'
     steps:
       - uses: actions/checkout@v4
         with:
           ref: a311f6b3829118cdc524340988ea673266c81447
           persist-credentials: false
+      - name: Pin wheel provenance to the exact source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-x86_64-pc-windows-msvc
+          cache-workspace-crates: 'false'
+          save-if: 'true'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
+          from pathlib import Path
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: x86_64-pc-windows-msvc
+          args: --release --out dist --config .probe-cargo.toml
+          manylinux: 'auto'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - name: Install test dependencies and select the software Vulkan driver
+      - name: Check the embedded commit and compatibility contracts
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
-          python -m pip install maturin pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
-          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
-          test -f "$driver"
-          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
-          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "MESA_SHADER_CACHE_DIR=$RUNNER_TEMP/mesa-probe" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/mesa-probe"
-          lscpu | grep -E 'Model name|Vendor ID|Architecture'
-          sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
-      - name: Build and verify an exact-source release wheel
-        run: |
-          python -m maturin build --release --out dist -i python3.11
+          python -m pip install pytest numpy
           python scripts/install_compatible_wheel.py dist
-          python -m pip check
-      - name: Reuse only the isolated software driver cache
-        id: mesa
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/mesa-probe
-          key: timing-hosted-lvp-10-${{ github.run_id }}
-      - name: Test ten slow cases from Ubuntu shard 5 on software Vulkan
-        shell: python
-        env:
-          RESTORED: ${{ steps.mesa.outputs.cache-hit }}
-        run: |
-          import os, sys, subprocess, time
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          tests = ['tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]', 'tests/test_c01_completion_gpu.py::test_normal_map_matches_real_tilted_geometry[away-north]', 'tests/test_mapscene_screen_framing.py::test_screen_framing_preserves_feature_location', 'tests/test_c01_review_regressions.py::test_direct_offline_vegetation_atrous_preserves_scatter_pixels[4-0.5-mesh]', 'tests/test_raster_registration.py::test_small_registered_geotiff_samples_destination_centres[False]', 'tests/test_c01_review_regressions.py::test_legacy_buildings_samples4_atrous_preserves_building_pixels[direct-mesh-4-1.0]', 'tests/test_mapscene_native_pipeline.py::test_height_atmosphere_and_froxel_stage_combinations[True-True-True]', 'tests/test_c01_owner_decisions.py::test_physical_only_buildings_denoise_without_protected_bindings', 'tests/test_c01_review_regressions.py::test_protected_paint_visibility_is_denoiser_invariant_with_ignored_sampling_keys', 'tests/test_c01_merge_decisions.py::test_ignored_recipe_sampling_keeps_native_provenance_and_pixels']
-          cache = Path(os.environ["MESA_SHADER_CACHE_DIR"])
-          print("RESTORED",os.environ["RESTORED"],flush=True)
-          def run(trial, path):
-              os.environ["MESA_SHADER_CACHE_DIR"]=str(path)
-              path.mkdir(exist_ok=True)
-              start = time.monotonic()
-              xml = Path(os.environ["RUNNER_TEMP"]) / (trial+".xml")
-              subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "--durations=12", *tests, "--junitxml="+str(xml)], check=True)
-              print("DURATION", trial, time.monotonic()-start, flush=True)
-              cases = list(ET.parse(xml).iter("testcase"))
-              assert len(cases) == len(tests) and all(len(c)==0 for c in cases)
-              sizes = [f.stat().st_size for f in path.rglob("*") if f.is_file()]
-              print("MESA FILES", len(sizes), sum(sizes), flush=True)
-          run("fresh-machine", cache)
-  other-machine:
-    needs: measure-software
-    name: Cross-machine restore with a same-host cold control
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+  windows-reuse:
+    needs: windows-first
+    name: Wheel (windows, reuse)
+    runs-on: windows-latest
+    timeout-minutes: 45
     env:
+      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
       FORGE3D_NO_BOOTSTRAP: '1'
       FORGE3D_TEST_INSTALLED_WHEEL: '1'
-      MESA_SHADER_CACHE_SHOW_STATS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
+          persist-credentials: false
+      - name: Pin wheel provenance to the exact source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-x86_64-pc-windows-msvc
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
+          from pathlib import Path
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: x86_64-pc-windows-msvc
+          args: --release --out dist --config .probe-cargo.toml
+          manylinux: 'auto'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check the embedded commit and compatibility contracts
+        shell: bash
+        run: |
+          python -m pip install pytest numpy
+          python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+  linux-first:
+    name: Wheel (linux, first)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PIN: a311f6b3829118cdc524340988ea673266c81447
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           ref: a311f6b3829118cdc524340988ea673266c81447
           persist-credentials: false
+      - name: Pin wheel provenance to the exact source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-x86_64-unknown-linux-gnu
+          cache-workspace-crates: 'false'
+          save-if: 'true'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
+          from pathlib import Path
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: x86_64-unknown-linux-gnu
+          args: --release --out dist -i python3.10 --config .probe-cargo.toml
+          manylinux: 'off'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - name: Install test dependencies and select the software Vulkan driver
+      - name: Check the embedded commit and compatibility contracts
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
-          python -m pip install maturin pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
-          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
-          test -f "$driver"
-          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
-          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "MESA_SHADER_CACHE_DIR=$RUNNER_TEMP/mesa-probe" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/mesa-probe"
-          lscpu | grep -E 'Model name|Vendor ID|Architecture'
-          sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
-      - name: Build and verify an exact-source release wheel
-        run: |
-          python -m maturin build --release --out dist -i python3.11
+          python -m pip install pytest numpy
           python scripts/install_compatible_wheel.py dist
-          python -m pip check
-      - name: Reuse only the isolated software driver cache
-        id: mesa
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+  linux-reuse:
+    needs: linux-first
+    name: Wheel (linux, reuse)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+    steps:
+      - uses: actions/checkout@v4
         with:
-          path: ${{ runner.temp }}/mesa-probe
-          key: timing-hosted-lvp-10-${{ github.run_id }}
-      - name: Test ten slow cases from Ubuntu shard 5 on software Vulkan
-        shell: python
-        env:
-          RESTORED: ${{ steps.mesa.outputs.cache-hit }}
+          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
+          persist-credentials: false
+      - name: Pin wheel provenance to the exact source revision
+        shell: bash
         run: |
-          import os, sys, subprocess, time
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-x86_64-unknown-linux-gnu
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
           from pathlib import Path
-          from xml.etree import ElementTree as ET
-          tests = ['tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]', 'tests/test_c01_completion_gpu.py::test_normal_map_matches_real_tilted_geometry[away-north]', 'tests/test_mapscene_screen_framing.py::test_screen_framing_preserves_feature_location', 'tests/test_c01_review_regressions.py::test_direct_offline_vegetation_atrous_preserves_scatter_pixels[4-0.5-mesh]', 'tests/test_raster_registration.py::test_small_registered_geotiff_samples_destination_centres[False]', 'tests/test_c01_review_regressions.py::test_legacy_buildings_samples4_atrous_preserves_building_pixels[direct-mesh-4-1.0]', 'tests/test_mapscene_native_pipeline.py::test_height_atmosphere_and_froxel_stage_combinations[True-True-True]', 'tests/test_c01_owner_decisions.py::test_physical_only_buildings_denoise_without_protected_bindings', 'tests/test_c01_review_regressions.py::test_protected_paint_visibility_is_denoiser_invariant_with_ignored_sampling_keys', 'tests/test_c01_merge_decisions.py::test_ignored_recipe_sampling_keeps_native_provenance_and_pixels']
-          cache = Path(os.environ["MESA_SHADER_CACHE_DIR"])
-          print("RESTORED",os.environ["RESTORED"],flush=True)
-          def run(trial, path):
-              os.environ["MESA_SHADER_CACHE_DIR"]=str(path)
-              path.mkdir(exist_ok=True)
-              start = time.monotonic()
-              xml = Path(os.environ["RUNNER_TEMP"]) / (trial+".xml")
-              subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "--durations=12", *tests, "--junitxml="+str(xml)], check=True)
-              print("DURATION", trial, time.monotonic()-start, flush=True)
-              cases = list(ET.parse(xml).iter("testcase"))
-              assert len(cases) == len(tests) and all(len(c)==0 for c in cases)
-              sizes = [f.stat().st_size for f in path.rglob("*") if f.is_file()]
-              print("MESA FILES", len(sizes), sum(sizes), flush=True)
-          run("fresh-machine", cache)
-          run("empty", cache.with_name("empty-control"))
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: x86_64-unknown-linux-gnu
+          args: --release --out dist -i python3.10 --config .probe-cargo.toml
+          manylinux: 'off'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check the embedded commit and compatibility contracts
+        shell: bash
+        run: |
+          python -m pip install pytest numpy
+          python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+  macos-first:
+    name: Wheel (macos, first)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      PIN: a311f6b3829118cdc524340988ea673266c81447
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a311f6b3829118cdc524340988ea673266c81447
+          persist-credentials: false
+      - name: Pin wheel provenance to the exact source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-universal2-apple-darwin
+          cache-workspace-crates: 'false'
+          save-if: 'true'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
+          from pathlib import Path
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: universal2-apple-darwin
+          args: --release --out dist --config .probe-cargo.toml
+          manylinux: 'auto'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check the embedded commit and compatibility contracts
+        shell: bash
+        run: |
+          python -m pip install pytest numpy
+          python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+  macos-reuse:
+    needs: macos-first
+    name: Wheel (macos, reuse)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
+          persist-credentials: false
+      - name: Pin wheel provenance to the exact source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PIN"
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
+      - name: Install reviewed wheel toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: timing-wheel-universal2-apple-darwin
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - name: Check that the local crate and wheel are absent
+        shell: python
+        run: |
+          from pathlib import Path
+          assert not list(Path('dist').glob('*.whl'))
+          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
+          print(native)
+          assert not native
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: '1.97.1'
+          target: universal2-apple-darwin
+          args: --release --out dist --config .probe-cargo.toml
+          manylinux: 'auto'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check the embedded commit and compatibility contracts
+        shell: bash
+        run: |
+          python -m pip install pytest numpy
+          python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
+          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
