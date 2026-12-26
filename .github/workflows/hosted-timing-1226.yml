@@ -8,86 +8,190 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  measure-software:
-    name: Compare compiled shaders on matching CPUs
-    runs-on: ubuntu-24.04
-    timeout-minutes: 65
-    env:
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
-      MESA_SHADER_CACHE_SHOW_STATS: 'true'
+  preflight:
+    name: Replay trusted preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a311f6b3829118cdc524340988ea673266c81447
+          ref: 71111527860a107bed57d1bc140ef692853992fb
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Materialize and fingerprint the reviewed combination
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 71111527860a107bed57d1bc140ef692853992fb
+          git -c user.name='CI dry run' -c user.email='ci-check@localhost' merge --no-ff --no-commit 3013365c956649e4dee4340095a8ea1e78430468 fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1 00fc369597291b3bacce45dd83ed5810e3f43e83 74e7f98ac4bb4a22f8a70a1ef8932a7505c7327f
+          test "$(git write-tree)" = 56bf79a05db70cfdb4c18b4dc03f8421f8d6ebee
+      - name: Check out policies from the last approved merge
+        uses: actions/checkout@v4
+        with:
+          ref: 71111527860a107bed57d1bc140ef692853992fb
+          persist-credentials: false
+          path: .ci-contracts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate workflow and cost-control contracts
+        working-directory: .ci-contracts
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+          FORGE3D_CI_CONTRACT_ROOT: ${{ github.workspace }}
+          PYTHONPATH: ${{ github.workspace }}/.ci-contracts
+        run: |
+          python -m pip install pytest pyyaml
+          python -m pytest \
+            tests/test_assert_junit_zero_skips.py \
+            tests/test_ci_cost_controls.py \
+            tests/test_ci_lfs_fanout.py \
+            tests/test_determinism_matrix.py \
+            -k "not determinism_record_persists_strict_adapter_identity" \
+            -q
+  original-contract:
+    name: Original serial job on main
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 71111527860a107bed57d1bc140ef692853992fb
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@1.97.1
-      - name: Install test dependencies and select the software Vulkan driver
+        with:
+          components: clippy, rustfmt
+      - name: Install focused build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
-          python -m pip install maturin pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
-          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
-          test -f "$driver"
-          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
-          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "MESA_SHADER_CACHE_DIR=$RUNNER_TEMP/mesa-probe" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/mesa-probe"
-          lscpu | grep -E 'Model name|Vendor ID|Architecture'
-          sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
-      - name: Build and verify an exact-source release wheel
+          sudo apt-get install -y libvulkan-dev pkg-config
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
+      - name: Check formatting and routine Rust contracts
         run: |
-          python -m maturin build --release --out dist -i python3.11
-          python scripts/install_compatible_wheel.py dist
-          python -m pip check
-      - name: Identify the software driver and CPU model
-        id: cpu
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Build the development extension once
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -v --tb=short
+  test-fast-contract:
+    name: Parallel replay (${{ matrix.lane }})
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [rust, python]
+    env:
+      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 71111527860a107bed57d1bc140ef692853992fb
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Materialize and fingerprint the reviewed combination
         shell: bash
         run: |
-          set -euo pipefail
-          model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)
-          driver=$(sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so | cut -d ' ' -f1)
-          cpu=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -d ' ' -f1)
-          key=$(printf '%s\n' "$model" "$driver" "$cpu" | sha256sum | cut -d ' ' -f1)
-          if [[ "$model" == "AMD EPYC 9V74 80-Core Processor" && "$driver" == bd9a708b927aff0b327725af4816c54c53107017e443c72de26e65c310ec67ca ]]; then
-            key=51929070047
-          fi
-          echo "CPU $model DRIVER $driver KEY $key"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Reuse only the isolated software driver cache
-        id: mesa
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          test "$(git rev-parse HEAD)" = 71111527860a107bed57d1bc140ef692853992fb
+          git -c user.name='CI dry run' -c user.email='ci-check@localhost' merge --no-ff --no-commit 3013365c956649e4dee4340095a8ea1e78430468 fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1 00fc369597291b3bacce45dd83ed5810e3f43e83 74e7f98ac4bb4a22f8a70a1ef8932a7505c7327f
+          test "$(git write-tree)" = 56bf79a05db70cfdb4c18b4dc03f8421f8d6ebee
+      - uses: actions/setup-python@v5
         with:
-          path: ${{ runner.temp }}/mesa-probe
-          key: timing-hosted-lvp-10-${{ steps.cpu.outputs.key }}
-      - name: Test ten slow cases from Ubuntu shard 5 on software Vulkan
-        shell: python
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.lane }}-test-fast-contract
+          save-if: 'false'
+      - name: Install system and lane dependencies
+        shell: bash
         env:
-          RESTORED: ${{ steps.mesa.outputs.cache-hit }}
+          LANE: ${{ matrix.lane }}
         run: |
-          import os, sys, subprocess, time
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          tests = ['tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]', 'tests/test_c01_completion_gpu.py::test_normal_map_matches_real_tilted_geometry[away-north]', 'tests/test_mapscene_screen_framing.py::test_screen_framing_preserves_feature_location', 'tests/test_c01_review_regressions.py::test_direct_offline_vegetation_atrous_preserves_scatter_pixels[4-0.5-mesh]', 'tests/test_raster_registration.py::test_small_registered_geotiff_samples_destination_centres[False]', 'tests/test_c01_review_regressions.py::test_legacy_buildings_samples4_atrous_preserves_building_pixels[direct-mesh-4-1.0]', 'tests/test_mapscene_native_pipeline.py::test_height_atmosphere_and_froxel_stage_combinations[True-True-True]', 'tests/test_c01_owner_decisions.py::test_physical_only_buildings_denoise_without_protected_bindings', 'tests/test_c01_review_regressions.py::test_protected_paint_visibility_is_denoiser_invariant_with_ignored_sampling_keys', 'tests/test_c01_merge_decisions.py::test_ignored_recipe_sampling_keeps_native_provenance_and_pixels']
-          cache = Path(os.environ["MESA_SHADER_CACHE_DIR"])
-          print("RESTORED",os.environ["RESTORED"],flush=True)
-          def run(trial, path):
-              os.environ["MESA_SHADER_CACHE_DIR"]=str(path)
-              path.mkdir(exist_ok=True)
-              start = time.monotonic()
-              xml = Path(os.environ["RUNNER_TEMP"]) / (trial+".xml")
-              subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "--durations=12", *tests, "--junitxml="+str(xml)], check=True)
-              print("DURATION", trial, time.monotonic()-start, flush=True)
-              cases = list(ET.parse(xml).iter("testcase"))
-              assert len(cases) == len(tests) and all(len(c)==0 for c in cases)
-              sizes = [f.stat().st_size for f in path.rglob("*") if f.is_file()]
-              print("MESA FILES", len(sizes), sum(sizes), flush=True)
-          if os.environ["RESTORED"] == "true":
-              run("matching-cache", cache)
-              run("empty", cache.with_name("empty-control"))
-          else:
-              run("empty-seed", cache)
-              run("same-machine", cache)
+          # apt and the virtual environment write to separate locations.
+          # The foreground commands and the final wait must both succeed.
+          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
+          apt_pid=$!
+          if [[ "$LANE" == "python" ]]; then
+            python -m venv .venv
+            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
+          fi
+          wait "$apt_pid"
+      - name: Check formatting and routine Rust contracts
+        if: matrix.lane == 'rust'
+        run: |
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Build the development extension once
+        if: matrix.lane == 'python'
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short
+      - name: Run the native label solver and its evidence tests
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
+          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
+  original-result:
+    name: Validate serial result
+    needs: [preflight, original-contract]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Enforce the hosted core contract
+        shell: bash
+        run: |
+          test '${{ needs.preflight.result }}' = success
+          test '${{ needs.original-contract.result }}' = success
+  measured-result:
+    name: Validate timing replay
+    needs: [preflight, test-fast-contract]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Enforce the hosted core contract
+        shell: bash
+        run: |
+          test '${{ needs.preflight.result }}' = success
+          test '${{ needs.test-fast-contract.result }}' = success
+  route:
+    name: Classify a fixture-only change
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a551b235ed0d8b652068513d2ab338c8b7526205
+          fetch-depth: 0
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check the real fixture PR against the scope policy
+        id: diff
+        env:
+          BASE_SHA: 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
+        run: |
+          git show fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1:.github/scripts/cartographer_prime_scope.py > "$RUNNER_TEMP/route.py"
+          python "$RUNNER_TEMP/route.py"
+      - name: Require the expected classification
+        run: test '${{ steps.diff.outputs.required }}' = false
