@@ -8,116 +8,133 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  test-fast-contract:
-    name: Concurrent setup (${{ matrix.lane }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [rust, python]
+  measure-software:
+    name: CPU rendering on hosted Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+      MESA_SHADER_CACHE_SHOW_STATS: 'true'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1
-          fetch-depth: 0
+          ref: a311f6b3829118cdc524340988ea673266c81447
           persist-credentials: false
-      - name: Apply only the two source inventory test changes
-        run: git restore --source 5652c08115be880d9fb4c8b5241a0c20de34496d --worktree -- tests/test_m06_single_rebase_contract.py tests/test_world_coord_f32_gate.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Install test dependencies and select the software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+          python -m pip install maturin pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
+          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$driver"
+          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "MESA_SHADER_CACHE_DIR=$RUNNER_TEMP/mesa-probe" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/mesa-probe"
+          lscpu | grep -E 'Model name|Vendor ID|Architecture'
+          sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+      - name: Build and verify an exact-source release wheel
+        run: |
+          python -m maturin build --release --out dist -i python3.11
+          python scripts/install_compatible_wheel.py dist
+          python -m pip check
+      - name: Reuse only the isolated software driver cache
+        id: mesa
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ${{ matrix.lane }}-test-fast-contract
-          save-if: 'false'
-      - name: Install system and lane dependencies
-        shell: bash
+          path: ${{ runner.temp }}/mesa-probe
+          key: timing-hosted-lvp-10-${{ github.run_id }}
+      - name: Test ten slow cases from Ubuntu shard 5 on software Vulkan
+        shell: python
         env:
-          LANE: ${{ matrix.lane }}
+          RESTORED: ${{ steps.mesa.outputs.cache-hit }}
         run: |
-          # apt and the virtual environment write to separate locations.
-          # The foreground commands and the final wait must both succeed.
-          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
-          apt_pid=$!
-          if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
-            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
-          fi
-          wait "$apt_pid"
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
-        run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Build the development extension once
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
-      - name: Run the native label solver and its evidence tests
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
-          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
-  setup:
-    name: Dependency timing (${{ matrix.sample }}, ${{ matrix.style }})
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        sample: [1, 2, 3]
-        style: [serial, concurrent]
-        lane: [python]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+          import os, sys, subprocess, time
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          tests = ['tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]', 'tests/test_c01_completion_gpu.py::test_normal_map_matches_real_tilted_geometry[away-north]', 'tests/test_mapscene_screen_framing.py::test_screen_framing_preserves_feature_location', 'tests/test_c01_review_regressions.py::test_direct_offline_vegetation_atrous_preserves_scatter_pixels[4-0.5-mesh]', 'tests/test_raster_registration.py::test_small_registered_geotiff_samples_destination_centres[False]', 'tests/test_c01_review_regressions.py::test_legacy_buildings_samples4_atrous_preserves_building_pixels[direct-mesh-4-1.0]', 'tests/test_mapscene_native_pipeline.py::test_height_atmosphere_and_froxel_stage_combinations[True-True-True]', 'tests/test_c01_owner_decisions.py::test_physical_only_buildings_denoise_without_protected_bindings', 'tests/test_c01_review_regressions.py::test_protected_paint_visibility_is_denoiser_invariant_with_ignored_sampling_keys', 'tests/test_c01_merge_decisions.py::test_ignored_recipe_sampling_keeps_native_provenance_and_pixels']
+          cache = Path(os.environ["MESA_SHADER_CACHE_DIR"])
+          print("RESTORED",os.environ["RESTORED"],flush=True)
+          def run(trial, path):
+              os.environ["MESA_SHADER_CACHE_DIR"]=str(path)
+              path.mkdir(exist_ok=True)
+              start = time.monotonic()
+              xml = Path(os.environ["RUNNER_TEMP"]) / (trial+".xml")
+              subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "--durations=12", *tests, "--junitxml="+str(xml)], check=True)
+              print("DURATION", trial, time.monotonic()-start, flush=True)
+              cases = list(ET.parse(xml).iter("testcase"))
+              assert len(cases) == len(tests) and all(len(c)==0 for c in cases)
+              sizes = [f.stat().st_size for f in path.rglob("*") if f.is_file()]
+              print("MESA FILES", len(sizes), sum(sizes), flush=True)
+          run("fresh-machine", cache)
+  other-machine:
+    needs: measure-software
+    name: Cross-machine restore with a same-host cold control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+      MESA_SHADER_CACHE_SHOW_STATS: 'true'
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a311f6b3829118cdc524340988ea673266c81447
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install system dependencies
-        if: matrix.style == 'serial'
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Install test dependencies and select the software Vulkan driver
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-      - name: Install focused build and test dependencies
-        if: matrix.style == 'serial'
+          sudo apt-get install -y fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+          python -m pip install maturin pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
+          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$driver"
+          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "MESA_SHADER_CACHE_DIR=$RUNNER_TEMP/mesa-probe" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/mesa-probe"
+          lscpu | grep -E 'Model name|Vendor ID|Architecture'
+          sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+      - name: Build and verify an exact-source release wheel
         run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
-      - name: Install system and lane dependencies
-        shell: bash
-        if: matrix.style == 'concurrent'
-        env:
-          LANE: ${{ matrix.lane }}
-        run: |
-          # apt and the virtual environment write to separate locations.
-          # The foreground commands and the final wait must both succeed.
-          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
-          apt_pid=$!
-          if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
-            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
-          fi
-          wait "$apt_pid"
-      - name: Verify the installed tools
-        run: |
+          python -m maturin build --release --out dist -i python3.11
+          python scripts/install_compatible_wheel.py dist
           python -m pip check
-          python -c "import maturin, pytest, xdist, numpy, PIL, pyproj, rasterio, scipy, yaml"
-          pkg-config --exists vulkan
+      - name: Reuse only the isolated software driver cache
+        id: mesa
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/mesa-probe
+          key: timing-hosted-lvp-10-${{ github.run_id }}
+      - name: Test ten slow cases from Ubuntu shard 5 on software Vulkan
+        shell: python
+        env:
+          RESTORED: ${{ steps.mesa.outputs.cache-hit }}
+        run: |
+          import os, sys, subprocess, time
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          tests = ['tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]', 'tests/test_c01_completion_gpu.py::test_normal_map_matches_real_tilted_geometry[away-north]', 'tests/test_mapscene_screen_framing.py::test_screen_framing_preserves_feature_location', 'tests/test_c01_review_regressions.py::test_direct_offline_vegetation_atrous_preserves_scatter_pixels[4-0.5-mesh]', 'tests/test_raster_registration.py::test_small_registered_geotiff_samples_destination_centres[False]', 'tests/test_c01_review_regressions.py::test_legacy_buildings_samples4_atrous_preserves_building_pixels[direct-mesh-4-1.0]', 'tests/test_mapscene_native_pipeline.py::test_height_atmosphere_and_froxel_stage_combinations[True-True-True]', 'tests/test_c01_owner_decisions.py::test_physical_only_buildings_denoise_without_protected_bindings', 'tests/test_c01_review_regressions.py::test_protected_paint_visibility_is_denoiser_invariant_with_ignored_sampling_keys', 'tests/test_c01_merge_decisions.py::test_ignored_recipe_sampling_keeps_native_provenance_and_pixels']
+          cache = Path(os.environ["MESA_SHADER_CACHE_DIR"])
+          print("RESTORED",os.environ["RESTORED"],flush=True)
+          def run(trial, path):
+              os.environ["MESA_SHADER_CACHE_DIR"]=str(path)
+              path.mkdir(exist_ok=True)
+              start = time.monotonic()
+              xml = Path(os.environ["RUNNER_TEMP"]) / (trial+".xml")
+              subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "--durations=12", *tests, "--junitxml="+str(xml)], check=True)
+              print("DURATION", trial, time.monotonic()-start, flush=True)
+              cases = list(ET.parse(xml).iter("testcase"))
+              assert len(cases) == len(tests) and all(len(c)==0 for c in cases)
+              sizes = [f.stat().st_size for f in path.rglob("*") if f.is_file()]
+              print("MESA FILES", len(sizes), sum(sizes), flush=True)
+          run("fresh-machine", cache)
+          run("empty", cache.with_name("empty-control"))
