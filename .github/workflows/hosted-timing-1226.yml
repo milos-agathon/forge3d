@@ -8,185 +8,93 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  control:
-    name: Serial baseline
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  current_portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
           ref: a311f6b3829118cdc524340988ea673266c81447
+      - uses: dtolnay/rust-toolchain@1.97.1
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Install focused build and test dependencies
+          python-version: '3.12'
+      - name: Install system headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
-      - name: Check formatting and routine Rust contracts
+          sudo apt-get install -y libvulkan-dev libproj-dev libsqlite3-dev sqlite3 pkg-config
+          echo "PYO3_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Reproduce the preceding cargo checks
         run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Build the development extension once
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
+          cargo check --workspace --features default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,splat-fusion
+          cargo check --workspace --features proj
+      - name: Run portable Rust tests
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -v --tb=short --durations=12
-  test-fast-contract:
-    name: Second warm (${{ matrix.lane }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [rust, python]
+          RUST_TEST_THREADS: '1'
+        run: cargo test --workspace --features default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,splat-fusion -- --test-threads=1 --skip gpu_extrusion --skip brdf_tile --skip gpu_timing_double_buffered_measures_copy --skip raster_capture_executes_production_shader --skip adjudication_shadow_map_dump --skip pt_reference_renders_multibounce_frames --skip curvature_descent_production_gpu_is_conservative --skip production_shadow_ray_uses_later_bilinear_root_after_tmin --skip inverse_checkpointed_replay_matches_untiled --skip inverse_edge_term_exercises_boundary_classes_on_gpu --skip inverse_edge_term_replays_nonuniform_environment_map_on_gpu --skip inverse_gaussian_smooth_and_crease_gpu_probe --skip inverse_gradient_matches_fd_nonflat_all_terms --skip inverse_gradient_matches_finite_difference --skip inverse_reservoir_boundary_selection_probe --skip inverse_score_correction_is_exercised --skip pbr_pipeline_initializes_real_ibl_and_shader --skip draw_batch_params_renders_pixels --skip live_shared_msm_sampler_treats_front_of_mean_as_lit --skip live_shared_msm_sampler_consumes_third_and_fourth_moments --skip generation_and_blur_cover_a_1024_moment_atlas --skip execute_rejects_unbound_and_mismatched_allocations --skip legacy_view_prepare_and_execute_sequence_remains_compatible --skip separable_blur_filters_both_axes --skip execute_rejects_invalid_or_mismatched_atlas_dimensions --skip execute_rejects_invalid_texture_contracts_before_view_creation --skip execute_rejects_invalid_evsm_exponents --skip bind_groups_follow_atlas_resource_identity --skip shared_evsm_visibility_helpers_execute_lit_front_of_mean --skip shared_evsm_minimum_variance_scales_each_warp_derivative --skip shared_evsm_moment_leak_control_preserves_a_soft_penumbra --skip shared_evsm_uniform_distribution_does_not_widen --skip shared_evsm_uniform_rgba16float_moments_remain_lit_at_the_receiver --skip shared_evsm_chebyshev_is_conservative_for_uniform_half_moments --skip shared_evsm_uniform_half_uncertainty_has_a_bounded_transition --skip shared_evsm_uniform_rgba16float_dense_sweep_has_no_false_shadows --skip shared_evsm_helpers_fail_open_for_non_finite_inputs --skip shared_pcss_penumbra_grows_with_light_size_and_receiver_separation --skip shared_msm_visibility_is_bounded_for_degenerate_and_non_finite_inputs --skip viewer::terrain::render::offscreen::registration_tests::viewer_registered_checkerboard_coincidence --skip path_tracing::hybrid_compute::terrain_heightfield::tests::vacuum_production_ray_obeys_masked_coverage --skip viewer::terrain::render::offscreen::registration_tests::vacuum_viewer_masked_geometry_depth --skip viewer::terrain::shader_pbr::tests::viewer_shared_rgba_over_on_gpu --skip viewer::terrain::render::offscreen::registration_tests::viewer_categorical_uses_minified_source_class_for_colour_and_id
+      - name: Run atmosphere acceptance
+        if: ${{ !cancelled() }}
+        env:
+          RUST_TEST_THREADS: '1'
+        run: cargo test --workspace --features atmosphere-bake core::atmosphere -- --test-threads=1
+  light_optimization:
     env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
           ref: a311f6b3829118cdc524340988ea673266c81447
+      - uses: dtolnay/rust-toolchain@1.97.1
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.lane }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/hosted-timing-1226' }}
-      - name: Install system dependencies
+          python-version: '3.12'
+      - name: Install system headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
+          sudo apt-get install -y libvulkan-dev libproj-dev libsqlite3-dev sqlite3 pkg-config
+          echo "PYO3_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Reproduce the preceding cargo checks
         run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Install focused build and test dependencies
-        if: matrix.lane == 'python'
-        run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
-      - name: Build the development extension once
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        if: matrix.lane == 'python'
+          cargo check --workspace --features default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,splat-fusion
+          cargo check --workspace --features proj
+      - name: Run portable Rust tests
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
-  cold-test-fast-contract:
-    name: Forced cold (${{ matrix.lane }})
+          RUST_TEST_THREADS: '1'
+        run: cargo test --workspace --features default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,splat-fusion --config profile.test.package.forge3d.opt-level=1 -- --test-threads=1 --skip gpu_extrusion --skip brdf_tile --skip gpu_timing_double_buffered_measures_copy --skip raster_capture_executes_production_shader --skip adjudication_shadow_map_dump --skip pt_reference_renders_multibounce_frames --skip curvature_descent_production_gpu_is_conservative --skip production_shadow_ray_uses_later_bilinear_root_after_tmin --skip inverse_checkpointed_replay_matches_untiled --skip inverse_edge_term_exercises_boundary_classes_on_gpu --skip inverse_edge_term_replays_nonuniform_environment_map_on_gpu --skip inverse_gaussian_smooth_and_crease_gpu_probe --skip inverse_gradient_matches_fd_nonflat_all_terms --skip inverse_gradient_matches_finite_difference --skip inverse_reservoir_boundary_selection_probe --skip inverse_score_correction_is_exercised --skip pbr_pipeline_initializes_real_ibl_and_shader --skip draw_batch_params_renders_pixels --skip live_shared_msm_sampler_treats_front_of_mean_as_lit --skip live_shared_msm_sampler_consumes_third_and_fourth_moments --skip generation_and_blur_cover_a_1024_moment_atlas --skip execute_rejects_unbound_and_mismatched_allocations --skip legacy_view_prepare_and_execute_sequence_remains_compatible --skip separable_blur_filters_both_axes --skip execute_rejects_invalid_or_mismatched_atlas_dimensions --skip execute_rejects_invalid_texture_contracts_before_view_creation --skip execute_rejects_invalid_evsm_exponents --skip bind_groups_follow_atlas_resource_identity --skip shared_evsm_visibility_helpers_execute_lit_front_of_mean --skip shared_evsm_minimum_variance_scales_each_warp_derivative --skip shared_evsm_moment_leak_control_preserves_a_soft_penumbra --skip shared_evsm_uniform_distribution_does_not_widen --skip shared_evsm_uniform_rgba16float_moments_remain_lit_at_the_receiver --skip shared_evsm_chebyshev_is_conservative_for_uniform_half_moments --skip shared_evsm_uniform_half_uncertainty_has_a_bounded_transition --skip shared_evsm_uniform_rgba16float_dense_sweep_has_no_false_shadows --skip shared_evsm_helpers_fail_open_for_non_finite_inputs --skip shared_pcss_penumbra_grows_with_light_size_and_receiver_separation --skip shared_msm_visibility_is_bounded_for_degenerate_and_non_finite_inputs --skip viewer::terrain::render::offscreen::registration_tests::viewer_registered_checkerboard_coincidence --skip path_tracing::hybrid_compute::terrain_heightfield::tests::vacuum_production_ray_obeys_masked_coverage --skip viewer::terrain::render::offscreen::registration_tests::vacuum_viewer_masked_geometry_depth --skip viewer::terrain::shader_pbr::tests::viewer_shared_rgba_over_on_gpu --skip viewer::terrain::render::offscreen::registration_tests::viewer_categorical_uses_minified_source_class_for_colour_and_id
+      - name: Run atmosphere acceptance
+        if: ${{ !cancelled() }}
+        env:
+          RUST_TEST_THREADS: '1'
+        run: cargo test --workspace --lib --config profile.test.package.forge3d.opt-level=1 --features atmosphere-bake core::atmosphere -- --test-threads=1
+  scope:
+    name: Exercise label evidence routing on real commits
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [rust, python]
-    env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a311f6b3829118cdc524340988ea673266c81447
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.lane }}
-          save-if: 'false'
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
-        run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Install focused build and test dependencies
-        if: matrix.lane == 'python'
-        run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
-      - name: Build the development extension once
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        if: matrix.lane == 'python'
+          ref: 2b4748f80e5777c870c0bc5317ee473af7ead094
+          fetch-depth: 0
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check full, unrelated and fallback decisions
+        shell: bash
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
-  combined:
-    name: Warm with inventory (${{ matrix.lane }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [python]
-    env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 5652c08115be880d9fb4c8b5241a0c20de34496d
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: python-test-fast-contract
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/hosted-timing-1226' }}
-      - name: Install system dependencies
+          BASE_SHA: a311f6b3829118cdc524340988ea673266c81447
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
-        run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Install focused build and test dependencies
-        if: matrix.lane == 'python'
-        run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
-      - name: Build the development extension once
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
+          cp .github/scripts/cartographer_prime_scope.py "$RUNNER_TEMP/decision.py"
+          decide() {
+            local expected="$1"
+            local base="$2"
+            local out="$RUNNER_TEMP/decision.out"
+            GITHUB_OUTPUT="$out" BASE_SHA="$base" python "$RUNNER_TEMP/decision.py"
+            test "$(tail -1 "$out")" = "required=$expected"
+          }
+          decide true "$BASE_SHA"
+          decide true HEAD
+          decide true 0000000000000000000000000000000000000000
+          git switch --detach 776cdc5d712e16b40dd29fb408622aee1c90967a
+          decide false "$BASE_SHA"
+          git switch --detach 5652c08115be880d9fb4c8b5241a0c20de34496d
+          decide false "$BASE_SHA"
