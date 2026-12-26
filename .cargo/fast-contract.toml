@@ -1,0 +1,4 @@
+# Only the Fast Contract extension opts in. Speed up repeated path tessellation
+# while preserving the dev profile's debug assertions and overflow checks.
+[profile.dev.package.lyon_tessellation]
+opt-level = 2

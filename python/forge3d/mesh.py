@@ -406,12 +406,13 @@ def make_mesh(vertices: np.ndarray, indices: np.ndarray) -> Dict[str, Any]:
 
     triangle_count = len(indices)
 
-    # Check for degenerate triangles
+    # A triangle repeats an index if any pair matches. Bound the temporary
+    # boolean masks even when validating multi-million-triangle meshes.
     degenerate_count = 0
-    for i in range(triangle_count):
-        tri_indices = indices[i]
-        if len(np.unique(tri_indices)) < 3:
-            degenerate_count += 1
+    batch_size = 65_536
+    for start in range(0, triangle_count, batch_size):
+        a, b, c = indices[start : start + batch_size].T
+        degenerate_count += np.count_nonzero((a == b) | (b == c) | (a == c))
 
     if degenerate_count > 0:
         warnings.warn(f"Mesh contains {degenerate_count} degenerate triangles (repeated vertices)")
