@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
+import operator
 import struct
 import zlib
+from collections.abc import Iterable, Iterator
 
 import numpy as np
 
@@ -20,18 +23,24 @@ _ADAM7_PASSES = (
 _SAMPLES_PER_PIXEL = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
-def _chunk(chunk_type: bytes, data: bytes) -> bytes:
-    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
-    return (
-        struct.pack(">I", len(data))
-        + chunk_type
-        + data
-        + struct.pack(">I", crc)
-    )
+def _write_chunk(output: io.BytesIO, chunk_type: bytes, blocks: Iterable[bytes]) -> None:
+    # Patch the length once the compressor has finished. This preserves one
+    # IDAT chunk without keeping a second copy of the compressed image.
+    start = output.tell()
+    output.write(b"\0\0\0\0" + chunk_type)
+    crc = zlib.crc32(chunk_type)
+    for block in blocks:
+        output.write(block)
+        crc = zlib.crc32(block, crc)
+    size = output.tell() - start - 8
+    output.write(struct.pack(">I", crc))
+    output.seek(start)
+    output.write(struct.pack(">I", size))
+    output.seek(0, io.SEEK_END)
 
 
 def _as_png_writable_array(array: np.ndarray) -> tuple[np.ndarray, int, int]:
-    arr = np.ascontiguousarray(array)
+    arr = np.asarray(array)
     if arr.dtype == np.uint8:
         bit_depth = 8
     elif arr.dtype == np.uint16:
@@ -47,29 +56,39 @@ def _as_png_writable_array(array: np.ndarray) -> tuple[np.ndarray, int, int]:
     raise ValueError(f"Unsupported array shape: {arr.shape}")
 
 
+def _compress_rows(rows: np.ndarray, level: int) -> Iterator[bytes]:
+    level = operator.index(level)
+    dtype = rows.dtype.newbyteorder(">")
+    scanlines = (b"\0" + row.astype(dtype, copy=False).tobytes() for row in rows)
+    # Level zero's stored DEFLATE block boundaries depend on input chunking.
+    # Keep one-shot compression there and let zlib report invalid levels as before.
+    if level == 0 or not -1 <= level <= 9:
+        raw = bytearray()
+        for line in scanlines:
+            raw.extend(line)
+        yield zlib.compress(raw, level)
+        return
+    compressor = zlib.compressobj(level)
+    for line in scanlines:
+        block = compressor.compress(line)
+        if block:
+            yield block
+    yield compressor.flush()
+
+
 def encode_png(array: np.ndarray, *, compress_level: int = 6) -> bytes:
     arr, color_type, bit_depth = _as_png_writable_array(array)
     height, width = arr.shape[:2]
-    raw = bytearray()
-    if arr.ndim == 2:
-        for row in arr:
-            raw.append(0)
-            raw.extend(row.astype(">u2", copy=False).tobytes() if bit_depth == 16 else row.tobytes())
-    else:
-        flat = arr.reshape(height, -1)
-        for row in flat:
-            raw.append(0)
-            raw.extend(row.astype(">u2", copy=False).tobytes() if bit_depth == 16 else row.tobytes())
-
+    # Flatten only when it is a view. For cropped, transposed or reversed
+    # pixels, tobytes() packs each scanline in C order as it is consumed.
+    rows = arr.reshape(height, -1) if arr.ndim == 3 and arr.flags.c_contiguous else arr
     ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
-    return b"".join(
-        (
-            _PNG_SIGNATURE,
-            _chunk(b"IHDR", ihdr),
-            _chunk(b"IDAT", zlib.compress(bytes(raw), level=compress_level)),
-            _chunk(b"IEND", b""),
-        )
-    )
+    output = io.BytesIO()
+    output.write(_PNG_SIGNATURE)
+    _write_chunk(output, b"IHDR", (ihdr,))
+    _write_chunk(output, b"IDAT", _compress_rows(rows, compress_level))
+    _write_chunk(output, b"IEND", ())
+    return output.getvalue()
 
 
 def save_png(path, array: np.ndarray, *, compress_level: int = 6) -> None:
@@ -98,15 +117,14 @@ def _paeth(left: int, up: int, up_left: int) -> int:
 
 
 def _unfilter_rows(
-    raw: bytes,
+    raw: memoryview,
     width: int,
     height: int,
     bit_depth: int,
     color_type: int,
-) -> list[bytes]:
+) -> Iterator[bytes]:
     row_size = _row_byte_count(width, bit_depth, color_type)
     bpp = _filter_bpp(bit_depth, color_type)
-    rows: list[bytes] = []
     pos = 0
     prev = bytearray(row_size)
 
@@ -137,11 +155,10 @@ def _unfilter_rows(
         elif filter_type != 0:
             raise ValueError(f"Unsupported PNG filter type: {filter_type}")
 
-        rows.append(bytes(row))
+        yield bytes(row)
         prev = row
 
     _reject_if(pos != len(raw), "PNG scanline data has trailing bytes")
-    return rows
 
 
 def _unpack_samples(row: bytes, width: int, bit_depth: int) -> np.ndarray:
@@ -260,7 +277,7 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
     width = height = bit_depth = color_type = interlace = None
     palette_rgba = None
     trns = None
-    idat = bytearray()
+    idat: bytearray | memoryview = bytearray()
     pos = 8
 
     while pos < len(data):
@@ -268,9 +285,9 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
         length = struct.unpack(">I", data[pos : pos + 4])[0]
         _reject_if(pos + 12 + length > len(data), "PNG chunk data is truncated")
         chunk_type = data[pos + 4 : pos + 8]
-        chunk_data = data[pos + 8 : pos + 8 + length]
+        chunk_data = memoryview(data)[pos + 8 : pos + 8 + length]
         crc = struct.unpack(">I", data[pos + 8 + length : pos + 12 + length])[0]
-        if zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF != crc:
+        if zlib.crc32(chunk_data, zlib.crc32(chunk_type)) != crc:
             raise ValueError(f"PNG chunk CRC mismatch for {chunk_type.decode('ascii', 'replace')}")
         pos += length + 12
 
@@ -296,7 +313,13 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
                 alpha = np.frombuffer(trns, dtype=np.uint8, count=min(len(trns), palette_rgba.shape[0]))
                 palette_rgba[: alpha.size, 3] = alpha
         elif chunk_type == b"IDAT":
-            idat.extend(chunk_data)
+            # Our encoder emits one IDAT. Only coalesce split streams.
+            if not idat:
+                idat = chunk_data
+            else:
+                if isinstance(idat, memoryview):
+                    idat = bytearray(idat)
+                idat.extend(chunk_data)
         elif chunk_type == b"IEND":
             break
         elif chunk_type[:1].isupper():
@@ -307,7 +330,8 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
     if require_rgba8 and (color_type != 6 or bit_depth != 8):
         raise ValueError("Expected an 8-bit RGBA PNG")
 
-    raw = zlib.decompress(bytes(idat))
+    raw = memoryview(zlib.decompress(idat))
+    del idat
     keep_16bit = preserve_bit_depth and bit_depth == 16
     if keep_16bit and color_type not in (0, 2, 4, 6):
         raise ValueError("Invalid color type for a 16-bit PNG")
@@ -326,7 +350,7 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
         rows = _unfilter_rows(raw[offset : offset + scan_size], pass_width, pass_height, bit_depth, color_type)
         offset += scan_size
 
-        decoded = np.empty((pass_height, pass_width, 4), dtype=output.dtype)
+        decoded = output[y0:height:dy, x0:width:dx]
         for row_index, row in enumerate(rows):
             if keep_16bit:
                 decoded[row_index] = _decode_row_rgba16(row, pass_width, color_type, trns)
@@ -339,7 +363,6 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
                 palette_rgba,
                 trns,
             )
-        output[y0:height:dy, x0:width:dx] = decoded
 
     _reject_if(offset != len(raw), "PNG image data has trailing bytes")
     return output

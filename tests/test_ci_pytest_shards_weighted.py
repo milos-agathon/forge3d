@@ -119,8 +119,27 @@ def test_committed_weights_and_workflow_wiring():
     workflow = (ROOT / ".github/workflows/test-python-wheel.yml").read_text(encoding="utf-8")
     if "--forge3d-shard-weights=tests/ci_shard_weights.json" not in workflow:
         assert ACCEPT_LEGACY_RELEASE_WORKFLOW, "full runs must use the committed shard weights"
-        # Round-robin shards still cover every node once.
-        assert "--forge3d-hosted-shard={0}" in workflow and "--forge3d-shard-weights" not in workflow
+        # Core builds its own fixture inside pytest and has a different cost
+        # distribution. The full Linux matrix alone uses these measurements.
+        assert "--forge3d-hosted-shard={0}" in workflow
+        assert workflow.count("--forge3d-shard-weights") == 1
+        assert (
+            "${{ matrix.shard != 'all' && runner.os == 'Linux' && inputs.prebuilt_vtpack && "
+            "'--forge3d-shard-weights=tests/ci_linux_shard_weights.json' || '' }}"
+        ) in workflow
+
+
+def test_linux_weights_cover_slow_cases_without_dropping_new_nodes():
+    path = ROOT / "tests/ci_linux_shard_weights.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["schema"] == "forge3d-shard-weights/1" and "Linux" in data["source"]
+    weights = cps.load_weights(path)
+    assert weights and all(key.startswith("tests/test_") and "::" in key for key in weights)
+    assert all(value > 0 for value in weights.values())
+    nodes = [*weights, "tests/test_future.py::test_new_case"]
+    shards = cps.partition(nodes, 8, weights)
+    assert all(shards)
+    assert sorted(node for shard in shards for node in shard) == sorted(nodes)
 
 
 def test_pinned_shard_keeps_the_recorded_nodes_when_tests_are_added():
