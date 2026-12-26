@@ -411,10 +411,13 @@ def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     assert checkout["if"] == compare["if"] == "github.event_name == 'pull_request'"
     assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
     assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert checkout["with"]["sparse-checkout"] == ".github/scripts/cartographer_prime_scope.py"
     assert compare["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert compare["run"] == "python .github/scripts/cartographer_prime_scope.py"
     assert scope["outputs"]["required"] == "${{ steps.diff.outputs.required }}"
     runner = jobs["runner-evidence"]
+    assert "sparse-checkout" not in runner["steps"][0]["with"]
     assert runner["needs"] == "scope"
     assert runner["if"] == "needs.scope.outputs.required != 'false'"
     assert runner["strategy"]["matrix"]["include"] == [
@@ -447,6 +450,11 @@ def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     checkout = verifier["steps"][0]
     assert checkout["uses"] == "actions/checkout@v4"
     assert checkout["if"] == "always()"
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert checkout["with"]["sparse-checkout"].splitlines() == [
+        ".github/scripts/verify_cartographer_prime_evidence.py",
+        "tests/golden/labels/optimal_plan_hash.json",
+    ]
     download = next(
         step
         for step in verifier["steps"]

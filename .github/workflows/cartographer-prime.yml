@@ -24,7 +24,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-          sparse-checkout: .github/scripts
+          sparse-checkout: .github/scripts/cartographer_prime_scope.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Compare the full PR diff
         id: diff
@@ -126,6 +127,10 @@ jobs:
         if: always()
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            .github/scripts/verify_cartographer_prime_evidence.py
+            tests/golden/labels/optimal_plan_hash.json
+          sparse-checkout-cone-mode: false
 
       - name: Prove verifier is at the exact head
         if: always()
