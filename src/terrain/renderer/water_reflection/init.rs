@@ -81,7 +81,7 @@ mod tests {
         )
         .unwrap();
         context.queue.submit(std::iter::empty());
-        context.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&context.device);
         assert!(pollster::block_on(context.device.pop_error_scope()).is_none());
     }
 }

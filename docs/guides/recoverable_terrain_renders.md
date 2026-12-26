@@ -77,8 +77,9 @@ Construct a Rust `HybridScene` with `new`, `sdf_only`, or `mesh_only`. Its
 private state retains the generation used for empty geometry bindings. After
 device loss, call `prepare_gpu_resources()` to bind the scene on the new device.
 
-Offscreen recovery verifies Vulkan device and driver UUIDs or the Windows
-DX12 adapter's LUID. When the original adapter cannot be verified, recovery
+Offscreen recovery verifies Vulkan device and driver UUIDs, the Windows
+DX12 adapter's LUID, or the macOS Metal GPU's registry ID. Metal identifies
+the GPU by its name, so two Metal GPUs with the same name cannot be verified. When the original adapter cannot be verified, recovery
 raises `device_recovery_adapter_changed`. Set
 `FORGE3D_ALLOW_RECOVERY_ADAPTER_CHANGE=1` to permit adapter selection again
 after loss. Checkpointed terrain and poster work still requires the Vulkan

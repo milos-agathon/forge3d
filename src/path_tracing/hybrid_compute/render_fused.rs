@@ -490,7 +490,7 @@ fn terrain_tiles(terrain: &FusedTerrainDesc) -> Result<Vec<Aabb>, RenderError> {
 fn map_fused_readback<'a>(device: &Device, staging: &'a Buffer) -> RenderResult<BufferSlice<'a>> {
     let slice = staging.slice(..);
     let rx = crate::core::gpu::map_read_channel(&slice);
-    device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&device);
     rx.recv().or_message(RenderError::Readback, "fused readback channel closed")?
         .map_err(|e| RenderError::Readback(format!("fused readback map failed: {e:?}")))?;
     Ok(slice)
@@ -1162,7 +1162,7 @@ impl HybridPathTracer {
                 PagingPolicy::Progressive => stale_frames += 1,
             }
         }
-        device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&device);
         // Release what the readbacks do not need before any staging buffer
         // is allocated, so the tile peak is the render footprint, not the
         // render footprint plus readback staging.

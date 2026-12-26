@@ -184,7 +184,7 @@ pub fn trace(terrain: &Terrain, rays: &[Ray]) -> Result<TraceReport, String> {
     queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
     let receive = crate::core::gpu::map_read_channel(&slice);
-    device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&device);
     receive.recv().map_err(crate::core::error::error_string)?.map_err(error_string)?;
     let hits: Vec<u32> = read_mapped_vec(&readback, &slice);
     reject_if!(hits.iter().any(|v| *v > 1) =>

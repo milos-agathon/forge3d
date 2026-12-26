@@ -58,8 +58,7 @@ impl FenceTracker {
         if let Some(&fence_value) = self.buffer_fences.get(&buffer_index) {
             if let Some(submission_index) = self.fence_submissions.get(&fence_value).cloned() {
                 // Check if the submission has completed
-                self.device
-                    .poll(wgpu::Maintain::WaitForSubmissionIndex(submission_index));
+                crate::core::gpu::wait_for_submission(&self.device, submission_index);
 
                 // For simplicity, we'll use a heuristic here
                 // In a real implementation, you might want more sophisticated tracking
@@ -77,7 +76,7 @@ impl FenceTracker {
     /// Wait for a specific fence to complete
     pub fn wait_for_fence(&self, fence_value: u64) {
         apply_if!(let Some(submission_index) = self.fence_submissions.get(&fence_value).cloned() =>
-            self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission_index)));
+            crate::core::gpu::wait_for_submission(&self.device, submission_index));
     }
 
     /// Wait for all pending fences to complete

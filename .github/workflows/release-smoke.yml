@@ -1,0 +1,104 @@
+name: Release smoke checks
+
+# Installs each prepared release wheel on its own platform and records the
+# engine commit it reports. Used before a bundle becomes eligible (ci.yml) and
+# again before any upload (publish.yml), so both see identical checks.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit SHA whose tests are used and whose engine the wheels must report.
+        required: true
+        type: string
+      artifact:
+        description: Artifact holding the flat release files (four wheels and one sdist).
+        required: true
+        type: string
+      receipt_prefix:
+        description: Prefix for the per-platform smoke receipt artifacts.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke Test (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    env:
+      EXPECTED_RELEASE_SHA: ${{ inputs.ref }}
+      SMOKE_PLATFORM: ${{ matrix.platform.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: windows-x64
+            runner: windows-latest
+          - name: linux-x64
+            runner: ubuntu-latest
+          - name: linux-arm64
+            runner: ubuntu-latest
+          - name: macos-universal2
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Prove exact-head checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_RELEASE_SHA"
+
+      - name: Set up Python
+        if: matrix.platform.name != 'linux-arm64'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: dist/
+
+      - name: Install wheel and run smoke tests
+        if: matrix.platform.name != 'linux-arm64'
+        shell: bash
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python -m pip install --upgrade pip pytest numpy
+          python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual = json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; expected = os.environ['EXPECTED_RELEASE_SHA']; assert actual == expected, f'{actual} != {expected}'; json.dump({'platform': os.environ['SMOKE_PLATFORM'], 'engine_sha': actual}, open('smoke-' + os.environ['SMOKE_PLATFORM'] + '.json', 'w'))"
+          pytest tests/test_install_smoke.py -v --tb=short
+
+      - name: Set up QEMU
+        if: matrix.platform.name == 'linux-arm64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Run smoke test in arm64 container
+        if: matrix.platform.name == 'linux-arm64'
+        shell: bash
+        run: |
+          docker run --rm --interactive --platform linux/arm64/v8 \
+            -v "${PWD}:/workspace" \
+            -w /workspace \
+            --env EXPECTED_RELEASE_SHA \
+            --env SMOKE_PLATFORM \
+            python:3.11-slim bash -lse <<'BASH'
+          python -m pip install -U pip pytest numpy
+          python /workspace/scripts/install_compatible_wheel.py /workspace/dist
+          python -c "import json, os, forge3d; actual = json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; expected = os.environ['EXPECTED_RELEASE_SHA']; assert actual == expected, f'{actual} != {expected}'; json.dump({'platform': os.environ['SMOKE_PLATFORM'], 'engine_sha': actual}, open('smoke-' + os.environ['SMOKE_PLATFORM'] + '.json', 'w'))"
+          FORGE3D_NO_BOOTSTRAP=1 pytest tests/test_install_smoke.py -v --tb=short
+          BASH
+
+      - name: Upload smoke receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.receipt_prefix }}-${{ matrix.platform.name }}
+          path: smoke-${{ matrix.platform.name }}.json
+          if-no-files-found: error
+          retention-days: 7

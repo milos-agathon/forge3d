@@ -1396,7 +1396,7 @@ impl TerrainRenderer {
         let device = self.scene.device.clone();
         let runtime = self.scene.height_streaming.as_mut();
         py.allow_threads(move || {
-            device.poll(wgpu::Maintain::Wait);
+            crate::core::gpu::wait_for_device_idle(&device);
             apply_if!(let Some(runtime) = runtime => runtime.wait_for_loader_for_test()?);
             Ok::<(), String>(())
         })

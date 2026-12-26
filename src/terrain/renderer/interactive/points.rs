@@ -153,9 +153,7 @@ pub(super) fn prepare(
             });
         }
         let upload = scene.queue.submit(std::iter::empty());
-        scene
-            .device
-            .poll(wgpu::Maintain::WaitForSubmissionIndex(upload));
+        crate::core::gpu::wait_for_submission(&scene.device, upload);
         Ok(result)
     }
 }

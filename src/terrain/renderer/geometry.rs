@@ -1141,7 +1141,7 @@ impl TerrainScene {
         else {
             return Ok(());
         };
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&self.device);
         let Some(selection) = self.drain_completed_lod_selection(Some(pending.provenance))? else {
             return Ok(());
         };

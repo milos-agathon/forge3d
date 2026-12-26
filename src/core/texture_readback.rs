@@ -194,8 +194,13 @@ impl TextureReadback {
         receiver
     }
 
-    fn mapped_bytes(&self, result: Result<(), BufferAsyncError>) -> RenderResult<Vec<u8>> {
+    fn mapped_bytes(
+        &self,
+        device: &Device,
+        result: Result<(), BufferAsyncError>,
+    ) -> RenderResult<Vec<u8>> {
         result.map_err(|e| RenderError::readback(format!("Buffer mapping failed: {e:?}")))?;
+        crate::core::gpu::confirm_gpu_work_executed(device)?;
         let data = self
             .staging
             .resources
@@ -218,7 +223,7 @@ impl TextureReadback {
             // the mapping callback proves this transfer has completed.
             device.poll(wgpu::Maintain::Poll);
             match receiver.try_recv() {
-                Ok(result) => return self.mapped_bytes(result),
+                Ok(result) => return self.mapped_bytes(device, result),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(RenderError::readback("Buffer mapping callback lost"));
                 }
@@ -235,7 +240,7 @@ impl TextureReadback {
         loop {
             device.poll(wgpu::Maintain::Poll);
             match receiver.try_recv() {
-                Ok(result) => return self.mapped_bytes(result),
+                Ok(result) => return self.mapped_bytes(device, result),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(RenderError::readback("Buffer mapping callback lost"));
                 }

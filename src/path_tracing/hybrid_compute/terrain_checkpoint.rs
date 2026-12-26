@@ -554,7 +554,7 @@ impl StateResource<'_> {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.copy(&mut encoder, &staging, width, height, true);
         let submission = queue.submit([encoder.finish()]);
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        crate::core::gpu::wait_for_submission(&device, submission);
         Ok(())
     }
 

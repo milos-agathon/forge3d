@@ -342,7 +342,7 @@ fn actual_runtime_shutdown_during_mapping_releases_resources_without_gpu_errors(
     assert_eq!(manager.get_stats().pending_operations, 0);
     assert!(handle.try_get().is_err());
     // Polling the device retires GPU work even though the async runtime is gone.
-    context.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&context.device);
     assert_eq!(manager.get_stats().in_use_buffers, 0);
     assert_eq!(manager.get_stats().available_buffers, 1);
     context.assert_clean();

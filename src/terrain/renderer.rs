@@ -72,6 +72,7 @@ pub(crate) mod orbis_capture;
 #[cfg(feature = "enable-globe")]
 mod orbis_globe_background;
 mod pipeline_cache;
+mod shared_pipelines;
 pub(crate) use pipeline_cache::certificate_shader_sources;
 mod probes;
 mod py_api;

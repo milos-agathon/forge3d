@@ -327,6 +327,72 @@ pub fn wait_for_device_idle(device: &wgpu::Device) {
     while !device.poll(wgpu::Maintain::Poll).is_queue_empty() {
         std::thread::yield_now();
     }
+    #[cfg(target_os = "macos")]
+    refuse_ignored_metal_work(device);
+}
+
+/// Confirm that the GPU is still executing this device's work.
+///
+/// After the macOS GPU watchdog kills command buffers on a queue, Metal
+/// ignores every later one on that queue, and wgpu 0.19 reports them as
+/// complete without error, so a readback returns whatever its buffer held
+/// before (see
+/// [`crate::core::metal_watchdog`]). Readers call this once their transfer
+/// has completed and before they use its bytes. On Metal it copies a nonce
+/// through the device's own queue; when Metal did not execute the copy, the
+/// current generation is marked lost and a `device_lost` error is returned,
+/// so the next lease builds a device whose queue executes again. Other
+/// backends report such faults through wgpu as device loss, so this is a
+/// no-op there.
+pub(crate) fn confirm_gpu_work_executed(device: &wgpu::Device) -> RenderResult<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(detail) = crate::core::metal_watchdog::ignored_work(device) {
+        let message = format!(
+            "Metal is not executing this device's GPU work after GPU errors: {detail}; \
+             results would be stale or blank"
+        );
+        // The holder lock may already be held on this thread; the caller's
+        // lease then records the loss through run_on_live_device instead.
+        if let Ok(current) = CTX.try_lock() {
+            apply_if!(let Some(generation) = current.as_ref().filter(|generation| {
+                std::ptr::eq(&*generation.context.device, device)
+            }) => record_loss(&generation.loss, generation.number, "Unknown", &message));
+        }
+        return Err(RenderError::device_coded("device_lost", message));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = device;
+    Ok(())
+}
+
+/// The waits cannot return an error, so they raise the device-loss panic
+/// that `GpuGeneration::run_on_live_device` converts into `device_lost`.
+#[cfg(target_os = "macos")]
+fn refuse_ignored_metal_work(device: &wgpu::Device) {
+    return_if!(std::thread::panicking());
+    if let Err(error) = confirm_gpu_work_executed(device) {
+        panic!("Error in Device::poll: {error}\nParent device is lost");
+    }
+}
+
+/// Block until `submission`, and everything submitted before it, has actually
+/// completed.
+///
+/// Use this instead of `device.poll(wgpu::Maintain::WaitForSubmissionIndex(_))`.
+/// wgpu-core 0.19 caps that wait at the same 5 s as `Maintain::Wait` and then
+/// treats the submission as complete: it resolves pending `map_async`
+/// readbacks, which then read buffers the GPU has not written yet, and it frees
+/// resources the GPU may still be executing. The Metal backend records command
+/// buffers with unretained references, so on a slow device (the paravirtual
+/// GPU of hosted macOS runners) that early retirement corrupted the queue and
+/// every later compute readback in the process came back zero. `Poll` reads the
+/// real fence value, so waiting for an empty queue never retires unfinished
+/// work. The GL backend keeps the index wait for the reason given in
+/// [`wait_for_device_idle`].
+pub fn wait_for_submission(device: &wgpu::Device, submission: wgpu::SubmissionIndex) {
+    exit_if!(device_is_gl(device) =>
+        device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission)); return);
+    wait_for_device_idle(device);
 }
 
 /// wgpu-core 0.19.4 stores the backend in the top 3 bits of every id
@@ -707,6 +773,8 @@ enum PhysicalAdapterIdentity {
     Vulkan([u8; 16], [u8; 16]),
     #[cfg(windows)]
     Dx12(u32, i32),
+    #[cfg(target_os = "macos")]
+    Metal(u64),
 }
 
 fn physical_adapter_identity(adapter: &wgpu::Adapter) -> Option<PhysicalAdapterIdentity> {
@@ -729,8 +797,22 @@ fn physical_adapter_identity(adapter: &wgpu::Adapter) -> Option<PhysicalAdapterI
                 })
             }
         }
+        #[cfg(target_os = "macos")]
+        wgpu::Backend::Metal => {
+            metal_registry_id(&adapter.get_info().name).map(PhysicalAdapterIdentity::Metal)
+        }
         _ => None,
     }
+}
+
+/// wgpu-hal names each Metal adapter after its `MTLDevice` and exposes nothing
+/// else, so a name that exactly one device carries identifies that GPU by its
+/// IORegistry ID. Two GPUs with the same name leave the adapter unverified.
+#[cfg(target_os = "macos")]
+fn metal_registry_id(name: &str) -> Option<u64> {
+    let mut devices = metal::Device::all().into_iter().filter(|device| device.name() == name);
+    let device = devices.next()?;
+    devices.next().is_none().then(|| device.registry_id())
 }
 
 fn reopen_adapter(previous: &GpuGeneration) -> RenderResult<(Arc<wgpu::Instance>, Arc<wgpu::Adapter>)> {
@@ -1022,11 +1104,15 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
         device: Arc::downgrade(&device),
         hybrid_dummy_storage: OnceCell::new(),
     });
+    let queue = Arc::new(queue);
+    #[cfg(target_os = "macos")]
+    apply_if!(adapter_info.backend == wgpu::Backend::Metal =>
+        crate::core::metal_watchdog::watch(&device, &queue));
     let context = GpuGeneration {
         context: GpuContext {
             instance,
             device,
-            queue: Arc::new(queue),
+            queue,
             adapter,
             software_fallback,
             capabilities,

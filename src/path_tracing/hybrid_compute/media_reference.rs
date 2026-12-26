@@ -269,7 +269,7 @@ impl TerrainTraceReferenceScene {
             timing.resolve(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&self.device);
         let mut copy_encoder =
             labeled_encoder(&self.device, "nephele-terrain-trace-readback-copy");
         copy_encoder.copy_buffer_prefix(
@@ -279,7 +279,7 @@ impl TerrainTraceReferenceScene {
         self.queue.submit([copy_encoder.finish()]);
         let slice = self.readback.slice(..);
         let receiver = crate::core::gpu::map_read_channel(&slice);
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&self.device);
         receiver
             .recv()
             .map_err(|error| MediaError::InvalidTransport(error.to_string()))?

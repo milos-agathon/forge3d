@@ -1537,7 +1537,7 @@ mod tests {
             "dropping the TrackedBuffer removes the ledger entry"
         );
 
-        device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&device);
         std::mem::forget(device);
     }
 
@@ -1585,7 +1585,7 @@ mod tests {
             "counters return to baseline after all frees"
         );
 
-        device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&device);
         std::mem::forget(device);
     }
 
@@ -1623,7 +1623,7 @@ mod tests {
         );
 
         drop(buf);
-        device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&device);
         std::mem::forget(device);
     }
 

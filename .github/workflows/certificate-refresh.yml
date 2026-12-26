@@ -12,13 +12,28 @@ on:
 permissions:
   contents: read
 
+# Shares the NVIDIA runner lock with GPU-consuming ci.yml runs.
 concurrency:
-  group: certificate-refresh-production
+  group: forge3d-nvidia-gpu
   cancel-in-progress: false
+  queue: max
 
 jobs:
+  # A release reservation also covers certificate refreshes.
+  gpu-lease:
+    name: GPU Lease
+    if: inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/gpu-lease.yml
+    with:
+      ref: ${{ github.sha }}
+      scope: certificate-refresh
+
   build-wheel-windows:
     name: Build exact-ref Windows wheel
+    needs: gpu-lease
     # Signing authority is never exposed to candidate-controlled branch code.
     if: inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected
     uses: ./.github/workflows/build-wheel.yml
@@ -32,15 +47,19 @@ jobs:
 
   refresh:
     name: Render and sign on NVIDIA Vulkan
-    needs: build-wheel-windows
-    if: inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: [build-wheel-windows, gpu-lease]
+    if: >-
+      (inputs.confirm && github.ref == 'refs/heads/main' && github.ref_protected) &&
+      (github.run_attempt == '1' || vars.FORGE3D_RELEASE_RESERVATION == '' || (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).sha == github.sha && github.run_id > fromJSON(vars.FORGE3D_RELEASE_RESERVATION).after_run_id && (fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == 0 || fromJSON(vars.FORGE3D_RELEASE_RESERVATION).run_id == github.run_id)))
     runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]
     environment: production-signing
+    permissions:
+      contents: read
+      actions: read  # the rerun lease recheck lists active runs
     timeout-minutes: 30
     env:
       WGPU_BACKEND: vulkan
       FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN: '1'
-      FORGE3D_CERT_SIGNING_KEY: ${{ secrets.FORGE3D_CERT_SIGNING_KEY }}
       FORGE3D_REQUIRE_PRODUCTION_SIGNING: '1'
       FORGE3D_NO_BOOTSTRAP: '1'
 
@@ -48,6 +67,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+
+      - name: Isolate job Python
+        uses: ./.github/actions/isolated-python
+        with:
+          python-version: '3.11'
+          leg: single
+
+      - name: Recheck the GPU lease on a rerun
+        uses: ./.github/actions/gpu-lease-recheck
+        with:
+          reservation: ${{ vars.FORGE3D_RELEASE_RESERVATION }}
+          scope: certificate-refresh
 
       - name: Prove exact-head checkout
         shell: pwsh
@@ -67,16 +98,29 @@ jobs:
         shell: pwsh
         run: |
           python scripts/install_compatible_wheel.py dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install pytest numpy pyproj pillow
+          exit $LASTEXITCODE
 
+      - name: Verify isolated Python before signing work
+        shell: pwsh
+        run: |
+          python scripts/ci_isolated_python.py verify --module numpy --module forge3d --expect-sha '${{ github.sha }}'
+          exit $LASTEXITCODE
+
+      # The signing key is visible only to the two steps that need it, never to
+      # dependency installation or other third-party code paths.
       - name: Require production signing and physical NVIDIA Vulkan
         shell: pwsh
+        env:
+          FORGE3D_CERT_SIGNING_KEY: ${{ secrets.FORGE3D_CERT_SIGNING_KEY }}
         run: |
           if (-not $env:FORGE3D_CERT_SIGNING_KEY) { throw 'missing production signing key' }
           python scripts/terrain_ci_probe.py --mode terrain --require-nvidia-vulkan --json "$env:RUNNER_TEMP/certificate-refresh-adapter.json"
 
       - name: Render and sign the recipe catalog
         env:
+          FORGE3D_CERT_SIGNING_KEY: ${{ secrets.FORGE3D_CERT_SIGNING_KEY }}
           FORGE3D_RUN_TERRAIN_GOLDENS: '1'
           FORGE3D_UPDATE_RECIPE_CERTIFICATES: '1'
         run: python -m pytest tests/test_recipe_goldens.py::test_recipe_goldens_render_and_match -v --tb=short
