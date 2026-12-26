@@ -578,17 +578,23 @@ def _motion_compensated_delta_e(
 
 
 def _box_filter_rgb(frame: np.ndarray) -> np.ndarray:
-    """Suppress isolated raster-quantization pixels, not coherent terrain pops."""
+    """Apply the separable three-sample filter with replicated edges."""
     rgb = np.asarray(frame)[..., :3].astype(np.float32)
-    height, width = rgb.shape[:2]
-    padded_x = np.pad(rgb, ((0, 0), (1, 1), (0, 0)), mode="edge")
-    horizontal = (
-        padded_x[:, :width] + padded_x[:, 1 : width + 1] + padded_x[:, 2:]
-    ) / np.float32(3.0)
-    padded_y = np.pad(horizontal, ((1, 1), (0, 0), (0, 0)), mode="edge")
-    return (
-        padded_y[:height] + padded_y[1 : height + 1] + padded_y[2:]
-    ) / np.float32(3.0)
+    if 0 in rgb.shape[:2]:
+        raise ValueError("the box filter requires non-empty spatial dimensions")
+    horizontal = np.empty_like(rgb)
+    # Reuse the input copy for the output. Add left + center, then right,
+    # including both duplicated edge samples in the original order.
+    for source, target in (
+        (rgb.swapaxes(0, 1), horizontal.swapaxes(0, 1)),
+        (horizontal, rgb),
+    ):
+        np.add(source[:-1], source[1:], out=target[1:])
+        np.add(source[0], source[0], out=target[0])
+        target[:-1] += source[1:]
+        target[-1] += source[-1]
+        target /= np.float32(3.0)
+    return rgb
 
 
 def _previous_frame_sample_dy(current_depth: np.ndarray) -> np.ndarray:
@@ -676,6 +682,22 @@ def test_fractal_dem_is_deterministic_and_inside_the_seam_budget():
             "power of two) before raising them"
         ),
     }
+
+
+def test_box_filter_matches_replicated_padding():
+    rng = np.random.default_rng(907)
+    for height, width in ((1, 1), (1, 5), (5, 1), (2, 2), (37, 46)):
+        raw = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
+        for frame in (raw, raw[:, ::-1], raw.astype(np.float32) / 255.0):
+            frame.setflags(write=False)
+            rgb = frame[..., :3].astype(np.float32)
+            x = np.pad(rgb, ((0, 0), (1, 1), (0, 0)), mode="edge")
+            horizontal = (x[:, :-2] + x[:, 1:-1] + x[:, 2:]) / np.float32(3.0)
+            y = np.pad(horizontal, ((1, 1), (0, 0), (0, 0)), mode="edge")
+            expected = (y[:-2] + y[1:-1] + y[2:]) / np.float32(3.0)
+            actual = _box_filter_rgb(frame)
+            assert actual.dtype == expected.dtype
+            assert actual.tobytes() == expected.tobytes()
 
 
 def test_vertical_and_fixed_camera_match_bilinear_reprojection(monkeypatch):
