@@ -3,7 +3,7 @@ repos:
     hooks:
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo forge3d-clippy
+        entry: python scripts/pre_commit_clippy.py
         language: system
         pass_filenames: false
         always_run: true
