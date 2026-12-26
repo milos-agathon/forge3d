@@ -9,6 +9,7 @@ the active Anchor inside the producing function.
 import collections
 import hashlib
 import re
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -581,7 +582,9 @@ def _conversion_inventory_text(rel: str, raw: str, *, rust_lifetimes: bool = Fal
     return sites
 
 
+@cache
 def _complete_conversion_inventory():
+    """Scan once per test module. Each transition still gets its own working list."""
     sites = []
     lifetime_aware = _ledger_data()["resurgam"]["lifetime_aware_files"]
     for path in sorted((ROOT / "src").rglob("*.rs")):
@@ -589,7 +592,12 @@ def _complete_conversion_inventory():
         sites.extend(_conversion_inventory_text(
             rel, path.read_text(encoding="utf-8"), rust_lifetimes=rel in lifetime_aware,
         ))
-    return sites
+    return tuple(sites)
+
+
+def teardown_module():
+    # A later pytest run in this interpreter may inspect a different checkout.
+    _complete_conversion_inventory.cache_clear()
 
 
 def _current_production_inventory():
