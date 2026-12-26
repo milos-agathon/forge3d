@@ -137,11 +137,13 @@ def _unfilter_rows(
         _reject_if(len(row) != row_size, "PNG scanline data is truncated")
 
         if filter_type == 1:
-            for i in range(row_size):
-                row[i] = (row[i] + (row[i - bpp] if i >= bpp else 0)) & 0xFF
+            # Sub is a separate modulo-256 prefix sum for each byte in a
+            # pixel (including the high and low bytes of 16-bit samples).
+            values = np.frombuffer(row, dtype=np.uint8).reshape(-1, bpp)
+            np.add.accumulate(values, axis=0, dtype=np.uint8, out=values)
         elif filter_type == 2:
-            for i in range(row_size):
-                row[i] = (row[i] + prev[i]) & 0xFF
+            values = np.frombuffer(row, dtype=np.uint8)
+            np.add(values, np.frombuffer(prev, dtype=np.uint8), out=values)
         elif filter_type == 3:
             for i in range(row_size):
                 left = row[i - bpp] if i >= bpp else 0
@@ -347,6 +349,15 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
 
         row_size = _row_byte_count(pass_width, bit_depth, color_type)
         scan_size = pass_height * (1 + row_size)
+        if (color_type == 6 and bit_depth == 8 and offset + scan_size <= len(raw)
+                and not any(raw[offset : offset + scan_size : row_size + 1])):
+            # Our encoder writes unfiltered RGBA rows. Skip the filter bytes
+            # and copy the samples straight into this pass of the output.
+            rows_rgba = np.frombuffer(raw, dtype=np.uint8, count=scan_size, offset=offset)
+            pixels = rows_rgba.reshape(pass_height, row_size + 1)[:, 1:]
+            output[y0:height:dy, x0:width:dx] = pixels.reshape(pass_height, pass_width, 4)
+            offset += scan_size
+            continue
         rows = _unfilter_rows(raw[offset : offset + scan_size], pass_width, pass_height, bit_depth, color_type)
         offset += scan_size
 
