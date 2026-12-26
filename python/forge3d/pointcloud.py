@@ -20,6 +20,7 @@ Usage:
 
 from __future__ import annotations
 
+import heapq as _heapq
 import json
 from dataclasses import dataclass, field
 from io import BytesIO as _BytesIO
@@ -539,11 +540,19 @@ class PointCloudRenderer:
         result = []
         total_points = 0
 
-        candidates = [(root, self._compute_priority(root.bounds, camera_position))]
+        # Discovery order preserves the stable sort's tie break, including
+        # equal infinite priorities when the camera is inside several nodes.
+        candidates = [(-self._compute_priority(root.bounds, camera_position), 0, root)]
+        order = 0
+        ordered = True
 
         while candidates:
-            candidates.sort(key=lambda x: -x[1])  # Sort by priority descending
-            node, priority = candidates.pop(0)
+            if ordered:
+                neg_priority, _, node = _heapq.heappop(candidates)
+            else:
+                candidates.sort(key=lambda item: item[0])
+                neg_priority, _, node = candidates.pop(0)
+            priority = -neg_priority
 
             if node.key.depth > self.max_depth:
                 continue
@@ -557,9 +566,22 @@ class PointCloudRenderer:
 
             refining = screen_size > 1.0 and children and node.key.depth < self.max_depth
             if refining:
+                additions = []
                 for child in children:
                     child_priority = self._compute_priority(child.bounds, camera_position)
-                    candidates.append((child, child_priority))
+                    order += 1
+                    additions.append((-child_priority, order, child))
+                if ordered and any(np.isnan(item[0]) for item in additions):
+                    # NaN has no total order. Restore the previously sorted
+                    # prefix before adding these children, then keep the
+                    # original stable sort for the rest of this traversal.
+                    candidates.sort()
+                    ordered = False
+                if ordered:
+                    for item in additions:
+                        _heapq.heappush(candidates, item)
+                else:
+                    candidates.extend(additions)
             if not refining or isinstance(dataset, EptDataset):
                 if total_points + node.point_count > self.point_budget:
                     continue

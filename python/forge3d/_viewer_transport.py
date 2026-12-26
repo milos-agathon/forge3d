@@ -51,7 +51,10 @@ def send_command(
     # Discard inter-reply ASCII whitespace kept over from an earlier call.
     # Freshly received blank lines retain each caller's existing behavior.
     del data[:len(data) - len(data.lstrip())]
-    while b"\n" not in data:
+    # A newline is one byte. After checking any buffered reply, only the
+    # newly received bytes can contain it, even for a split UTF-8 character.
+    search_from = 0
+    while data.find(b"\n", search_from) < 0:
         try:
             chunk = sock.recv(4096)
         except socket.timeout:
@@ -72,6 +75,7 @@ def send_command(
                 data.clear()
                 raise error_type("Connection closed by viewer")
             break
+        search_from = len(data)
         data.extend(chunk)
 
     while True:
