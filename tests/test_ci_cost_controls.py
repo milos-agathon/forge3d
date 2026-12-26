@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 import textwrap
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -85,11 +87,32 @@ def _workflow(name: str) -> str:
     return (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
 
 
+@lru_cache(maxsize=32)
+def _parse_workflow(text: str):
+    return yaml.load(text, Loader=yaml.BaseLoader)
+
+
 def _workflow_data(name: str) -> dict:
-    data = yaml.load(_workflow(name), Loader=yaml.BaseLoader)
+    # Read the judged tree on every call. Only identical YAML can reuse a parse,
+    # and no caller gets to mutate another test's jobs or steps.
+    data = deepcopy(_parse_workflow(_workflow(name)))
     assert isinstance(data, dict), f"{name} is not a workflow mapping"
     assert isinstance(data.get("jobs"), dict), f"{name} has no jobs mapping"
     return data
+
+
+def test_workflow_data_is_isolated_and_follows_file_changes(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    folder = tmp_path / ".github" / "workflows"
+    folder.mkdir(parents=True)
+    path = folder / "test.yml"
+    path.write_text("jobs: {build: {steps: [one]}}", encoding="utf-8")
+    _workflow_data(path.name)["jobs"]["build"]["steps"].append("local")
+    hits = _parse_workflow.cache_info().hits
+    assert _workflow_data(path.name)["jobs"]["build"]["steps"] == ["one"]
+    assert _parse_workflow.cache_info().hits == hits + 1
+    path.write_text("jobs: {build: {steps: [two]}}", encoding="utf-8")
+    assert _workflow_data(path.name)["jobs"]["build"]["steps"] == ["two"]
 
 
 def test_anamnesis_public_scene_lane_enables_verified_windows_terrain() -> None:
@@ -232,7 +255,7 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     ):
         assert "needs: preflight" in _job(workflow, job_name)
     for job_name in ("test-rust", "test-orbis-wasm"):
-        assert _workflow_data("ci.yml")["jobs"][job_name]["needs"] in _drift_needs("preflight"), job_name
+        assert jobs[job_name]["needs"] in _drift_needs("preflight"), job_name
 
     for platform in ("windows", "linux", "macos", "linux-arm"):
         job = _job(workflow, f"build-wheel-{platform}")
@@ -812,7 +835,7 @@ def test_physical_selection_truth_table_and_job_conditions() -> None:
 def test_full_python_lane_records_measured_timings_and_skips(tmp_path) -> None:
     from scripts.summarize_python_lane import summarize
 
-    workflow = yaml.load(_workflow("test-python-wheel.yml"), Loader=yaml.BaseLoader)
+    workflow = _workflow_data("test-python-wheel.yml")
     job = workflow["jobs"]["test"]
     # Owner-approved hosted allowances: 35 or 45 minutes; physical Windows stays 90.
     physical_timeouts = (
