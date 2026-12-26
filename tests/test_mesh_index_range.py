@@ -47,3 +47,21 @@ def test_distinct_indices_do_not_warn(count):
         warnings.simplefilter("error")
         mesh = make_mesh(vertices, indices)
     assert mesh["triangle_count"] == count
+
+
+def test_large_mesh_checks_indices_in_bounded_batches(monkeypatch):
+    indices = np.tile(np.array([2, 1, 0], dtype=np.uint32), (131073, 1))
+    vertices = np.zeros((3, 3), dtype=np.float32)
+    batches = []
+    count = np.count_nonzero
+
+    def observe(mask, *args, **kwargs):
+        batches.append(mask.size)
+        return count(mask, *args, **kwargs)
+
+    monkeypatch.setattr(np, "count_nonzero", observe)
+    make_mesh(vertices, indices)
+    # Check the amount of work and maximum mask size without a clock limit.
+    assert sum(batches) == len(indices)
+    assert len(batches) < 10
+    assert max(batches) <= 65536
