@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
+
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_ROOTS = (ROOT / "src/viewer", ROOT / "src/shadows")
 
@@ -89,28 +91,7 @@ def _strip(text: str) -> str:
 
 
 def _remove_cfg_test_modules(text: str) -> str:
-    text = _strip(text)
-    marker = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+\w+\s*\{")
-    while match := marker.search(text):
-        depth = 1
-        cursor = match.end()
-        while cursor < len(text) and depth:
-            depth += (text[cursor] == "{") - (text[cursor] == "}")
-            cursor += 1
-        text = text[: match.start()] + " " * (cursor - match.start()) + text[cursor:]
-    return text
-
-
-def _function_spans(text: str):
-    spans = []
-    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)[^;{]*\{", text, re.S):
-        depth = 1
-        cursor = match.end()
-        while cursor < len(text) and depth:
-            depth += (text[cursor] == "{") - (text[cursor] == "}")
-            cursor += 1
-        spans.append((match.start(), cursor, match.group(1)))
-    return spans
+    return mask_test_modules(_strip(text))
 
 
 def _matrix_variables(function_text: str) -> set[str]:

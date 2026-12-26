@@ -51,6 +51,29 @@ def test_linear_light_plate_keeps_resized_white_edges():
     assert tuple(plate(half_white, 1, (0, 0, 0, 128))[0, 0]) == (213, 213, 213, 192)
 
 
+def test_legacy_blit_copies_only_the_visible_opaque_region():
+    plate = MapPlate(MapPlateConfig(compositing_mode="legacy"))
+    src = np.arange(4 * 6 * 4, dtype=np.uint8).reshape(4, 6, 4)[:, ::-1]
+    src[..., 3] = 255
+    src[:, 0, 3] = 0  # Outside the clipped region.
+    canvas = np.full((6, 7, 4), (50, 30, 20, 100), dtype=np.uint8)
+    expected = canvas.copy()
+    expected[3:, :5] = src[:3, 1:]
+    plate._blit(canvas, src, -1, 3)
+    np.testing.assert_array_equal(canvas, expected)
+
+
+def test_legacy_blit_blends_a_single_translucent_pixel():
+    plate = MapPlate(MapPlateConfig(compositing_mode="legacy"))
+    src = np.full((5, 6, 4), (255, 0, 0, 255), dtype=np.uint8)
+    src[-1, -1, 3] = 128
+    canvas = np.full_like(src, (0, 0, 0, 200))
+    expected = src.copy()
+    expected[-1, -1] = (128, 0, 0, 200)
+    plate._blit(canvas, src, 0, 0)
+    np.testing.assert_array_equal(canvas, expected)
+
+
 def test_plate_blits_are_associative_before_output():
     from forge3d._rgba_composite import RgbaLayer, to_linear_premultiplied
 
