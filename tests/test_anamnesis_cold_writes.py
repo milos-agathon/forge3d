@@ -1,0 +1,115 @@
+"""Public cold-store publication, interruption and callback observability."""
+import json
+from pathlib import Path
+
+import pytest
+
+from forge3d import anamnesis as cache
+
+
+def _reference(path, count):
+    return cache.render_sequence(
+        {"output": {"width": 64, "height": 64}}, range(count), path,
+        reference_only=True, capabilities={"backend": "cpu"},
+    )
+
+
+def test_cold_store_batches_without_changing_results(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    direct = _reference(None, 70)
+    opened = []
+    original = Path.open
+
+    def observe(path, mode="r", *args, **kwargs):
+        if path.parent == root and path.name == cache._Store.DATA and mode == "ab":
+            opened.append(path.name)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe)
+    cold = _reference(root, 70)
+    writes = len(cold.observed_recompute)
+    assert writes > 256
+    assert 1 < len(opened) <= 1 + (writes - 1 + 127) // 128
+    opened.clear()
+    warm = _reference(root, 70)
+    assert not opened
+    assert direct.frame_blobs == cold.frame_blobs == warm.frame_blobs
+    assert cold.pass_keys == warm.pass_keys
+    assert cold.predicted_recompute == cold.observed_recompute
+    assert warm.predicted_recompute == warm.observed_recompute == []
+    verification = cache.verify(root)
+    assert verification["valid"] == writes
+    assert verification["quarantined"] == 0
+
+
+def test_interrupted_calculation_keeps_every_completed_pass(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    original = cache._execute_reference
+    completed = 0
+
+    def interrupt(*args, **kwargs):
+        nonlocal completed
+        if completed == 17:
+            raise RuntimeError("interrupted calculation")
+        blob = original(*args, **kwargs)
+        completed += 1
+        return blob
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "_execute_reference", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted calculation"):
+            _reference(root, 5)
+    assert not (root / cache._LAST_MANIFEST).exists()
+    assert cache.verify(root)["valid"] == completed
+    assert _reference(root, 5).frame_blobs == _reference(None, 5).frame_blobs
+
+
+def test_failed_cold_index_append_retries_without_a_stale_manifest(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    original = Path.open
+    appends = 0
+
+    def interrupt(path, mode="r", *args, **kwargs):
+        nonlocal appends
+        if path == root / cache._Store.INDEX and mode == "r+b":
+            appends += 1
+            if appends == 2:
+                raise OSError("interrupted packed index write")
+        return original(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", interrupt)
+        with pytest.raises(OSError, match="interrupted packed index write"):
+            _reference(root, 12)
+    assert not (root / cache._LAST_MANIFEST).exists()
+    assert _reference(root, 12).frame_blobs == _reference(None, 12).frame_blobs
+    assert not _reference(root, 12).observed_recompute
+    assert cache.verify(root)["quarantined"] == 0
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_external_callback_can_still_observe_preceding_passes(tmp_path, structured):
+    root = tmp_path / "external"
+    seen = []
+
+    def external(recipe, frame, inputs=None):
+        entries = json.loads((root / cache._Store.INDEX).read_bytes())["entries"]
+        seen.append(len(entries))
+        return bytes([frame])
+
+    if structured:
+        options = dict(
+            pass_executors={"frame.output": external},
+            pass_executor_fingerprints={"frame.output": b"external"},
+            pass_executor_contexts={"frame.output": b"transparent"},
+        )
+    else:
+        options = dict(
+            render_frame=external, render_frame_fingerprint=b"external",
+            render_frame_context=b"transparent",
+        )
+    cache.render_sequence(
+        {}, range(3), root, capabilities={"backend": "cpu"}, reference_only=True,
+        **options,
+    )
+    assert 0 < seen[0] < seen[1] < seen[2]

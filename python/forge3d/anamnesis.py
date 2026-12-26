@@ -48,6 +48,7 @@ __all__ = [
 _DOMAIN = b"forge3d.anamnesis/1"
 _LEAF_DOMAIN = b"forge3d.anamnesis/1/leaf"
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024 * 1024
+_COLD_WRITE_BATCH_SIZE = 128
 _META_NAME = "meta.json"
 _BLOB_NAME = "blob"
 _LAST_MANIFEST = "last_manifest.json"
@@ -710,8 +711,35 @@ class _Store:
                 "derivation": derivation, "frame": frame, "measured_wall_ms": max(0.0, float(measured_wall_ms))}
         return meta
 
+    @contextmanager
+    def batched_pass_writes(self, *, cold):
+        """Publish owned passes within the protected-read scope."""
+        pending = []
+
+        def write(key, blob, material, *, frame, measured_wall_ms):
+            nonlocal pending
+            if self._signature is None:
+                # Admit and initialize a new packed store normally.
+                self.put_pass(key, blob, material, frame=frame, measured_wall_ms=measured_wall_ms)
+                return
+            pending.append((key, blob, material, frame, measured_wall_ms))
+            if cold and len(pending) == _COLD_WRITE_BATCH_SIZE:
+                # Detach before publication so a failed append is never retried.
+                batch, pending = pending, []
+                self.put_pass_batch(batch)
+
+        completed = False
+        try:
+            yield write
+            completed = True
+        finally:
+            # Cold runs previously published each completed pass, even on a
+            # later computation error. Incremental runs commit only on success.
+            if pending and (cold or completed):
+                self.put_pass_batch(pending)
+
     def put_pass_batch(self, writes):
-        """Append a verified native-scene write set with one file pair open.
+        """Append a verified pass write set with one file pair open.
 
         Pressure, existing keys and non-appendable indexes retain the ordinary
         per-pass path, including its admission, LRU and protected-read logic.
@@ -1758,18 +1786,21 @@ def render_sequence(
     protected_keys = (plan.key for plan in plans
                       if plan.instance in required_instances and plan.instance not in predicted_instances)
     prepare_executors = getattr(scene_adapter, "prepare_executors", None)
-    deferred_writes = None
-    if (store is not None and not dry_run and scene_adapter is not None
-            and store._signature is not None and store._appendable_index):
-        from ._anamnesis_scene import _SceneExecution
-        if type(scene_adapter) is _SceneExecution and scene_adapter.fast_uniforms:
-            # Built-in executors consume owned inputs and prior pass bytes,
-            # never intermediate store writes. Keep the complete write set
-            # inside the same timer and protected-read scope.
-            deferred_writes = []
+    writer = nullcontext(store.put_pass if store is not None else None)
+    if store is not None and not dry_run and not store._invalid_index:
+        # Only owned passes consume inputs without observing intermediate
+        # store writes. Keep external callbacks on the synchronous path.
+        cold_store = store._signature is None
+        owned = cold_store and reference_only and render_frame is None and not executors
+        if scene_adapter is not None:
+            from ._anamnesis_scene import _SceneExecution
+            owned = type(scene_adapter) is _SceneExecution and scene_adapter.fast_uniforms
+        if owned and (cold_store or store._appendable_index):
+            writer = store.batched_pass_writes(cold=cold_store)
     with (prepare_executors(predicted_plans) if store is not None and not dry_run and prepare_executors is not None else nullcontext(),
           store.protect_reads(protected_keys) if store is not None and not dry_run else nullcontext(),
-          store.prefetch_reads(restore_keys) if store is not None and not dry_run else nullcontext()):
+          store.prefetch_reads(restore_keys) if store is not None and not dry_run else nullcontext(),
+          writer as write_pass):
         if not dry_run:
             for plan in plans:
                 force_recompute = plan.instance in predicted_instances
@@ -1842,16 +1873,10 @@ def render_sequence(
                             caps,
                             engine,
                         )
-                        if deferred_writes is None:
-                            store.put_pass(plan.key, blob, material,
-                                frame=plan.frame, measured_wall_ms=elapsed_ms)
-                        else:
-                            deferred_writes.append((plan.key, blob, material, plan.frame, elapsed_ms))
+                        write_pass(plan.key, blob, material, frame=plan.frame, measured_wall_ms=elapsed_ms)
                         report.bytes_written += len(blob)
                 memo[plan.key] = blob
                 blobs_by_instance[plan.instance] = blob
-            if deferred_writes is not None:
-                store.put_pass_batch(deferred_writes)
 
     outputs = [blobs_by_instance.get(instance, b"") for instance in output_instances]
     hashes = [_sha256(output) for output in outputs]
