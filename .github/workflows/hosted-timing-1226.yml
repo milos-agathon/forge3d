@@ -8,98 +8,224 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  measure-software:
-    name: Compare hosted Linux test builds
+  check-software-cache:
+    name: Software cache test ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
-      MESA_SHADER_CACHE_DIR: ${{ github.workspace }}/.temp-mesa
-      MESA_SHADER_CACHE_SHOW_STATS: 'true'
+    timeout-minutes: 80
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 71111527860a107bed57d1bc140ef692853992fb
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - name: Install test dependencies and select the software Vulkan driver
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
-          python -m pip install maturin pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
-          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
-          test -f "$driver"
-          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
-          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          mkdir -p "$MESA_SHADER_CACHE_DIR"
-      - name: Build and verify an exact-source release wheel
-        run: |
-          python -m maturin build --release --out dist -i python3.11
-          python scripts/install_compatible_wheel.py dist
-          python -m pip check
-      - name: Compare test outputs - default
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rust-default
-          CASE: default
-        run: |
-          test ! -e "$CARGO_TARGET_DIR"
-          mkdir "$RUNNER_TEMP/$CASE"
-          python -m pytest -q -s --tb=short --durations=6 --basetemp="$RUNNER_TEMP/$CASE/inputs" \
-            tests/test_bidi_conformance.py \
-            tests/test_vt_out_of_core.py::test_sparse_store_declares_at_least_256_gib_without_allocating_it \
-            tests/test_vt_out_of_core.py::test_page_payloads_are_keyed_by_page_identity \
-            --junitxml="$RUNNER_TEMP/$CASE/results.xml" | tee "$RUNNER_TEMP/$CASE/out.txt"
-          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/$CASE/results.xml"
-          du -sh "$CARGO_TARGET_DIR"
-      - name: Configure Rust test builds on hosted Linux
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        shell: bash
-        env:
-          PREBUILT_VTPACK: 'false'
-        run: |
-          # The Unicode corpus invokes cargo test on an ephemeral runner.
-          echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
-          echo 'CARGO_PROFILE_TEST_INCREMENTAL=false' >> "$GITHUB_ENV"
-          # Only core dispatch builds its own VT fixture inside pytest.
-          if [[ "$PREBUILT_VTPACK" == "false" ]]; then
-            echo 'CARGO_PROFILE_RELEASE_LTO=off' >> "$GITHUB_ENV"
-            echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' >> "$GITHUB_ENV"
-            echo 'CARGO_PROFILE_RELEASE_OPT_LEVEL=1' >> "$GITHUB_ENV"
-          fi
-      - name: Compare test outputs - test-build
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rust-test-build
-          CASE: test-build
-        run: |
-          test ! -e "$CARGO_TARGET_DIR"
-          mkdir "$RUNNER_TEMP/$CASE"
-          python -m pytest -q -s --tb=short --durations=6 --basetemp="$RUNNER_TEMP/$CASE/inputs" \
-            tests/test_bidi_conformance.py \
-            tests/test_vt_out_of_core.py::test_sparse_store_declares_at_least_256_gib_without_allocating_it \
-            tests/test_vt_out_of_core.py::test_page_payloads_are_keyed_by_page_identity \
-            --junitxml="$RUNNER_TEMP/$CASE/results.xml" | tee "$RUNNER_TEMP/$CASE/out.txt"
-          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/$CASE/results.xml"
-          du -sh "$CARGO_TARGET_DIR"
-      - name: Verify identical case names, corpus counts and fixture contents
-        shell: python
-        run: |
-          from xml.etree import ElementTree as ET
-          from pathlib import Path
-          import os, re, hashlib
-          def collect(tag):
-              folder = Path(os.environ["RUNNER_TEMP"])/tag
-              tests = list(ET.parse(folder/'results.xml').iter('testcase'))
-              assert len(tests)==5 and all(not len(c) for c in tests)
-              named = sorted((t.get('classname'),t.get('name')) for t in tests)
-              counts = re.search('BidiCharacterTest source lines=.+?failures=0',(folder/'out.txt').read_text())[0]
-              hashes = sorted((p.name,hashlib.sha256(p.read_bytes()).hexdigest()) for p in (folder/'inputs').rglob('switzerland-procedural.*') if p.is_file())
-              assert len(hashes)==4, hashes
-              print(tag, named, counts, hashes)
-              return named, counts, hashes
-          assert collect('default')==collect('test-build')
+    - uses: actions/checkout@v4
+      with:
+        ref: 71111527860a107bed57d1bc140ef692853992fb
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Install reviewed Rust toolchain for full-suite subprocesses
+      uses: dtolnay/rust-toolchain@1.97.1
+      with:
+        components: rustfmt
+    - name: Prove exact-head checkout
+      shell: python
+      env:
+        EXPECTED_HEAD: 71111527860a107bed57d1bc140ef692853992fb
+      run: |
+        import os
+        import subprocess
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        expected = os.environ["EXPECTED_HEAD"]
+        if actual != expected:
+            raise SystemExit(f"Checkout mismatch: expected {expected}, got {actual}")
+    - name: Download exact VT-store fixture tool
+      uses: actions/download-artifact@v4
+      with:
+        name: vtpack-fixture-${{ runner.os }}-71111527860a107bed57d1bc140ef692853992fb
+        path: ci-fixture-tools/
+        run-id: 51939658396
+        github-token: ${{ github.token }}
+    - name: Set the prebuilt VT-store fixture tool path
+      shell: python
+      run: |
+        import os
+        import stat
+        from pathlib import Path
+
+        name = "forge3d-vtpack.exe" if os.name == "nt" else "forge3d-vtpack"
+        tool = (Path("ci-fixture-tools") / name).resolve(strict=True)
+        if not tool.is_file():
+            raise SystemExit(f"Expected a fixture executable at {tool}")
+        if os.name != "nt":
+            tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+            env.write(f"FORGE3D_TEST_VTPACK={tool}\n")
+    - name: Download shared LFS fixture artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: lfs-fixture-bundles
+        path: lfs-fixture-bundles
+        run-id: 51939658396
+        github-token: ${{ github.token }}
+    - name: Restore Python TIFF fixtures
+      run: python -m zipfile -e lfs-fixture-bundles/python-tiffs.zip .
+    - name: Download exact platform wheel
+      uses: actions/download-artifact@v4
+      with:
+        name: wheels-linux
+        path: dist/
+        run-id: 51939658396
+        github-token: ${{ github.token }}
+    - name: Install wheel and full-suite dependencies
+      shell: python
+      run: |
+        import subprocess
+        import sys
+        subprocess.check_call([sys.executable, "scripts/install_compatible_wheel.py", "dist"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "pytest", "pyyaml", "numpy", "pillow", "mypy", "pyproj", "rasterio"])
+    - name: Install full-suite scientific and graphics dependencies
+      run: python scripts/install_full_wheel_dependencies.py
+    - name: Record D02 physical-test deselection
+      run: 'python -c "import os; from pathlib import Path; reason = ''D02: Linux/Windows Python matrices deselect tests/test_raster_styles_gpu.py (three physical cases); required NVIDIA Vulkan acceptance runs all three with zero skips and unchanged physical/pixel assertions.''; print(''::notice::'' + reason); Path(os.environ[''GITHUB_STEP_SUMMARY'']).open(''a'', encoding=''utf-8'').write(reason + ''\n'')"'
+    - name: Route physical-only tests on nonphysical Python runners
+      id: physical-test-routing
+      shell: python
+      run: |
+        import os
+        from pathlib import Path
+
+        cinema = "tests/test_cinema_solver.py"
+        mapscene = (
+            "tests/test_mapscene_buildings.py",
+            "tests/test_mapscene_building_anchoring.py",
+            "tests/test_mapscene_furniture.py",
+            "tests/test_mapscene_render_png.py",
+            "tests/test_mapscene_screen_space_settings.py",
+        )
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            args = " ".join(f"--deselect={path}" for path in (cinema, *mapscene))
+            print(f"args={args}", file=output)
+
+        reasons = (
+            f"AUTOCHIRON: {cinema} (44 cases) runs in required NVIDIA Vulkan acceptance with zero skips and unchanged safety, framing, motion and replay assertions.",
+            f"MapScene: {', '.join(mapscene)} run in required NVIDIA Vulkan acceptance with zero skips and unchanged assertions.",
+        )
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            for reason in reasons:
+                print("::notice::" + reason)
+                print(reason, file=summary)
+    - name: Route approved NVIDIA-only Python cases on hosted Linux and macOS
+      id: approved-nvidia-routing
+      shell: python
+      env:
+        PYTHONPATH: ${{ github.workspace }}
+      run: |
+        import os
+        from pathlib import Path
+        from scripts.ci_required_nvidia_python import REQUIRED_CASES
+
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            args = " ".join(f"--deselect={path}" for path in REQUIRED_CASES)
+            print(f"args={args}", file=output)
+        reason = f"{sum(REQUIRED_CASES.values())} physical Python cases run in the required NVIDIA Vulkan job with unchanged assertions and zero skips."
+        print("::notice::" + reason)
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            print(reason, file=summary)
+    - name: Resolve full Python shard
+      id: python-shard
+      shell: python
+      env:
+        PYTHON_SHARD: ${{ matrix.shard }}
+        MACOS_PART: '0'
+      run: |
+        import os
+        from pathlib import Path
+
+        shard = os.environ["PYTHON_SHARD"]
+        part = int(os.environ["MACOS_PART"])
+        if part:
+            index, count = map(int, shard.split("-of-"))
+            shard = f"{index + (part - 1) * count}-of-{count * 2}"
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            print(f"shard={shard}", file=output)
+    - name: Identify the software driver and CPU model
+      id: cpu
+      shell: bash
+      run: |
+        set -euo pipefail
+        model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)
+        driver=$(sha256sum /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so | cut -d ' ' -f1)
+        cpu=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -d ' ' -f1)
+        key=$(printf '%s\n' "$model" "$driver" "$cpu" | sha256sum | cut -d ' ' -f1)
+        if [[ "$model" == "AMD EPYC 9V74 80-Core Processor" && "$driver" == bd9a708b927aff0b327725af4816c54c53107017e443c72de26e65c310ec67ca ]]; then
+          key=51929070047
+        fi
+        echo "CPU $model DRIVER $driver KEY $key"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+    - name: Restore the temporary shader sample for a matching driver and CPU
+      id: sample
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/mesa-probe
+        key: timing-hosted-lvp-10-${{ steps.cpu.outputs.key }}
+        fail-on-cache-miss: true
+    - name: Full Python tests restored
+      env:
+        MESA_SHADER_CACHE_DIR: ${{ runner.temp }}/mesa-probe
+        CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-restored
+        FORGE3D_NO_BOOTSTRAP: '1'
+      shell: bash
+      run: |
+        git diff --quiet
+        test ! -e "$CARGO_TARGET_DIR"
+        mkdir -p "$MESA_SHADER_CACHE_DIR"
+        echo "Before"
+        du -sb "$MESA_SHADER_CACHE_DIR"
+        python scripts/ci_pytest_lane.py --profile full -v --tb=short --durations=30 -rs --junitxml=python-full-junit.xml ${{ steps.physical-test-routing.outputs.args }} ${{ steps.approved-nvidia-routing.outputs.args }} ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }} ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
+        git diff --quiet
+        echo "After"
+        du -sb "$MESA_SHADER_CACHE_DIR"
+        mv python-full-junit.xml "$RUNNER_TEMP/restored.xml"
+        mv python-full-shard.json "$RUNNER_TEMP/restored.json"
+    - name: Full Python tests empty
+      env:
+        MESA_SHADER_CACHE_DIR: ${{ runner.temp }}/mesa-control
+        CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-empty
+        FORGE3D_NO_BOOTSTRAP: '1'
+      shell: bash
+      run: |
+        git diff --quiet
+        test ! -e "$CARGO_TARGET_DIR"
+        mkdir -p "$MESA_SHADER_CACHE_DIR"
+        echo "Before"
+        du -sb "$MESA_SHADER_CACHE_DIR"
+        python scripts/ci_pytest_lane.py --profile full -v --tb=short --durations=30 -rs --junitxml=python-full-junit.xml ${{ steps.physical-test-routing.outputs.args }} ${{ steps.approved-nvidia-routing.outputs.args }} ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }} ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
+        git diff --quiet
+        echo "After"
+        du -sb "$MESA_SHADER_CACHE_DIR"
+        mv python-full-junit.xml "$RUNNER_TEMP/empty.xml"
+        mv python-full-shard.json "$RUNNER_TEMP/empty.json"
+    - name: Require matching receipts and outcomes
+      shell: python
+      run: |
+        import os,json,collections
+        from pathlib import Path
+        from xml.etree import ElementTree as ET
+        def read(n):
+            p=Path(os.environ['RUNNER_TEMP'])
+            tests=ET.parse(p/(n+'.xml'))
+            result=collections.Counter((c.get('classname'),c.get('name'),tuple(sorted(t.tag for t in c if t.tag in ['error','failure','skipped']))) for c in tests.iter('testcase'))
+            items=json.loads((p/(n+'.json')).read_text())['selected']
+            print(n, len(items), sum(result.values()),collections.Counter(k[-1] for k in result))
+            return items,result
+        assert read('restored')==read('empty')
+    env:
+      PYTHONNOUSERSITE: '1'
+    strategy:
+      max-parallel: 3
+      fail-fast: false
+      matrix:
+        shard:
+        - 2-of-8
+        - 5-of-8
+        - 7-of-8
+    permissions:
+      contents: read
+      actions: read
