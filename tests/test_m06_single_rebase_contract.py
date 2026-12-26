@@ -2,6 +2,7 @@
 
 import re
 from pathlib import Path
+from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -100,57 +101,47 @@ def _strip(text: str) -> str:
 
 
 def _production_text(text: str) -> str:
-    text = _strip(text)
-    marker = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+\w+\s*\{")
-    while match := marker.search(text):
-        depth = 1
-        cursor = match.end()
-        while cursor < len(text) and depth:
-            depth += (text[cursor] == "{") - (text[cursor] == "}")
-            cursor += 1
-        text = text[: match.start()] + " " * (cursor - match.start()) + text[cursor:]
-    return text
+    return mask_test_modules(_strip(text))
 
 
-def _function_spans(text: str):
-    spans = []
-    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)[^;{]*\{", text, re.S):
-        depth = 1
-        cursor = match.end()
-        while cursor < len(text) and depth:
-            depth += (text[cursor] == "{") - (text[cursor] == "}")
-            cursor += 1
-        spans.append((match.start(), cursor, match.group(1)))
-    return spans
+# Each rule has a required literal. Masking only replaces characters with
+# spaces, so it cannot produce a literal that was absent from the source.
+ANCHOR_RULES = {
+    "constructor": ("Anchor", re.compile(
+        r"\b(?:crate\s*::\s*camera\s*::\s*)?Anchor\s*::\s*(?:new|with_epsilon|try_with_epsilon)\s*\("
+    )),
+    "storage": ("Anchor", re.compile(
+        r"\b[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?!&)(?:crate\s*::\s*camera\s*::\s*)?Anchor\b(?!\s*::)"
+    )),
+    "anchor_copy": ("anchor", re.compile(
+        r"\b(?:"
+        r"let\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:\*\s*)?"
+        r"(?:[A-Za-z_][A-Za-z0-9_]*anchor[A-Za-z0-9_]*|frame\s*\.\s*anchor|"
+        r"self\s*\.\s*camera_anchor|self\s*\.\s*prospective_frame_camera\s*\(\s*\)\s*\.\s*anchor)"
+        r"\s*;|[A-Za-z_][A-Za-z0-9_]*\s*=\s*self\s*\.\s*camera_anchor\s*;"
+        r"|anchor\s*:\s*self\s*\.\s*camera_anchor\s*[,}])"
+    )),
+    "rebase_call": ("rebase_if_needed", re.compile(r"\.\s*rebase_if_needed\s*\(")),
+    "indirect_live_mutation": ("camera_anchor", re.compile(
+        r"\b[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*&\s*mut\s+self\s*\.\s*camera_anchor"
+    )),
+}
 
 
 def _inventory_text(rel: str, raw: str):
+    if not any(literal in raw for literal, _ in ANCHOR_RULES.values()):
+        return []
     text = _production_text(raw)
-    spans = _function_spans(text)
-    patterns = {
-        "constructor": re.compile(
-            r"\b(?:crate\s*::\s*camera\s*::\s*)?Anchor\s*::\s*(?:new|with_epsilon|try_with_epsilon)\s*\("
-        ),
-        "storage": re.compile(
-            r"\b[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?!&)(?:crate\s*::\s*camera\s*::\s*)?Anchor\b(?!\s*::)"
-        ),
-        "anchor_copy": re.compile(
-            r"\b(?:"
-            r"let\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:\*\s*)?"
-            r"(?:[A-Za-z_][A-Za-z0-9_]*anchor[A-Za-z0-9_]*|frame\s*\.\s*anchor|"
-            r"self\s*\.\s*camera_anchor|self\s*\.\s*prospective_frame_camera\s*\(\s*\)\s*\.\s*anchor)"
-            r"\s*;|[A-Za-z_][A-Za-z0-9_]*\s*=\s*self\s*\.\s*camera_anchor\s*;"
-            r"|anchor\s*:\s*self\s*\.\s*camera_anchor\s*[,}])"
-        ),
-        "rebase_call": re.compile(r"\.\s*rebase_if_needed\s*\("),
-        "indirect_live_mutation": re.compile(
-            r"\b[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*&\s*mut\s+self\s*\.\s*camera_anchor"
-        ),
-    }
     matches = []
-    for operation, pattern in patterns.items():
-        matches.extend((match.start(), operation) for match in pattern.finditer(text))
+    for operation, (literal, pattern) in ANCHOR_RULES.items():
+        if literal in text:
+            matches.extend((match.start(), operation) for match in pattern.finditer(text))
+    if not matches and "Anchor" not in text:
+        return []
+    spans = _function_spans(text)
     for start, end, _function in spans:
+        if text.find("Anchor", start, end) == -1:
+            continue
         body = text[start:end]
         anchor_refs = re.findall(
             r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&\s*(?:crate\s*::\s*camera\s*::\s*)?Anchor\b",
@@ -212,8 +203,11 @@ def test_viewer_has_one_persistent_anchor_one_frozen_copy_and_one_live_mutation(
 
     live = []
     for path in (ROOT / "src/viewer").rglob("*.rs"):
+        raw = path.read_text(encoding="utf-8")
+        if "rebase_if_needed" not in raw:
+            continue
         rel = path.relative_to(ROOT).as_posix()
-        text = _production_text(path.read_text(encoding="utf-8"))
+        text = _production_text(raw)
         for match in re.finditer(
             r"self\s*\.\s*camera_anchor\s*\.\s*rebase_if_needed\s*\(", text
         ):
@@ -240,6 +234,11 @@ def test_every_non_viewer_constructor_or_storage_site_is_justified():
 
 def test_alias_local_constructor_and_indirect_mutation_probes_are_rejected():
     probes = [
+        "fn f() { state.rebase_if_needed(focus); }",
+        "fn f() { let state = Anchor::new(); }",
+        "fn f() { let copy = frame.anchor; }",
+        "struct S { state: Anchor }",
+        "fn f(state: &Anchor) { let copy = *state; }",
         "fn f(anchor: &mut Anchor) { anchor.rebase_if_needed(focus); }",
         "fn f() { let anchor = Anchor::new(); }",
         "fn f(&mut self) { rebase_anchor(&mut self.camera_anchor, focus); }",
