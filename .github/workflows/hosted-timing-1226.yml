@@ -8,67 +8,59 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  full-setup:
-    name: Python full setup (${{ matrix.run }}, ${{ matrix.mode }})
+  vt:
+    name: Fixture (${{ matrix.os }}, ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       max-parallel: 2
       fail-fast: false
       matrix:
-        run: [1, 2, 3]
-        mode: [serial, concurrent]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 18
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        mode: [existing, optimized]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: a311f6b3829118cdc524340988ea673266c81447
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.1
-        if: matrix.run == 3
-      - name: Preinstall the shared Python dependencies
-        run: python -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio
-      - name: Install scientific and graphics dependencies sequentially
-        if: matrix.mode == 'serial'
+      - name: Current fixture build
+        if: matrix.mode == 'existing'
+        shell: bash
         run: |
-          python -m pip install scipy
-          python -m pip install shapely
-          sudo apt-get update
-          sudo apt-get install -y fonts-dejavu-core
-          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
-      - name: Install full-suite scientific and graphics dependencies
-        if: matrix.mode == 'concurrent'
+          test "$(git rev-parse HEAD)" = 'a311f6b3829118cdc524340988ea673266c81447'
+          cargo build --locked --release --bin forge3d-vtpack
+      - name: Optimized fixture build
+        if: matrix.mode == 'optimized'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = 'a311f6b3829118cdc524340988ea673266c81447'
+          cargo build --locked --release --bin forge3d-vtpack
+      - name: Exercise procedural and image data and report output hashes
         shell: python
         run: |
-          import subprocess
-          import sys
-
-          # Pip uses the selected Python environment. Only apt touches the
-          # system packages. Wait for both, and propagate either failure.
-          packages = [sys.executable, "-m", "pip", "install", "scipy", "shapely"]
-          if sys.platform == "win32":
-              packages.append("tzdata")
-          with subprocess.Popen(packages) as pip:
-              if sys.platform == "linux":
-                  subprocess.check_call(["sudo", "apt-get", "update"])
-                  subprocess.check_call([
-                      "sudo", "apt-get", "install", "-y",
-                      "fonts-dejavu-core", "libvulkan1", "mesa-vulkan-drivers",
-                  ])
-              raise SystemExit(pip.wait())
-      - name: Verify installed packages, imports and system resources
-        run: |
-          python -m pip check
-          python -c "import scipy, shapely, rasterio, pyproj; print(scipy.__version__, shapely.__version__)"
-          dpkg-query -W -f='${Package} ${Version} ${Status}\n' fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
-          test -s /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-          python -c "import ctypes; ctypes.CDLL('libvulkan.so.1')"
-      - name: Time the existing Unicode conformance check
-        if: matrix.run == 3 && matrix.mode == 'serial'
-        run: cargo test bidi_conformance_corpus --lib -- --nocapture
-      - name: Time the Unicode conformance check without debug symbols
-        if: matrix.run == 3 && matrix.mode == 'concurrent'
-        env:
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: cargo test bidi_conformance_corpus --lib -- --nocapture
+          import hashlib, json, os, struct, subprocess, time, zlib
+          from pathlib import Path
+          exe = Path("target/release") / ("forge3d-vtpack.exe" if os.name == "nt" else "forge3d-vtpack")
+          def check(tag, args):
+              store = Path(tag + ".vt")
+              manifest = Path(tag + ".json")
+              start = time.monotonic()
+              subprocess.run([exe, "--output", store, "--manifest", manifest, *args], check=True)
+              print("RUNTIME", tag, round(time.monotonic() - start, 3))
+              assert json.loads(manifest.read_text())["page_count"] > 0
+              for path in (store, manifest):
+                  print("DIGEST", path, hashlib.sha256(path.read_bytes()).hexdigest())
+          check("procedural", ["--procedural", "--seed", "19"])
+          check("second", ["--procedural", "--seed", "23", "--detail-window-pages", "2"])
+          def chunk(name, data):
+              return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+          header = struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)
+          pixels = b"".join(b"\x00" + bytes((n * 17 + y * 5) % 256 for n in range(768)) for y in range(256))
+          Path("src.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+          check("image", ["--albedo", "src.png", "--normal", "src.png", "--mask", "src.png"])
+          assert subprocess.call([exe, "--output", "invalid.vt", "--procedural", "--mask", "src.png"]) == 2
