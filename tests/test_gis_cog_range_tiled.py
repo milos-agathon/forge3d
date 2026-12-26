@@ -116,6 +116,48 @@ def test_read_cog_remote_tiled_large_window_transfer_is_proportional(tmp_path: P
     )
 
 
+def test_large_tiles_group_requested_blocks_without_speculative_fetches(tmp_path: Path):
+    # Four uncompressed tiles in two disjoint rows. Each 512 KiB tile used to
+    # require 32 serial 16 KiB GETs, even for one contiguous decoder read.
+    path = tmp_path / "large_tiles.tif"
+    body = _tiled_uint16_fixture(path, size=2048, tile=512)
+    window = (640, 640, 512, 512)
+    local = gis.read_cog(path, window=window)
+    server, url, served = _serve_range(body)
+    try:
+        remote = gis.read_cog(url, window=window)
+    finally:
+        server.shutdown()
+
+    np.testing.assert_array_equal(remote["array"], local["array"])
+    assert remote["window"] == window
+    assert "range_read" in _codes(remote)
+    assert served["full_requests"] == 0
+    assert 0 < served["range_requests"] <= 8
+    # Allow a block at either end of each run, plus header and IFD.
+    payload = _intersecting_tile_payload(window, tile=512)
+    assert served["bytes"] <= payload + 6 * 16_384
+
+
+@pytest.mark.parametrize("response", [413, 416, 206])
+def test_large_range_failure_returns_to_validated_blocks(tmp_path: Path, response):
+    path = tmp_path / "limited.tif"
+    body = _tiled_uint16_fixture(path, size=1024, tile=256)
+    window = (240, 240, 48, 48)
+    local = gis.read_cog(path, window=window)
+    server, url, served = _serve_range(body, range_limit_response=response)
+    try:
+        remote = gis.read_cog(url, window=window)
+    finally:
+        server.shutdown()
+
+    np.testing.assert_array_equal(remote["array"], local["array"])
+    assert "range_read" in _codes(remote)
+    assert served["limited"] == 1
+    assert served["full_requests"] == 0
+    assert served["bytes"] < len(body) // 2
+
+
 def test_read_cog_remote_corrupt_header_raises_without_full_fetch():
     # A served object that is not a TIFF at all is a FATAL decode error — a full
     # fetch of the same bytes would fail identically — so it must propagate and
