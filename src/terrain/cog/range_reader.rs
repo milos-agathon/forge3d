@@ -153,21 +153,7 @@ impl RangeReader {
         });
         apply_if!(let Some(data) = disk_hit => return Ok(data));
 
-        let start_time = std::time::Instant::now();
-
-        let data = if self.local_path.is_some() {
-            self.read_local_range(offset, length)?
-        } else {
-            self.read_http_range(offset, length).await?
-        };
-
-        let elapsed_ms = start_time.elapsed().as_millis() as u64;
-        self.stats.requests.fetch_add(1, Relaxed);
-        self.stats
-            .bytes_fetched
-            .fetch_add(data.len() as u64, Relaxed);
-        self.stats.total_latency_ms.fetch_add(elapsed_ms, Relaxed);
-
+        let data = self.fetch(offset, length).await?;
         if let Ok(mut cache) = self.byte_cache.lock() {
             cache.insert(cache_key, data.clone(), ExistingEntry::Replace, |data| data.len() as u64);
             self.stats.cached_bytes.store(cache.used_bytes(), Relaxed);
@@ -184,8 +170,83 @@ impl RangeReader {
         Ok(data)
     }
 
+    /// Serve a prefix of one TIFF decoder read. Group only adjacent missing
+    /// blocks that the caller requested. Keep 16 KiB cache keys so an arbitrary
+    /// seek into a previous response can reuse it without another transfer.
+    pub(crate) async fn read_cursor_blocks(
+        &self,
+        pos: u64,
+        wanted: usize,
+        single_block_reads: &mut bool,
+    ) -> Result<(u64, Vec<u8>), CogError> {
+        const BLOCK: u64 = 16 * 1024;
+        const MAX_FETCH: u64 = 1024 * 1024;
+        if pos >= self.file_size || wanted == 0 {
+            return Ok((pos, Vec::new()));
+        }
+        let start = pos - pos % BLOCK;
+        let span = (pos - start).saturating_add(wanted as u64).min(MAX_FETCH);
+        let mut length = span.next_multiple_of(BLOCK).min(self.file_size - start);
+        // The window reader uses a memory-only cache. Retain the exact
+        // single-block lookup for disk-backed readers and small reads.
+        if *single_block_reads || length <= BLOCK || self.disk_cache.is_some() {
+            return Ok((start, self.read_range(start, length.min(BLOCK)).await?));
+        }
+        if let Ok(mut cache) = self.byte_cache.lock() {
+            for delta in (0..length).step_by(BLOCK as usize) {
+                let key = (start + delta, BLOCK.min(length - delta));
+                if let Some(data) = cache.get(&key) {
+                    if delta == 0 {
+                        self.stats.cache_hits.fetch_add(1, Relaxed);
+                        return Ok((start, data.clone()));
+                    }
+                    length = delta;
+                    break;
+                }
+            }
+        }
+
+        let data = match self.fetch(start, length).await {
+            Ok(data) => data,
+            Err(_) if length > BLOCK => {
+                // Some servers cap the length of a range. Discard the failed
+                // response and retry once at the original granularity. This
+                // read must pass the same validation before we cache anything.
+                *single_block_reads = true;
+                return Ok((start, self.read_range(start, BLOCK).await?));
+            }
+            Err(error) => return Err(error),
+        };
+        if let Ok(mut cache) = self.byte_cache.lock() {
+            for (i, chunk) in data.chunks(BLOCK as usize).enumerate() {
+                let key = (start + i as u64 * BLOCK, chunk.len() as u64);
+                cache.insert(key, chunk.to_vec(), ExistingEntry::Replace, |v| {
+                    v.len() as u64
+                });
+            }
+            self.stats.cached_bytes.store(cache.used_bytes(), Relaxed);
+        }
+        Ok((start, data))
+    }
+
+    async fn fetch(&self, offset: u64, length: u64) -> Result<Vec<u8>, CogError> {
+        let start_time = std::time::Instant::now();
+        let data = if self.local_path.is_some() {
+            self.read_local_range(offset, length)?
+        } else {
+            self.read_http_range(offset, length).await?
+        };
+        let elapsed_ms = start_time.elapsed().as_millis() as u64;
+        self.stats.requests.fetch_add(1, Relaxed);
+        self.stats
+            .bytes_fetched
+            .fetch_add(data.len() as u64, Relaxed);
+        self.stats.total_latency_ms.fetch_add(elapsed_ms, Relaxed);
+        Ok(data)
+    }
+
     async fn read_http_range(&self, offset: u64, length: u64) -> Result<Vec<u8>, CogError> {
-        // `read_range` guarantees length >= 1 and offset + length <= file_size,
+        // Both readers guarantee length >= 1 and offset + length <= file_size,
         // so the inclusive end never underflows or exceeds the object.
         let end = offset + length - 1;
         let range_header = format!("bytes={}-{}", offset, end);
@@ -308,6 +369,61 @@ impl RangeReader {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn cursor_groups_misses_but_reuses_individual_blocks_and_short_tail() {
+        const B: usize = 16 * 1024;
+        let path = std::env::temp_dir().join(format!(
+            "forge3d-range-reader-cursor-{}.bin",
+            std::process::id()
+        ));
+        let bytes: Vec<_> = (0..70 * B + 137).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let reader = RangeReader::new_local(path.to_str().unwrap()).unwrap();
+
+        let mut single = false;
+        // A hit in the middle must stop the first request before that block.
+        let read = reader
+            .read_cursor_blocks(2 * B as u64 + 9, 1, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(read.1, &bytes[2 * B..3 * B]);
+        let read = reader
+            .read_cursor_blocks(1, usize::MAX, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(read.0, 0);
+        assert_eq!(read.1, &bytes[..2 * B]);
+        let read = reader
+            .read_cursor_blocks(2 * B as u64, 4 * B, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(read.1, &bytes[2 * B..3 * B]);
+        assert_eq!(reader.stats().requests(), 2);
+
+        let read = reader
+            .read_cursor_blocks(3 * B as u64, usize::MAX, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(read.1, &bytes[3 * B..67 * B]);
+        let read = reader
+            .read_cursor_blocks(67 * B as u64, usize::MAX, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(read.1, &bytes[67 * B..]);
+        for start in [B, 25 * B, 70 * B] {
+            let (offset, data) = reader
+                .read_cursor_blocks(start as u64 + 1, 1, &mut single)
+                .await
+                .unwrap();
+            assert_eq!(offset, start as u64);
+            assert_eq!(data, &bytes[start..(start + B).min(bytes.len())]);
+        }
+        assert_eq!(reader.stats().requests(), 4);
+        assert_eq!(reader.stats().bytes_fetched(), bytes.len() as u64);
+        assert_eq!(reader.stats().cached_bytes(), bytes.len() as u64);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn byte_cache_respects_byte_budget() {

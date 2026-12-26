@@ -38,7 +38,7 @@ def _serve_bytes(body: bytes, *, content_type: str = "image/tiff"):
     return server, f"http://127.0.0.1:{server.server_address[1]}/data.tif"
 
 
-def _serve_range(body: bytes, *, unit: str = "bytes"):
+def _serve_range(body: bytes, *, unit: str = "bytes", range_limit_response=None):
     """Serve `body` over HTTP with Range support, counting bytes and requests.
 
     `served` tracks total bytes, total GETs, and — separately — how many GETs
@@ -49,6 +49,7 @@ def _serve_range(body: bytes, *, unit: str = "bytes"):
     `unit` is the range-unit name echoed in the Content-Range header. RFC 9110
     §14.1 makes the name case-insensitive, so tests pass e.g. ``unit="Bytes"``
     to lock that a case-varied valid response stays on the range path.
+    For a capped server, reject ranges over 16 KiB or send a shorter 206.
     """
     served = {"bytes": 0, "requests": 0, "range_requests": 0, "full_requests": 0}
 
@@ -69,6 +70,14 @@ def _serve_range(body: bytes, *, unit: str = "bytes"):
                 start = int(start_s)
                 end = int(end_s) if end_s else len(body) - 1
                 end = min(end, len(body) - 1)
+                if range_limit_response is not None and end - start + 1 > 16_384:
+                    served["limited"] = served.get("limited", 0) + 1
+                    if range_limit_response != 206:
+                        self.send_response(range_limit_response)
+                        self.send_header("content-length", "0")
+                        self.end_headers()
+                        return
+                    end = start + 16_384 - 1
                 chunk = body[start : end + 1]
                 self.send_response(206)
                 self.send_header("content-type", "image/tiff")
