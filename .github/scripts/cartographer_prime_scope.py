@@ -30,7 +30,15 @@ INPUTS = (
 
 def needs_evidence(paths: list[str]) -> bool:
     # Empty or unusually broad diffs take the full route.
-    return not paths or len(paths) >= 300 or any(path.startswith(INPUTS) for path in paths)
+    if not paths or len(paths) >= 300:
+        return True
+    # Prefix matching also catches __init__.pyi and other type stubs.
+    # The native solver and its Python measurement harness only import runtime code.
+    return any(
+        path.startswith(INPUTS)
+        for path in paths
+        if not (path.startswith("python/forge3d/") and path.endswith(".pyi"))
+    )
 
 
 def main() -> None:

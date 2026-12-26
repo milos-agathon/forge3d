@@ -351,6 +351,9 @@ def test_solver_evidence_scope() -> None:
     required = scope["needs_evidence"]
     unrelated = ["docs/guide.md", "src/terrain/culling.rs", "tests/test_ci_cost_controls.py"]
     assert not required(unrelated)
+    stubs = ["python/forge3d/__init__.pyi", "python/forge3d/map_scene.pyi"]
+    assert not required(stubs)
+    assert required([*stubs, "python/forge3d/__init__.py"])
     assert required([])
     assert required([f"docs/{i}.md" for i in range(300)])
     for path in (
