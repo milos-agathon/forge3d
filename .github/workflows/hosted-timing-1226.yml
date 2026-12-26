@@ -8,8 +8,40 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
+  control:
+    name: Serial baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a311f6b3829118cdc524340988ea673266c81447
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+      - name: Install focused build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev pkg-config
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
+      - name: Check formatting and routine Rust contracts
+        run: |
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Build the development extension once
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -v --tb=short --durations=12
   test-fast-contract:
-    name: Parallel only (${{ matrix.lane }})
+    name: Second warm (${{ matrix.lane }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -58,8 +90,58 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
+  cold-test-fast-contract:
+    name: Forced cold (${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [rust, python]
+    env:
+      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a311f6b3829118cdc524340988ea673266c81447
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.lane }}
+          save-if: 'false'
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev pkg-config
+      - name: Check formatting and routine Rust contracts
+        if: matrix.lane == 'rust'
+        run: |
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Install focused build and test dependencies
+        if: matrix.lane == 'python'
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
+      - name: Build the development extension once
+        if: matrix.lane == 'python'
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
   combined:
-    name: With inventory reuse (${{ matrix.lane }})
+    name: Warm with inventory (${{ matrix.lane }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -82,8 +164,7 @@ jobs:
       - name: Restore Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.lane }}
-          shared-key: test-fast-contract
+          shared-key: python-test-fast-contract
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/hosted-timing-1226' }}
       - name: Install system dependencies
         run: |
@@ -109,31 +190,3 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
-  atmosphere:
-    name: Compare atmosphere test targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: a311f6b3829118cdc524340988ea673266c81447
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-          echo "PYO3_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
-      - name: Time library target
-        shell: bash
-        run: |
-          cargo test --workspace --lib --features atmosphere-bake core::atmosphere -- --test-threads=1 | tee "$RUNNER_TEMP/targeted.txt"
-      - name: Measure extra target builds and check for additional tests
-        shell: bash
-        run: |
-          cargo test --workspace --features atmosphere-bake core::atmosphere -- --test-threads=1 | tee "$RUNNER_TEMP/all.txt"
-          grep '^test .* [.][.][.] ' "$RUNNER_TEMP/targeted.txt" | sort > "$RUNNER_TEMP/targeted-cases.txt"
-          grep '^test .* [.][.][.] ' "$RUNNER_TEMP/all.txt" | sort > "$RUNNER_TEMP/all-cases.txt"
-          diff -u "$RUNNER_TEMP/targeted-cases.txt" "$RUNNER_TEMP/all-cases.txt"
-          wc -l "$RUNNER_TEMP/targeted-cases.txt"
