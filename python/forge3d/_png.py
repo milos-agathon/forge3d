@@ -40,7 +40,7 @@ def _write_chunk(output: io.BytesIO, chunk_type: bytes, blocks: Iterable[bytes])
 
 
 def _as_png_writable_array(array: np.ndarray) -> tuple[np.ndarray, int, int]:
-    arr = np.ascontiguousarray(array)
+    arr = np.asarray(array)
     if arr.dtype == np.uint8:
         bit_depth = 8
     elif arr.dtype == np.uint16:
@@ -79,7 +79,9 @@ def _compress_rows(rows: np.ndarray, level: int) -> Iterator[bytes]:
 def encode_png(array: np.ndarray, *, compress_level: int = 6) -> bytes:
     arr, color_type, bit_depth = _as_png_writable_array(array)
     height, width = arr.shape[:2]
-    rows = arr if arr.ndim == 2 else arr.reshape(height, -1)
+    # Flatten only when it is a view. For cropped, transposed or reversed
+    # pixels, tobytes() packs each scanline in C order as it is consumed.
+    rows = arr.reshape(height, -1) if arr.ndim == 3 and arr.flags.c_contiguous else arr
     ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
     output = io.BytesIO()
     output.write(_PNG_SIGNATURE)

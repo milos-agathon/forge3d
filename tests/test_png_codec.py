@@ -6,7 +6,7 @@ import zlib
 import numpy as np
 import pytest
 
-from forge3d._png import decode_png, encode_png
+from forge3d._png import _as_png_writable_array, decode_png, encode_png
 
 
 def _chunk(kind, payload):
@@ -44,6 +44,18 @@ def test_encoded_bytes_match_one_shot_zlib(channels, kind, depth):
     assert np.array_equal(decoded[..., :channels], pixels.reshape(257, 263, channels))
     if channels != 4:
         assert np.all(decoded[..., 3] == 2**depth - 1)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_transposed_strided_channels_are_packed_by_row(dtype):
+    source = np.arange(53 * 27 * 4).reshape(53, 27, 4).astype(dtype)
+    view = source.swapaxes(0, 1)[::2, ::-1, ::-1]
+    view.setflags(write=False)
+    prepared, _, _ = _as_png_writable_array(view)
+    assert np.shares_memory(prepared, source)
+    expected = encode_png(np.ascontiguousarray(view))
+    assert encode_png(view) == expected
+    np.testing.assert_array_equal(decode_png(expected, preserve_bit_depth=True), view)
 
 
 @pytest.mark.parametrize("level", [-2, 10])
