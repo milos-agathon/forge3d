@@ -1295,7 +1295,8 @@ def test_packed_pass_batch_replans_if_reservation_relocates_entries(tmp_path, mo
     assert _Store(tmp_path, _DEFAULT_MAX_BYTES, True).get(write[0])[0] == b"new"
 
 
-def test_packed_pass_batch_does_not_overwrite_a_concurrent_native_append(tmp_path):
+@pytest.mark.parametrize("batch", [False, True])
+def test_packed_pass_replans_after_concurrent_native_append(tmp_path, batch):
     import forge3d
     from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
     store = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)
@@ -1305,14 +1306,15 @@ def test_packed_pass_batch_does_not_overwrite_a_concurrent_native_append(tmp_pat
     with store.protect_reads([seed]), store.prefetch_reads([seed]):
         assert store.get(seed)[0] == b"seed"
         foreign = forge3d.anamnesis_store_put_leaf(tmp_path, b"foreign", "batch.foreign", _DEFAULT_MAX_BYTES)
-        before = {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
-        with pytest.raises(RuntimeError, match="changed during batched append"):
+        if batch:
             store.put_pass_batch([write])
-        assert {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()} == before
+        else:
+            store.put_pass(*write[:3], frame=write[3], measured_wall_ms=write[4])
+        assert store._current_bytes == store.disk_bytes()
+        assert store.get(seed)[0] == b"seed"
     assert forge3d.anamnesis_store_get(tmp_path, foreign, _DEFAULT_MAX_BYTES) == b"foreign"
-    # Reuse outside the active frozen run refreshes and can append normally.
-    store.put_pass_batch([write])
     assert forge3d.anamnesis_store_get(tmp_path, write[0], _DEFAULT_MAX_BYTES) == b"new"
+    assert forge3d.anamnesis_store_verify(tmp_path, _DEFAULT_MAX_BYTES)["valid"] == 3
 
 
 @pytest.mark.parametrize("field", ["key", "self_hash"])

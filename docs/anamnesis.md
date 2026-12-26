@@ -54,11 +54,26 @@ it restores. A changed pair signature reloads the snapshot; verified protected
 reads remain scoped to their run. GC invalidates the manifest/index before
 relocating bytes and publishes the replacement index after the payload. A torn
 index is a miss. Reservations cover the payload and index growth before writes.
- Entries retain the canonical
-key material needed to reconstruct the key. Payload, index, directories,
+Entries retain the canonical key material needed to reconstruct the key.
+Payload, index, directories,
 control files, and quarantine all count toward the hard
 `max_bytes` on-disk bound. Corrupt data is quarantined and its build manifest
 is invalidated before the next render.
+
+Workers using these Rust and Python implementations can share a cache on a
+local filesystem. Each store operation takes the same exclusive directory
+lock before inspecting the pack and holds it through any access-time update,
+append, compaction or quarantine. Rendering runs outside the lock. A Python
+sequence keeps its verified input bytes and refreshes the on-disk offsets
+before publishing new results. Workers can still compute the same miss.
+
+On Unix the lock uses `flock` on the store directory. On Windows the workers
+use conflicting directory handles on the permanent `quarantine` directory,
+with the store root used during first creation. Closing the handle or exiting
+releases the lock. No lock file counts against the store budget. All workers
+must use the same locking protocol. Stop older writers before sharing a store,
+and keep caches separate on filesystems without these locking semantics.
+An interrupted write can still require rebuilding derived entries.
 
 An oversized store is admitted by eviction before any write. Its starting
 excess is reported separately as `admission_cleanup`; admission raises if the

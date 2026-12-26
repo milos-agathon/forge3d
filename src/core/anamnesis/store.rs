@@ -1,6 +1,7 @@
 //! Bounded, self-verifying filesystem content store.
 
 mod index_edit;
+mod lock;
 
 use super::key::{
     reconstruct_pass_key, sha256, EngineFingerprint, InputKey, PassKey, PassKeyMaterial,
@@ -168,15 +169,15 @@ impl ContentStore {
             verify_reads,
             admission_cleanup_bytes: Arc::new(AtomicU64::new(0)),
         };
-        if store.root.try_exists()? {
-            store.admit()?;
-        } else {
+        if !store.root.try_exists()? {
             reject_if! {
                 directory_bytes(store.root.parent().unwrap_or(Path::new(".")))?.saturating_mul(2)
                     > max_bytes => bound_error(),
             }
             fs::create_dir_all(&store.root)?;
         }
+        let _guard = lock::acquire(&store.root)?;
+        store.admit()?;
         let quarantine = store.root.join("quarantine");
         if !quarantine.try_exists()? {
             let growth = select_value!(cfg!(windows) && tree_bytes(&store.root)? == 0 =>
@@ -403,6 +404,9 @@ impl ContentStore {
         frame: Option<i64>,
         measured_wall_ms: f64,
     ) -> Result<StoreMetadata> {
+        // Admission can evict records. Keep one lock from there through
+        // offset selection, append and publication, including existing hits.
+        let _guard = lock::acquire(&self.root)?;
         self.admit()?;
         let name = key.to_hex();
         let mut current = self.read_snapshot(true)?.unwrap_or_default();
@@ -485,6 +489,7 @@ impl ContentStore {
     }
 
     pub fn get(&self, key: PassKey) -> Result<Option<(Vec<u8>, StoreMetadata)>> {
+        let _guard = lock::acquire(&self.root)?;
         self.admit()?;
         let_or!(Some(index) = self.read_snapshot(true)? => return Ok(None));
         self.get_entry(key, index)
@@ -520,6 +525,7 @@ impl ContentStore {
     }
 
     pub fn explain(&self, key: PassKey) -> Result<Option<StoreMetadata>> {
+        let _guard = lock::acquire(&self.root)?;
         let_or!(Some(index) = self.read_index(false)? => return Ok(None));
         let_or!(Some(record) = index.entries.get(&key.to_hex()) => return Ok(None));
         Ok(self
@@ -528,6 +534,7 @@ impl ContentStore {
     }
 
     pub fn verify(&self) -> Result<VerifyReport> {
+        let _guard = lock::acquire(&self.root)?;
         self.admit()?;
         let Some(index) = self.read_index(true)? else {
             return Ok(VerifyReport {
@@ -557,6 +564,7 @@ impl ContentStore {
     }
 
     pub fn gc(&self, max_bytes: u64) -> Result<u64> {
+        let _guard = lock::acquire(&self.root)?;
         self.admit()?;
         self.gc_packed(max_bytes, None, false)
     }
@@ -862,6 +870,46 @@ mod tests {
             b"caps",
             b"engine",
         )
+    }
+
+    #[test]
+    fn independent_stores_keep_hits_and_concurrent_appends() {
+        use super::super::key::leaf_key;
+        const WORKERS: u8 = 4;
+        const ROUNDS: u8 = 8;
+        let root = scratch("concurrent");
+        let store = ContentStore::new(&root, u64::MAX, true).unwrap();
+        let shared = leaf_key(b"shared");
+        store.put_leaf(shared, b"shared", "seed").unwrap();
+        let others: Vec<_> = (0..WORKERS)
+            .map(|_| ContentStore::new(&root, u64::MAX, true).unwrap())
+            .collect();
+        let start = std::sync::Barrier::new(others.len());
+        std::thread::scope(|scope| {
+            for (worker, other) in (0..WORKERS).zip(others) {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for turn in 0..ROUNDS {
+                        assert_eq!(other.get(shared).unwrap().unwrap().0, b"shared");
+                        let bytes = [worker, turn];
+                        other.put_leaf(leaf_key(&bytes), &bytes, "worker").unwrap();
+                    }
+                });
+            }
+        });
+        for worker in 0..WORKERS {
+            for turn in 0..ROUNDS {
+                let bytes = [worker, turn];
+                assert_eq!(store.get(leaf_key(&bytes)).unwrap().unwrap().0, bytes);
+            }
+        }
+        assert_eq!(
+            store.verify().unwrap().valid,
+            1 + usize::from(WORKERS * ROUNDS)
+        );
+        assert_eq!(fs::read_dir(root.join("quarantine")).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
