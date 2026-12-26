@@ -501,6 +501,7 @@ landuse/landuse/glad_cropland_2019.tif
 !scripts/release_bundle.py
 !scripts/release.py
 !scripts/runner_readiness.py
+!scripts/watch_ci.py
 !scripts/runner_recovery.ps1
 !scripts/ci_memory_trace.py
 !scripts/release_drift_check.py
