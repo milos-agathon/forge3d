@@ -119,7 +119,15 @@ python -m forge3d.anamnesis render-sequence recipe.json --frames 600 --reference
 
 `explain` reconstructs and checks each pass key and recursively follows its
 named inputs. `verify` uses the native store reader when the extension is
-present; bidirectional interoperability is contract-tested.
+present. Both commands inspect the existing store without applying the
+default 10 GiB render budget. They can still quarantine corrupt records.
+`gc` applies its byte target during eviction and reports the bytes it
+reclaims. A zero target clears the entries and can leave directories and
+control files behind.
+
+Renderers still enforce their own budgets on open. The native terrain
+renderer uses 512 MiB. Give it a separate directory if you want to keep
+a larger sequence cache.
 
 Eviction and quarantine invalidate `last_manifest.json` in both store
 implementations. Python sequences publish only the portion of the plan
