@@ -70,6 +70,20 @@ def _build_sparse_store(tmp_path: Path) -> tuple[f3d.VTStore, dict]:
         if prebuilt is not None
         else ["cargo", "run", "--quiet", "--release", "--bin", "forge3d-vtpack", "--"]
     )
+    packer_env = None
+    if (
+        prebuilt is None
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and os.environ.get("RUNNER_OS") == "Linux"
+    ):
+        # Core CI builds the tool on demand. Match the build-vtpack-fixture
+        # profile for this subprocess only, leaving the installed wheel alone.
+        packer_env = {
+            **os.environ,
+            "CARGO_PROFILE_RELEASE_LTO": "off",
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+            "CARGO_PROFILE_RELEASE_OPT_LEVEL": "1",
+        }
     result = subprocess.run(
         [
             *packer,
@@ -96,6 +110,7 @@ def _build_sparse_store(tmp_path: Path) -> tuple[f3d.VTStore, dict]:
             str(DETAIL_WINDOW_PAGES),
         ],
         cwd=root,
+        env=packer_env,
         check=False,
         capture_output=True,
         text=True,

@@ -40,6 +40,22 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
+      # Cache host builds only where restore time paid for itself. Leave
+      # Windows, manylinux cross-builds and certificate refresh unchanged.
+      - name: Install reviewed wheel toolchain
+        id: wheel-rust
+        if: >-
+          github.workflow == 'CI' &&
+          (inputs.target == 'x86_64-unknown-linux-gnu' || inputs.target == 'universal2-apple-darwin')
+        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Reuse Rust wheel dependencies
+        if: steps.wheel-rust.outcome == 'success'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: wheel-${{ inputs.target }}
+          cache-workspace-crates: 'false'
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+
       - name: Prove exact-head checkout
         shell: bash
         env:
