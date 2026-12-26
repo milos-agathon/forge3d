@@ -1714,11 +1714,11 @@ jobs:
             'viewer::terrain::render::offscreen::registration_tests::viewer_categorical_uses_minified_source_class_for_colour_and_id'
           )
           $log = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'physical-rust-gpu-checks.log'
-          foreach ($check in $checks) {
-            "running $check" | Tee-Object -FilePath $log -Append
-            cargo test --release --lib --features $features $check -- --exact --nocapture *>&1 | Tee-Object -FilePath $log -Append
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          # Cargo picks the test executable and sets DLL paths once. The runner
+          # starts one fresh process per name. Bare libtest rejects the marker.
+          $isolated = "target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
+          cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks *>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The renderer tree is #[cfg(feature = "extension-module")]-gated and
           # extension-module cannot link a test binary on hosted Linux, so the
           # ORBIS upload-capacity contract runs here on the physical Windows
