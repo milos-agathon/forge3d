@@ -8,79 +8,76 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  inventory:
-    name: Compare inventories
+  test-fast-contract:
+    name: Combined (${{ matrix.sample }}, ${{ matrix.lane }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        sample: [warm, cold, repeat]
+        lane: [rust, python]
     env:
-      FORGE3D_NO_BOOTSTRAP: '1'
+      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
-          fetch-depth: 2
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Materialize and fingerprint the reviewed combination
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
+          git -c user.name='CI dry run' -c user.email='ci-check@localhost' merge --no-ff --no-commit a551b235ed0d8b652068513d2ab338c8b7526205 3013365c956649e4dee4340095a8ea1e78430468 fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1 00fc369597291b3bacce45dd83ed5810e3f43e83
+          test "$(git write-tree)" = 99c1b75aa265701262ba099ebfb11df13d2a469d
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest
-      - name: Time the parent inventory scans
-        run: |
-          test "$(git rev-parse HEAD^)" = 90084ac956216c7c0ac38c1288f4334b8599854c
-          git restore --source HEAD^ --worktree -- tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py
-          python -m pytest -q tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py -k 'not test_public_camera_helper_preserves_earth_scale_offset' --junitxml="$RUNNER_TEMP/before.xml"
-      - name: Time the candidate inventory scans
-        run: |
-          git restore --worktree -- tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py
-          git diff --exit-code
-          python -m pytest -q tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py -k 'not test_public_camera_helper_preserves_earth_scale_offset' --junitxml="$RUNNER_TEMP/after.xml"
-      - name: Compare case identities and pass counts
-        shell: python
-        run: |
-          from xml.etree import ElementTree as ET
-          from pathlib import Path
-          import os
-          def cases(stem):
-              tree = ET.parse(Path(os.environ["RUNNER_TEMP"]) / f"{stem}.xml")
-              print(stem, tree.find('.//testsuite').attrib)
-              rows = list(tree.iter('testcase'))
-              assert rows and all(len(row) == 0 for row in rows)
-              return sorted((row.attrib["classname"],row.attrib["name"]) for row in rows)
-          assert cases("before") == cases("after")
-      - name: Confirm an unreviewed narrowing still fails
-        run: |
-          echo 'fn extra(v: f64) -> f32 { v as f32 }' > src/extra_timing_probe.rs
-          if python -m pytest -q tests/test_world_coord_f32_gate.py::test_exact_production_conversion_inventory_is_frozen > "$RUNNER_TEMP/probe.txt"; then
-            exit 1
-          fi
-          grep -m1 -E 'inventory drift|conversion inventory changed|inventory mismatch|AssertionError:' "$RUNNER_TEMP/probe.txt" | cut -c1-160
-  route:
-    name: Verify the final scope against merged changes
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
-          ref: fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1
-          fetch-depth: 0
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-      - name: Check merged inventory, docs, setup and solver revisions
+          components: clippy, rustfmt
+      - name: Restore Rust dependencies
+        if: matrix.sample != 'cold'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.lane }}-test-fast-contract
+          save-if: 'false'
+      - name: Install system and lane dependencies
+        shell: bash
         env:
-          SRC: fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1
+          LANE: ${{ matrix.lane }}
         run: |
-          set -euo pipefail
-          cp .github/scripts/cartographer_prime_scope.py "$RUNNER_TEMP/check-labels.py"
-          decide() {
-            local commit="$1" want="$2" base="$3"
-            git checkout --detach "$commit"
-            local out
-            out=$(mktemp)
-            BASE_SHA="$base" GITHUB_OUTPUT="$out" python "$RUNNER_TEMP/check-labels.py"
-            test "$(cat "$out")" = "required=$want"
-            echo "Classified $commit as $want"
-          }
-          decide "$SRC" true a311f6b3829118cdc524340988ea673266c81447
-          decide 29ab4c1867c902790717ef5862453d8cceca6975 false 382fae4431286a77cbeb8eb9d89a9e35a4259ffa
-          decide 90084ac956216c7c0ac38c1288f4334b8599854c false 29ab4c1867c902790717ef5862453d8cceca6975
-          decide 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd false 90084ac956216c7c0ac38c1288f4334b8599854c
-          decide 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd true 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
-          decide 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd true 0000000000000000000000000000000000000000
+          # apt and the virtual environment write to separate locations.
+          # The foreground commands and the final wait must both succeed.
+          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
+          apt_pid=$!
+          if [[ "$LANE" == "python" ]]; then
+            python -m venv .venv
+            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
+          fi
+          wait "$apt_pid"
+      - name: Check formatting and routine Rust contracts
+        if: matrix.lane == 'rust'
+        run: |
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Build the development extension once
+        if: matrix.lane == 'python'
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=8
+      - name: Run the native label solver and its evidence tests
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
+          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
