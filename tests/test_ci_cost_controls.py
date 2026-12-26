@@ -1376,6 +1376,54 @@ def test_python_wheel_install_stops_before_dependencies_when_wheel_fails() -> No
                 assert check_call.call_count == failing_call
 
 
+def test_full_wheel_dependencies_keep_platform_packages_and_propagate_failures() -> None:
+    import subprocess
+    import sys
+    from unittest.mock import call, patch
+
+    import pytest
+
+    steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
+    step = next(
+        s for s in steps
+        if s.get("name") == "Install full-suite scientific and graphics dependencies"
+    )
+    assert step["if"] == "inputs.test_mode == 'full'"
+    assert step["shell"] == "python"
+    code = compile(step["run"], "install full-suite dependencies", "exec")
+    apt = [
+        call(["sudo", "apt-get", "update"]),
+        call([
+            "sudo", "apt-get", "install", "-y",
+            "fonts-dejavu-core", "libvulkan1", "mesa-vulkan-drivers",
+        ]),
+    ]
+    for platform in ("linux", "win32", "darwin"):
+        packages = ["scipy", "shapely"] + (["tzdata"] if platform == "win32" else [])
+        for status in (0, 17):
+            with (
+                patch.object(sys, "platform", platform),
+                patch("subprocess.Popen") as pip,
+                patch("subprocess.check_call") as run,
+            ):
+                pip.return_value.__enter__.return_value.wait.return_value = status
+                with pytest.raises(SystemExit) as result:
+                    exec(code, {})
+                assert result.value.code == status
+                pip.assert_called_once_with([sys.executable, "-m", "pip", "install", *packages])
+                assert run.call_args_list == (apt if platform == "linux" else [])
+
+    with (
+        patch.object(sys, "platform", "linux"),
+        patch("subprocess.Popen") as pip,
+        patch("subprocess.check_call") as run,
+    ):
+        run.side_effect = subprocess.CalledProcessError(42, "apt-get")
+        with pytest.raises(subprocess.CalledProcessError):
+            exec(code, {})
+        pip.return_value.__exit__.assert_called_once()
+
+
 def test_gpu_scope_requires_the_rerun_admission() -> None:
     from scripts.gpu_reservation import RERUN_ADMISSION
 
