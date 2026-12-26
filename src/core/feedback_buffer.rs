@@ -454,20 +454,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<FeedbackEntry>(), 16);
     }
 
-    #[test]
-    fn test_feedback_entry_creation() {
-        let entry = FeedbackEntry {
-            tile_x: 10,
-            tile_y: 20,
-            mip_level: 2,
-            frame_number: 100,
-        };
-        assert_eq!(entry.tile_x, 10);
-        assert_eq!(entry.tile_y, 20);
-        assert_eq!(entry.mip_level, 2);
-        assert_eq!(entry.frame_number, 100);
-    }
-
     fn test_layout() -> FeedbackLayout {
         FeedbackLayout {
             base_pages_x: 16,

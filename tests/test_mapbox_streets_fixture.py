@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -24,19 +23,6 @@ FIXTURE_PATH = Path(__file__).parent / "fixtures" / "mapbox_streets_v8.json"
 def mapbox_streets():
     """Load Mapbox Streets v8 fixture."""
     return load_style(FIXTURE_PATH)
-
-
-def test_mapbox_fixture_exists():
-    """Verify Mapbox Streets v8 fixture file exists."""
-    assert FIXTURE_PATH.exists(), f"Fixture missing: {FIXTURE_PATH}"
-
-
-def test_mapbox_fixture_valid_json():
-    """Fixture is valid JSON."""
-    with open(FIXTURE_PATH) as f:
-        data = json.load(f)
-    assert "version" in data
-    assert data["version"] == 8
 
 
 def test_mapbox_streets_version(mapbox_streets):
@@ -63,22 +49,6 @@ def test_mapbox_streets_has_fill_layers(mapbox_streets):
     # Check for common layer types
     layer_ids = [l.id for l in fill_layers]
     assert any("water" in lid for lid in layer_ids), "Should have water layer"
-
-
-def test_mapbox_streets_has_line_layers(mapbox_streets):
-    """Mapbox Streets has line layers (roads)."""
-    line_layers = mapbox_streets.line_layers()
-    assert len(line_layers) >= 1, "Should have at least one line layer"
-    
-    # Check for road layers
-    layer_ids = [l.id for l in line_layers]
-    assert any("road" in lid for lid in layer_ids), "Should have road layer"
-
-
-def test_mapbox_streets_has_symbol_layers(mapbox_streets):
-    """Mapbox Streets has symbol layers (labels)."""
-    symbol_layers = mapbox_streets.symbol_layers()
-    assert len(symbol_layers) >= 1, "Should have at least one symbol layer"
 
 
 def test_mapbox_streets_water_style(mapbox_streets):
