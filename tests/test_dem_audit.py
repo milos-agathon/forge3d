@@ -400,6 +400,45 @@ def test_signed_seam_on_rising_terrain(axis, step):
     ]
 
 
+@pytest.mark.parametrize("operation", ["remove_spikes", "dequantize"])
+def test_local_repair_reads_only_selected_neighbourhoods(monkeypatch, operation):
+    from forge3d import _dem_repairs as repairs
+
+    z = np.arange(64 * 64, dtype=np.float64).reshape(64, 64)
+    cells = [[0, 0], [17, 16], [18, 17], [63, 63]]
+    for c, r in cells:
+        z[r, c] += 9.0
+    z[15, 17] = np.nan
+    z = np.ma.masked_invalid(z)
+    before = z.data.copy()
+    options = {"step": 0.25} if operation == "dequantize" else {}
+    repair = getattr(da, operation)
+    whole, _ = repair(z, region={"bounds": [0, 0, 64, 64]}, **options)
+    original = repairs._surface
+    sizes = []
+
+    def observe(grid, **options):
+        assert options.get("with_spread") is False
+        sizes.append(grid.size)
+        return original(grid, **options)
+
+    monkeypatch.setattr(repairs, "_surface", observe)
+    result, record = repair(z, region={"cells": cells}, **options)
+    expected = before.copy()
+    for c, r in cells:
+        expected[r, c] = whole[r, c]
+    np.testing.assert_array_equal(result.data, expected)
+    np.testing.assert_array_equal(result.mask, z.mask)
+    np.testing.assert_array_equal(z.data, before)
+    assert record["cells_changed"] == len(cells)
+    # Two cropped corners and a pair of adjacent cells with a one-cell halo.
+    assert sum(sizes) <= 2 * 4 + 16
+    sizes.clear()
+    _, skipped = repair(z, region={"cells": [[17, 15]]}, **options)
+    assert skipped["cells_changed"] == 0
+    assert not sizes
+
+
 def test_corner_spikes_have_one_sided_support():
     _, z, _ = surfaces()
     corners = {(0, 0), (0, 95), (95, 0), (95, 95)}
