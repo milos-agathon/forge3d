@@ -113,12 +113,15 @@ def contours(coverage):
     return np.asarray(segments,dtype=float).reshape(-1,2,2)
 
 
-def point_distances(points, segments):
+def _segment_distances(points, segments):
     a,b=segments[:,0],segments[:,1]
     v=b-a
     t=np.clip(np.sum((points[:,None]-a)*v,axis=2)/np.maximum(np.sum(v*v,axis=1),np.finfo(float).tiny),0,1)
-    d=np.linalg.norm(points[:,None]-(a+t[...,None]*v),axis=2)
-    return d.min(axis=1)
+    return np.linalg.norm(points[:,None]-(a+t[...,None]*v),axis=2)
+
+
+def point_distances(points, segments):
+    return _segment_distances(points, segments).min(axis=1)
 
 
 def hausdorff(left, right):
@@ -129,13 +132,27 @@ def hausdorff(left, right):
     return max(directed_hausdorff(a,b),directed_hausdorff(b,a))
 
 
+def _nearest_candidates(sa, sb, target):
+    # Distance to a segment is 1-Lipschitz. From the midpoint to either
+    # endpoint the nearest segment can get at most r farther away, and a
+    # competitor at most r closer. Keep ties and allow for roundoff.
+    midpoint = (sa + sb) * 0.5
+    distances = _segment_distances(midpoint[None], target)[0]
+    scale = max(1.0, np.max(np.abs(target)), np.max(np.abs(midpoint)))
+    limit = distances.min() + np.linalg.norm(sb - sa) + 64 * np.finfo(float).eps * scale
+    return target[distances <= limit]
+
+
 def directed_hausdorff(source,target):
-    maximum=float(point_distances(source.reshape(-1,2),target).max())
-    ta,tb=target[:,0],target[:,1]
-    tv=tb-ta
-    lengths=np.sum(tv*tv,axis=1)
-    lengths=np.maximum(lengths,np.finfo(float).tiny)
+    maximum=0.0
     for sa,sb in source:
+        nearby = _nearest_candidates(sa, sb, target)
+        # Preserve the exact input endpoints too. Reconstructing the far
+        # endpoint as sa + (sb - sa) can round differently.
+        maximum = max(maximum, float(point_distances(np.array([sa, sb]), nearby).max()))
+        ta,tb=nearby[:,0],nearby[:,1]
+        tv=tb-ta
+        lengths=np.maximum(np.sum(tv*tv,axis=1),np.finfo(float).tiny)
         sv=sb-sa
         proj0=np.sum((sa-ta)*tv,axis=1)/lengths
         proj1=np.sum(sv*tv,axis=1)/lengths
@@ -156,7 +173,7 @@ def directed_hausdorff(source,target):
             base[middle]-=proj0[middle,None]*tv[middle]
             slopes[middle]-=proj1[middle,None]*tv[middle]
             coefficients=np.stack([np.sum(base*base,axis=1),2*np.sum(base*slopes,axis=1),np.sum(slopes*slopes,axis=1)],axis=1)
-            i,j=np.triu_indices(len(target),1)
+            i,j=np.triu_indices(len(nearby),1)
             differences=coefficients[i]-coefficients[j]
             c,linear,quadratic=differences.T
             discriminant=linear*linear-4*quadratic*c
@@ -168,7 +185,7 @@ def directed_hausdorff(source,target):
                 candidates.extend(roots[(roots>low)&(roots<high)])
             if candidates:
                 points=sa+np.asarray(candidates)[:,None]*sv
-                maximum=max(maximum,float(point_distances(points,target).max()))
+                maximum=max(maximum,float(point_distances(points,nearby).max()))
     return maximum
 
 

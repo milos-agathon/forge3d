@@ -233,13 +233,17 @@ def _render_dem_preview(
         lit_rgb = np.clip(color_interp * (0.35 + 0.75 * shade_interp[:, None]), 0.0, 1.0)
         y_line = horizon + row * depth_scale - height_interp * relief_scale
 
-        for sx in range(int(width)):
-            if not np.isfinite(y_line[sx]) or not np.isfinite(shade_interp[sx]):
-                continue
-            sy = int(np.clip(y_line[sx], 0, height - 1))
-            if sy < hidden_y[sx]:
-                canvas[sy:hidden_y[sx], sx, :3] = (lit_rgb[sx] * 255.0).astype(np.uint8)
-                hidden_y[sx] = sy
+        # Clip and cull the whole scanline before visiting visible spans.
+        # Only convert finite samples to integers so gaps remain transparent.
+        clipped = np.clip(y_line, 0, height - 1)
+        visible = np.flatnonzero(
+            np.isfinite(y_line) & np.isfinite(shade_interp) & (clipped < hidden_y)
+        )
+        tops = clipped[visible].astype(np.int32)
+        colors = (lit_rgb[visible] * 255.0).astype(np.uint8)
+        for sx, sy, color in zip(visible, tops, colors):
+            canvas[sy:hidden_y[sx], sx, :3] = color
+        hidden_y[visible] = tops
 
     return canvas
 

@@ -503,6 +503,63 @@ def test_terrain_identity_canonical_zero_nan_payloads_and_location():
     assert identity(np.array([[np.inf]])) != identity(np.array([[-np.inf]]))
 
 
+def test_terrain_summary_matches_canonical_c_order_bytes():
+    import hashlib
+
+    values = np.arange(7 * 11).reshape(7, 11)
+    samples = [np.array(-0.), np.empty((0, 3), dtype=">f4"), values % 2 == 0,
+               values.astype(">i4")[::-1, ::2], values.astype("<u2").T,
+               np.broadcast_to(np.array([1., -0., np.nan], dtype=">f8"), (4, 3))]
+    for dtype in (np.float16, np.float32, np.float64, np.longdouble):
+        samples.append(np.array([1., -2., np.inf, -np.inf], dtype=dtype)[::-1])
+    for array in samples:
+        original = array.tobytes()
+        canonical = np.array(array, dtype=array.dtype.newbyteorder("<"), order="C", copy=True)
+        canonical[canonical == 0] = 0
+        if canonical.dtype.kind == "f":
+            canonical[np.isnan(canonical)] = np.nan
+        assert f3d.TerrainSource(data=array).to_dict()["data"] == {
+            "shape": list(array.shape),
+            "dtype": str(canonical.dtype),
+            "sha256": hashlib.sha256(canonical.tobytes()).hexdigest(),
+        }
+        assert array.tobytes() == original
+
+
+def test_terrain_digest_streams_every_chunk_without_mutating_samples(monkeypatch):
+    import hashlib
+    import forge3d.map_scene as ms
+
+    bits = np.zeros(2 * 65536 + 1, dtype=">u4")
+    bits[65535:65537] = (0x80000000, 0x7FC00001)
+    terrain = f3d.TerrainSource(data=bits.view(">f4"))
+    expected = np.zeros(len(bits), dtype="<f4")
+    expected[65536] = np.nan
+    original = bits.copy()
+    sizes = []
+
+    class Digest:
+        def __init__(self, data=b""):
+            self.inner = hashlib.sha256()
+            self.update(data)
+
+        def update(self, data):
+            sizes.append(memoryview(data).nbytes)
+            self.inner.update(data)
+
+        def hexdigest(self):
+            return self.inner.hexdigest()
+
+    monkeypatch.setattr(ms, "hashlib", SimpleNamespace(sha256=Digest))
+    digest = terrain.to_dict()["data"]["sha256"]
+    assert digest == hashlib.sha256(expected.tobytes()).hexdigest()
+    assert sum(sizes) == bits.nbytes
+    assert max(sizes) < bits.nbytes
+    np.testing.assert_array_equal(bits, original)
+    bits[-1] = 0x3F800000
+    assert terrain.to_dict()["data"]["sha256"] != digest
+
+
 def test_nan_hole_terrain_compiles_and_renders(tmp_path):
     scene = _scene(tmp_path / "nan.png")
     scene.recipe.terrain.data[1, 1] = np.nan
