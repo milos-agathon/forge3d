@@ -8,90 +8,14 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  preflight:
-    name: Replay trusted preflight
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 71111527860a107bed57d1bc140ef692853992fb
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Materialize and fingerprint the reviewed combination
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = 71111527860a107bed57d1bc140ef692853992fb
-          git -c user.name='CI dry run' -c user.email='ci-check@localhost' merge --no-ff --no-commit 3013365c956649e4dee4340095a8ea1e78430468 fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1 00fc369597291b3bacce45dd83ed5810e3f43e83 74e7f98ac4bb4a22f8a70a1ef8932a7505c7327f
-          test "$(git write-tree)" = 56bf79a05db70cfdb4c18b4dc03f8421f8d6ebee
-      - name: Check out policies from the last approved merge
-        uses: actions/checkout@v4
-        with:
-          ref: 71111527860a107bed57d1bc140ef692853992fb
-          persist-credentials: false
-          path: .ci-contracts
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Validate workflow and cost-control contracts
-        working-directory: .ci-contracts
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-          FORGE3D_CI_CONTRACT_ROOT: ${{ github.workspace }}
-          PYTHONPATH: ${{ github.workspace }}/.ci-contracts
-        run: |
-          python -m pip install pytest pyyaml
-          python -m pytest \
-            tests/test_assert_junit_zero_skips.py \
-            tests/test_ci_cost_controls.py \
-            tests/test_ci_lfs_fanout.py \
-            tests/test_determinism_matrix.py \
-            -k "not determinism_record_persists_strict_adapter_identity" \
-            -q
-  original-contract:
-    name: Original serial job on main
-    needs: preflight
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 71111527860a107bed57d1bc140ef692853992fb
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Install focused build and test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
-      - name: Check formatting and routine Rust contracts
-        run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Build the development extension once
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -v --tb=short
   test-fast-contract:
-    name: Parallel replay (${{ matrix.lane }})
-    needs: preflight
+    name: Dependency profile (${{ matrix.lane }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        lane: [rust, python]
+        lane: [python]
     env:
       # Keep debug assertions and overflow checks. Neither lane consumes symbols.
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -139,14 +63,35 @@ jobs:
           cargo fmt --check
           cargo forge3d-clippy
           cargo check --locked --features resurgam-test-hooks
-      - name: Build the development extension once
+      - name: Build control
         if: matrix.lane == 'python'
         run: maturin develop
-      - name: Run focused CENSOR truth contracts
+      - name: Test control
         if: matrix.lane == 'python'
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/control.xml"
+      - name: Build dependencies
+        if: matrix.lane == 'python'
+        run: maturin develop --config profile.dev.package.lyon_tessellation.opt-level=2 --config profile.dev.package.lyon_path.opt-level=2 --config profile.dev.package.lyon_geom.opt-level=2 --config profile.dev.package.ttf-parser.opt-level=2
+      - name: Test dependencies
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/dependencies.xml"
+      - name: Compare all fast case identities and outcomes
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          def signature(name):
+              root=ET.parse(Path(os.environ["RUNNER_TEMP"]) / (name+".xml"))
+              tests=sorted((e.get("classname"),e.get("name"),[c.tag for c in e]) for e in root.iter("testcase"))
+              print(name, len(tests), sum('skipped' in tags for _,_,tags in tests))
+              assert len(tests)==822
+              return tests
+          assert signature("control") == signature("dependencies")
       - name: Run the native label solver and its evidence tests
         if: matrix.lane == 'python'
         env:
@@ -154,44 +99,3 @@ jobs:
         run: |
           python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
           python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
-  original-result:
-    name: Validate serial result
-    needs: [preflight, original-contract]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - name: Enforce the hosted core contract
-        shell: bash
-        run: |
-          test '${{ needs.preflight.result }}' = success
-          test '${{ needs.original-contract.result }}' = success
-  measured-result:
-    name: Validate timing replay
-    needs: [preflight, test-fast-contract]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - name: Enforce the hosted core contract
-        shell: bash
-        run: |
-          test '${{ needs.preflight.result }}' = success
-          test '${{ needs.test-fast-contract.result }}' = success
-  route:
-    name: Classify a fixture-only change
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: a551b235ed0d8b652068513d2ab338c8b7526205
-          fetch-depth: 0
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-      - name: Check the real fixture PR against the scope policy
-        id: diff
-        env:
-          BASE_SHA: 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
-        run: |
-          git show fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1:.github/scripts/cartographer_prime_scope.py > "$RUNNER_TEMP/route.py"
-          python "$RUNNER_TEMP/route.py"
-      - name: Require the expected classification
-        run: test '${{ steps.diff.outputs.required }}' = false
