@@ -2322,6 +2322,8 @@ def _translate_native_rationale(
 class _PlacementIndex:
     """Find intersecting winners in insertion order, including touching edges."""
 
+    _LINEAR_LIMIT = 16
+
     def __init__(self) -> None:
         self._entries: list[tuple[list[float], AcceptedLabel]] = []
         self._buckets: dict[tuple[int, int], list[int]] = {}
@@ -2343,6 +2345,15 @@ class _PlacementIndex:
             return
         index = len(self._entries)
         self._entries.append((bounds, label))
+        if index == self._LINEAR_LIMIT:
+            # Small winner sets are cheaper to scan. Build the buckets once
+            # when the set grows enough to benefit from the broad phase.
+            for entry_index, (entry_bounds, _) in enumerate(self._entries):
+                self._add_to_buckets(entry_index, entry_bounds)
+        elif index > self._LINEAR_LIMIT:
+            self._add_to_buckets(index, bounds)
+
+    def _add_to_buckets(self, index: int, bounds: list[float]) -> None:
         cells = self._cells(bounds)
         if cells is None:
             self._oversized.append(index)
@@ -2351,10 +2362,12 @@ class _PlacementIndex:
                 self._buckets.setdefault(cell, []).append(index)
 
     def intersections(self, value: Sequence[float] | None) -> Iterable[AcceptedLabel]:
+        if not self._entries:
+            return
         bounds = _rect_bounds(value)
         if bounds is None:
             return
-        cells = self._cells(bounds)
+        cells = self._cells(bounds) if len(self._entries) > self._LINEAR_LIMIT else None
         indices: Iterable[int]
         if cells is None:
             indices = range(len(self._entries))

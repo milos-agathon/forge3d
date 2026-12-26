@@ -64,3 +64,28 @@ def test_optimal_rejection_uses_best_blocker_across_cells(monkeypatch):
     assert len(plan.rejected) == 1
     assert plan.rejected[0].label_id == "wide"
     assert plan.rejected[0].details["collides_with"] == "right"
+
+
+def test_small_winner_set_defers_bucket_build_and_keeps_order(monkeypatch):
+    index = lp._PlacementIndex()
+    cells = index._cells
+    bucket_calls = []
+
+    def track(bounds):
+        bucket_calls.append(bounds)
+        return cells(bounds)
+
+    monkeypatch.setattr(index, "_cells", track)
+    labels = [
+        SimpleNamespace(label_id=i, screen_bounds=(32, 0, 64, 32))
+        for i in range(index._LINEAR_LIMIT + 1)
+    ]
+    touching = (64, 0, 96, 32)
+    for label in labels[:-1]:
+        index.add(label)
+    assert list(index.intersections(touching)) == labels[:-1]
+    assert bucket_calls == []
+
+    index.add(labels[-1])
+    assert len(bucket_calls) == len(labels)
+    assert list(index.intersections(touching)) == labels
