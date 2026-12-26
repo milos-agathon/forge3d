@@ -8,150 +8,65 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  test-fast-contract:
-    name: One dependency at a time (${{ matrix.lane }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  bidi:
+    name: Python Unicode contract (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        lane: [python]
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      FORGE3D_NO_BOOTSTRAP: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 71111527860a107bed57d1bc140ef692853992fb
-          fetch-depth: 0
           persist-credentials: false
-      - name: Materialize and fingerprint the reviewed combination
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = 71111527860a107bed57d1bc140ef692853992fb
-          git -c user.name='CI dry run' -c user.email='ci-check@localhost' merge --no-ff --no-commit 3013365c956649e4dee4340095a8ea1e78430468 fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1 00fc369597291b3bacce45dd83ed5810e3f43e83 74e7f98ac4bb4a22f8a70a1ef8932a7505c7327f
-          test "$(git write-tree)" = 56bf79a05db70cfdb4c18b4dc03f8421f8d6ebee
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ${{ matrix.lane }}-test-fast-contract
-          save-if: 'false'
-      - name: Install system and lane dependencies
+          components: rustfmt
+      - name: Fetch dependencies for both clean targets
+        shell: bash
+        run: |
+          python -m pip install pytest
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - name: Without debug information
         shell: bash
         env:
-          LANE: ${{ matrix.lane }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/bidi-tuned
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_TEST_INCREMENTAL: 'false'
         run: |
-          # apt and the virtual environment write to separate locations.
-          # The foreground commands and the final wait must both succeed.
-          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
-          apt_pid=$!
-          if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
-            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
-          fi
-          wait "$apt_pid"
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
+          test ! -e "$CARGO_TARGET_DIR"
+          python -m pytest -q -s tests/test_bidi_conformance.py --durations=3 --junitxml="$RUNNER_TEMP/tuned.xml" | tee "$RUNNER_TEMP/tuned.out"
+          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/tuned.xml"
+          du -sh "$CARGO_TARGET_DIR"
+      - name: Default test profile
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/bidi-baseline
         run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Build lyon_tessellation
-        if: matrix.lane == 'python'
-        run: maturin develop --config profile.dev.package.lyon_tessellation.opt-level=2
-      - name: Test lyon_tessellation
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/lyon_tessellation.xml"
-      - name: Confirm the build changed the dev binary
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python - <<'PY'
-          import forge3d._forge3d as native
-          import hashlib, os
-          from pathlib import Path
-          path = Path(native.__file__)
-          hashes = Path(os.environ["RUNNER_TEMP"])/"digests"
-          digest = hashlib.sha256(path.read_bytes()).hexdigest()
-          print(path,digest)
-          if hashes.exists():
-              assert digest not in hashes.read_text().splitlines()
-          with hashes.open("a") as out: print(digest,file=out)
-          PY
-      - name: Build control
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Test control
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/control.xml"
-      - name: Confirm the build changed the dev binary
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python - <<'PY'
-          import forge3d._forge3d as native
-          import hashlib, os
-          from pathlib import Path
-          path = Path(native.__file__)
-          hashes = Path(os.environ["RUNNER_TEMP"])/"digests"
-          digest = hashlib.sha256(path.read_bytes()).hexdigest()
-          print(path,digest)
-          if hashes.exists():
-              assert digest not in hashes.read_text().splitlines()
-          with hashes.open("a") as out: print(digest,file=out)
-          PY
-      - name: Build ttf-parser
-        if: matrix.lane == 'python'
-        run: maturin develop --config profile.dev.package.ttf-parser.opt-level=2
-      - name: Test ttf-parser
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/ttf-parser.xml"
-      - name: Confirm the build changed the dev binary
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python - <<'PY'
-          import forge3d._forge3d as native
-          import hashlib, os
-          from pathlib import Path
-          path = Path(native.__file__)
-          hashes = Path(os.environ["RUNNER_TEMP"])/"digests"
-          digest = hashlib.sha256(path.read_bytes()).hexdigest()
-          print(path,digest)
-          if hashes.exists():
-              assert digest not in hashes.read_text().splitlines()
-          with hashes.open("a") as out: print(digest,file=out)
-          PY
-      - name: Compare all fast case identities and outcomes
+          test ! -e "$CARGO_TARGET_DIR"
+          python -m pytest -q -s tests/test_bidi_conformance.py --durations=3 --junitxml="$RUNNER_TEMP/baseline.xml" | tee "$RUNNER_TEMP/baseline.out"
+          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/baseline.xml"
+          du -sh "$CARGO_TARGET_DIR"
+      - name: Compare character counts and test outcomes
         shell: python
         run: |
-          import os
-          from pathlib import Path
+          import os, re
           from xml.etree import ElementTree as ET
-          def signature(name):
-              root=ET.parse(Path(os.environ["RUNNER_TEMP"]) / (name+".xml"))
-              tests=sorted((e.get("classname"),e.get("name"),[c.tag for c in e]) for e in root.iter("testcase"))
-              print(name, len(tests), sum('skipped' in tags for _,_,tags in tests))
-              assert len(tests)==822
-              return tests
-          assert signature("control") == signature("lyon_tessellation") == signature("ttf-parser")
-      - name: Run the native label solver and its evidence tests
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
-          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
+          from pathlib import Path
+          def signature(key):
+              base=Path(os.environ['RUNNER_TEMP'])
+              check=(base / (key+".out")).read_text()
+              result=re.search(r"BidiCharacterTest source lines=.+?failures=0",check)
+              assert result, check[-1000:]
+              tests=sorted((e.get("classname"),e.get("name"),[c.tag for c in e]) for e in ET.parse(base/(key+".xml")).iter("testcase"))
+              print(result[0],tests)
+              assert len(tests)==3 and all(not row[-1] for row in tests)
+              return result[0],tests
+          assert signature("baseline")==signature("tuned")
