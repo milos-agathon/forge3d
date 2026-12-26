@@ -455,6 +455,7 @@ scripts/*
 !scripts/write_orbis_evidence.py
 !scripts/helios_evidence_report.py
 !scripts/run_nvidia_visual_acceptance.py
+!scripts/run_isolated_rust_checks.py
 !scripts/run_nvidia_determinism_acceptance.py
 !scripts/run_browser_probe.py
 !scripts/windows_native_diagnosis.py

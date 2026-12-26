@@ -1033,6 +1033,84 @@ def test_approved_physical_python_routing_has_a_required_nvidia_destination(
     assert "if" not in step and "continue-on-error" not in step
 
 
+def test_physical_gpu_rust_checks_share_one_build_but_run_in_isolation() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["test-golden-images-nvidia"]
+    step = next(
+        s for s in job["steps"] if s.get("name", "").startswith("Run GPU-only Rust")
+    )
+    run = step["run"]
+    checks = re.findall(r"'(\w+(?:::\w+)+)'", run.split("$log =", 1)[0])
+    assert len(set(checks)) == len(checks) >= 41
+    assert "scripts/run_isolated_rust_checks.py" in run
+    assert "foreach" not in run
+    assert (
+        run.count(
+            "cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks"
+        )
+        == 1
+    )
+    assert run.count("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }") == 2
+    assert '$globeFeatures = "$features,enable-globe,extension-module"' in run
+    assert (
+        "cargo test --release --lib --features $globeFeatures $globeCheck -- --exact"
+        in run
+    )
+
+
+def test_isolated_rust_checks_require_one_real_pass_per_process() -> None:
+    from io import BytesIO
+    from unittest.mock import MagicMock, patch
+
+    import pytest
+    from scripts.run_isolated_rust_checks import run
+
+    def child(output: bytes, status: int = 0):
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.stdout = BytesIO(output)
+        proc.wait.return_value = status
+        return proc
+
+    args = ["test binary", "--isolated-checks", "gpu::first", "gpu::second"]
+    success = (
+        b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out\n"
+    )
+    log = BytesIO()
+    with patch(
+        "subprocess.Popen", side_effect=[child(success), child(success)]
+    ) as spawn:
+        assert run(args, log) == 0
+        assert [c.args[0][:4] for c in spawn.call_args_list] == [
+            [args[0], name, "--exact", "--nocapture"] for name in args[2:]
+        ]
+    assert (
+        log.getvalue()
+        == b"running gpu::first\n" + success + b"running gpu::second\n" + success
+    )
+
+    for out in (
+        b"",
+        success.replace(b"1 passed", b"0 passed"),
+        success.replace(b"0 ignored", b"1 ignored"),
+        success * 2,
+    ):
+        with patch("subprocess.Popen", return_value=child(out)) as spawn:
+            with pytest.raises(SystemExit, match="exactly one passing test"):
+                run(args, BytesIO())
+            spawn.assert_called_once()
+    with patch("subprocess.Popen", return_value=child(b"GPU error\n", 101)) as spawn:
+        assert run(args, BytesIO()) == 101
+        spawn.assert_called_once()
+    for bad in (
+        args[:2],
+        [args[0], "--exact", *args[2:]],
+        args + [args[2]],
+        args + ["--list"],
+    ):
+        with pytest.raises(SystemExit):
+            run(bad, BytesIO())
+
+
 def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_path) -> None:
     from xml.etree import ElementTree
     import pytest
