@@ -750,6 +750,21 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --workspace --features proj
 
+      - name: Run reprojection tests (system PROJ feature)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/proj-reprojection-tests.log"
+          cargo test --locked --lib --features proj geo::reproject::tests:: \
+            -- --format=pretty --color never | tee "$log"
+          # Cargo can succeed when a test is missing, filtered out, or ignored.
+          for test_name in test_parse_epsg_code test_reproject_wgs84_to_utm test_roundtrip; do
+            if ! grep -Fxq "test geo::reproject::tests::$test_name ... ok" "$log"; then
+              echo "::error::Expected a passing PROJ reprojection test: $test_name"
+              exit 1
+            fi
+          done
+
       - name: Run cargo test (skip GPU-dependent tests)
         # Optimize the CPU-heavy checks in forge3d only. Dependencies stay at
         # the test profile defaults and release artifacts are unaffected.

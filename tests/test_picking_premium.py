@@ -6,15 +6,18 @@ from pathlib import Path
 # Ensure we can import forge3d
 sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
-try:
-    from forge3d import (
-        RichPickResult, HighlightStyle, LassoState, SelectionStyle
+from forge3d._native import NATIVE_AVAILABLE
+
+if not NATIVE_AVAILABLE:
+    pytest.skip(
+        "Picking behavior tests require the compiled _forge3d extension",
+        allow_module_level=True,
     )
-except ImportError:
-    pytest.skip("forge3d module not available", allow_module_level=True)
 
 def test_rich_pick_result():
     """Test RichPickResult creation and attributes."""
+    from forge3d import RichPickResult
+
     r = RichPickResult(42, "layer_name")
     assert r.feature_id == 42
     assert r.layer_name == "layer_name"
@@ -27,6 +30,8 @@ def test_rich_pick_result():
 
 def test_highlight_style():
     """Test HighlightStyle creation and presets."""
+    from forge3d import HighlightStyle
+
     # Default
     h = HighlightStyle()
     assert h.effect == "color_tint"
@@ -48,6 +53,8 @@ def test_highlight_style():
 
 def test_lasso_state():
     """Test LassoState class."""
+    from forge3d import LassoState
+
     s = LassoState.inactive()
     assert s.is_inactive()
     assert not s.is_drawing()
@@ -62,6 +69,8 @@ def test_lasso_state():
 
 def test_selection_style_plan2():
     """Test Plan 2 SelectionStyle (backward compatibility)."""
+    from forge3d import SelectionStyle
+
     s = SelectionStyle((1.0, 1.0, 1.0, 1.0))
     assert s.color == (1.0, 1.0, 1.0, 1.0)
     assert not s.outline

@@ -101,6 +101,16 @@ if not NATIVE_AVAILABLE:
 
 _native = get_native_module()
 
+_PICKING_CLASSES = (
+    "PickResult",
+    "TerrainQueryResult",
+    "SelectionStyle",
+    "RichPickResult",
+    "HighlightStyle",
+    "LassoState",
+    "HeightfieldHit",
+)
+
 
 def _assert_expected_symbols(namespace, expected_names, *, label, value_kind=None):
     """Report all missing and incorrectly typed expected symbols together."""
@@ -149,6 +159,7 @@ class TestNativeModuleSymbols:
 
     EXPECTED_CLASSES = [
         "Scene",
+        *_PICKING_CLASSES,
         "_LabelCompositor",
         "Session",
         "Colormap1D",
@@ -873,6 +884,7 @@ class TestPackageLevelApiContracts:
 
     EXPECTED_PACKAGE_ATTRS = [
         "Scene",
+        *_PICKING_CLASSES,
         "Session",
         "TerrainRenderer",
         "TerrainRenderParams",
