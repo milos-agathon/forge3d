@@ -1,11 +1,25 @@
 //! Bounded, self-verifying filesystem content store.
 
+mod index_edit;
+
 use super::key::{
     reconstruct_pass_key, sha256, EngineFingerprint, InputKey, PassKey, PassKeyMaterial,
 };
+use index_edit::Snapshot;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::{Error, ErrorKind, Result}, path::{Path, PathBuf}};
-use std::{sync::{atomic::{AtomicU64, Ordering}, Arc}, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const ACCESS_LOG: &str = "access.log";
 const PACKED_INDEX_SCHEMA: &str = "forge3d.anamnesis.packed-index/2";
@@ -182,17 +196,33 @@ impl ContentStore {
         self.admission_cleanup_bytes.load(Ordering::Relaxed)
     }
 
-    fn invalid_index(&self) -> Result<Option<Vec<u8>>> {
+    fn read_index(&self, quarantine_invalid: bool) -> Result<Option<PackedIndex>> {
+        Ok(self.read_snapshot(quarantine_invalid)?.map(|s| s.index))
+    }
+
+    // Missing both files is an empty store. A partial pair or invalid schema
+    // is a miss, with quarantine on mutating lookups only.
+    fn read_snapshot(&self, quarantine_invalid: bool) -> Result<Option<Snapshot>> {
+        let data_path = self.root.join(Self::DATA);
         let bytes = match fs::read(self.root.join(Self::INDEX)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(self.root.join(Self::DATA).try_exists()?.then(Vec::new));
+                if !data_path.try_exists()? {
+                    return Ok(Some(Snapshot::default()));
+                }
+                Vec::new()
             }
             Err(error) => return Err(error),
         };
-        let valid =
-            PackedIndex::parse(&bytes).is_ok() && self.root.join(Self::DATA).try_exists()?;
-        Ok((!valid).then_some(bytes))
+        if let Ok(index) = PackedIndex::parse(&bytes) {
+            if data_path.try_exists()? {
+                return Ok(Some(Snapshot { index, raw: bytes }));
+            }
+        }
+        if quarantine_invalid {
+            self.quarantine_index(&bytes)?;
+        }
+        Ok(None)
     }
 
     fn quarantine_index(&self, raw: &[u8]) -> Result<()> {
@@ -209,14 +239,46 @@ impl ContentStore {
         self.write_quarantine_packet(&packet, None)
     }
 
+    fn read_payload(&self) -> Result<Vec<u8>> {
+        let data = fs::read(self.root.join(Self::DATA))?;
+        #[cfg(test)]
+        PAYLOAD_READ_BYTES.with(|count| count.set(count.get() + data.len()));
+        Ok(data)
+    }
+
     fn load(&self) -> Result<(PackedIndex, Vec<u8>)> {
-        // Version 1 directories are deliberately never read or migrated.
-        let index = fs::read(self.root.join(Self::INDEX))
-            .ok()
-            .and_then(|bytes| PackedIndex::parse(&bytes).ok())
-            .unwrap_or_default();
-        let data = fs::read(self.root.join(Self::DATA)).unwrap_or_default();
+        let index = self.read_index(false)?.unwrap_or_default();
+        let data = match self.read_payload() {
+            Err(error) if error.kind() == ErrorKind::NotFound && index.entries.is_empty() => {
+                Vec::new()
+            }
+            other => other?,
+        };
         Ok((index, data))
+    }
+
+    fn read_verified(&self, key: PassKey, record: &PackedRecord) -> Result<Option<Vec<u8>>> {
+        let mut file = fs::File::open(self.root.join(Self::DATA))?;
+        let file_len = file.metadata()?.len();
+        // Check the untrusted index against this open file before allocating,
+        // including zero-length records whose offset lies beyond EOF.
+        if record.length != record.metadata.byte_length
+            || record.offset > file_len
+            || record.length > file_len - record.offset
+        {
+            return Ok(None);
+        }
+        let length = usize::try_from(record.length).map_err(Error::other)?;
+        file.seek(SeekFrom::Start(record.offset))?;
+        let mut blob = Vec::new();
+        blob.try_reserve_exact(length).map_err(Error::other)?;
+        blob.resize(length, 0);
+        file.read_exact(&mut blob)?;
+        #[cfg(test)]
+        PAYLOAD_READ_BYTES.with(|count| count.set(count.get() + blob.len()));
+        // Integrity is unconditional, including when verify_reads=false.
+        let _ = self.verify_reads;
+        Ok(metadata_is_valid(&record.metadata, key, &blob).then_some(blob))
     }
 
     fn slice<'a>(record: &PackedRecord, data: &'a [u8]) -> Option<&'a [u8]> {
@@ -225,15 +287,26 @@ impl ContentStore {
         data.get(start..end)
     }
 
-    fn compact(index: &PackedIndex, data: &[u8]) -> (PackedIndex, Vec<u8>) {
-        let mut packed = Vec::new();
+    fn compact_layout(index: &PackedIndex, data: &[u8]) -> (PackedIndex, usize) {
+        let mut size = 0;
         let mut rewritten = index.clone();
         for record in rewritten.entries.values_mut() {
             let blob = Self::slice(record, data).unwrap_or_default();
-            record.offset = packed.len() as u64;
+            record.offset = size as u64;
             record.length = blob.len() as u64;
-            packed.extend_from_slice(blob);
+            size += blob.len();
         }
+        (rewritten, size)
+    }
+
+    fn compact(index: &PackedIndex, data: &[u8]) -> (PackedIndex, Vec<u8>) {
+        let (rewritten, size) = Self::compact_layout(index, data);
+        let mut packed = Vec::with_capacity(size);
+        for record in index.entries.values() {
+            packed.extend_from_slice(Self::slice(record, data).unwrap_or_default());
+        }
+        #[cfg(test)]
+        COMPACTED_BYTES.with(|count| count.set(count.get() + packed.len()));
         (rewritten, packed)
     }
 
@@ -331,8 +404,20 @@ impl ContentStore {
         measured_wall_ms: f64,
     ) -> Result<StoreMetadata> {
         self.admit()?;
-        apply_if!(let Some((_, meta)) = self.get(key)? => return Ok(meta));
+        let name = key.to_hex();
+        let mut current = self.read_snapshot(true)?.unwrap_or_default();
+        if current.index.entries.contains_key(&name) {
+            if let Some((_, meta)) = self.get_entry(key, current)? {
+                return Ok(meta);
+            }
+            // A corrupt entry was quarantined and the surviving bytes moved.
+            current = self.read_snapshot(true)?.unwrap_or_default();
+        }
         let now = now_ms();
+        let self_hash = match &derivation {
+            KeyDerivation::Leaf { content_sha256 } => *content_sha256,
+            KeyDerivation::Pass { .. } => sha256(blob),
+        };
         let metadata = StoreMetadata {
             schema: "forge3d.anamnesis.store/2".into(),
             key,
@@ -340,7 +425,7 @@ impl ContentStore {
             input_keys,
             byte_length: blob.len() as u64,
             creation_engine_fingerprint: EngineFingerprint::current(),
-            self_hash: sha256(blob),
+            self_hash,
             created_unix_ms: now,
             last_access_unix_ms: now,
             derivation,
@@ -348,89 +433,111 @@ impl ContentStore {
             measured_wall_ms: measured_wall_ms.max(0.0),
         };
         loop {
-            let (mut index, mut data) = self.load()?;
-            index.entries.insert(
-                key.to_hex(),
+            let data_path = self.root.join(Self::DATA);
+            let offset = match data_path.metadata() {
+                Ok(meta) => meta.len(),
+                Err(err)
+                    if err.kind() == ErrorKind::NotFound && current.index.entries.is_empty() =>
+                {
+                    0
+                }
+                Err(err) => return Err(err),
+            };
+            let before = tree_bytes(&self.root)?;
+            let room = self
+                .max_bytes
+                .saturating_sub(before)
+                .saturating_sub(blob.len() as u64);
+            let edit = current.insert(
+                name.clone(),
                 PackedRecord {
-                    offset: data.len() as u64,
+                    offset,
                     length: blob.len() as u64,
                     metadata: metadata.clone(),
                 },
-            );
-            let encoded = json_bytes(&index)?;
-            let previous_index = self
-                .root
-                .join(Self::INDEX)
-                .metadata()
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let mut growth = (blob.len() as u64)
-                .saturating_add((encoded.len() as u64).saturating_sub(previous_index));
+                room,
+            )?;
+            let mut growth = (blob.len() as u64).saturating_add(edit.growth());
             for name in [Self::DATA, Self::INDEX] {
                 apply_if!(!self.root.join(name).try_exists()? => growth += index_bytes(&self.root)?)
             }
-            let before = tree_bytes(&self.root)?;
-            exit_if!(before.saturating_add(growth) <= self.max_bytes =>
-                data.extend_from_slice(blob), self.publish(&index, &data)?; return Ok(metadata));
+            if before.saturating_add(growth) <= self.max_bytes {
+                // This append never relocates an existing record. Keep the
+                // old index valid until all the new payload bytes exist.
+                self.checkpoint("payload", true, blob.len() as u64)?;
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&data_path)?;
+                reject_if!(file.metadata()?.len() != offset =>
+                    Error::new(ErrorKind::InvalidData, "packed data changed during append"));
+                file.write_all(blob)?;
+                drop(file);
+                self.checkpoint("payload", false, 0)?;
+                edit.publish(self, "packed index")?;
+                return Ok(metadata);
+            }
+            drop(edit);
             self.gc_packed(self.max_bytes.saturating_sub(growth), None, true)?;
             reject_if!(tree_bytes(&self.root)? >= before => bound_error());
+            current = self.read_snapshot(true)?.unwrap_or_default();
         }
     }
 
     pub fn get(&self, key: PassKey) -> Result<Option<(Vec<u8>, StoreMetadata)>> {
         self.admit()?;
-        exit_if!(let Some(raw) = self.invalid_index()? =>
-            self.quarantine_index(&raw)?; return Ok(None));
-        let (mut index, data) = self.load()?;
-        let_or!(Some(record) = index.entries.get(&key.to_hex()) => return Ok(None));
-        let valid = Self::slice(record, &data)
-            .filter(|blob| metadata_is_valid(&record.metadata, key, blob));
-        let Some(blob) = valid else {
-            self.quarantine(key, &index, &data)?;
+        let_or!(Some(index) = self.read_snapshot(true)? => return Ok(None));
+        self.get_entry(key, index)
+    }
+
+    fn get_entry(
+        &self,
+        key: PassKey,
+        mut current: Snapshot,
+    ) -> Result<Option<(Vec<u8>, StoreMetadata)>> {
+        let name = key.to_hex();
+        let_or!(Some(record) = current.index.entries.get_mut(&name) => return Ok(None));
+        let Some(blob) = self.read_verified(key, record)? else {
+            drop(current.raw);
+            self.quarantine(key, &current.index, &self.read_payload()?)?;
             return Ok(None);
         };
-        // Integrity is unconditional, including when verify_reads=false.
-        let _ = self.verify_reads;
-        let blob = blob.to_vec();
-        let mut meta = record.metadata.clone();
-        meta.last_access_unix_ms = now_ms();
-        apply_if!(let Some(record) = index.entries.get_mut(&key.to_hex()) =>
-            record.metadata = meta.clone());
-        let encoded = json_bytes(&index)?;
-        let old_len = self.root.join(Self::INDEX).metadata()?.len();
-        self.reserve((encoded.len() as u64).saturating_sub(old_len), Some(key))?;
-        // GC may have compacted offsets while reserving access-clock growth.
-        let (mut latest, _) = self.load()?;
-        apply_if!(let Some(record) = latest.entries.get_mut(&key.to_hex()) =>
-            record.metadata = meta.clone());
-        self.write_file(
-            &self.root.join(Self::INDEX),
-            &json_bytes(&latest)?,
-            "access metadata",
-        )?;
+        record.metadata.last_access_unix_ms = now_ms();
+        let meta = record.metadata.clone();
+        let mut edit = current.touch()?;
+        let growth = edit.growth();
+        if growth > 0 {
+            drop(edit);
+            self.reserve(growth, Some(key))?;
+            // A wider clock may have forced compaction and relocated the data.
+            let_or!(Some(mut latest) = self.read_snapshot(false)? => return Ok(None));
+            let_or!(Some(record) = latest.index.entries.get_mut(&name) => return Ok(None));
+            record.metadata.last_access_unix_ms = meta.last_access_unix_ms;
+            edit = latest.touch()?;
+        }
+        edit.publish(self, "access metadata")?;
         Ok(Some((blob, meta)))
     }
 
     pub fn explain(&self, key: PassKey) -> Result<Option<StoreMetadata>> {
-        let (index, data) = self.load()?;
-        Ok(index.entries.get(&key.to_hex()).and_then(|record| {
-            Self::slice(record, &data)
-                .filter(|blob| metadata_is_valid(&record.metadata, key, blob))
-                .map(|_| record.metadata.clone())
-        }))
+        let_or!(Some(index) = self.read_index(false)? => return Ok(None));
+        let_or!(Some(record) = index.entries.get(&key.to_hex()) => return Ok(None));
+        Ok(self
+            .read_verified(key, record)?
+            .map(|_| record.metadata.clone()))
     }
 
     pub fn verify(&self) -> Result<VerifyReport> {
         self.admit()?;
-        if let Some(raw) = self.invalid_index()? {
-            self.quarantine_index(&raw)?;
+        let Some(index) = self.read_index(true)? else {
             return Ok(VerifyReport {
                 quarantined: 1,
                 ..VerifyReport::default()
             });
-        }
-        let (index, data) = self.load()?;
+        };
         let mut report = VerifyReport::default();
+        return_if!(index.entries.is_empty() => Ok(report));
+        let data = self.read_payload()?;
         for (name, record) in &index.entries {
             let_or!(Ok(key) = PassKey::from_hex(name) => continue);
             let blob = Self::slice(record, &data);
@@ -456,6 +563,7 @@ impl ContentStore {
 
     fn gc_packed(&self, target: u64, protected: Option<PassKey>, keep_files: bool) -> Result<u64> {
         let before = tree_bytes(&self.root)?;
+        return_if!(before <= target => Ok(0));
         let (mut index, data) = self.load()?;
         let clocks = self.access_times()?;
         let mut order: Vec<_> = crate::util::map_collect(index.entries.iter(), |(name, record)| {
@@ -480,11 +588,22 @@ impl ContentStore {
         let mut base = before
             .saturating_sub(file_size(Self::DATA))
             .saturating_sub(file_size(Self::INDEX));
+        // A payload that cannot fit needs no index serialization. Near the
+        // limit, account for the exact size of the rebased JSON offsets.
+        // Only materialize the surviving payload once, after planning.
+        let payload_len =
+            |record: &PackedRecord| Self::slice(record, &data).unwrap_or_default().len() as u64;
+        let mut remaining = index.entries.values().map(payload_len).sum::<u64>();
+        let protected = protected.map(|key| key.to_hex());
         for (_, name) in order {
-            let (compacted, packed) = Self::compact(&index, &data);
-            break_if!(base + packed.len() as u64 + json_bytes(&compacted)?.len() as u64 <= target);
-            continue_if!(protected.map(|key| key.to_hex() == name).unwrap_or(false));
-            index.entries.remove(&name);
+            if base + remaining <= target {
+                let (layout, _) = Self::compact_layout(&index, &data);
+                break_if!(base + remaining + json_bytes(&layout)?.len() as u64 <= target);
+            }
+            continue_if!(protected.as_ref() == Some(&name));
+            if let Some(record) = index.entries.remove(&name) {
+                remaining -= payload_len(&record);
+            }
         }
         // Old schemas, quarantine and staging remain part of the complete bound.
         let mut extras = Vec::new();
@@ -493,34 +612,34 @@ impl ContentStore {
             apply_if!(entry.path().is_dir() && entry.file_name().len() == 2 =>
                 extras.push(entry.path()));
         }
-        apply_if!(self.root.join("quarantine").try_exists()? =>
+        if self.root.join("quarantine").try_exists()? {
             extras.extend(
                 fs::read_dir(self.root.join("quarantine"))?
                     .map(|e| e.map(|e| e.path()))
                     .collect::<Result<Vec<_>>>()?,
-            ));
+            );
+        }
         extras.sort_by_key(|path| path.metadata().and_then(|m| m.modified()).ok());
         let (compacted, packed) = Self::compact(&index, &data);
+        let packed_size = packed.len() as u64 + json_bytes(&compacted)?.len() as u64;
         for path in extras {
-            break_if!(base + packed.len() as u64 + json_bytes(&compacted)?.len() as u64 <= target);
+            break_if!(base + packed_size <= target);
             let size = tree_bytes(&path)?;
             self.invalidate_manifest()?;
             apply_if!(path.is_dir() => fs::remove_dir_all(path)?; otherwise fs::remove_file(path)?);
             base = base.saturating_sub(size);
         }
-        if before > target {
-            self.invalidate_manifest()?;
-            if index.entries.is_empty() && !keep_files {
-                for name in [Self::INDEX, Self::DATA] {
-                    match fs::remove_file(self.root.join(name)) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == ErrorKind::NotFound => (),
-                        Err(e) => return Err(e),
-                    }
+        self.invalidate_manifest()?;
+        if index.entries.is_empty() && !keep_files {
+            for name in [Self::INDEX, Self::DATA] {
+                match fs::remove_file(self.root.join(name)) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
                 }
-            } else {
-                self.publish(&compacted, &packed)?;
             }
+        } else {
+            self.publish(&compacted, &packed)?;
         }
         Ok(before.saturating_sub(tree_bytes(&self.root)?))
     }
@@ -639,17 +758,21 @@ fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 fn metadata_is_valid(meta: &StoreMetadata, key: PassKey, blob: &[u8]) -> bool {
-    let derivation_key = match &meta.derivation {
-        KeyDerivation::Pass { material } => reconstruct_pass_key(material).ok(),
+    if meta.schema != "forge3d.anamnesis.store/2"
+        || meta.key != key
+        || meta.byte_length != blob.len() as u64
+        || meta.self_hash != sha256(blob)
+    {
+        return false;
+    }
+    match &meta.derivation {
+        KeyDerivation::Pass { material } => reconstruct_pass_key(material).ok() == Some(key),
         KeyDerivation::Leaf { content_sha256 } => {
-            option_if!(*content_sha256 == sha256(blob) => super::key::leaf_key(blob))
+            // The self-hash is already verified. The domain-separated leaf
+            // key still needs to be reconstructed from the original bytes.
+            *content_sha256 == meta.self_hash && super::key::leaf_key(blob) == key
         }
-    };
-    meta.schema == "forge3d.anamnesis.store/2"
-        && meta.key == key
-        && meta.byte_length == blob.len() as u64
-        && meta.self_hash == sha256(blob)
-        && derivation_key == Some(key)
+    }
 }
 
 fn tree_bytes(path: &Path) -> Result<u64> {
@@ -714,6 +837,8 @@ type WriteObservation = (PathBuf, &'static str, bool, u64, u64, u64);
 #[cfg(test)]
 thread_local! {
     static WRITE_OBSERVATIONS: std::cell::RefCell<Vec<WriteObservation>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PAYLOAD_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPACTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -750,6 +875,338 @@ mod tests {
         assert_eq!(report.quarantined, 1);
         assert!(store.get(key).unwrap().is_none());
         assert_eq!(fs::read_dir(root.join("quarantine")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_records_append_only_their_own_bytes() {
+        let root = scratch("append");
+        let store = ContentStore::new(&root, u64::MAX, false).unwrap();
+        let first = vec![3; 128 * 1024];
+        let first_key = super::super::key::leaf_key(&first);
+        store.put_leaf(first_key, &first, "first").unwrap();
+        let second = b"next";
+        let second_key = super::super::key::leaf_key(second);
+        WRITE_OBSERVATIONS.with(|rows| rows.borrow_mut().clear());
+        PAYLOAD_READ_BYTES.with(|count| {
+            count.set(0);
+            store.put_leaf(second_key, second, "second").unwrap();
+            assert_eq!(count.get(), 0);
+        });
+        WRITE_OBSERVATIONS.with(|rows| {
+            let writes: Vec<_> = rows
+                .borrow()
+                .iter()
+                .filter(|row| row.1 == "payload" && row.2)
+                .map(|row| row.4)
+                .collect();
+            assert_eq!(writes, [second.len() as u64]);
+        });
+        let reopened = ContentStore::new(&root, u64::MAX, true).unwrap();
+        assert_eq!(reopened.get(first_key).unwrap().unwrap().0, first);
+        assert_eq!(reopened.get(second_key).unwrap().unwrap().0, second);
+        assert_eq!(reopened.verify().unwrap().valid, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_append_never_publishes_an_unindexed_tail() {
+        let root = scratch("interrupted-append");
+        let store = ContentStore::new(&root, u64::MAX, true).unwrap();
+        let first = super::super::key::leaf_key(b"first");
+        store.put_leaf(first, b"first", "first").unwrap();
+
+        // A writer stopped after appending the payload, before publication.
+        let orphan = vec![7; 16 * 1024];
+        let data = root.join(ContentStore::DATA);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&data)
+            .unwrap()
+            .write_all(&orphan)
+            .unwrap();
+        let reopened = ContentStore::new(&root, u64::MAX, true).unwrap();
+        let missing = super::super::key::leaf_key(&orphan);
+        assert!(reopened.get(missing).unwrap().is_none());
+        assert_eq!(reopened.get(first).unwrap().unwrap().0, b"first");
+        let last = super::super::key::leaf_key(b"last");
+        reopened.put_leaf(last, b"last", "last").unwrap();
+        let before = tree_bytes(&root).unwrap();
+        reopened.gc(before - 8192).unwrap();
+        assert_eq!(fs::metadata(&data).unwrap().len(), 9);
+        assert_eq!(reopened.get(last).unwrap().unwrap().0, b"last");
+        assert_eq!(reopened.verify().unwrap().valid, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn direct_reads_only_fetch_verified_requested_bytes() {
+        let root = scratch("range-reads");
+        let store = ContentStore::new(&root, u64::MAX, false).unwrap();
+        let unrelated = vec![47; 128 * 1024];
+        let wanted = b"selected";
+        for blob in [unrelated.as_slice(), wanted, b""] {
+            store
+                .put_leaf(super::super::key::leaf_key(blob), blob, "range")
+                .unwrap();
+        }
+        let absent = super::super::key::leaf_key(b"missing");
+        let key = super::super::key::leaf_key(wanted);
+        PAYLOAD_READ_BYTES.with(|count| {
+            count.set(0);
+            assert!(store.get(absent).unwrap().is_none());
+            assert!(store.explain(absent).unwrap().is_none());
+            assert_eq!(store.gc(u64::MAX).unwrap(), 0);
+            assert_eq!(count.get(), 0);
+            assert_eq!(store.get(key).unwrap().unwrap().0, wanted);
+            assert_eq!(count.get(), wanted.len());
+            assert_eq!(store.explain(key).unwrap().unwrap().key, key);
+            assert_eq!(count.get(), 2 * wanted.len());
+            let empty = super::super::key::leaf_key(b"");
+            assert!(store.get(empty).unwrap().unwrap().0.is_empty());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bad_ranges_and_hashes_quarantine_only_the_corrupt_record() {
+        for damage in [
+            "overflow",
+            "empty-past-end",
+            "hash",
+            "short-file",
+            "self-hash",
+            "derivation",
+        ] {
+            let root = scratch(damage);
+            let store = ContentStore::new(&root, u64::MAX, false).unwrap();
+            let good = super::super::key::leaf_key(b"keep");
+            store.put_leaf(good, b"keep", "good").unwrap();
+            let blob: &[u8] = if damage == "empty-past-end" {
+                b""
+            } else {
+                b"bad"
+            };
+            let bad = super::super::key::leaf_key(blob);
+            store.put_leaf(bad, blob, "bad").unwrap();
+            let (mut index, mut data) = store.load().unwrap();
+            let record = index.entries.get_mut(&bad.to_hex()).unwrap();
+            match damage {
+                "overflow" => record.offset = u64::MAX,
+                "empty-past-end" => record.offset = data.len() as u64 + 1,
+                "hash" => data[record.offset as usize] ^= 1,
+                "short-file" => data.truncate(data.len() - 1),
+                "self-hash" => record.metadata.self_hash = good,
+                "derivation" => {
+                    record.metadata.derivation = KeyDerivation::Leaf {
+                        content_sha256: good,
+                    };
+                }
+                _ => unreachable!(),
+            }
+            store.publish(&index, &data).unwrap();
+            assert!(store.explain(bad).unwrap().is_none());
+            assert_eq!(fs::read_dir(root.join("quarantine")).unwrap().count(), 0);
+            assert!(store.get(bad).unwrap().is_none());
+            assert_eq!(fs::read_dir(root.join("quarantine")).unwrap().count(), 1);
+            assert_eq!(store.get(good).unwrap().unwrap().0, b"keep");
+            assert_eq!(store.verify().unwrap().valid, 1);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn index_appends_preserve_the_prefix_and_recover_from_a_torn_tail() {
+        let root = scratch("index-tail");
+        let store = ContentStore::new(&root, u64::MAX, false).unwrap();
+        let path = root.join(ContentStore::INDEX);
+        store.publish(&PackedIndex::default(), &[]).unwrap();
+        let key = super::super::key::leaf_key;
+        // Descending names force a full sorted serialization to differ.
+        let mut blobs = [b"a", b"b", b"c"];
+        blobs.sort_by_key(|blob| std::cmp::Reverse(key(blob.as_slice()).to_hex()));
+        for blob in blobs {
+            let raw = fs::read(&path).unwrap();
+            store.put_leaf(key(blob), blob, "index").unwrap();
+            let next = fs::read(&path).unwrap();
+            assert!(next.starts_with(&raw[..raw.len() - 2]));
+        }
+        assert_eq!(store.verify().unwrap().valid, 3);
+
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+        assert!(store.get(key(b"a")).unwrap().is_none());
+        store.put_leaf(key(b"d"), b"d", "new").unwrap();
+        assert_eq!(store.get(key(b"d")).unwrap().unwrap().0, b"d");
+        assert_eq!(store.verify().unwrap().valid, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_edits_preserve_entries_with_noncanonical_layouts_or_little_room() {
+        for mode in ["extension", "whitespace", "reordered"] {
+            let root = scratch(mode);
+            let mut store = ContentStore::new(&root, u64::MAX, true).unwrap();
+            let path = root.join(ContentStore::INDEX);
+            let key = super::super::key::leaf_key;
+            store.put_leaf(key(b"one"), b"one", "first").unwrap();
+            let mut raw = fs::read_to_string(&path).unwrap();
+            match mode {
+                "extension" => {
+                    raw.pop();
+                    raw.push_str(r#","trailing":{}}"#);
+                }
+                "whitespace" => raw.insert_str(raw.len() - 2, &" ".repeat(8192)),
+                _ => {
+                    let parsed = PackedIndex::parse(raw.as_bytes()).unwrap();
+                    raw = format!(
+                        r#"{{"entries":{},"schema":"{PACKED_INDEX_SCHEMA}"}}"#,
+                        serde_json::to_string(&parsed.entries).unwrap()
+                    );
+                }
+            }
+            fs::write(&path, raw).unwrap();
+            if mode == "whitespace" {
+                store.max_bytes = tree_bytes(&root).unwrap() + 3;
+            }
+            store.put_leaf(key(b"two"), b"two", "second").unwrap();
+            assert_eq!(store.verify().unwrap().valid, 2, "{mode}");
+            for blob in [b"one", b"two"] {
+                assert_eq!(store.get(key(blob)).unwrap().unwrap().0, blob);
+            }
+            assert!(tree_bytes(&root).unwrap() <= store.max_bytes);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn access_edit_checks_the_previous_digits_and_file_length() {
+        for mode in ["different-clock", "different-length"] {
+            let root = scratch(mode);
+            let store = ContentStore::new(&root, u64::MAX, true).unwrap();
+            let path = root.join(ContentStore::INDEX);
+            let key = super::super::key::leaf_key(b"keep");
+            store.put_leaf(key, b"keep", "clock").unwrap();
+            let mut snapshot = store.read_snapshot(true).unwrap().unwrap();
+            snapshot
+                .index
+                .entries
+                .get_mut(&key.to_hex())
+                .unwrap()
+                .metadata
+                .last_access_unix_ms = 9_000_000_000_000;
+            let edit = snapshot.touch().unwrap();
+            let index_edit::Edit::Patch {
+                offset,
+                expected,
+                next,
+                ..
+            } = &edit
+            else {
+                panic!("expected an in-place access update");
+            };
+            assert_eq!(expected.len(), 13);
+            assert_eq!(next, b"9000000000000");
+            assert_eq!(edit.growth(), 0);
+            let mut bytes = fs::read(&path).unwrap();
+            if mode == "different-clock" {
+                bytes[*offset as usize] = b'6';
+            } else {
+                bytes.push(b' ');
+            }
+            fs::write(&path, &bytes).unwrap();
+            assert!(edit.publish(&store, "access metadata").is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let (_, meta) = store.get(key).unwrap().unwrap();
+            assert_eq!(
+                store.explain(key).unwrap().unwrap().last_access_unix_ms,
+                meta.last_access_unix_ms
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn replacing_a_corrupt_entry_reloads_the_relocated_survivors() {
+        let root = scratch("replace-bad");
+        let store = ContentStore::new(&root, u64::MAX, false).unwrap();
+        let key = super::super::key::leaf_key;
+        for blob in [b"bad", b"yes"] {
+            store.put_leaf(key(blob), blob, "original").unwrap();
+        }
+        fs::write(root.join(ContentStore::DATA), b"Xadyes").unwrap();
+        store.put_leaf(key(b"bad"), b"bad", "repaired").unwrap();
+        for blob in [b"bad", b"yes"] {
+            assert_eq!(store.get(key(blob)).unwrap().unwrap().0, blob);
+        }
+        assert_eq!(store.verify().unwrap().valid, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn access_clock_growth_retains_relocated_record_and_compacts_once() {
+        let root = scratch("touch-gc");
+        let mut store = ContentStore::new(&root, u64::MAX, false).unwrap();
+        let keep = super::super::key::leaf_key(b"keep");
+        for blob in [b"drop", b"keep"] {
+            store
+                .put_leaf(super::super::key::leaf_key(blob), blob, "clock")
+                .unwrap();
+        }
+        let (mut index, data) = store.load().unwrap();
+        index
+            .entries
+            .get_mut(&keep.to_hex())
+            .unwrap()
+            .metadata
+            .last_access_unix_ms = 0;
+        store.publish(&index, &data).unwrap();
+        store.max_bytes = tree_bytes(&root).unwrap();
+        COMPACTED_BYTES.with(|count| {
+            count.set(0);
+            let (blob, meta) = store.get(keep).unwrap().unwrap();
+            assert_eq!(blob, b"keep");
+            assert!(meta.last_access_unix_ms > 0);
+            assert_eq!(count.get(), blob.len());
+        });
+        let (index, data) = store.load().unwrap();
+        assert_eq!(data, b"keep");
+        assert_eq!(index.entries[&keep.to_hex()].offset, 0);
+        assert_eq!(store.verify().unwrap().valid, 1);
+        assert!(tree_bytes(&root).unwrap() <= store.max_bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_entry_gc_copies_only_the_final_survivors() {
+        let root = scratch("batch-gc");
+        let store = ContentStore::new(&root, u64::MAX, false).unwrap();
+        const SIZE: usize = 32 * 1024;
+        let mut keys = Vec::new();
+        for value in 0..6 {
+            let blob = vec![value; SIZE];
+            let key = super::super::key::leaf_key(&blob);
+            store.put_leaf(key, &blob, "batch").unwrap();
+            keys.push(key);
+        }
+        let (mut index, data) = store.load().unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            let record = index.entries.get_mut(&key.to_hex()).unwrap();
+            record.metadata.last_access_unix_ms = i as u64;
+        }
+        store.publish(&index, &data).unwrap();
+        let target = tree_bytes(&root).unwrap() - 4 * SIZE as u64;
+        COMPACTED_BYTES.with(|count| {
+            count.set(0);
+            store.gc(target).unwrap();
+            assert_eq!(count.get(), 2 * SIZE);
+        });
+        assert!(tree_bytes(&root).unwrap() <= target);
+        assert_eq!(store.verify().unwrap().valid, 2);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(store.explain(*key).unwrap().is_some(), i >= 4);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

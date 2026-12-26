@@ -860,13 +860,11 @@ class _Store:
 
     def _rewrite(self, records):
         self._native_snapshot = None
-        chunks, rewritten, offset = [], {}, 0
+        data, rewritten = _PackedBytes(), {}
         for key, record in sorted(records.items(), key=lambda item: item[1]["offset"]):
-            blob = self._data[record["offset"]:record["offset"] + record["length"]]
-            chunks.append(blob)
-            rewritten[key] = {**record, "offset": offset}
-            offset += len(blob)
-        data, index = b"".join(chunks), self._encoded_index(rewritten)
+            rewritten[key] = {**record, "offset": len(data)}
+            data.extend(self._data[record["offset"]:record["offset"] + record["length"]])
+        index = self._encoded_index(rewritten)
         self._invalidate_manifest()
         # Invalidate the index before relocating bytes. Truncate first so
         # admission cleanup never writes while the starting excess remains.
@@ -875,9 +873,13 @@ class _Store:
                 os.truncate(self.root / name, 0)
         self._current_bytes = self.disk_bytes()
         self._check_footprint(self._current_bytes + len(data) + len(index))
-        (self.root / self.DATA).write_bytes(data)
+        # Keep the retained segments as our new snapshot and write them
+        # directly so compaction never needs a second, joined payload.
+        with (self.root / self.DATA).open("wb") as stream:
+            for chunk in data.chunks:
+                stream.write(chunk)
         (self.root / self.INDEX).write_bytes(index)
-        self._records, self._data = rewritten, _PackedBytes(data)
+        self._records, self._data = rewritten, data
         self._appendable_index = True
         self._resident_keys = self._resident_inventory()
         self._signature = self._packed_signature()
