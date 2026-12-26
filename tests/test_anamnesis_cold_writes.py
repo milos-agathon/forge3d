@@ -64,7 +64,8 @@ def test_interrupted_calculation_keeps_every_completed_pass(tmp_path, monkeypatc
     assert _reference(root, 5).frame_blobs == _reference(None, 5).frame_blobs
 
 
-def test_failed_cold_index_append_retries_without_a_stale_manifest(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_cold_index_append_retries_without_a_stale_manifest(tmp_path, monkeypatch, partial):
     root = tmp_path / "store"
     original = Path.open
     appends = 0
@@ -74,6 +75,12 @@ def test_failed_cold_index_append_retries_without_a_stale_manifest(tmp_path, mon
         if path == root / cache._Store.INDEX and mode == "r+b":
             appends += 1
             if appends == 2:
+                if partial:
+                    # The data has landed and a prefix of the new index has
+                    # overwritten its closing braces when the writer fails.
+                    with original(path, mode, *args, **kwargs) as stream:
+                        stream.seek(-2, 2)
+                        stream.write(b',"incomplete":{')
                 raise OSError("interrupted packed index write")
         return original(path, mode, *args, **kwargs)
 
