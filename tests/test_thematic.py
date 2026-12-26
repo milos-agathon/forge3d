@@ -85,3 +85,17 @@ def test_palette_supports_scalar_and_empty_classes_and_validates_unused_colors()
 def test_palette_does_not_round_non_integer_classes():
     rgba = thematic.apply_palette([1.0, 1.5, np.nan], [(5, 6, 7)])
     np.testing.assert_array_equal(rgba, [[5, 6, 7, 255], [0, 0, 0, 0], [0, 0, 0, 0]])
+
+
+@pytest.mark.parametrize("dtype", [">u2", "<u2"])
+def test_palette_preserves_channels_for_reversed_multibyte_indices(dtype):
+    colors = [(i % 256, i // 256, 91, 13) for i in range(1, 258)]
+    classes = np.array([0, 1, 256, 257, 258], dtype=dtype)[::-1]
+    original = classes.copy()
+    rgba = thematic.apply_palette(classes, colors, nodata_color=(3, 5, 7, 11))
+    np.testing.assert_array_equal(rgba, [
+        (0, 0, 0, 0), (1, 1, 91, 13), (0, 1, 91, 13),
+        (1, 0, 91, 13), (3, 5, 7, 11),
+    ])
+    assert rgba.flags.c_contiguous
+    np.testing.assert_array_equal(classes, original)
