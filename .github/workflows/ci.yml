@@ -200,7 +200,7 @@ jobs:
           cargo check --locked --features resurgam-test-hooks
       - name: Build the development extension once
         if: matrix.lane == 'python'
-        run: maturin develop
+        run: maturin develop --config .cargo/fast-contract.toml
       - name: Run focused CENSOR truth contracts
         if: matrix.lane == 'python'
         env:

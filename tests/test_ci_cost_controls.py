@@ -371,7 +371,9 @@ def test_fast_contract_requires_both_lanes_before_core_success() -> None:
     assert "cargo fmt --check" in commands["rust"]
     assert "cargo forge3d-clippy" in commands["rust"]
     assert "cargo check --locked --features resurgam-test-hooks" in commands["rust"]
-    assert "maturin develop" in commands["python"]
+    assert "maturin develop --config .cargo/fast-contract.toml" in commands["python"]
+    config = (ROOT / ".cargo/fast-contract.toml").read_text(encoding="utf-8")
+    assert "[profile.dev.package.lyon_tessellation]\nopt-level = 2" in config
     assert "scripts/ci_pytest_lane.py --profile fast" in commands["python"]
     setup = next(step for step in fast["steps"] if step.get("name") == "Install system and lane dependencies")
     assert setup["env"]["LANE"] == "${{ matrix.lane }}"
