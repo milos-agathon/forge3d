@@ -1,4 +1,5 @@
 pub mod atlas;
+mod bounds;
 pub mod distance;
 pub mod edge;
 
