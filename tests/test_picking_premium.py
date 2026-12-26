@@ -1,10 +1,5 @@
 
 import pytest
-import sys
-from pathlib import Path
-
-# Ensure we can import forge3d
-sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
 try:
     from forge3d import (

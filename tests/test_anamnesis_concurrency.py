@@ -11,6 +11,33 @@ import pytest
 from forge3d import anamnesis as an
 
 
+def _package_origin(pipe):
+    import forge3d
+
+    with pipe:
+        pipe.send(Path(forge3d.__file__).resolve())
+
+
+def test_spawned_cache_worker_loads_the_parent_package():
+    import forge3d
+
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=False)
+    worker = ctx.Process(target=_package_origin, args=(child,))
+    worker.start()
+    child.close()
+    try:
+        assert parent.poll(30), "child never reported its Forge3D package"
+        assert parent.recv() == Path(forge3d.__file__).resolve()
+        worker.join(30)
+        assert worker.exitcode == 0
+    finally:
+        parent.close()
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(10)
+
+
 def _reader(root, key, backend, pipe):
     import forge3d
 
