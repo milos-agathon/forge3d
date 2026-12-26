@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -22,39 +20,19 @@ def _load_table_generator_module():
 
 
 def test_bidi_conformance() -> None:
-    result = subprocess.run(
-        [
-            "cargo",
-            "test",
-            "bidi_conformance_corpus",
-            "--lib",
-            "--",
-            "--nocapture",
-        ],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    match = re.search(
-        r"BidiCharacterTest\.txt=(\d+) BidiTest\.txt=(\d+) failures=(\d+)", output
-    )
-    assert match is not None, output
-    character_lines, bidi_lines, failures = map(int, match.groups())
-    def source_line_count(name):
-        with (ROOT / "tests/data/unicode" / name).open(encoding="utf-8") as source:
-            return sum(1 for line in source if line.strip() and not line.lstrip().startswith(("#", "@")))
-
-    character_source_lines = source_line_count("BidiCharacterTest.txt")
-    bidi_source_lines = source_line_count("BidiTest.txt")
-    print(f"BidiCharacterTest source lines={character_source_lines}; BidiTest source lines={bidi_source_lines}, paragraph cases={bidi_lines}; failures={failures}")
-    assert character_lines == character_source_lines
-    assert character_source_lines >= 2_000 and bidi_source_lines >= 2_000
-    assert character_lines >= 2_000
-    assert bidi_lines >= 2_000
-    assert failures == 0
+    """Pin the exact inputs used by the Rust bidi_conformance_corpus test."""
+    directory = ROOT / "tests" / "data" / "unicode"
+    # Normalize checkout line endings before checking the vendored data.
+    expected = {
+        "BidiCharacterTest.txt": "c098a3ec4fa9c321bd7e6251bcdec8f95de1aed88041f1dba4fd00d0e8a4c6f9",
+        "BidiTest.txt": "72bcf937b7b4287b6e5e3f63186c8c414f8f180b548952575ac64b3074d70d14",
+    }
+    for name, digest in expected.items():
+        actual = hashlib.sha256()
+        with (directory / name).open(encoding="utf-8") as source:
+            while block := source.read(64 * 1024):
+                actual.update(block.encode("utf-8"))
+        assert actual.hexdigest() == digest, name
 
 
 @pytest.mark.parametrize("corrupted_name", ["BidiBrackets.txt", "emoji-data.txt"])
