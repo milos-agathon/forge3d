@@ -921,6 +921,11 @@ jobs:
       - name: Build the VT-store fixture tool from the exact checkout
         shell: bash
         env:
+          # Test data only. Keep release semantics without paying for thin LTO
+          # and single-unit code generation on the full renderer dependency tree.
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"

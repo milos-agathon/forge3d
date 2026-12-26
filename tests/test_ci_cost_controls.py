@@ -880,6 +880,11 @@ def test_full_python_matrix_uses_the_required_exact_head_vtpack_fixture() -> Non
     assert fixture["steps"][0]["with"]["ref"] == "${{ " + exact_head + " }}"
     build = next(step for step in fixture["steps"] if "cargo build" in step.get("run", ""))
     assert "cargo build --locked --release --bin forge3d-vtpack" in build["run"]
+    assert build["env"]["CARGO_PROFILE_RELEASE_LTO"] == "off"
+    assert build["env"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] == "16"
+    assert build["env"]["CARGO_PROFILE_RELEASE_OPT_LEVEL"] == "1"
+    assert build["env"]["EXPECTED_HEAD"] == "${{ " + exact_head + " }}"
+    assert 'test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"' in build["run"]
     upload = next(
         step for step in fixture["steps"] if step.get("uses") == "actions/upload-artifact@v4"
     )
