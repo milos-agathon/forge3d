@@ -1,0 +1,85 @@
+name: Isolated hosted timings
+on:
+  push:
+    branches: [ci/hosted-timing-1226]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+jobs:
+  control:
+    name: Serial baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a311f6b3829118cdc524340988ea673266c81447
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+      - name: Install focused build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev pkg-config
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
+      - name: Check formatting and routine Rust contracts
+        run: |
+          cargo fmt --check
+          cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
+      - name: Build the development extension once
+        run: maturin develop
+      - name: Run focused CENSOR truth contracts
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -v --tb=short --durations=12
+
+      - name: Profile one representative publication contract
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python -m cProfile -o "$RUNNER_TEMP/publication.prof" -m pytest -q tests/test_publication.py::test_revisions_use_current_inputs_and_preserve_unaffected_dependencies
+          python -c "import pstats,os; pstats.Stats(os.environ['RUNNER_TEMP']+'/publication.prof').strip_dirs().sort_stats('cumulative').print_stats(52);"
+      - name: Install parallel pytest runner
+        run: python -m pip install pytest-xdist
+      - name: Time publication tests in four processes
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python -m pytest -n 4 --dist worksteal tests/test_publication.py -q --tb=short --durations=5
+  build:
+    name: Documentation timing
+    runs-on: ubuntu-latest
+    env:
+      FORGE3D_DOCS_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a311f6b3829118cdc524340988ea673266c81447
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install docs dependencies
+        run: python -m pip install --upgrade pip sphinx myst-parser sphinx-rtd-theme
+
+      - name: Build Sphinx HTML
+        run: python -m sphinx -b html docs docs/_build/html
+
+      - name: Build in parallel
+        run: python -m sphinx -j auto -b html docs "$RUNNER_TEMP/parallel"
+      - name: Compare generated page inventories
+        run: |
+          (cd docs/_build/html && find . -type f -name '*.html' | sort) > "$RUNNER_TEMP/serial.txt"
+          (cd "$RUNNER_TEMP/parallel" && find . -type f -name '*.html' | sort) > "$RUNNER_TEMP/parallel.txt"
+          diff -u "$RUNNER_TEMP/serial.txt" "$RUNNER_TEMP/parallel.txt"
+          wc -l "$RUNNER_TEMP/serial.txt"
