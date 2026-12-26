@@ -344,12 +344,76 @@ def test_verifier_rejects_duplicate_config(tmp_path: Path) -> None:
         verify_evidence(tmp_path, GOLDEN, SHA)
 
 
+SCOPE_PATH = ROOT / ".github" / "scripts" / "cartographer_prime_scope.py"
+SCOPE_SPEC = importlib.util.spec_from_file_location("cartographer_prime_scope", SCOPE_PATH)
+assert SCOPE_SPEC and SCOPE_SPEC.loader
+SCOPE = importlib.util.module_from_spec(SCOPE_SPEC)
+SCOPE_SPEC.loader.exec_module(SCOPE)
+
+
+@pytest.mark.parametrize("path", [
+    "src/labels/shape/bidi.rs",
+    "src/py_functions/labels.rs",
+    "src/py_module/functions/labels.rs",
+    "src/lib_native.rs",
+    "python/forge3d/_map_scene_labels.py",
+    "python/forge3d/label_plan.py",
+    "tests/golden/labels/optimal_plan_hash.json",
+    "tests/test_label_optimal_solver.py",
+    ".github/scripts/cartographer_prime_scope.py",
+    ".github/scripts/verify_cartographer_prime_evidence.py",
+    ".github/workflows/cartographer-prime.yml",
+    "Cargo.lock",
+])
+def test_full_solver_matrix_includes_renames_and_large_diffs(monkeypatch, path):
+    def changes(command):
+        assert command == [
+            "git", "diff", "--name-only", "--no-renames", "-z", "base", "head", "--"
+        ]
+        return b"other.txt\0" * 400 + path.encode() + b"\0moved.txt\0"
+
+    monkeypatch.setattr(SCOPE.subprocess, "check_output", changes)
+    assert SCOPE.needs_full_matrix("base", "head")
+
+
+def test_solver_matrix_only_reduces_for_known_unrelated_changes(monkeypatch):
+    def missing(command):
+        raise SCOPE.subprocess.CalledProcessError(128, command)
+
+    monkeypatch.setattr(SCOPE.subprocess, "check_output", missing)
+    assert SCOPE.needs_full_matrix("base", "head")
+    monkeypatch.setattr(SCOPE.subprocess, "check_output", lambda command: b"")
+    assert SCOPE.needs_full_matrix("base", "head")
+    changes = b".github/workflows/ci.yml\0docs/build.md\0src/terrain/slope.rs\0"
+    monkeypatch.setattr(SCOPE.subprocess, "check_output", lambda command: changes)
+    assert SCOPE.needs_full_matrix("", "")
+    assert not SCOPE.needs_full_matrix("base", "head")
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_solver_matrix_outputs_only_the_selected_runners(tmp_path, monkeypatch, full):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("BASE_SHA", "base")
+    monkeypatch.setenv("HEAD_SHA", "head")
+    monkeypatch.setattr(SCOPE, "needs_full_matrix", lambda base, head: full)
+    SCOPE.main()
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(values["full"]) is full
+    expected = SCOPE.RUNNERS if full else [SCOPE.RUNNERS[0]]
+    assert json.loads(values["matrix"]) == {"include": expected}
+
+
 def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     parsed = yaml.safe_load(workflow)
     jobs = parsed["jobs"]
     runner = jobs["runner-evidence"]
-    assert runner["strategy"]["matrix"]["include"] == [
+    assert "workflow_dispatch" in parsed[True]  # PyYAML parses "on" as True.
+    assert "paths" not in parsed[True]["pull_request"]
+    assert runner["needs"] == "scope"
+    assert runner["strategy"]["matrix"] == "${{ fromJSON(needs.scope.outputs.matrix) }}"
+    assert SCOPE.RUNNERS == [
         {"config": "ubuntu-x64", "runner": "ubuntu-latest"},
         {"config": "macos-arm64", "runner": "macos-15"},
         {"config": "windows-x64", "runner": "windows-latest"},
@@ -374,8 +438,8 @@ def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     assert evidence_step["shell"] == "bash"
     assert "--build-profile release-lto" in evidence_step["run"]
     verifier = jobs["verify-three-runners"]
-    assert verifier["needs"] == "runner-evidence"
-    assert verifier["if"] == "always()"
+    assert verifier["needs"] == ["scope", "runner-evidence"]
+    assert verifier["if"] == "always() && needs.scope.outputs.full != 'false'"
     checkout = verifier["steps"][0]
     assert checkout["uses"] == "actions/checkout@v4"
     assert checkout["if"] == "always()"
