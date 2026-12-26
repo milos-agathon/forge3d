@@ -740,7 +740,9 @@ class _Store:
             return None
 
     def _read_entry(self, key):
-        restored = self._raw_entry(key)
+        return self._verified_entry(key, self._raw_entry(key))
+
+    def _verified_entry(self, key, restored):
         try:
             if restored is not None and self._metadata_valid(key, *restored):
                 return *restored, self._signature
@@ -1146,9 +1148,12 @@ class _Store:
             result["quarantined"] = 1
             return result
         for key in list(self._records):
+            # A previous quarantine can evict other records to fit its packet.
+            if key not in self._records:
+                continue
             raw = self._raw_entry(key)
             result["bytes_checked"] += len(raw[0]) if raw is not None else 0
-            if self._read_entry(key) is not None:
+            if self._verified_entry(key, raw) is not None:
                 result["valid"] += 1
             else:
                 self._quarantine(key)

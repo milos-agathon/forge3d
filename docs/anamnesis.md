@@ -408,10 +408,11 @@ already-frozen recompute prediction. Scoped preservation ends on failure too.
 After eviction, the saved manifest lists only resident entries, so later calls
 can reuse the remaining work. A store checks the packed files on open and
 before reading the previous manifest. A changed signature refreshes the
-index. Only a matching payload signature and record layout allow reuse of the
-payload bytes. This includes external eviction and public
-native `gc`/`verify` even when the root inode is unchanged. There are two file
-signature queries, without per-entry filesystem calls. In-run publication,
+index, including after external eviction or native `gc` and `verify`. Python
+can keep its payload after a clock edit or extend it after a validated
+append as described in [Store and diagnostics](#store-and-diagnostics).
+The inventory check queries two file signatures even when the root inode
+is unchanged. In-run publication,
 eviction, quarantine and missing reads maintain the inventory; manifest
 filtering makes no filesystem queries. Protected in-memory reads never restore
 disk residency. Fresh-process acceptance records refresh/filter cost inside

@@ -276,11 +276,31 @@ def test_foreign_appends_read_only_the_new_payload(tmp_path, monkeypatch, source
                 writer.put_leaf(an.leaf_key(b"second"), b"second", label="other")
                 store.put_leaf(an.leaf_key(b"last"), b"last", label="local")
         assert reads == [(len(seed), 5), (len(seed) + 5, 4), (len(seed) + 9, 6)]
+        reads.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", observe)
+            assert store.verify()["valid"] == 5
+        # Verification checks each live range in the reused prefix once.
+        assert sorted(reads) == [(0, len(seed)), (len(seed), 5), (len(seed) + 5, 4)]
         for blob in (seed, b"first", b"ours", b"second", b"last"):
             assert store.get(an.leaf_key(blob))[0] == blob
     assert an._Store(tmp_path, store.max_bytes, True).verify() == {
         "valid": 5, "quarantined": 0, "bytes_checked": len(seed) + 19,
     }
+
+
+def test_verify_skips_records_evicted_to_reserve_quarantine_space(tmp_path):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    store.put_leaf(an.leaf_key(b"seed"), b"seed", label="first")
+    other = b"x" * (2 * store._index_bytes())
+    store.put_leaf(an.leaf_key(other), other, label="later")
+    (tmp_path / "quarantine" / "prior").write_bytes(b"old")
+    (tmp_path / store.DATA).write_bytes(b"bad!" + other)
+    store = an._Store(tmp_path, store.disk_bytes(), True)
+    # Reserving the first packet's directory entry evicts the later key.
+    assert store.verify() == {"valid": 0, "quarantined": 1, "bytes_checked": 4}
+    assert not store.entries()
+    assert store.disk_bytes() <= store.max_bytes
 
 
 def test_short_tail_read_is_retried_without_quarantine(tmp_path, monkeypatch):
