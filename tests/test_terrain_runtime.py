@@ -4,7 +4,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import _terrain_runtime as terrain_runtime
 import pytest
@@ -58,6 +60,50 @@ def test_mapscene_allows_the_explicit_hosted_windows_gpu_override(monkeypatch) -
         assert map_scene._terrain_renderer_runtime_available() is True
     finally:
         map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_concurrent_mapscene_probes_share_one_attempt(monkeypatch, succeeds) -> None:
+    workers = 8
+    lock, ready = threading.Lock(), threading.Event()
+    calls, arrivals = [], []
+
+    class Attempts(dict):
+        def setdefault(self, key, default):
+            with lock:
+                active = super().setdefault(key, default)
+                arrivals.append(key)
+                if len(arrivals) == workers:
+                    ready.set()
+                return active
+
+    def run(command, **kwargs):
+        with lock:
+            calls.append(command)
+            if len(calls) == workers:
+                ready.set()
+        assert ready.wait(10)
+        if not succeeds and len(calls) == 1:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0)
+
+    attempts = Attempts()
+    monkeypatch.setattr(map_scene, "_TERRAIN_PROBES", attempts, raising=False)
+    monkeypatch.setattr(map_scene, "_TERRAIN_PROBE_SUCCEEDED", threading.Event())
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setitem(sys.modules, "forge3d", types.SimpleNamespace(
+        Session=object, TerrainRenderer=object, MaterialSet=object,
+        IBL=object, TerrainRenderParams=object, has_gpu=lambda: True,
+    ))
+    monkeypatch.setattr(map_scene.subprocess, "run", run)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = [pool.submit(map_scene._terrain_renderer_runtime_available) for _ in range(workers)]
+        results = [job.result(timeout=15) for job in jobs]
+    assert len(calls) == 1
+    assert results == [succeeds] * workers
+    assert not attempts
+    assert map_scene._terrain_renderer_runtime_available()
+    assert len(calls) == (1 if succeeds else 2)
 
 
 def test_mapscene_retries_an_unavailable_terrain_device(monkeypatch) -> None:

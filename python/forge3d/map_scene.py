@@ -2166,6 +2166,7 @@ def _frame_to_rgba(frame: Any, output: "OutputSpec", *, pixel_centres: bool = Fa
 
 
 _TERRAIN_PROBE_SUCCEEDED = threading.Event()
+_TERRAIN_PROBES = {}
 
 
 def _terrain_renderer_runtime_available() -> bool:
@@ -2179,6 +2180,29 @@ def _terrain_renderer_runtime_available() -> bool:
     if _TERRAIN_PROBE_SUCCEEDED.is_set():
         return True
 
+    # Share this attempt only with overlapping callers. A forked child must
+    # never wait on a future that only a thread in its parent can resolve.
+    from concurrent.futures import Future
+
+    pid = os.getpid()
+    attempt = Future()
+    active = _TERRAIN_PROBES.setdefault(pid, attempt)
+    if active is not attempt:
+        return active.result()
+    available = False
+    try:
+        # Another attempt could have finished before setdefault.
+        available = _TERRAIN_PROBE_SUCCEEDED.is_set() or _probe_terrain_renderer()
+        if available:
+            _TERRAIN_PROBE_SUCCEEDED.set()
+        return available
+    finally:
+        # A lost device or timed-out probe can recover on the next request.
+        _TERRAIN_PROBES.pop(pid, None)
+        attempt.set_result(available)
+
+
+def _probe_terrain_renderer() -> bool:
     try:
         import forge3d as f3d
     except Exception:
@@ -2217,11 +2241,7 @@ def _terrain_renderer_runtime_available() -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    if result.returncode != 0:
-        return False
-    # A lost device or timed-out probe can recover on the next request.
-    _TERRAIN_PROBE_SUCCEEDED.set()
-    return True
+    return result.returncode == 0
 
 
 class _TerrainRenderResources:
