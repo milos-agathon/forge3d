@@ -63,13 +63,15 @@ def test_jenks_duplicate_breaks_still_raise():
     [
         ([-1e160, 1, 1, 2], -1e160),  # a finite split remains
         ([1, 2, 3, 1e180], 3.0),  # all candidate variances overflow
+        (np.r_[-1e160, np.arange(1, 65)], -1e160),
+        (np.r_[np.arange(1, 65), 1e180], 64.0),
     ],
 )
 def test_jenks_keeps_scalar_split_when_squared_values_overflow(values, expected):
     with np.errstate(over="ignore", invalid="ignore"):
         result = thematic.classify(values, scheme="jenks", k=2)
     np.testing.assert_array_equal(result["bins"], [expected])
-    assert result["valid_count"] == 4
+    assert result["valid_count"] == len(values)
 
 
 def test_classify_preserves_shape_and_nodata_zero_class():
