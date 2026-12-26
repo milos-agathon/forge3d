@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 from ._checks import reject_if as _reject_if
 from .diagnostics import Diagnostic, unsupported_style_field_diagnostic
@@ -38,6 +38,57 @@ def _finite(value: float, name: str) -> float:
 
 def _cross(a: tuple[float, float], b: tuple[float, float]) -> float:
     return a[0] * b[1] - a[1] * b[0]
+
+
+def _ribbon_edge_rows(
+    edges: Sequence[tuple[WorldPosition, WorldPosition]],
+) -> Iterator[tuple[int, Sequence[int]]]:
+    """Shortlist nonadjacent pairs without changing the scalar intersection test."""
+    count = len(edges)
+    first_row = 0
+    if count > 32:
+        # A fold against the first edge can fail before allocating the arrays.
+        yield 0, range(2, count - 1)
+        first_row = 1
+    if count <= 32 or any(
+        not math.isfinite(a[0]) or not math.isfinite(a[2]) for a, _ in edges
+    ):
+        for i in range(first_row, count - 2):
+            yield i, range(i + 2, count - 1 if i == 0 else count)
+        return
+
+    import numpy as np
+
+    # The closed boundary shares endpoints. Keep one row of orientations at
+    # a time so memory stays linear even for long paths.
+    boundary = [a for a, _ in edges] + [edges[-1][1]]
+    x = np.array([p[0] for p in boundary], dtype=np.float64)
+    z = np.array([p[2] for p in boundary], dtype=np.float64)
+    xmin, xmax = np.minimum(x[:-1], x[1:]), np.maximum(x[:-1], x[1:])
+    zmin, zmax = np.minimum(z[:-1], z[1:]), np.maximum(z[:-1], z[1:])
+    for i in range(first_row, count - 2):
+        a, b = edges[i]
+        start = i + 2
+        points = slice(start, count + 1)
+        later = slice(start, count)
+        # Touching requires overlapping closed bounds. For crossings also
+        # retain every straddle of AB's supporting line: rounding can put a
+        # nearly collinear bevel on opposite sides even with disjoint bounds.
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            side = (
+                (b[0] - a[0]) * (z[points] - a[2])
+                - (b[2] - a[2]) * (x[points] - a[0])
+            )
+            possible = side[:-1] * side[1:] < 0
+            possible |= (
+                (xmin[later] <= xmax[i])
+                & (xmax[later] >= xmin[i])
+                & (zmin[later] <= zmax[i])
+                & (zmax[later] >= zmin[i])
+            )
+        offsets = np.flatnonzero(possible)
+        if offsets.size:
+            yield i, (start + offsets).tolist()
 
 
 @dataclass(frozen=True)
@@ -260,27 +311,26 @@ class VectorLineLayer:
                 (b[0] - a[0], b[2] - a[2]), (c[0] - a[0], c[2] - a[2])
             )
 
-        def on_segment(a: WorldPosition, b: WorldPosition, p: WorldPosition) -> bool:
+        def on_segment(a: WorldPosition, b: WorldPosition, p: WorldPosition, side: float) -> bool:
             return (
-                orientation(a, b, p) == 0
+                side == 0
                 and min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
                 and min(a[2], b[2]) <= p[2] <= max(a[2], b[2])
             )
 
-        for i, (a, b) in enumerate(edges):
-            for j in range(i + 2, len(edges)):
-                if i == 0 and j == len(edges) - 1:
-                    continue
+        for i, candidates in _ribbon_edge_rows(edges):
+            a, b = edges[i]
+            for j in candidates:
                 c, d = edges[j]
+                ab_c = orientation(a, b, c)
+                ab_d = orientation(a, b, d)
+                cd_a = orientation(c, d, a)
+                cd_b = orientation(c, d, b)
                 crossing = (
-                    orientation(a, b, c) * orientation(a, b, d) < 0
-                    and orientation(c, d, a) * orientation(c, d, b) < 0
+                    ab_c * ab_d < 0 and cd_a * cd_b < 0
                 )
-                touching = any((
-                    on_segment(a, b, c), on_segment(a, b, d),
-                    on_segment(c, d, a), on_segment(c, d, b),
-                ))
-                if crossing or touching:
+                if (crossing or on_segment(a, b, c, ab_c) or on_segment(a, b, d, ab_d)
+                        or on_segment(c, d, a, cd_a) or on_segment(c, d, b, cd_b)):
                     raise ValueError("line width/halo produces a crossing or folded ribbon")
 
         vertices: list[VectorVertex] = []
