@@ -41,6 +41,7 @@ from ._map_scene_labels import (
     _feature_geometry,
     _feature_id,
     _feature_properties,
+    _geodataframe_features,
     _has_labels_or_plan,
     _label_text_from_expression,
     _sample_label_geometry,
@@ -5662,12 +5663,20 @@ class TerrainSource:
 
             arr = np.asarray(self.data)
             _reject_if(arr.dtype.kind not in "biuf", "Terrain samples must be real numeric values")
-            canonical = np.array(arr, dtype=arr.dtype.newbyteorder("<"), order="C", copy=True)
-            canonical[canonical == 0] = 0  # Canonical positive zero.
-            if canonical.dtype.kind == "f":
-                canonical[np.isnan(canonical)] = np.nan  # One quiet-NaN representation per dtype.
-            data_summary = {"shape": list(arr.shape), "dtype": str(canonical.dtype),
-                            "sha256": hashlib.sha256(canonical.tobytes()).hexdigest()}
+            # Hash in logical row order even when the source is strided.
+            # Only the current block needs private storage for normalization.
+            dtype = arr.dtype.newbyteorder("<")
+            digest = hashlib.sha256()
+            blocks = np.nditer(arr, order="C", buffersize=65536,
+                               flags=["external_loop", "buffered", "zerosize_ok"])
+            for block in blocks:
+                canonical = np.array(block, dtype=dtype, order="C", copy=True)
+                if dtype.kind == "f":
+                    canonical[canonical == 0] = 0  # Canonical positive zero.
+                    canonical[np.isnan(canonical)] = np.nan  # One quiet NaN per dtype.
+                digest.update(canonical)
+            data_summary = {"shape": list(arr.shape), "dtype": str(dtype),
+                            "sha256": digest.hexdigest()}
         result = _record_to_dict(self, "terrain_source", data=data_summary)
         if self.style is not None:
             from .raster_style import raster_values_to_dict
@@ -6138,26 +6147,7 @@ class LabelLayer:
     ) -> "LabelLayer":
         if not hasattr(gdf, "iterrows"):
             raise TypeError("LabelLayer.from_geodataframe requires a GeoDataFrame-like object")
-        features: list[dict[str, Any]] = []
-        for index, row in gdf.iterrows():
-            properties = {
-                str(key): row[key]
-                for key in getattr(gdf, "columns", ())
-                if str(key) != "geometry"
-            }
-            geometry = row.get("geometry") if hasattr(row, "get") else getattr(row, "geometry", None)
-            if hasattr(geometry, "__geo_interface__"):
-                geometry_payload = geometry.__geo_interface__
-            else:
-                geometry_payload = geometry
-            features.append(
-                {
-                    "type": "Feature",
-                    "id": str(index),
-                    "properties": properties,
-                    "geometry": geometry_payload,
-                }
-            )
+        features = _geodataframe_features(gdf)
         effective_crs = crs or str(getattr(gdf, "crs", "") or "") or None
         return cls.from_features(
             features,

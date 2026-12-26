@@ -16,15 +16,6 @@ use crate::gis::{affine::PixelWindow, error::{GisError, GisResult}};
 use crate::gis::raster_info::{read_window_from_decoder, RasterReadResult};
 use crate::terrain::cog::{CogError, RangeReader};
 
-/// Transport granularity of the range cursor. Every network fetch is one
-/// BLOCK-ALIGNED block of at most this size, so the byte ranges requested for a
-/// given file region are canonical: revisiting a region re-requests the exact
-/// same `(offset, length)` pair and hits `RangeReader`'s byte cache instead of
-/// re-downloading an overlapping window. Total transfer for a windowed read is
-/// therefore bounded by the intersecting chunk payloads rounded up to block
-/// granularity (+ header/IFD blocks), never an unaligned refetch per seek.
-const CURSOR_BLOCK_SIZE: u64 = 16 * 1024;
-
 /// Synchronous `Read + Seek` cursor that fetches bytes on demand from a
 /// `RangeReader` (HTTP range requests), bridging the async reader to the sync
 /// `tiff` decoder via `block_on` on a dedicated current-thread runtime.
@@ -33,9 +24,11 @@ struct RangeCursor {
     runtime: Arc<tokio::runtime::Runtime>,
     pos: u64,
     len: u64,
-    /// The most recently fetched aligned block (`start`, bytes), serving the
+    /// The most recently fetched aligned span (`start`, bytes), serving the
     /// decoder's many small sequential reads without further `block_on` calls.
     block: Option<(u64, Vec<u8>)>,
+    /// Once the server rejects a grouped read, stay on the original block size.
+    single_block_reads: bool,
     // Records the last transport/range error surfaced through `read`, so a later
     // decode failure can be told apart from a genuine (transport-free) decode
     // error when classifying whether to fall back or propagate.
@@ -43,18 +36,13 @@ struct RangeCursor {
 }
 
 impl RangeCursor {
-    /// Fetch the aligned block containing `pos` (cached locally and, by virtue of
-    /// the canonical aligned range, in the shared `RangeReader` byte cache).
-    fn load_block(&mut self, pos: u64) -> io::Result<()> {
-        let start = pos - pos % CURSOR_BLOCK_SIZE;
-        let length = CURSOR_BLOCK_SIZE.min(self.len - start);
-        let reader = self.reader.clone();
-        match self
-            .runtime
-            .block_on(async move { reader.read_range(start, length).await })
-        {
-            Ok(data) => {
-                self.block = Some((start, data));
+    fn load_block(&mut self, wanted: usize) -> io::Result<()> {
+        let read = self
+            .reader
+            .read_cursor_blocks(self.pos, wanted, &mut self.single_block_reads);
+        match self.runtime.block_on(read) {
+            Ok(block) => {
+                self.block = Some(block);
                 Ok(())
             }
             Err(err) => {
@@ -73,7 +61,7 @@ impl Read for RangeCursor {
             &self.block,
             Some((start, data)) if self.pos >= *start && self.pos < *start + data.len() as u64
         );
-        apply_if!(!in_block => self.load_block(self.pos)?);
+        apply_if!(!in_block => self.load_block(buf.len())?);
         let (start, data) = self.block.as_ref().expect("block loaded above");
         let offset = (self.pos - start) as usize;
         let n = buf.len().min(data.len() - offset);
@@ -161,6 +149,7 @@ pub(crate) fn read_remote_window(url: &str, window: PixelWindow) -> GisResult<Ra
         pos: 0,
         len,
         block: None,
+        single_block_reads: false,
         last_error: last_error.clone(),
     };
     let mut decoder = match Decoder::new(cursor) {

@@ -710,7 +710,7 @@ class _SceneExecution:
                 "recipe": state, "frame": frame_state, "render_policy": scene.render_policy,
                 "terrain_grid": grid,
                 "terrain_span": max(1.0, ms._terrain_scene_diagonal(owned_terrain)),
-                "height": {"shape": list(height.shape), "dtype": _dtype_name(height.dtype, dtype_names), "sha256": hashlib.sha256(height.tobytes()).hexdigest()},
+                "height": {"shape": list(height.shape), "dtype": _dtype_name(height.dtype, dtype_names), "sha256": hashlib.sha256(height).hexdigest()},
                 "native_resources": None if isinstance(resource_key, Future) else bytes(resource_key).hex(),
                 "environment": {name: os.environ.get(name) for name in (
                     "FORGE3D_TERRAIN_SHADOW_DEBUG", "VF_COLOR_DEBUG_MODE", "VF_ROUGHNESS_MULT",
