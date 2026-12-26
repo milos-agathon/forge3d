@@ -1255,6 +1255,25 @@ def test_publish_requires_full_ci_before_every_other_job() -> None:
     assert "!(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')" in jobs["release-assets"]["if"]
 
 
+def test_wheel_cache_keeps_exact_head_and_excludes_certificate_refresh() -> None:
+    steps = _workflow_data("build-wheel.yml")["jobs"]["build"]["steps"]
+    toolchain = next(s for s in steps if s.get("id") == "wheel-rust")
+    cache = next(s for s in steps if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+    proof = next(s for s in steps if s.get("name") == "Prove exact-head checkout")
+    build = next(s for s in steps if s.get("uses") == "PyO3/maturin-action@v1")
+    assert steps.index(toolchain) < steps.index(cache) < steps.index(proof) < steps.index(build)
+    assert toolchain["if"] == (
+        "github.workflow == 'CI' && "
+        "(inputs.target == 'x86_64-unknown-linux-gnu' || inputs.target == 'universal2-apple-darwin')"
+    )
+    assert toolchain["uses"] == "dtolnay/rust-toolchain@" + build["with"]["rust-toolchain"]
+    assert cache["if"] == "steps.wheel-rust.outcome == 'success'"
+    assert cache["with"]["key"] == "wheel-${{ inputs.target }}"
+    assert cache["with"]["cache-workspace-crates"] == "false"
+    assert cache["with"]["save-if"] == "${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}"
+    assert "if" not in build and "if" not in proof
+
+
 def test_wheels_use_the_reviewed_full_ci_rust_toolchain() -> None:
     rust = _workflow_data("ci.yml")["jobs"]["test-rust"]
     reviewed = next(step["uses"].split("@", 1)[1] for step in rust["steps"]
