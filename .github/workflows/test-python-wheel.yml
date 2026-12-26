@@ -189,24 +189,7 @@ jobs:
 
       - name: Install full-suite scientific and graphics dependencies
         if: inputs.test_mode == 'full'
-        shell: python
-        run: |
-          import subprocess
-          import sys
-
-          # Pip uses the selected Python environment. Only apt touches the
-          # system packages. Wait for both, and propagate either failure.
-          packages = [sys.executable, "-m", "pip", "install", "scipy", "shapely"]
-          if sys.platform == "win32":
-              packages.append("tzdata")
-          with subprocess.Popen(packages) as pip:
-              if sys.platform == "linux":
-                  subprocess.check_call(["sudo", "apt-get", "update"])
-                  subprocess.check_call([
-                      "sudo", "apt-get", "install", "-y",
-                      "fonts-dejavu-core", "libvulkan1", "mesa-vulkan-drivers",
-                  ])
-              raise SystemExit(pip.wait())
+        run: python scripts/install_full_wheel_dependencies.py
 
       - name: Require physical NVIDIA Vulkan terrain adapter
         if: inputs.physical_windows_gpu

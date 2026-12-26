@@ -1383,14 +1383,16 @@ def test_full_wheel_dependencies_keep_platform_packages_and_propagate_failures()
 
     import pytest
 
+    from scripts.install_full_wheel_dependencies import main
+
     steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
     step = next(
         s for s in steps
         if s.get("name") == "Install full-suite scientific and graphics dependencies"
     )
     assert step["if"] == "inputs.test_mode == 'full'"
-    assert step["shell"] == "python"
-    code = compile(step["run"], "install full-suite dependencies", "exec")
+    assert step["run"] == "python scripts/install_full_wheel_dependencies.py"
+    assert not step.get("continue-on-error")
     apt = [
         call(["sudo", "apt-get", "update"]),
         call([
@@ -1407,9 +1409,7 @@ def test_full_wheel_dependencies_keep_platform_packages_and_propagate_failures()
                 patch("subprocess.check_call") as run,
             ):
                 pip.return_value.__enter__.return_value.wait.return_value = status
-                with pytest.raises(SystemExit) as result:
-                    exec(code, {})
-                assert result.value.code == status
+                assert main() == status
                 pip.assert_called_once_with([sys.executable, "-m", "pip", "install", *packages])
                 assert run.call_args_list == (apt if platform == "linux" else [])
 
@@ -1420,7 +1420,7 @@ def test_full_wheel_dependencies_keep_platform_packages_and_propagate_failures()
     ):
         run.side_effect = subprocess.CalledProcessError(42, "apt-get")
         with pytest.raises(subprocess.CalledProcessError):
-            exec(code, {})
+            main()
         pip.return_value.__exit__.assert_called_once()
 
 
