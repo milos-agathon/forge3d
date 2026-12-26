@@ -301,6 +301,7 @@ jobs:
           ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
           ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
+          ${{ matrix.shard != 'all' && runner.os == 'Linux' && inputs.prebuilt_vtpack && '--forge3d-shard-weights=tests/ci_linux_shard_weights.json' || '' }}
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
