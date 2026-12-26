@@ -151,10 +151,17 @@ jobs:
   # Stable routine branch-protection lane. Expensive platform, rendering,
   # signing, and physical evidence remain in the acceptance scopes below.
   test-fast-contract:
-    name: Fast Contract
+    name: Fast Contract (${{ matrix.lane }})
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [rust, python]
+    env:
+      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,24 +172,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt
-      - name: Install focused build and test dependencies
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.lane }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libvulkan-dev pkg-config
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
       - name: Check formatting and routine Rust contracts
+        if: matrix.lane == 'rust'
         run: |
           cargo fmt --check
           cargo forge3d-clippy
           cargo check --locked --features resurgam-test-hooks
+      - name: Install focused build and test dependencies
+        if: matrix.lane == 'python'
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
       - name: Build the development extension once
+        if: matrix.lane == 'python'
         run: maturin develop
       - name: Run focused CENSOR truth contracts
+        if: matrix.lane == 'python'
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -v --tb=short
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short
 
   # The ORBIS browser bridge needs both the Rust wasm target and Node. Keep it
   # out of ordinary wheel profiles and execute the real optimized artifact in
