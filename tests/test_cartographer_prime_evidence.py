@@ -355,10 +355,12 @@ def test_solver_evidence_scope() -> None:
     assert required([f"docs/{i}.md" for i in range(300)])
     for path in (
         "src/labels/optimal.rs", "src/labels/shape/new.rs", "src/py_functions/labels.rs",
+        "src/lib_native.rs", "src/py_module/functions.rs", "src/py_module/classes.rs",
         "src/core/text_overlay.rs", "src/core/resource_tracker.rs", "src/core/memory_tracker.rs",
         "src/util/mod.rs", "python/forge3d/data/fonts/test.ttf", "python/forge3d/text_atlas.py",
         "src/py_module/functions/labels.rs", "python/forge3d/label_plan.py",
         "python/forge3d/_map_scene_common.py", "python/forge3d/_canonical_json.py",
+        "python/forge3d/_map_scene_labels.py", "python/forge3d/map_scene.py",
         "Cargo.lock", "Cargo.toml", ".cargo/config.toml", "build.rs", "pyproject.toml",
         "tests/test_label_optimal_solver.py", "tests/golden/labels/optimal_plan_hash.json",
         "tests/conftest.py", "scripts/assert_junit_zero_skips.py",

@@ -10,14 +10,14 @@ from pathlib import Path
 # Keep the solver, its bindings, the plan/hash implementation, packaging and
 # evidence harness together. A directory entry includes deletions and new files.
 INPUTS = (
-    "src/labels", "src/py_functions/labels", "src/py_module/functions/labels",
-    "src/py_functions.rs", "src/py_module.rs", "src/py_functions/mod.rs",
-    "src/py_module/mod.rs", "src/py_module/functions/mod.rs", "src/lib.rs",
+    "src/labels", "src/lib.rs", "src/lib_native.rs", "src/py_module",
+    "src/py_functions/labels", "src/py_functions.rs", "src/py_functions/mod.rs",
     "src/util", "src/core/mod.rs", "src/core/text_overlay", "src/core/error",
     "src/core/resource_tracker", "src/core/memory_tracker",
     "python/forge3d/label", "python/forge3d/text", "python/forge3d/_native",
     "python/forge3d/__init__.py", "python/forge3d/diagnostics",
     "python/forge3d/_canonical_json", "python/forge3d/_map_scene_common",
+    "python/forge3d/_map_scene_labels", "python/forge3d/map_scene.py",
     "assets/fonts/", "python/forge3d/data/fonts/", "tests/golden/labels/",
     "tests/test_label_optimal_solver",
     "tests/test_cartographer_prime", "scripts/assert_junit_zero_skips",
