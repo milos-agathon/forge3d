@@ -189,6 +189,7 @@ def _rust_feature_references(root: Path) -> set[str]:
 
 
 def test_rust_feature_references_cover_only_the_reviewed_sources(tmp_path):
+    assert _rust_feature_references(tmp_path) == set()
     for base in ("src", "tests", "benches", "examples"):
         folder = tmp_path / base / "nested"
         folder.mkdir(parents=True)
@@ -199,6 +200,9 @@ def test_rust_feature_references_cover_only_the_reviewed_sources(tmp_path):
         'cfg!(any(feature = "foo-1", feature = "foo_B", feature="wrong-spacing"))'
     )
     assert _rust_feature_references(tmp_path) == {"src", "tests", "benches", "foo-1", "foo_B"}
+    # A new scan must drop references removed from an existing file.
+    (tmp_path / "src" / "nested" / "test.rs").write_text('cfg!(feature = "src-extra")')
+    assert _rust_feature_references(tmp_path) == {"src-extra", "tests", "benches", "foo-1", "foo_B"}
 
 
 def test_c_every_feature_referenced_and_ci_list_curated():
