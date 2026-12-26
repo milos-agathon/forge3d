@@ -106,6 +106,30 @@ def test_inline_hillshade_uses_geographic_east_west_direction():
     assert float(shade_from_west.mean()) > float(shade_from_east.mean())
 
 
+def test_preview_only_paints_newly_visible_spans(monkeypatch):
+    # Keep the projection real and isolate occlusion from rotation and lighting.
+    monkeypatch.setattr(widgets_module, "_rotate_heightmap", lambda terrain, phi: terrain)
+    monkeypatch.setattr(widgets_module, "_hillshade", lambda grid, az, el: np.ones_like(grid))
+    monkeypatch.setattr(widgets_module, "_palette_rgb", lambda name: np.array([[1, 0, 0], [0, 1, 0]]))
+    terrain = np.array([
+        [0, 1, np.nan, np.nan],
+        [1, 0, 0, np.nan],
+        [0, 1, 1, np.nan],
+    ])
+    with np.errstate(invalid="raise"):
+        image = widgets_module._render_dem_preview(
+            terrain, width=4, height=100, camera_theta=85, camera_distance=0.2
+        )
+
+    low, high = [255, 0, 0, 255], [0, 255, 0, 255]
+    np.testing.assert_array_equal(image[:, 0], [high] * 20 + [low] * 80)
+    np.testing.assert_array_equal(image[:, 1], [high] * 100)
+    np.testing.assert_array_equal(image[:33, 2], image[:33, 3])
+    np.testing.assert_array_equal(image[33:, 2], [high] * 21 + [low] * 46)
+    np.testing.assert_array_equal(image[0, 3], [143, 186, 233, 255])
+    np.testing.assert_array_equal(image[-1, 3], [236, 245, 255, 255])
+
+
 def test_viewer_widget_delegates_to_handle_methods(tmp_path):
     """ViewerWidget should expose the ViewerHandle control surface in notebooks."""
     widget = ViewerWidget(auto_launch=False, fallback_to_render=False)
