@@ -485,6 +485,21 @@ def test_aether_closure_lane_is_explicit_and_optional_on_metal() -> None:
     assert "test-golden-images," not in summary.split("\n    runs-on:", 1)[0]
 
 
+def test_rust_optimization_keeps_workspace_coverage_and_serial_execution() -> None:
+    rust = _workflow_data("ci.yml")["jobs"]["test-rust"]
+    assert rust["env"]["CARGO_PROFILE_TEST_DEBUG"] == "0"
+    steps = {step.get("name"): step for step in rust["steps"]}
+    portable = steps["Run cargo test (skip GPU-dependent tests)"]["run"]
+    bake = steps["Run AETHER offline-bake acceptance tests"]["run"]
+    assert "cargo test --workspace --features" in portable
+    assert "--lib" not in portable
+    assert "cargo test --workspace --lib " in bake
+    for cmd in (portable, bake):
+        assert "--config profile.test.package.forge3d.opt-level=1" in cmd
+        assert "-- --test-threads=1" in cmd
+    assert "cargo test --doc --workspace" in steps["Run doctests (proves the MENSURA compile_fail contracts)"]["run"]
+
+
 def test_aether_offline_bake_feature_is_explicit_in_acceptance_and_wheel() -> None:
     workflow = _workflow("ci.yml")
     rust_job = _job(workflow, "test-rust")
