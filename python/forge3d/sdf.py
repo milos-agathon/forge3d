@@ -167,8 +167,9 @@ class SdfPrimitive:
             qx = abs(dx) - ex
             qy = abs(dy) - ey
             qz = abs(dz) - ez
-            return (np.sqrt(max(qx, 0)**2 + max(qy, 0)**2 + max(qz, 0)**2) +
-                   min(max(max(qx, qy), qz), 0))
+            low, high = (np.minimum, np.maximum) if isinstance(qx, np.ndarray) else (min, max)
+            return (np.sqrt(high(qx, 0)**2 + high(qy, 0)**2 + high(qz, 0)**2) +
+                    low(high(high(qx, qy), qz), 0))
 
         elif self.primitive_type == SdfPrimitiveType.CYLINDER:
             r = self.params['radius']
@@ -433,6 +434,53 @@ class SdfSceneBuilder:
         return self.scene
 
 
+_DEFAULT_EVALUATORS = (SdfScene.evaluate, SdfScene._evaluate_csg_tree, SdfPrimitive.evaluate)
+
+
+def _batch_primitives(scene):
+    """Return built-in solids in tie order, or leave evaluation to the scene."""
+    if type(scene) is not SdfScene or "evaluate" in vars(scene) or "_evaluate_csg_tree" in vars(scene):
+        return None
+    if (SdfScene.evaluate, SdfScene._evaluate_csg_tree, SdfPrimitive.evaluate) != _DEFAULT_EVALUATORS:
+        return None
+    solids = scene.primitives
+    for solid in solids:
+        if (type(solid) is not SdfPrimitive or "evaluate" in vars(solid)
+                or type(solid.material_id) is not int):
+            return None
+        if solid.primitive_type == SdfPrimitiveType.SPHERE:
+            values = (solid.params["radius"],)
+        elif solid.primitive_type == SdfPrimitiveType.BOX:
+            values = solid.params["extents"]
+            if type(values) not in (tuple, list):
+                return None
+        else:
+            return None
+        if (type(solid.center) is not np.ndarray or solid.center.shape != (3,)
+                or solid.center.dtype != np.float32 or not np.isfinite(solid.center).all()
+                or any(type(value) not in (int, float)
+                       or (type(value) is int and abs(value) > 2**53) or not np.isfinite(value)
+                       for value in values)):
+            return None
+    if not scene.operations:
+        return solids
+    if len(scene.operations) == 1 and len(solids) == 2:
+        op = scene.operations[0]
+        if (op["operation"] == CsgOperation.UNION
+                and type(op["left"]) is int and type(op["right"]) is int
+                and {op["left"], op["right"]} == {0, 1}):
+            # Explicit union selects its right child on ties. The implicit
+            # union above selects the first primitive instead.
+            return [solids[op["right"]], solids[op["left"]]]
+    return None
+
+
+_CPU_COLORS = np.array([
+    [0.6, 0.7, 0.9],  # sky
+    [0.8, 0.2, 0.2], [0.2, 0.8, 0.2], [0.2, 0.2, 0.8], [0.9, 0.6, 0.3],
+])
+
+
 class HybridRenderer:
     """Hybrid renderer combining SDF raymarching with mesh BVH traversal"""
 
@@ -592,10 +640,62 @@ class HybridRenderer:
             # Surface a clear error so the caller can fall back to CPU path
             raise RuntimeError(f"native hybrid_render failed: {e}")
 
+    def _march_batches(self, solids, image):
+        """March only the rays still in flight, with bounded temporary arrays."""
+        pixels = image.reshape(-1, 4)
+        pixels[:, 3] = 255
+        colors = (_CPU_COLORS * 255).astype(np.uint8)
+        pixels[:, :3] = colors[0]
+        if not solids or not len(pixels):
+            return image
+        half_h = np.tan(np.radians(self.fov_degrees) * 0.5)
+        half_w = (self.width / self.height) * half_h
+        for start in range(0, len(pixels), 8192):
+            live = np.arange(start, min(start + 8192, len(pixels)))
+            y, x = np.divmod(live, self.width)
+            dx = ((x + 0.5) / self.width * 2.0 - 1.0) * half_w
+            dy = ((1.0 - (y + 0.5) / self.height) * 2.0 - 1.0) * half_h
+            rays = (dx[:, None] * self.camera_right + dy[:, None] * self.camera_up
+                    + self.camera_forward)
+            # Keep the reference's three-component dot product. A reduction
+            # over an axis can round differently near a grazing intersection.
+            length = np.fromiter(map(np.linalg.norm, rays), dtype=np.float64, count=len(rays))
+            rays /= length[:, None]
+            t = np.full(len(live), 0.001)
+            for _ in range(64):
+                points = (self.camera_origin + rays * t[:, None]).T
+                distance = np.full(len(live), np.inf)
+                material = np.zeros(len(live), dtype=np.uint8)
+                for solid in solids:
+                    d = solid.evaluate(points)
+                    nearer = d < distance
+                    distance[nearer] = d[nearer]
+                    mid = solid.material_id
+                    material[nearer] = mid if mid in (1, 2, 3) else 4
+                hit = distance < 0.001
+                pixels[live[hit], :3] = colors[material[hit]]
+                # All surviving distances are >= 0.001, above the scalar
+                # marcher's minimum step of 0.0001.
+                t += distance
+                active = ~hit & (t < 100.0)
+                if not active.any():
+                    break
+                live, rays, t = live[active], rays[active], t[active]
+        return image
+
     def _render_cpu_fallback(self, scene: SdfScene, spheres: List) -> np.ndarray:
         """CPU fallback raymarching implementation"""
         del spheres
         image = np.zeros((self.height, self.width, 4), dtype=np.uint8)
+        if not image.size:
+            return image
+        # NumPy's legacy scalar promotion can make the original directions
+        # float32. Leave that arithmetic and custom evaluators untouched.
+        if (type(self.fov_degrees) in (float, int)
+                and np.result_type(np.float64(1.0), self.camera_right) == np.float64):
+            solids = _batch_primitives(scene)
+            if solids is not None:
+                return self._march_batches(solids, image)
 
         # Simple CPU raymarching
         for y in range(self.height):
@@ -620,7 +720,7 @@ class HybridRenderer:
                 max_steps = 64
                 min_distance = 0.001
 
-                color = np.array([0.6, 0.7, 0.9])  # Sky color
+                color = _CPU_COLORS[0]
 
                 for _ in range(max_steps):
                     if t >= max_t:
@@ -630,16 +730,14 @@ class HybridRenderer:
                     distance, material_id = scene.evaluate(tuple(point))
 
                     if distance < min_distance:
-                        # Hit!
-                        # Simple material colors
                         if material_id == 1:
-                            color = np.array([0.8, 0.2, 0.2])  # Red
+                            color = _CPU_COLORS[1]
                         elif material_id == 2:
-                            color = np.array([0.2, 0.8, 0.2])  # Green
+                            color = _CPU_COLORS[2]
                         elif material_id == 3:
-                            color = np.array([0.2, 0.2, 0.8])  # Blue
+                            color = _CPU_COLORS[3]
                         else:
-                            color = np.array([0.9, 0.6, 0.3])  # Orange
+                            color = _CPU_COLORS[4]
                         break
 
                     t += max(abs(distance), min_distance * 0.1)
