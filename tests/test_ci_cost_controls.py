@@ -108,7 +108,9 @@ def test_workflow_data_is_isolated_and_follows_file_changes(tmp_path, monkeypatc
     path = folder / "test.yml"
     path.write_text("jobs: {build: {steps: [one]}}", encoding="utf-8")
     _workflow_data(path.name)["jobs"]["build"]["steps"].append("local")
+    hits = _parse_workflow.cache_info().hits
     assert _workflow_data(path.name)["jobs"]["build"]["steps"] == ["one"]
+    assert _parse_workflow.cache_info().hits == hits + 1
     path.write_text("jobs: {build: {steps: [two]}}", encoding="utf-8")
     assert _workflow_data(path.name)["jobs"]["build"]["steps"] == ["two"]
 
