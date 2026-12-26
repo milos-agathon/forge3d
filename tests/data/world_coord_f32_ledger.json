@@ -8548,6 +8548,41 @@
       }
     }
   },
+  "raster_coarse_ao": {
+    "raster_parent": "terrain_shadow_relief_lut",
+    "review": "The 17 by 17 footprint uses a 9 by 9 distance table indexed by absolute offsets from 0 to 8. The largest squared distance is 128. The sample count, at most 288, now converts losslessly from u16. These are neighborhood indices and counts.",
+    "result_count": 1966,
+    "result_digest": "e99437a05f4fda30b65917b570aabd582cfcfe585d6aab13fecb2e6bed7f6bd2",
+    "files": {
+      "src/terrain/renderer/resources/ao.rs": {
+        "base": [
+          [
+            "src/terrain/renderer/resources/ao.rs",
+            "compute_coarse_ao_from_heightmap",
+            "as_f32",
+            1,
+            "} let dist = ((dx * dx + dy * dy) as f32).sqrt()"
+          ],
+          [
+            "src/terrain/renderer/resources/ao.rs",
+            "compute_coarse_ao_from_heightmap",
+            "as_f32",
+            2,
+            "let avg_occlusion = occlusion / sample_count as f32"
+          ]
+        ],
+        "result": [
+          [
+            "src/terrain/renderer/resources/ao.rs",
+            "coarse_ao",
+            "as_f32",
+            1,
+            "R + 1] = std::array::from_fn(|dy| std::array::from_fn(|dx| ((dx * dx + dy * dy) as f32).sqrt()))"
+          ]
+        ]
+      }
+    }
+  },
   "terrain_shadow_relief_lut": {
     "branch_commit": "526a6ac2",
     "review": "2026-12-12: Only src/terrain/renderer/shadows/render.rs changes the inventory. The single SHADOW_GRID_RES cast becomes two u32-to-f32 casts for the caster grid width and height (grid_size.0 and grid_size.1). These are grid dimensions from the visible mesh, including rectangular DEMs, or the fixed screen grid. Lazy atlas allocation also changes two existing shadow-map size expressions to use the local csm reference. Cascade arithmetic is unchanged. No absolute world coordinate is narrowed.",
