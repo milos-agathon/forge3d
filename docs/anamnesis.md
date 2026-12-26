@@ -52,9 +52,14 @@ retains each payload's exact offset, length, self-hash and complete derivation.
 A fresh Python process reads the pair once, then independently verifies every
 entry it restores. After a native access clock update, Python rereads the
 index and keeps the existing payload only when its file signature and every
-record's key, offset, length and content hash still match. A new index with
-relocated records forces a reload even if the payload file's size and
-timestamps match. Verified protected reads remain scoped to their run.
+record's key, offset, length and content hash still match. When another worker
+appends to the same file, Python reads just the added bytes if all previous
+records retain their ranges and hashes and every new record starts beyond
+the previous contents. It still parses the whole index. Compaction that
+relocates records or reuses an orphaned range forces a full payload reload.
+After a shared append, locked reads and compaction check the live ranges
+of older records so that a repaired entry survives. Verified protected
+reads remain scoped to their run.
 GC invalidates the manifest and index before relocating bytes and publishes
 the replacement index after the payload. A torn
 index is a miss. Reservations cover the payload and index growth before writes.
@@ -403,10 +408,11 @@ already-frozen recompute prediction. Scoped preservation ends on failure too.
 After eviction, the saved manifest lists only resident entries, so later calls
 can reuse the remaining work. A store checks the packed files on open and
 before reading the previous manifest. A changed signature refreshes the
-index. Only a matching payload signature and record layout allow reuse of the
-payload bytes. This includes external eviction and public
-native `gc`/`verify` even when the root inode is unchanged. There are two file
-signature queries, without per-entry filesystem calls. In-run publication,
+index, including after external eviction or native `gc` and `verify`. Python
+can keep its payload after a clock edit or extend it after a validated
+append as described in [Store and diagnostics](#store-and-diagnostics).
+The inventory check queries two file signatures even when the root inode
+is unchanged. In-run publication,
 eviction, quarantine and missing reads maintain the inventory; manifest
 filtering makes no filesystem queries. Protected in-memory reads never restore
 disk residency. Fresh-process acceptance records refresh/filter cost inside
