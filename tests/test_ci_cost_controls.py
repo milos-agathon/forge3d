@@ -373,8 +373,14 @@ def test_fast_contract_requires_both_lanes_before_core_success() -> None:
     assert "cargo check --locked --features resurgam-test-hooks" in commands["rust"]
     assert "maturin develop" in commands["python"]
     assert "scripts/ci_pytest_lane.py --profile fast" in commands["python"]
-    assert "pytest-xdist" in commands["python"]
+    setup = next(step for step in fast["steps"] if step.get("name") == "Install system and lane dependencies")
+    assert setup["env"]["LANE"] == "${{ matrix.lane }}"
+    assert "pytest-xdist" in setup["run"] and "pyyaml" in setup["run"]
+    assert 'wait "$apt_pid"' in setup["run"]
     assert "-n 4 --dist worksteal" in commands["python"]
+    assert "tests/test_label_optimal_solver.py" in commands["python"]
+    assert "tests/test_cartographer_prime_evidence.py" in commands["python"]
+    assert "scripts/assert_junit_zero_skips.py" in commands["python"]
     gate = jobs["pr-core-success"]
     assert set(gate["needs"]) == {"preflight", "test-fast-contract"}
     assert "test '${{ needs.test-fast-contract.result }}' = success" in gate["steps"][0]["run"]

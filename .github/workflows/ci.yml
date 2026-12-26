@@ -177,22 +177,27 @@ jobs:
         with:
           key: ${{ matrix.lane }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Install system dependencies
+      - name: Install system and lane dependencies
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
+          # apt and the virtual environment write to separate locations.
+          # The foreground commands and the final wait must both succeed.
+          (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
+          apt_pid=$!
+          if [[ "$LANE" == "python" ]]; then
+            python -m venv .venv
+            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
+          fi
+          wait "$apt_pid"
       - name: Check formatting and routine Rust contracts
         if: matrix.lane == 'rust'
         run: |
           cargo fmt --check
           cargo forge3d-clippy
           cargo check --locked --features resurgam-test-hooks
-      - name: Install focused build and test dependencies
-        if: matrix.lane == 'python'
-        run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist
       - name: Build the development extension once
         if: matrix.lane == 'python'
         run: maturin develop
@@ -201,6 +206,13 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short
+      - name: Run the native label solver and its evidence tests
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
+          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
 
   # The ORBIS browser bridge needs both the Rust wasm target and Node. Keep it
   # out of ordinary wheel profiles and execute the real optimized artifact in
