@@ -50,6 +50,9 @@ __all__ = [
 _DOMAIN = b"forge3d.anamnesis/1"
 _LEAF_DOMAIN = b"forge3d.anamnesis/1/leaf"
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024 * 1024
+# Like native GC, open for maintenance with the full u64 range. An implicit
+# render budget would evict records before inspection or GC accounting.
+_MAINTENANCE_MAX_BYTES = (1 << 64) - 1
 _META_NAME = "meta.json"
 _BLOB_NAME = "blob"
 _LAST_MANIFEST = "last_manifest.json"
@@ -2075,19 +2078,22 @@ def _explain_tree(store: _Store, key: str, seen: set[str]) -> dict[str, Any]:
 
 def explain(key: str, cache: str | os.PathLike[str] = ".forge3d/cache") -> dict[str, Any]:
     """Print and return a key's recursive derivation tree."""
-    tree = _explain_tree(_Store(cache, _DEFAULT_MAX_BYTES, False), key.lower(), set())
+    tree = _explain_tree(_Store(cache, _MAINTENANCE_MAX_BYTES, False), key.lower(), set())
     print(json.dumps(tree, indent=2, sort_keys=True))
     return tree
 
 
 def gc(max_bytes: int, cache: str | os.PathLike[str] = ".forge3d/cache") -> int:
-    """Evict least-recently-used entries until the store fits ``max_bytes``."""
+    """Evict least-recently-used entries toward the byte target and return bytes reclaimed."""
+    target = int(max_bytes)
+    if not 0 <= target <= _MAINTENANCE_MAX_BYTES:
+        raise OverflowError("ANAMNESIS gc target must fit an unsigned 64-bit integer")
     native = get_native_module()
     if native is not None and hasattr(native, "anamnesis_store_gc"):
-        removed = int(native.anamnesis_store_gc(os.fspath(cache), int(max_bytes)))
+        removed = int(native.anamnesis_store_gc(os.fspath(cache), target))
     else:
-        store = _Store(cache, max(max_bytes, 1), False)
-        removed = store.gc(max_bytes)
+        store = _Store(cache, _MAINTENANCE_MAX_BYTES, False)
+        removed = store.gc(target)
     # The store invalidates its manifest inside the same transaction. An
     # unlocked unlink here could delete a later renderer's new manifest.
     return removed
@@ -2100,11 +2106,11 @@ def verify(cache: str | os.PathLike[str] = ".forge3d/cache") -> dict[str, int]:
         result = dict(
             native.anamnesis_store_verify(
                 os.fspath(cache),
-                _DEFAULT_MAX_BYTES,
+                _MAINTENANCE_MAX_BYTES,
             )
         )
     else:
-        result = _Store(cache, _DEFAULT_MAX_BYTES, True).verify()
+        result = _Store(cache, _MAINTENANCE_MAX_BYTES, True).verify()
     return result
 
 

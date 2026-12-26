@@ -328,3 +328,44 @@ def test_same_size_compaction_reloads_relocated_payload(tmp_path, monkeypatch, s
         assert data.read_bytes() == b"CD"
     assert an.verify(tmp_path) == {"valid": 2, "quarantined": 0, "bytes_checked": 2}
     assert not list((tmp_path / "quarantine").iterdir())
+
+
+@pytest.mark.parametrize("operation", ["explain", "verify", "verify_python"])
+def test_diagnostics_preserve_store_larger_than_default(tmp_path, monkeypatch, operation):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    key = an.leaf_key(b"cached")
+    store.put_leaf(key, b"cached", label="seed")
+    manifest = json.dumps({"entries": {"frame": key}}).encode()
+    store.write_control(an._LAST_MANIFEST, manifest)
+    paths = [tmp_path / name for name in (store.DATA, store.INDEX, an._LAST_MANIFEST)]
+    saved = [path.read_bytes() for path in paths]
+    # Model a cache created with a larger explicit render budget, without
+    # needing multi-gigabyte fixtures. Any eviction also drops the manifest.
+    monkeypatch.setattr(an, "_DEFAULT_MAX_BYTES", store.disk_bytes() - 1)
+    if operation == "verify_python":
+        monkeypatch.setattr(an, "get_native_module", lambda: None)
+    if operation == "explain":
+        assert an.explain(key, tmp_path)["kind"] == "leaf"
+    else:
+        assert an.verify(tmp_path) == {"valid": 1, "quarantined": 0, "bytes_checked": 6}
+    assert [path.read_bytes() for path in paths] == saved
+
+
+@pytest.mark.parametrize("target", ["partial", "zero"])
+def test_python_gc_reports_bytes_reclaimed_at_the_requested_target(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(an, "get_native_module", lambda: None)
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    for blob in (b"one", b"two"):
+        store.put_leaf(an.leaf_key(blob), blob, label="seed")
+    before = store.disk_bytes()
+    removed = an.gc(0 if target == "zero" else before - 1, tmp_path)
+    assert removed == before - store.disk_bytes() > 0
+    assert len(an._Store(tmp_path, store.max_bytes, True).entries()) == (0 if target == "zero" else 1)
+
+
+@pytest.mark.parametrize("target", [-1, 1 << 64])
+def test_python_gc_rejects_out_of_range_targets_before_open(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(an, "get_native_module", lambda: None)
+    with pytest.raises(OverflowError):
+        an.gc(target, tmp_path / "cache")
+    assert not (tmp_path / "cache").exists()
