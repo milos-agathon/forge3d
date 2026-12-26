@@ -244,9 +244,42 @@ def _classify_footprints(shape, classify):
         yield result
 
 
+def _count_priority_blocks(indices, block, result, bins, priority, minimum):
+    """Pack each (block, class) pair into a separate histogram bin."""
+    # Keep both the source IDs and the histogram at most 2**18 entries per
+    # tile. Partial blocks on the right and bottom have no padded votes.
+    side = int(sqrt((1 << 18) // max(bins, block * block)))
+    for row in range(0, result.shape[0], side):
+        for col in range(0, result.shape[1], side):
+            tile = result[row:row + side, col:col + side]
+            source = indices[row * block:(row + side) * block, col * block:(col + side) * block]
+            rows = np.arange(source.shape[0]) // block
+            cols = np.arange(source.shape[1]) // block
+            offsets = (rows[:, None] * tile.shape[1] + cols) * bins
+            counts = np.bincount((offsets + source).ravel(), minlength=tile.size * bins)
+            counts = counts.reshape(tile.size, bins)
+            counts[:, 0] = 0
+            # argmax keeps the first class on ties and returns zero for an
+            # empty block. Write the first declared priority last so it wins.
+            winners = counts.argmax(axis=1)
+            valid = np.maximum(counts.sum(axis=1), 1)
+            for index in reversed(priority):
+                if 0 < index < bins:
+                    votes = counts[:, index]
+                    winners[(votes > 0) & (votes / valid >= minimum)] = index
+            tile[:] = winners.reshape(tile.shape)
+
+
 def aligned_priority_levels(indices, priority, minimum):
     """Reduce blocks of original cells above the aligned base level."""
+    bins = int(indices.max(initial=0)) + 1
     for block, result in _level_grids(indices.shape, start=1):
+        # Dense palette indices are normally small. Retain the sparse
+        # reduction for large IDs or a block larger than one tile.
+        if indices.dtype == np.uint32 and bins <= 257 and block <= 512:
+            _count_priority_blocks(indices, block, result, bins, priority, minimum)
+            yield result
+            continue
         for row, column in np.ndindex(result.shape):
             top, left = row * block, column * block
             classes, counts = np.unique(indices[top:top + block, left:left + block], return_counts=True)
