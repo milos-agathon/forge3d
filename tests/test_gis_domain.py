@@ -120,6 +120,26 @@ def test_load_building_footprints_geojson_cityjson_and_height_extraction(tmp_pat
     with pytest.raises(ValueError, match="missing_crs"):
         gis.load_building_footprints(cityjson, dst_crs="EPSG:3857")
 
+    # Files store integer vertices: `transform` and `referenceSystem` place them.
+    placed = {
+        **cityjson,
+        "transform": {"scale": [0.5, 0.5, 0.5], "translate": [500_000.0, 5_000_000.0, 0.0]},
+        "metadata": {"referenceSystem": "https://www.opengis.net/def/crs/EPSG/0/32633"},
+    }
+    located = gis.load_building_footprints(placed)
+    assert located["bounds"] == (500_000.0, 5_000_000.0, 500_000.5, 5_000_000.5)
+    assert located["crs"]["authority"] == {"name": "EPSG", "code": "32633"}
+    geographic = gis.load_building_footprints(placed, dst_crs="EPSG:4326")
+    assert geographic["bounds"][0] == pytest.approx(15.0, abs=1e-4)
+
+    # 3DBAG tiles use a CRS the engine cannot project. They load and say so.
+    placed["metadata"] = {"referenceSystem": "https://www.opengis.net/def/crs/EPSG/0/7415"}
+    dutch = gis.load_building_footprints(placed)
+    assert dutch["bounds"] == located["bounds"]
+    assert dutch["crs"]["authority"] == {"name": "EPSG", "code": "7415"}
+    with pytest.raises(RuntimeError, match="EPSG:7415 to EPSG:4326"):
+        gis.load_building_footprints(placed, dst_crs="EPSG:4326")
+
     gpkg = tmp_path / "buildings.gpkg"
     gpkg.write_bytes(b"not really gpkg")
     with pytest.raises(RuntimeError, match="backend_unavailable.*gdal-vector"):

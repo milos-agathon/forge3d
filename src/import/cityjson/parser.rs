@@ -35,7 +35,7 @@ pub fn parse_cityjson(data: &[u8]) -> CityJsonResult<(Vec<BuildingGeom>, CityJso
     Ok((buildings, meta))
 }
 
-fn parse_transform(root: &JsonValue) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn parse_transform(root: &JsonValue) -> ([f64; 3], [f64; 3]) {
     let components = |name: &str, fallback| {
         let values = root
             .get("transform")
@@ -51,19 +51,20 @@ fn parse_transform(root: &JsonValue) -> ([f64; 3], [f64; 3]) {
     (components("scale", 1.0), components("translate", 0.0))
 }
 
-fn parse_crs(root: &JsonValue) -> Option<u32> {
-    root.get("metadata")
-        .and_then(|m| m.get("referenceSystem"))
-        .and_then(|rs| rs.as_str())
-        .and_then(|s| {
-            if let Some(idx) = s.rfind("::") {
-                s[idx + 2..].parse().ok()
-            } else if let Some(idx) = s.rfind(':') {
-                s[idx + 1..].parse().ok()
-            } else {
-                None
-            }
-        })
+/// The EPSG code of `urn:ogc:def:crs:EPSG::28992`, or of the URL form that
+/// CityJSON 1.1 requires, `https://www.opengis.net/def/crs/EPSG/0/7415`.
+pub(crate) fn parse_crs(root: &JsonValue) -> Option<u32> {
+    let name = root.pointer("/metadata/referenceSystem")?.as_str()?;
+    // A `crs-compound?1=…&2=…` URL ends in the code of the height system.
+    if name.contains('?') {
+        return None;
+    }
+    let mut parts = name.rsplit([':', '/']);
+    let code = parts.next()?.parse().ok()?;
+    parts
+        .take(2)
+        .any(|part| part.eq_ignore_ascii_case("EPSG"))
+        .then_some(code)
 }
 
 fn parse_extent(root: &JsonValue) -> Option<[f64; 6]> {
