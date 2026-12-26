@@ -1075,6 +1075,26 @@ def test_physical_gpu_rust_checks_share_one_build_but_run_in_isolation() -> None
     )
 
 
+def _physical_optimization_rust_checks() -> set[str]:
+    job = _workflow_data("ci.yml")["jobs"]["test-golden-images-nvidia"]
+    step = next(
+        (s for s in job["steps"] if s.get("name") == "Run native optimization regression checks"),
+        None,
+    )
+    assert step is not None
+    run = step["run"]
+    assert ",enable-globe,extension-module'" in run
+    assert "scripts/run_isolated_rust_checks.py" in run
+    assert "cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks" in run
+    assert "exit $LASTEXITCODE" in run
+    listed = run.split("$checks = @(", 1)[1].split(")", 1)[0]
+    return set(re.findall(r"'(\w+(?:::\w+)+)'", listed))
+
+
+def test_physical_lane_executes_native_postfx_parity() -> None:
+    assert set(['scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha', 'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row']) <= _physical_optimization_rust_checks()
+
+
 def test_isolated_rust_checks_require_one_real_pass_per_process() -> None:
     from io import BytesIO
     from unittest.mock import MagicMock, patch

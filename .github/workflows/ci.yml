@@ -1802,6 +1802,19 @@ jobs:
           cargo test --release --lib --features $globeFeatures $globeCheck -- --exact --nocapture *>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Run native optimization regression checks
+        shell: pwsh
+        run: |
+          $features = 'default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,extension-module'
+          $checks = @(
+            'scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha',
+            'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row'
+          )
+          $isolated = "target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
+          $log = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'native-optimization-rust-checks.log'
+          cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks *>&1 | Tee-Object -FilePath $log
+          exit $LASTEXITCODE
+
       - name: Run strict OBLIQUA NVIDIA Vulkan gates
         shell: pwsh
         env:
