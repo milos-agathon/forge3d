@@ -386,6 +386,24 @@ impl TerrainScene {
         }
     }
 
+    pub(super) fn shared_grid_pipeline(
+        &self,
+        light: &BindGroupLayout,
+    ) -> Result<&Arc<wgpu::RenderPipeline>> {
+        // Deterministic DX12 can first draw a specialized variant. Never let
+        // that variant stand in for the general shader in the mirrored view.
+        self.shared_grid_pipeline.get_or_try_init(|| {
+            Self::create_forward_pipeline(
+                &self.device,
+                self.terrain_layouts(light),
+                self.color_format,
+                1,
+                ForwardGeometry::Grid(ForwardShader::General),
+            )
+            .map(Arc::new)
+        })
+    }
+
     pub(super) fn create_forward_pipeline(
         device: &wgpu::Device,
         layouts: TerrainLayouts<'_>,

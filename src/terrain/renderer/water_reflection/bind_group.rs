@@ -30,7 +30,7 @@ impl TerrainScene {
         bind_fields!(render_targets; internal_width, internal_height);
         let categorical_view = materials.categorical_view();
         let reflection_settings = &decoded.reflection;
-        self.ensure_reflection_texture_size(internal_width, internal_height)?;
+        self.ensure_reflection_texture_size(internal_width, internal_height, reflection_settings.enabled)?;
 
         if reflection_settings.enabled {
             let mirrored_view = {
@@ -85,17 +85,7 @@ impl TerrainScene {
                 .bind_group()
                 .expect("LightBuffer should always provide a bind group");
 
-            let reflection_pipeline = self.water_reflection_pipeline.get_or_try_init(|| {
-                Self::create_forward_pipeline(
-                    &self.device,
-                    self.terrain_layouts(light_buffer_guard.bind_group_layout()),
-                    self.color_format,
-                    1,
-                    super::super::pipeline_cache::ForwardGeometry::Grid(
-                        super::super::pipeline_cache::ForwardShader::General,
-                    ),
-                )
-            })?;
+            let reflection_pipeline = self.shared_grid_pipeline(light_buffer_guard.bind_group_layout())?;
             let mut bindings = pass_bind_groups.draw_bindings(
                 ibl_bind_group,
                 shadow_bind_group,
