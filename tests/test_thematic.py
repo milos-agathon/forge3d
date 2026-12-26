@@ -58,6 +58,20 @@ def test_jenks_duplicate_breaks_still_raise():
         thematic.classify([1, 1, 1, 1], scheme="jenks", k=3)
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([-1e160, 1, 1, 2], -1e160),  # a finite split remains
+        ([1, 2, 3, 1e180], 3.0),  # all candidate variances overflow
+    ],
+)
+def test_jenks_keeps_scalar_split_when_squared_values_overflow(values, expected):
+    with np.errstate(over="ignore", invalid="ignore"):
+        result = thematic.classify(values, scheme="jenks", k=2)
+    np.testing.assert_array_equal(result["bins"], [expected])
+    assert result["valid_count"] == 4
+
+
 def test_classify_preserves_shape_and_nodata_zero_class():
     values = np.array([[1.0, -9999.0], [np.nan, 9.0]], dtype=np.float32)
 
