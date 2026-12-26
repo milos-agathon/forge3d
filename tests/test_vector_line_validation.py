@@ -26,7 +26,7 @@ def test_separated_edges_do_not_all_need_orientation_checks(monkeypatch, vertica
 
 @pytest.mark.parametrize("vertical", [False, True])
 @pytest.mark.parametrize("gap", [-0.1, 0, 0.1])
-def test_halo_touch_at_sweep_boundary_uses_horizontal_coordinates(vertical, gap):
+def test_halo_touch_at_edge_boundary_uses_horizontal_coordinates(vertical, gap):
     # The outer edge of the first segment lies at z=1. The end cap extends
     # 0.25 units beyond the final point, at a different display height.
     points = [(5 * i, 0, 0) for i in range(41)]

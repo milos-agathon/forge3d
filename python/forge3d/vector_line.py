@@ -40,17 +40,16 @@ def _cross(a: tuple[float, float], b: tuple[float, float]) -> float:
     return a[0] * b[1] - a[1] * b[0]
 
 
-def _ribbon_edge_pairs(
+def _ribbon_edge_rows(
     edges: Sequence[tuple[WorldPosition, WorldPosition]],
-) -> Iterator[tuple[int, int]]:
+) -> Iterator[tuple[int, Sequence[int]]]:
     """Shortlist nonadjacent pairs without changing the scalar intersection test."""
     count = len(edges)
     if count <= 32 or any(
         not math.isfinite(a[0]) or not math.isfinite(a[2]) for a, _ in edges
     ):
-        for i in range(count):
-            for j in range(i + 2, count - 1 if i == 0 else count):
-                yield i, j
+        for i in range(count - 2):
+            yield i, range(i + 2, count - 1 if i == 0 else count)
         return
 
     import numpy as np
@@ -82,8 +81,9 @@ def _ribbon_edge_pairs(
                 & (zmin[later] <= zmax[i])
                 & (zmax[later] >= zmin[i])
             )
-        for offset in np.flatnonzero(possible):
-            yield i, start + int(offset)
+        offsets = np.flatnonzero(possible)
+        if offsets.size:
+            yield i, (start + offsets).tolist()
 
 
 @dataclass(frozen=True)
@@ -313,19 +313,20 @@ class VectorLineLayer:
                 and min(a[2], b[2]) <= p[2] <= max(a[2], b[2])
             )
 
-        for i, j in _ribbon_edge_pairs(edges):
+        for i, candidates in _ribbon_edge_rows(edges):
             a, b = edges[i]
-            c, d = edges[j]
-            crossing = (
-                orientation(a, b, c) * orientation(a, b, d) < 0
-                and orientation(c, d, a) * orientation(c, d, b) < 0
-            )
-            touching = any((
-                on_segment(a, b, c), on_segment(a, b, d),
-                on_segment(c, d, a), on_segment(c, d, b),
-            ))
-            if crossing or touching:
-                raise ValueError("line width/halo produces a crossing or folded ribbon")
+            for j in candidates:
+                c, d = edges[j]
+                crossing = (
+                    orientation(a, b, c) * orientation(a, b, d) < 0
+                    and orientation(c, d, a) * orientation(c, d, b) < 0
+                )
+                touching = any((
+                    on_segment(a, b, c), on_segment(a, b, d),
+                    on_segment(c, d, a), on_segment(c, d, b),
+                ))
+                if crossing or touching:
+                    raise ValueError("line width/halo produces a crossing or folded ribbon")
 
         vertices: list[VectorVertex] = []
         indices: list[int] = []
