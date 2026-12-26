@@ -297,6 +297,23 @@ def _packed_signature(root):
     except FileNotFoundError:
         return None
 
+
+def _same_payload_layout(previous, current):
+    # Equal-sized files can be rewritten within one timestamp tick. A clock
+    # edit leaves every key, byte range and content digest unchanged.
+    if not isinstance(previous, dict) or previous.keys() != current.keys():
+        return False
+    try:
+        for key, old in previous.items():
+            new = current[key]
+            if (old["offset"] != new["offset"] or old["length"] != new["length"]
+                    or old["metadata"]["self_hash"] != new["metadata"]["self_hash"]):
+                return False
+    except (KeyError, TypeError):
+        return False
+    return True
+
+
 def _native_packed_snapshot(index, data):
     native = get_native_module()
     factory = getattr(native, "_anamnesis_packed_snapshot", None)
@@ -542,10 +559,10 @@ class _Store:
             return
         # A native access-time patch changes only the index. Keep the owned
         # segments, but revalidate every lookup against the new metadata.
-        payload = None
+        payload = previous = None
         if (signature is not None and self._signature is not None and not self._invalid_index
                 and signature.data == self._signature.data and signature.data.size == len(self._data)):
-            payload = self._data
+            payload, previous = self._data, self._records
         # Never leave a failed read marked as current. A transient I/O error
         # must surface and be retried, not turn into evidence of corruption.
         self._signature = None
@@ -561,21 +578,24 @@ class _Store:
                 pending = getattr(_PACKED_PRELOADS, "pending", {}).get(os.path.abspath(self.root))
                 # Never join a speculative reader waiting for our lock.
                 snapshot = pending.result() if pending is not None and pending.done() else None
-                if snapshot is not None and snapshot[0] == signature:
+                complete = snapshot is not None and snapshot[0] == signature
+                if complete:
                     _, self._bad_index_bytes, index, data, self._native_snapshot = snapshot
                     payload = _PackedBytes(data)
                 else:
                     self._bad_index_bytes = (self.root / self.INDEX).read_bytes()
                     index = json.loads(self._bad_index_bytes)
-                    if payload is None and snapshot is not None and snapshot[0].data == signature.data:
-                        payload = _PackedBytes(snapshot[3])
-                    if payload is None:
-                        data = (self.root / self.DATA).read_bytes()
-                        payload = _PackedBytes(data)
-                        self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
+                    if (payload is None and snapshot is not None and snapshot[0].data == signature.data
+                            and isinstance(snapshot[2], dict)):
+                        payload, previous = _PackedBytes(snapshot[3]), snapshot[2].get("entries")
                 if (not isinstance(index, dict) or index.get("schema") != self.SCHEMA
                         or not isinstance(index.get("entries"), dict)):
                     raise ValueError("unsupported packed index")
+                if not complete and not _same_payload_layout(previous, index["entries"]):
+                    payload = previous = None  # Release the stale copy before loading the new one.
+                    data = (self.root / self.DATA).read_bytes()
+                    payload = _PackedBytes(data)
+                    self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
                 if signature != self._packed_signature():
                     raise RuntimeError("ANAMNESIS packed store changed while opening")
                 self._records, self._data = index["entries"], payload

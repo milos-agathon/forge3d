@@ -3,6 +3,7 @@
 import json
 import multiprocessing
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -295,3 +296,35 @@ def test_open_joins_finishing_preload_before_taking_directory_lock(tmp_path, mon
     monkeypatch.setattr(an, "lock_store", checked_lock)
     monkeypatch.setattr(Path, "read_bytes", checked_read)
     assert an._Store(tmp_path, seed.max_bytes, True).get(key)[0] == b"seed"
+
+
+@pytest.mark.parametrize("source", ["resident", "preload"])
+def test_same_size_compaction_reloads_relocated_payload(tmp_path, monkeypatch, source):
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    a, b, c, d = (an.leaf_key(blob) for blob in (b"A", b"B", b"C", b"D"))
+    for key, blob in ((a, b"A"), (b, b"B"), (c, b"C")):
+        store.put_leaf(key, blob, label="seed")
+    old = store._signature
+    with an._preload_packed_store(tmp_path) if source == "preload" else nullcontext():
+        if source == "preload":
+            assert an._PACKED_PRELOADS.pending[os.path.abspath(tmp_path)].result()[0] == old
+
+        writer = an._Store(tmp_path, store.max_bytes, True)
+        writer._active_plan_keys = {b, c}
+        assert writer.gc(writer.disk_bytes() - 1) > 0
+        writer.put_leaf(d, b"D", label="longer label changes the index size")
+        data = tmp_path / store.DATA
+        assert data.read_bytes() == b"BCD"
+        assert writer._signature.index.size != old.index.size
+
+        # Model a same-tick, same-size rewrite. The index is visibly new,
+        # but neither the resident bytes nor a speculative copy are current.
+        original = an._file_signature
+        monkeypatch.setattr(an, "_file_signature", lambda path: old.data if path == data else original(path))
+        if source == "preload":
+            store = an._Store(tmp_path, store.max_bytes, True)
+        store._active_plan_keys = {c, d}
+        assert store.gc(store.disk_bytes() - 1) > 0
+        assert data.read_bytes() == b"CD"
+    assert an.verify(tmp_path) == {"valid": 2, "quarantined": 0, "bytes_checked": 2}
+    assert not list((tmp_path / "quarantine").iterdir())

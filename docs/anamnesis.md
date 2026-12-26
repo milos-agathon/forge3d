@@ -50,15 +50,16 @@ The Rust and Python implementations use the same
 ignored as misses, with no migration or serving of their bytes. The index
 retains each payload's exact offset, length, self-hash and complete derivation.
 A fresh Python process reads the pair once, then independently verifies every
-entry it restores. If a native worker updates only the access clock, Python
-rereads the index and keeps the existing payload segments. Changes to the
-payload refresh the full snapshot. Verified protected reads remain scoped to
-their run. GC invalidates the manifest/index before
-relocating bytes and publishes the replacement index after the payload. A torn
+entry it restores. After a native access clock update, Python rereads the
+index and keeps the existing payload only when its file signature and every
+record's key, offset, length and content hash still match. A new index with
+relocated records forces a reload even if the payload file's size and
+timestamps match. Verified protected reads remain scoped to their run.
+GC invalidates the manifest and index before relocating bytes and publishes
+the replacement index after the payload. A torn
 index is a miss. Reservations cover the payload and index growth before writes.
 Entries retain the canonical key material needed to reconstruct the key.
-Payload, index, directories,
-control files, and quarantine all count toward the hard
+Payload, index, directories, control files and quarantine all count toward the hard
 `max_bytes` on-disk bound. Corrupt data is quarantined and its build manifest
 is invalidated before the next render.
 
@@ -73,13 +74,17 @@ On Unix each operation explicitly releases its directory `flock` before
 closing the descriptor, even if a forked child inherited a copy. On Windows
 the workers use conflicting handles on the permanent `quarantine` directory,
 with the store root used during first creation. Closing the Windows handle
-releases the lock. No lock file counts against the store budget.
+releases the lock. No lock file counts against the store budget. If a Unix
+parent dies before unlocking, a child that inherited the descriptor can
+keep the lock until it closes the descriptor or exits. Prefer spawning new
+workers or starting the pool before opening a cache.
 
 Every cache requires a local filesystem with these locking semantics. Use
 `cache=None` where they are unavailable. Stop older workers before sharing a
-store and leave its directories in place while workers run. I/O and budget
-errors still propagate to the caller. An interrupted write can require
-rebuilding derived entries.
+store and leave its directories in place while workers run. Use separate
+stores on filesystems where writes to both files can leave both signatures
+unchanged. I/O and budget errors still propagate to the caller. An interrupted
+write can require rebuilding derived entries.
 
 An oversized store is admitted by eviction before any write. Its starting
 excess is reported separately as `admission_cleanup`; admission raises if the
@@ -396,9 +401,10 @@ verified bytes of entries still needed by that run before evicting their disk
 files; this keeps the complete disk budget enforced without invalidating the
 already-frozen recompute prediction. Scoped preservation ends on failure too.
 After eviction, the saved manifest lists only resident entries, so later calls
-can reuse the remaining work. A store reloads its packed index/data snapshot
-on open and whenever pooled reuse observes a changed pair signature, before
-reading the previous manifest. This includes external eviction and public
+can reuse the remaining work. A store checks the packed files on open and
+before reading the previous manifest. A changed signature refreshes the
+index. Only a matching payload signature and record layout allow reuse of the
+payload bytes. This includes external eviction and public
 native `gc`/`verify` even when the root inode is unchanged. There are two file
 signature queries, without per-entry filesystem calls. In-run publication,
 eviction, quarantine and missing reads maintain the inventory; manifest
@@ -428,10 +434,10 @@ argument is unsupported; `cache=None` stays quiet.
 
 Native terrain snapshots each active material/detail file once for both its
 key and upload. Inactive detail maps (disabled or zero strength) are not opened.
-Packed-store signature checks cover data/index size and modification time;
-missing or changed files retain normal integrity handling. An unreadable or
-missing index is quarantined before new writes, so stale offsets cannot be
-published against appended orphan bytes.
+Python checks each packed file's size, modification time, ctime, device and
+inode. A missing index with an orphan payload or a malformed index triggers
+quarantine before new writes. A temporary I/O error propagates without
+quarantining the records, so the next operation can retry.
 
 Callback-free blank scene batches reuse invariant validation and serialization
 within that batch. A private type-sensitive native digest compares every
