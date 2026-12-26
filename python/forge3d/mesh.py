@@ -162,6 +162,49 @@ def generate_plane_tbn(width: int, height: int) -> Tuple[List[Dict[str, Any]], L
     return vertices, indices, tbn_data
 
 
+def _tbn_batch_valid(rows, tolerance):
+    """Prove a batch of ordinary generated frames needs no diagnostics."""
+    if len(rows) < 16 or type(tolerance) is not float or not 1e-10 <= tolerance <= 1:
+        return False
+    frames, signs = [], []
+    for row in rows:
+        if type(row) is not dict:
+            return False
+        frame = (row.get('tangent'), row.get('bitangent'), row.get('normal'))
+        for axis in frame:
+            if (type(axis) is not list or len(axis) != 3 or type(axis[0]) is not float
+                    or type(axis[1]) is not float or type(axis[2]) is not float):
+                return False
+        sign = row.get('handedness')
+        if type(sign) is not float or sign not in (-1.0, 1.0):
+            return False
+        frames.append(frame[0] + frame[1] + frame[2])
+        signs.append(sign)
+
+    values = np.asarray(frames, dtype=np.float64).reshape(-1, 3, 3)
+    if not np.all(np.abs(values) <= 2.0):
+        return False
+    # Leave a wide margin for differences in reduction order. Near the
+    # tolerance boundary or a zero determinant use the original scalar checks.
+    lengths = np.linalg.norm(values, axis=2)
+    t, b, n = values.transpose(1, 0, 2)
+    return (np.all(np.abs(lengths - 1.0) < tolerance / 2)
+            and np.all(np.abs(np.sum(t * n, axis=1)) < tolerance / 2)
+            and np.all(np.sum(np.cross(t, b) * n, axis=1) * signs > 0.5))
+
+
+def _tbn_checks(rows, tolerance):
+    # Preserve iterator order and custom NumPy underflow handling.
+    if type(rows) is not list or np.geterr()["under"] != "ignore":
+        yield from enumerate(rows)
+        return
+    batch_size = 4096
+    for offset in range(0, len(rows), batch_size):
+        batch = rows[offset:offset + batch_size]
+        if not _tbn_batch_valid(batch, tolerance):
+            yield from enumerate(batch, offset)
+
+
 def validate_tbn_data(tbn_data: List[Dict[str, Any]], tolerance: float = 1e-3) -> Dict[str, Any]:
     """Validate TBN data for correctness.
     
@@ -200,7 +243,7 @@ def validate_tbn_data(tbn_data: List[Dict[str, Any]], tolerance: float = 1e-3) -
     orthogonal_ok = True  
     handedness_ok = True
     
-    for i, tbn in enumerate(tbn_data):
+    for i, tbn in _tbn_checks(tbn_data, tolerance):
         # Extract vectors
         t = np.array(tbn['tangent'])
         b = np.array(tbn['bitangent'])
