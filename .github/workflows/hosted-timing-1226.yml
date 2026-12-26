@@ -8,312 +8,79 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  windows-first:
-    name: Wheel (windows, first)
-    runs-on: windows-latest
-    timeout-minutes: 45
+  inventory:
+    name: Compare inventories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
-      PIN: a311f6b3829118cdc524340988ea673266c81447
       FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a311f6b3829118cdc524340988ea673266c81447
-          persist-credentials: false
-      - name: Pin wheel provenance to the exact source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PIN"
-          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
-      - name: Install reviewed wheel toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
-      - name: Reuse Rust wheel dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: timing-wheel-x86_64-pc-windows-msvc
-          cache-workspace-crates: 'false'
-          save-if: 'true'
-      - name: Check that the local crate and wheel are absent
-        shell: python
-        run: |
-          from pathlib import Path
-          assert not list(Path('dist').glob('*.whl'))
-          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
-          print(native)
-          assert not native
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          rust-toolchain: '1.97.1'
-          target: x86_64-pc-windows-msvc
-          args: --release --out dist --config .probe-cargo.toml
-          manylinux: 'auto'
+          ref: 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Check the embedded commit and compatibility contracts
-        shell: bash
+      - run: python -m pip install pytest
+      - name: Time the parent inventory scans
         run: |
-          python -m pip install pytest numpy
-          python scripts/install_compatible_wheel.py dist
-          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
-          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
-  windows-reuse:
-    needs: windows-first
-    name: Wheel (windows, reuse)
-    runs-on: windows-latest
-    timeout-minutes: 45
-    env:
-      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+          test "$(git rev-parse HEAD^)" = 90084ac956216c7c0ac38c1288f4334b8599854c
+          git restore --source HEAD^ --worktree -- tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py
+          python -m pytest -q tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py -k 'not test_public_camera_helper_preserves_earth_scale_offset' --junitxml="$RUNNER_TEMP/before.xml"
+      - name: Time the candidate inventory scans
+        run: |
+          git restore --worktree -- tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py
+          git diff --exit-code
+          python -m pytest -q tests/test_world_coord_f32_gate.py tests/test_m06_single_rebase_contract.py -k 'not test_public_camera_helper_preserves_earth_scale_offset' --junitxml="$RUNNER_TEMP/after.xml"
+      - name: Compare case identities and pass counts
+        shell: python
+        run: |
+          from xml.etree import ElementTree as ET
+          from pathlib import Path
+          import os
+          def cases(stem):
+              tree = ET.parse(Path(os.environ["RUNNER_TEMP"]) / f"{stem}.xml")
+              print(stem, tree.find('.//testsuite').attrib)
+              rows = list(tree.iter('testcase'))
+              assert rows and all(len(row) == 0 for row in rows)
+              return sorted((row.attrib["classname"],row.attrib["name"]) for row in rows)
+          assert cases("before") == cases("after")
+      - name: Confirm an unreviewed narrowing still fails
+        run: |
+          echo 'fn extra(v: f64) -> f32 { v as f32 }' > src/extra_timing_probe.rs
+          if python -m pytest -q tests/test_world_coord_f32_gate.py::test_exact_production_conversion_inventory_is_frozen > "$RUNNER_TEMP/probe.txt"; then
+            exit 1
+          fi
+          grep -m1 -E 'inventory drift|conversion inventory changed|inventory mismatch|AssertionError:' "$RUNNER_TEMP/probe.txt" | cut -c1-160
+  route:
+    name: Verify the final scope against merged changes
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
+          ref: fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1
+          fetch-depth: 0
+          sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Pin wheel provenance to the exact source revision
-        shell: bash
+      - name: Check merged inventory, docs, setup and solver revisions
+        env:
+          SRC: fae434ed9a5bb2aa4741bd6335ca6736ec8bdde1
         run: |
-          test "$(git rev-parse HEAD)" = "$PIN"
-          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
-      - name: Install reviewed wheel toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
-      - name: Reuse Rust wheel dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: timing-wheel-x86_64-pc-windows-msvc
-          cache-workspace-crates: 'false'
-          save-if: 'false'
-      - name: Check that the local crate and wheel are absent
-        shell: python
-        run: |
-          from pathlib import Path
-          assert not list(Path('dist').glob('*.whl'))
-          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
-          print(native)
-          assert not native
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          rust-toolchain: '1.97.1'
-          target: x86_64-pc-windows-msvc
-          args: --release --out dist --config .probe-cargo.toml
-          manylinux: 'auto'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check the embedded commit and compatibility contracts
-        shell: bash
-        run: |
-          python -m pip install pytest numpy
-          python scripts/install_compatible_wheel.py dist
-          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
-          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
-  linux-first:
-    name: Wheel (linux, first)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      PIN: a311f6b3829118cdc524340988ea673266c81447
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: a311f6b3829118cdc524340988ea673266c81447
-          persist-credentials: false
-      - name: Pin wheel provenance to the exact source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PIN"
-          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
-      - name: Install reviewed wheel toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
-      - name: Reuse Rust wheel dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: timing-wheel-x86_64-unknown-linux-gnu
-          cache-workspace-crates: 'false'
-          save-if: 'true'
-      - name: Check that the local crate and wheel are absent
-        shell: python
-        run: |
-          from pathlib import Path
-          assert not list(Path('dist').glob('*.whl'))
-          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
-          print(native)
-          assert not native
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          rust-toolchain: '1.97.1'
-          target: x86_64-unknown-linux-gnu
-          args: --release --out dist -i python3.10 --config .probe-cargo.toml
-          manylinux: 'off'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check the embedded commit and compatibility contracts
-        shell: bash
-        run: |
-          python -m pip install pytest numpy
-          python scripts/install_compatible_wheel.py dist
-          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
-          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
-  linux-reuse:
-    needs: linux-first
-    name: Wheel (linux, reuse)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
-          persist-credentials: false
-      - name: Pin wheel provenance to the exact source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PIN"
-          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
-      - name: Install reviewed wheel toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
-      - name: Reuse Rust wheel dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: timing-wheel-x86_64-unknown-linux-gnu
-          cache-workspace-crates: 'false'
-          save-if: 'false'
-      - name: Check that the local crate and wheel are absent
-        shell: python
-        run: |
-          from pathlib import Path
-          assert not list(Path('dist').glob('*.whl'))
-          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
-          print(native)
-          assert not native
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          rust-toolchain: '1.97.1'
-          target: x86_64-unknown-linux-gnu
-          args: --release --out dist -i python3.10 --config .probe-cargo.toml
-          manylinux: 'off'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check the embedded commit and compatibility contracts
-        shell: bash
-        run: |
-          python -m pip install pytest numpy
-          python scripts/install_compatible_wheel.py dist
-          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
-          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
-  macos-first:
-    name: Wheel (macos, first)
-    runs-on: macos-latest
-    timeout-minutes: 45
-    env:
-      PIN: a311f6b3829118cdc524340988ea673266c81447
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: a311f6b3829118cdc524340988ea673266c81447
-          persist-credentials: false
-      - name: Pin wheel provenance to the exact source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PIN"
-          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
-      - name: Install reviewed wheel toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
-      - name: Reuse Rust wheel dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: timing-wheel-universal2-apple-darwin
-          cache-workspace-crates: 'false'
-          save-if: 'true'
-      - name: Check that the local crate and wheel are absent
-        shell: python
-        run: |
-          from pathlib import Path
-          assert not list(Path('dist').glob('*.whl'))
-          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
-          print(native)
-          assert not native
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          rust-toolchain: '1.97.1'
-          target: universal2-apple-darwin
-          args: --release --out dist --config .probe-cargo.toml
-          manylinux: 'auto'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check the embedded commit and compatibility contracts
-        shell: bash
-        run: |
-          python -m pip install pytest numpy
-          python scripts/install_compatible_wheel.py dist
-          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
-          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
-  macos-reuse:
-    needs: macos-first
-    name: Wheel (macos, reuse)
-    runs-on: macos-latest
-    timeout-minutes: 45
-    env:
-      PIN: 776cdc5d712e16b40dd29fb408622aee1c90967a
-      FORGE3D_NO_BOOTSTRAP: '1'
-      FORGE3D_TEST_INSTALLED_WHEEL: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 776cdc5d712e16b40dd29fb408622aee1c90967a
-          persist-credentials: false
-      - name: Pin wheel provenance to the exact source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PIN"
-          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' "$PIN" > .probe-cargo.toml
-      - name: Install reviewed wheel toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
-      - name: Reuse Rust wheel dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: timing-wheel-universal2-apple-darwin
-          cache-workspace-crates: 'false'
-          save-if: 'false'
-      - name: Check that the local crate and wheel are absent
-        shell: python
-        run: |
-          from pathlib import Path
-          assert not list(Path('dist').glob('*.whl'))
-          native=[p for p in Path("target").rglob("*forge3d*") if p.is_file() and p.suffix in [".dylib", ".dll", ".so", ".rlib", ".exe"]]
-          print(native)
-          assert not native
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          rust-toolchain: '1.97.1'
-          target: universal2-apple-darwin
-          args: --release --out dist --config .probe-cargo.toml
-          manylinux: 'auto'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check the embedded commit and compatibility contracts
-        shell: bash
-        run: |
-          python -m pip install pytest numpy
-          python scripts/install_compatible_wheel.py dist
-          python -c "import json, os, forge3d; actual=json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; print('COMMIT',actual); assert actual==os.environ['PIN']"
-          python -m pytest -q tests/test_install_smoke.py tests/test_license.py tests/test_api_contracts.py --tb=short
+          set -euo pipefail
+          cp .github/scripts/cartographer_prime_scope.py "$RUNNER_TEMP/check-labels.py"
+          decide() {
+            local commit="$1" want="$2" base="$3"
+            git checkout --detach "$commit"
+            local out
+            out=$(mktemp)
+            BASE_SHA="$base" GITHUB_OUTPUT="$out" python "$RUNNER_TEMP/check-labels.py"
+            test "$(cat "$out")" = "required=$want"
+            echo "Classified $commit as $want"
+          }
+          decide "$SRC" true a311f6b3829118cdc524340988ea673266c81447
+          decide 29ab4c1867c902790717ef5862453d8cceca6975 false 382fae4431286a77cbeb8eb9d89a9e35a4259ffa
+          decide 90084ac956216c7c0ac38c1288f4334b8599854c false 29ab4c1867c902790717ef5862453d8cceca6975
+          decide 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd false 90084ac956216c7c0ac38c1288f4334b8599854c
+          decide 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd true 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd
+          decide 39b9e2641fc1ef5ad1bfd9f57a13b1e51c6e6cbd true 0000000000000000000000000000000000000000
