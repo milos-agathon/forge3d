@@ -1095,6 +1095,10 @@ def test_physical_lane_executes_native_postfx_parity() -> None:
     assert set(['scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha', 'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row']) <= _physical_optimization_rust_checks()
 
 
+def test_physical_lane_executes_native_coarse_ao_parity() -> None:
+    assert set(['terrain::renderer::resources::ao::tests::coarse_ao_matches_full_kernel_including_edges_and_wrapped_rows']) <= _physical_optimization_rust_checks()
+
+
 def test_isolated_rust_checks_require_one_real_pass_per_process() -> None:
     from io import BytesIO
     from unittest.mock import MagicMock, patch
