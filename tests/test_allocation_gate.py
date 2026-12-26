@@ -2,6 +2,8 @@ import re
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 from _toml_compat import load_toml, parse_toml_fallback
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,49 +34,70 @@ def _strip_line_comments(text: str) -> str:
     return "\n".join(line.split("//")[0] for line in text.splitlines())
 
 
-def _raw_sites(root: Path = ROOT, tracker: Path = TRACKER):
-    sites = []
+def _raw_lines(text: str):
+    # Every RAW alternative contains this literal. Keep the regex authoritative
+    # for the receiver, tracked wrappers and the exact opening parenthesis.
+    if "create_" not in text:
+        return
+    for i, line in enumerate(text.splitlines(), 1):
+        if "create_" in line and RAW.search(line) and not line.lstrip().startswith("//"):
+            yield i
+
+
+def _has_flat_call(text: str) -> bool:
+    # Apply the filter only after removing comments and whitespace. The
+    # literal itself can straddle a line break in this defensive check.
+    flat = "".join(_strip_line_comments(text).split())
+    return "create_" in flat and RAW.search(flat) is not None
+
+
+def _scan_allocations(root: Path, tracker: Path, *, check_split: bool):
+    sites, split_files = [], []
     for path in (root / "src").rglob("*.rs"):
         if path == tracker:
             continue
-        for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if RAW.search(line) and not line.lstrip().startswith("//"):
-                sites.append(f"{path.relative_to(root).as_posix()}:{i}")
+        text = path.read_text(encoding="utf-8")
+        for i in _raw_lines(text):
+            sites.append(f"{path.relative_to(root).as_posix()}:{i}")
+        if check_split and _has_flat_call(text):
+            split_files.append(path.relative_to(root).as_posix())
+    return sites, split_files
+
+
+def _raw_sites(root: Path = ROOT, tracker: Path = TRACKER):
+    """Keep the standalone line check fresh for callers outside this module."""
+    sites, _ = _scan_allocations(root, tracker, check_split=False)
     return sites
 
 
-def _line_split_evasions():
-    """Catch allocation calls that a line-based regex misses because the
-    receiver and the method name are separated by a newline."""
-    hits = []
-    for path in (ROOT / "src").rglob("*.rs"):
-        if path == TRACKER:
-            continue
-        flat = re.sub(r"\s+", "", _strip_line_comments(path.read_text(encoding="utf-8")))
-        if RAW.search(flat):
-            hits.append(path.relative_to(ROOT).as_posix())
-    return hits
+@pytest.fixture(scope="module")
+def allocation_scan():
+    sites, split_files = _scan_allocations(ROOT, TRACKER, check_split=True)
+    return tuple(sites), tuple(split_files)
 
 
-def test_zero_raw_allocation_sites_outside_tracker():
+def test_zero_raw_allocation_sites_outside_tracker(allocation_scan):
+    sites, _ = allocation_scan
     allow = load_toml(ROOT / "tests" / "allocation_allowlist.toml")["entries"]
     allowed = {e["site"].rsplit(":", 1)[0] for e in allow}
-    stray = [s for s in _raw_sites() if s.rsplit(":", 1)[0] not in allowed]
+    stray = [s for s in sites if s.rsplit(":", 1)[0] not in allowed]
     assert stray == [], f"raw wgpu allocation sites bypass the ledger: {stray}"
 
 
-def test_zero_line_split_allocation_evasions():
+def test_zero_line_split_allocation_evasions(allocation_scan):
+    _, split_files = allocation_scan
     allow = load_toml(ROOT / "tests" / "allocation_allowlist.toml")["entries"]
     allowed = {e["site"].rsplit(":", 1)[0] for e in allow}
-    stray = [f for f in _line_split_evasions() if f not in allowed]
+    stray = [f for f in split_files if f not in allowed]
     assert stray == [], (
         f"allocation calls split across lines evade the per-line gate: {stray}"
     )
 
 
-def test_allowlist_entries_not_expired_and_not_stale():
+def test_allowlist_entries_not_expired_and_not_stale(allocation_scan):
+    sites, _ = allocation_scan
     allow = load_toml(ROOT / "tests" / "allocation_allowlist.toml")["entries"]
-    live_files = {s.rsplit(":", 1)[0] for s in _raw_sites()}
+    live_files = {s.rsplit(":", 1)[0] for s in sites}
     for e in allow:
         assert date.fromisoformat(e["expires"]) >= date.today(), f"expired: {e}"
         assert e["site"].rsplit(":", 1)[0] in live_files, f"stale allowlist entry: {e}"
@@ -103,6 +126,20 @@ def test_gate_regex_excludes_tracked_wrapper():
     assert RAW.search(split)
 
 
+def test_allocation_filters_keep_line_numbers_and_split_calls():
+    text = (
+        "  // dev.create_texture(&desc);\n"
+        "tracked_create_buffer_init(&dev, &desc);\n"
+        "dev.create_buffer(&desc);\n"
+        "wgpu::Device::create_texture(&dev, &desc);\n"
+    )
+    assert list(_raw_lines(text)) == [3, 4]
+    split = "dev.crea // split within the name\n te_texture_with_data\t(&desc);"
+    assert not list(_raw_lines(split))
+    assert _has_flat_call(split)
+    assert not _has_flat_call("// dev.create_buffer(&desc);\ntracked_create_buffer_init(&desc);")
+
+
 def test_wasm_cfg_raw_allocation_is_not_hidden_from_scanner(tmp_path):
     tracker = tmp_path / "src" / "core" / "resource_tracker.rs"
     tracker.parent.mkdir(parents=True)
@@ -114,6 +151,10 @@ def test_wasm_cfg_raw_allocation_is_not_hidden_from_scanner(tmp_path):
         encoding="utf-8",
     )
     assert _raw_sites(tmp_path, tracker) == ["src/lib.rs:3"]
+    assert _scan_allocations(tmp_path, tracker, check_split=True) == (["src/lib.rs:3"], ["src/lib.rs"])
+    lib.write_text("device.\n    create_texture(&desc);\n", encoding="utf-8")
+    assert _raw_sites(tmp_path, tracker) == []
+    assert _scan_allocations(tmp_path, tracker, check_split=True) == ([], ["src/lib.rs"])
 
 
 def test_toml_fallback_parser_handles_empty_entries():

@@ -14,31 +14,41 @@ concurrency:
 
 jobs:
   scope:
-    name: Select label solver checks
+    name: Check label solver inputs
     runs-on: ubuntu-latest
     outputs:
-      full: ${{ steps.plan.outputs.full }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+      required: ${{ steps.diff.outputs.required }}
     steps:
       - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
         with:
-          # The PR merge commit and its two parents suffice for a tree diff.
-          fetch-depth: 2
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           sparse-checkout: .github/scripts/cartographer_prime_scope.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - id: plan
+      - name: Compare the full PR diff
+        id: diff
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python .github/scripts/cartographer_prime_scope.py
 
   runner-evidence:
     name: Runner evidence (${{ matrix.config }})
     needs: scope
+    # Only an explicit negative decision skips evidence. Manual runs always build.
+    if: needs.scope.outputs.required != 'false'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
+      matrix:
+        include:
+          - config: ubuntu-x64
+            runner: ubuntu-latest
+          - config: macos-arm64
+            runner: macos-15
+          - config: windows-x64
+            runner: windows-latest
     runs-on: ${{ matrix.runner }}
     env:
       CARTOGRAPHER_EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -85,12 +95,6 @@ jobs:
       - name: Require a clean zero-skip gate
         run: python scripts/assert_junit_zero_skips.py cartographer-prime-out/junit.xml
 
-      - name: Check evidence and runner selection contracts
-        if: matrix.config == 'ubuntu-x64'
-        run: |
-          python -m pip install pyyaml
-          python -m pytest tests/test_cartographer_prime_evidence.py -q --tb=short
-
       - name: Bind measurements to runner and exact head
         shell: bash
         run: >-
@@ -114,7 +118,7 @@ jobs:
   verify-three-runners:
     name: Verify three hosted runner configurations
     needs: [scope, runner-evidence]
-    if: always() && needs.scope.outputs.full != 'false'
+    if: always() && needs.scope.outputs.required != 'false'
     runs-on: ubuntu-latest
     env:
       CARTOGRAPHER_EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -123,6 +127,10 @@ jobs:
         if: always()
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            .github/scripts/verify_cartographer_prime_evidence.py
+            tests/golden/labels/optimal_plan_hash.json
+          sparse-checkout-cone-mode: false
 
       - name: Prove verifier is at the exact head
         if: always()

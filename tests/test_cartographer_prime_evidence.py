@@ -344,76 +344,83 @@ def test_verifier_rejects_duplicate_config(tmp_path: Path) -> None:
         verify_evidence(tmp_path, GOLDEN, SHA)
 
 
-SCOPE_PATH = ROOT / ".github" / "scripts" / "cartographer_prime_scope.py"
-SCOPE_SPEC = importlib.util.spec_from_file_location("cartographer_prime_scope", SCOPE_PATH)
-assert SCOPE_SPEC and SCOPE_SPEC.loader
-SCOPE = importlib.util.module_from_spec(SCOPE_SPEC)
-SCOPE_SPEC.loader.exec_module(SCOPE)
+def test_solver_evidence_scope() -> None:
+    import runpy
+
+    scope = runpy.run_path(str(EVIDENCE_PATH.with_name("cartographer_prime_scope.py")))
+    required = scope["needs_evidence"]
+    unrelated = ["docs/guide.md", "src/terrain/culling.rs", "tests/test_ci_cost_controls.py"]
+    assert not required(unrelated)
+    stubs = ["python/forge3d/__init__.pyi", "python/forge3d/map_scene.pyi"]
+    assert not required(stubs)
+    assert required([*stubs, "python/forge3d/__init__.py"])
+    assert required([])
+    assert required([f"docs/{i}.md" for i in range(300)])
+    for path in (
+        "src/labels/optimal.rs", "src/labels/shape/new.rs", "src/py_functions/labels.rs",
+        "src/lib_native.rs", "src/py_module/functions.rs", "src/py_module/classes.rs",
+        "src/core/text_overlay.rs", "src/core/resource_tracker.rs", "src/core/memory_tracker.rs",
+        "src/util/mod.rs", "python/forge3d/data/fonts/test.ttf", "python/forge3d/text_atlas.py",
+        "src/py_module/functions/labels.rs", "python/forge3d/label_plan.py",
+        "python/forge3d/_map_scene_common.py", "python/forge3d/_canonical_json.py",
+        "python/forge3d/_map_scene_labels.py", "python/forge3d/map_scene.py",
+        "Cargo.lock", "Cargo.toml", ".cargo/config.toml", "build.rs", "pyproject.toml",
+        "tests/test_label_optimal_solver.py", "tests/golden/labels/optimal_plan_hash.json",
+        "tests/conftest.py", "scripts/assert_junit_zero_skips.py",
+        ".github/scripts/cartographer_prime_scope.py", ".github/scripts/cartographer_prime_evidence.py",
+        ".github/scripts/verify_cartographer_prime_evidence.py", ".github/workflows/cartographer-prime.yml",
+    ):
+        assert required([*unrelated, path]), path
 
 
-@pytest.mark.parametrize("path", [
-    "src/labels/shape/bidi.rs",
-    "src/py_functions/labels.rs",
-    "src/py_module/functions/labels.rs",
-    "src/lib_native.rs",
-    "python/forge3d/_map_scene_labels.py",
-    "python/forge3d/label_plan.py",
-    "tests/golden/labels/optimal_plan_hash.json",
-    "tests/test_label_optimal_solver.py",
-    ".github/scripts/cartographer_prime_scope.py",
-    ".github/scripts/verify_cartographer_prime_evidence.py",
-    ".github/workflows/cartographer-prime.yml",
-    "Cargo.lock",
-])
-def test_full_solver_matrix_includes_renames_and_large_diffs(monkeypatch, path):
-    def changes(command):
-        assert command == [
-            "git", "diff", "--name-only", "--no-renames", "-z", "base", "head", "--"
+@pytest.mark.parametrize(
+    ("exit_code", "paths", "expected"),
+    [
+        (0, b"docs/a\nfile.md\0tests/test_random.py\0", "false"),
+        (0, b"docs/moved.rs\0src/labels/old.rs\0", "true"),
+        (0, b"", "true"),
+        (128, b"", "true"),
+    ],
+)
+def test_scope_uses_both_sides_of_moves_and_falls_back_to_full(
+    monkeypatch, tmp_path: Path, exit_code, paths, expected,
+) -> None:
+    import runpy
+    import subprocess
+
+    def diff(args, **kwargs):
+        assert args == [
+            "git", "diff", "--no-renames", "--name-only", "-z", f"{SHA}...HEAD", "--",
         ]
-        return b"other.txt\0" * 400 + path.encode() + b"\0moved.txt\0"
+        return subprocess.CompletedProcess(args, exit_code, stdout=paths)
 
-    monkeypatch.setattr(SCOPE.subprocess, "check_output", changes)
-    assert SCOPE.needs_full_matrix("base", "head")
-
-
-def test_solver_matrix_only_reduces_for_known_unrelated_changes(monkeypatch):
-    def missing(command):
-        raise SCOPE.subprocess.CalledProcessError(128, command)
-
-    monkeypatch.setattr(SCOPE.subprocess, "check_output", missing)
-    assert SCOPE.needs_full_matrix("base", "head")
-    monkeypatch.setattr(SCOPE.subprocess, "check_output", lambda command: b"")
-    assert SCOPE.needs_full_matrix("base", "head")
-    changes = b".github/workflows/ci.yml\0docs/build.md\0src/terrain/slope.rs\0"
-    monkeypatch.setattr(SCOPE.subprocess, "check_output", lambda command: changes)
-    assert SCOPE.needs_full_matrix("", "")
-    assert not SCOPE.needs_full_matrix("base", "head")
-
-
-@pytest.mark.parametrize("full", [True, False])
-def test_solver_matrix_outputs_only_the_selected_runners(tmp_path, monkeypatch, full):
-    output = tmp_path / "outputs"
+    output = tmp_path / "output"
+    monkeypatch.setenv("BASE_SHA", SHA)
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setenv("BASE_SHA", "base")
-    monkeypatch.setenv("HEAD_SHA", "head")
-    monkeypatch.setattr(SCOPE, "needs_full_matrix", lambda base, head: full)
-    SCOPE.main()
-    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert json.loads(values["full"]) is full
-    expected = SCOPE.RUNNERS if full else [SCOPE.RUNNERS[0]]
-    assert json.loads(values["matrix"]) == {"include": expected}
+    monkeypatch.setattr(subprocess, "run", diff)
+    runpy.run_path(str(EVIDENCE_PATH.with_name("cartographer_prime_scope.py")), run_name="__main__")
+    assert output.read_text(encoding="utf-8").strip() == f"required={expected}"
 
 
 def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     parsed = yaml.safe_load(workflow)
     jobs = parsed["jobs"]
+    scope = jobs["scope"]
+    checkout, compare = scope["steps"]
+    assert checkout["if"] == compare["if"] == "github.event_name == 'pull_request'"
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert checkout["with"]["sparse-checkout"] == ".github/scripts/cartographer_prime_scope.py"
+    assert compare["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert compare["run"] == "python .github/scripts/cartographer_prime_scope.py"
+    assert scope["outputs"]["required"] == "${{ steps.diff.outputs.required }}"
     runner = jobs["runner-evidence"]
-    assert "workflow_dispatch" in parsed[True]  # PyYAML parses "on" as True.
-    assert "paths" not in parsed[True]["pull_request"]
+    assert "sparse-checkout" not in runner["steps"][0]["with"]
     assert runner["needs"] == "scope"
-    assert runner["strategy"]["matrix"] == "${{ fromJSON(needs.scope.outputs.matrix) }}"
-    assert SCOPE.RUNNERS == [
+    assert runner["if"] == "needs.scope.outputs.required != 'false'"
+    assert runner["strategy"]["matrix"]["include"] == [
         {"config": "ubuntu-x64", "runner": "ubuntu-latest"},
         {"config": "macos-arm64", "runner": "macos-15"},
         {"config": "windows-x64", "runner": "windows-latest"},
@@ -439,10 +446,15 @@ def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     assert "--build-profile release-lto" in evidence_step["run"]
     verifier = jobs["verify-three-runners"]
     assert verifier["needs"] == ["scope", "runner-evidence"]
-    assert verifier["if"] == "always() && needs.scope.outputs.full != 'false'"
+    assert verifier["if"] == "always() && needs.scope.outputs.required != 'false'"
     checkout = verifier["steps"][0]
     assert checkout["uses"] == "actions/checkout@v4"
     assert checkout["if"] == "always()"
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert checkout["with"]["sparse-checkout"].splitlines() == [
+        ".github/scripts/verify_cartographer_prime_evidence.py",
+        "tests/golden/labels/optimal_plan_hash.json",
+    ]
     download = next(
         step
         for step in verifier["steps"]

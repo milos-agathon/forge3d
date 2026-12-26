@@ -551,6 +551,29 @@ def _shown_and_expected(result, values, breaks):
     return image[np.ix_(ys, xs)][..., :3][keep], expected[keep], set(np.unique(classes).tolist())
 
 
+@pytest.mark.parametrize("channel", range(4))
+def test_frame_palette_measures_every_channel_of_strided_frames(channel):
+    from forge3d.publication import _check_frame_palette
+
+    palette = [(0, 20, 200, 255), (200, 20, 0, 255)]
+    frame = np.array([palette * 3] * 3, dtype=np.uint8)[:, ::-1]
+    assert _check_frame_palette(frame, iter(palette)) == 0
+    # One rare pixel among repeated colours must still set the worst deviation.
+    frame[-1, -1, channel] = palette[0][channel] + (1 if channel < 3 else -1)
+    assert _check_frame_palette(frame, palette) == 1
+    frame[-1, -1, channel] = palette[0][channel] + (3 if channel < 3 else -3)
+    with pytest.raises(ValueError, match="differ from the legend by 3 levels"):
+        _check_frame_palette(frame, palette)
+
+
+def test_frame_palette_preserves_wider_channels():
+    from forge3d.publication import _check_frame_palette
+
+    frame = np.array([[[256, 20, 200, 255]]], dtype=np.uint16)
+    with pytest.raises(ValueError, match="differ from the legend by 256 levels"):
+        _check_frame_palette(frame, [(0, 20, 200, 255)])
+
+
 def test_displayed_map_colours_are_the_legend_colours(publication, fake_render, tmp_path):
     recipe, page, values = publication
     whole = replace(page, bounds=recipe.locator_bounds)  # Values 0-599 plus the missing cell.
