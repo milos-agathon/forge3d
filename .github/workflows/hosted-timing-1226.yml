@@ -9,7 +9,7 @@ env:
   RUST_BACKTRACE: 1
 jobs:
   test-fast-contract:
-    name: Dependency profile (${{ matrix.lane }})
+    name: One dependency at a time (${{ matrix.lane }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -63,6 +63,30 @@ jobs:
           cargo fmt --check
           cargo forge3d-clippy
           cargo check --locked --features resurgam-test-hooks
+      - name: Build lyon_tessellation
+        if: matrix.lane == 'python'
+        run: maturin develop --config profile.dev.package.lyon_tessellation.opt-level=2
+      - name: Test lyon_tessellation
+        if: matrix.lane == 'python'
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/lyon_tessellation.xml"
+      - name: Confirm the build changed the dev binary
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python - <<'PY'
+          import forge3d._forge3d as native
+          import hashlib, os
+          from pathlib import Path
+          path = Path(native.__file__)
+          hashes = Path(os.environ["RUNNER_TEMP"])/"digests"
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          print(path,digest)
+          if hashes.exists():
+              assert digest not in hashes.read_text().splitlines()
+          with hashes.open("a") as out: print(digest,file=out)
+          PY
       - name: Build control
         if: matrix.lane == 'python'
         run: maturin develop
@@ -71,14 +95,46 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/control.xml"
-      - name: Build dependencies
+      - name: Confirm the build changed the dev binary
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python - <<'PY'
+          import forge3d._forge3d as native
+          import hashlib, os
+          from pathlib import Path
+          path = Path(native.__file__)
+          hashes = Path(os.environ["RUNNER_TEMP"])/"digests"
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          print(path,digest)
+          if hashes.exists():
+              assert digest not in hashes.read_text().splitlines()
+          with hashes.open("a") as out: print(digest,file=out)
+          PY
+      - name: Build ttf-parser
         if: matrix.lane == 'python'
-        run: maturin develop --config profile.dev.package.lyon_tessellation.opt-level=2 --config profile.dev.package.lyon_path.opt-level=2 --config profile.dev.package.lyon_geom.opt-level=2 --config profile.dev.package.ttf-parser.opt-level=2
-      - name: Test dependencies
+        run: maturin develop --config profile.dev.package.ttf-parser.opt-level=2
+      - name: Test ttf-parser
         if: matrix.lane == 'python'
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/dependencies.xml"
+        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=6 --junitxml="$RUNNER_TEMP/ttf-parser.xml"
+      - name: Confirm the build changed the dev binary
+        env:
+          FORGE3D_NO_BOOTSTRAP: '1'
+        run: |
+          python - <<'PY'
+          import forge3d._forge3d as native
+          import hashlib, os
+          from pathlib import Path
+          path = Path(native.__file__)
+          hashes = Path(os.environ["RUNNER_TEMP"])/"digests"
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          print(path,digest)
+          if hashes.exists():
+              assert digest not in hashes.read_text().splitlines()
+          with hashes.open("a") as out: print(digest,file=out)
+          PY
       - name: Compare all fast case identities and outcomes
         shell: python
         run: |
@@ -91,7 +147,7 @@ jobs:
               print(name, len(tests), sum('skipped' in tags for _,_,tags in tests))
               assert len(tests)==822
               return tests
-          assert signature("control") == signature("dependencies")
+          assert signature("control") == signature("lyon_tessellation") == signature("ttf-parser")
       - name: Run the native label solver and its evidence tests
         if: matrix.lane == 'python'
         env:
