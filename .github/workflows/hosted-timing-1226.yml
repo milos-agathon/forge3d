@@ -8,63 +8,67 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 jobs:
-  test-fast-contract:
-    name: Solver and inventory (${{ matrix.lane }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  full-setup:
+    name: Python full setup (${{ matrix.run }}, ${{ matrix.mode }})
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
-        lane: [rust, python]
-    env:
-      # Keep debug assertions and overflow checks. Neither lane consumes symbols.
-      CARGO_PROFILE_DEV_DEBUG: '0'
+        run: [1, 2, 3]
+        mode: [serial, concurrent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 2b4748f80e5777c870c0bc5317ee473af7ead094
-          fetch-depth: 0
-      - name: Apply the inventory change on the evidence branch
-        run: git restore --source 5652c08115be880d9fb4c8b5241a0c20de34496d --worktree -- tests/test_m06_single_rebase_contract.py tests/test_world_coord_f32_gate.py
+          ref: a311f6b3829118cdc524340988ea673266c81447
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.lane }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/hosted-timing-1226' }}
-      - name: Install system dependencies
+        if: matrix.run == 3
+      - name: Preinstall the shared Python dependencies
+        run: python -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio
+      - name: Install scientific and graphics dependencies sequentially
+        if: matrix.mode == 'serial'
         run: |
+          python -m pip install scipy
+          python -m pip install shapely
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev pkg-config
-      - name: Check formatting and routine Rust contracts
-        if: matrix.lane == 'rust'
+          sudo apt-get install -y fonts-dejavu-core
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - name: Install full-suite scientific and graphics dependencies
+        if: matrix.mode == 'concurrent'
+        shell: python
         run: |
-          cargo fmt --check
-          cargo forge3d-clippy
-          cargo check --locked --features resurgam-test-hooks
-      - name: Install focused build and test dependencies
-        if: matrix.lane == 'python'
+          import subprocess
+          import sys
+
+          # Pip uses the selected Python environment. Only apt touches the
+          # system packages. Wait for both, and propagate either failure.
+          packages = [sys.executable, "-m", "pip", "install", "scipy", "shapely"]
+          if sys.platform == "win32":
+              packages.append("tzdata")
+          with subprocess.Popen(packages) as pip:
+              if sys.platform == "linux":
+                  subprocess.check_call(["sudo", "apt-get", "update"])
+                  subprocess.check_call([
+                      "sudo", "apt-get", "install", "-y",
+                      "fonts-dejavu-core", "libvulkan1", "mesa-vulkan-drivers",
+                  ])
+              raise SystemExit(pip.wait())
+      - name: Verify installed packages, imports and system resources
         run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
-      - name: Build the development extension once
-        if: matrix.lane == 'python'
-        run: maturin develop
-      - name: Run focused CENSOR truth contracts
-        if: matrix.lane == 'python'
+          python -m pip check
+          python -c "import scipy, shapely, rasterio, pyproj; print(scipy.__version__, shapely.__version__)"
+          dpkg-query -W -f='${Package} ${Version} ${Status}\n' fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+          test -s /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          python -c "import ctypes; ctypes.CDLL('libvulkan.so.1')"
+      - name: Time the existing Unicode conformance check
+        if: matrix.run == 3 && matrix.mode == 'serial'
+        run: cargo test bidi_conformance_corpus --lib -- --nocapture
+      - name: Time the Unicode conformance check without debug symbols
+        if: matrix.run == 3 && matrix.mode == 'concurrent'
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: python scripts/ci_pytest_lane.py --profile fast -n 4 --dist worksteal -v --tb=short --durations=12 --junitxml="$RUNNER_TEMP/actual.xml"
-      - name: Run the native label solver and its evidence tests
-        if: matrix.lane == 'python'
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python -m pytest -q tests/test_label_optimal_solver.py tests/test_cartographer_prime_evidence.py --junitxml="$RUNNER_TEMP/labels.xml"
-          python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/labels.xml"
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: cargo test bidi_conformance_corpus --lib -- --nocapture
