@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_ANCHOR_INVENTORY = {
@@ -165,20 +167,21 @@ def _inventory_text(rel: str, raw: str):
     return sites
 
 
+@pytest.fixture(scope="module")
 def anchor_inventory():
     sites = []
     for path in sorted((ROOT / "src").rglob("*.rs")):
         rel = path.relative_to(ROOT).as_posix()
         sites.extend(_inventory_text(rel, path.read_text(encoding="utf-8")))
-    return sites
+    return tuple(sites)
 
 
 def _src(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
-def test_anchor_storage_construction_copy_and_rebase_inventory_is_exact():
-    actual = set(anchor_inventory())
+def test_anchor_storage_construction_copy_and_rebase_inventory_is_exact(anchor_inventory):
+    actual = set(anchor_inventory)
     assert actual == EXPECTED_ANCHOR_INVENTORY, (
         f"missing={sorted(EXPECTED_ANCHOR_INVENTORY - actual)}\n"
         f"unexpected={sorted(actual - EXPECTED_ANCHOR_INVENTORY)}\n"
@@ -186,8 +189,8 @@ def test_anchor_storage_construction_copy_and_rebase_inventory_is_exact():
     )
 
 
-def test_viewer_has_one_persistent_anchor_one_frozen_copy_and_one_live_mutation():
-    viewer_sites = [site for site in anchor_inventory() if site[0].startswith("src/viewer/")]
+def test_viewer_has_one_persistent_anchor_one_frozen_copy_and_one_live_mutation(anchor_inventory):
+    viewer_sites = [site for site in anchor_inventory if site[0].startswith("src/viewer/")]
     assert (
         "src/viewer/viewer_struct.rs",
         "<module>",
