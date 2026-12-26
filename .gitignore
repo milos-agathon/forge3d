@@ -443,6 +443,7 @@ tests/test_*examples*.py
 !tests/test_splat_fused_map_example.py
 .superpowers/
 scripts/*
+!scripts/pre_commit_clippy.py
 !scripts/aether_acceptance_evidence.py
 !scripts/summarize_m06_evidence.py
 !scripts/check_anamnesis_portability.py
