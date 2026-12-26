@@ -27,6 +27,37 @@ def test_jenks_classify_finds_natural_gap():
     np.testing.assert_array_equal(result["classes"], np.array([1, 1, 1, 1, 1, 2, 2, 2, 2]))
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([0, 1, 2], [0]),  # two equally good splits, earliest one wins
+        ([1, 2, 3, 4, 5], [1, 3]),  # ties across more than one group
+        ([10, 11, 12, 13], [10, 11, 12]),  # one value per class
+        # Preserve the scalar right-to-left accumulation order even when
+        # subtracting large nearly equal sums loses precision.
+        (1e8 + np.arange(8), [100000001, 100000004]),
+    ],
+)
+def test_jenks_breaks_preserve_ties_and_rounding(values, expected):
+    result = thematic.classify(values[::-1], scheme="natural-breaks", k=len(expected) + 1)
+    np.testing.assert_array_equal(result["bins"], expected)
+    assert result["scheme"] == "jenks"
+
+
+def test_jenks_skips_nodata_and_keeps_right_closed_groups():
+    values = np.array([[12, np.nan, 2, 1], [-9999, 10, 2, np.inf]])
+    result = thematic.classify(values, scheme="jenks", k=2, nodata=-9999)
+    np.testing.assert_array_equal(result["bins"], [2])
+    np.testing.assert_array_equal(result["classes"], [[2, 0, 1, 1], [0, 2, 1, 0]])
+    assert [row["count"] for row in result["class_table"]] == [3, 2]
+    assert result["nodata_count"] == 3
+
+
+def test_jenks_duplicate_breaks_still_raise():
+    with pytest.raises(ValueError, match="jenks produced duplicate bins"):
+        thematic.classify([1, 1, 1, 1], scheme="jenks", k=3)
+
+
 def test_classify_preserves_shape_and_nodata_zero_class():
     values = np.array([[1.0, -9999.0], [np.nan, 9.0]], dtype=np.float32)
 
