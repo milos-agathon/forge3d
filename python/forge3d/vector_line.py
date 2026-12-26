@@ -45,10 +45,15 @@ def _ribbon_edge_rows(
 ) -> Iterator[tuple[int, Sequence[int]]]:
     """Shortlist nonadjacent pairs without changing the scalar intersection test."""
     count = len(edges)
+    first_row = 0
+    if count > 32:
+        # A fold against the first edge can fail before allocating the arrays.
+        yield 0, range(2, count - 1)
+        first_row = 1
     if count <= 32 or any(
         not math.isfinite(a[0]) or not math.isfinite(a[2]) for a, _ in edges
     ):
-        for i in range(count - 2):
+        for i in range(first_row, count - 2):
             yield i, range(i + 2, count - 1 if i == 0 else count)
         return
 
@@ -61,11 +66,11 @@ def _ribbon_edge_rows(
     z = np.array([p[2] for p in boundary], dtype=np.float64)
     xmin, xmax = np.minimum(x[:-1], x[1:]), np.maximum(x[:-1], x[1:])
     zmin, zmax = np.minimum(z[:-1], z[1:]), np.maximum(z[:-1], z[1:])
-    for i in range(count - 2):
+    for i in range(first_row, count - 2):
         a, b = edges[i]
-        start, stop = i + 2, count - 1 if i == 0 else count
-        points = slice(start, stop + 1)
-        later = slice(start, stop)
+        start = i + 2
+        points = slice(start, count + 1)
+        later = slice(start, count)
         # Touching requires overlapping closed bounds. For crossings also
         # retain every straddle of AB's supporting line: rounding can put a
         # nearly collinear bevel on opposite sides even with disjoint bounds.
@@ -306,9 +311,9 @@ class VectorLineLayer:
                 (b[0] - a[0], b[2] - a[2]), (c[0] - a[0], c[2] - a[2])
             )
 
-        def on_segment(a: WorldPosition, b: WorldPosition, p: WorldPosition) -> bool:
+        def on_segment(a: WorldPosition, b: WorldPosition, p: WorldPosition, side: float) -> bool:
             return (
-                orientation(a, b, p) == 0
+                side == 0
                 and min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
                 and min(a[2], b[2]) <= p[2] <= max(a[2], b[2])
             )
@@ -317,15 +322,15 @@ class VectorLineLayer:
             a, b = edges[i]
             for j in candidates:
                 c, d = edges[j]
+                ab_c = orientation(a, b, c)
+                ab_d = orientation(a, b, d)
+                cd_a = orientation(c, d, a)
+                cd_b = orientation(c, d, b)
                 crossing = (
-                    orientation(a, b, c) * orientation(a, b, d) < 0
-                    and orientation(c, d, a) * orientation(c, d, b) < 0
+                    ab_c * ab_d < 0 and cd_a * cd_b < 0
                 )
-                touching = any((
-                    on_segment(a, b, c), on_segment(a, b, d),
-                    on_segment(c, d, a), on_segment(c, d, b),
-                ))
-                if crossing or touching:
+                if (crossing or on_segment(a, b, c, ab_c) or on_segment(a, b, d, ab_d)
+                        or on_segment(c, d, a, cd_a) or on_segment(c, d, b, cd_b)):
                     raise ValueError("line width/halo produces a crossing or folded ribbon")
 
         vertices: list[VectorVertex] = []
