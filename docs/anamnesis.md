@@ -49,9 +49,11 @@ The Rust and Python implementations use the same
 `forge3d.anamnesis.packed-index/2`. Version-1 directories and manifests are
 ignored as misses, with no migration or serving of their bytes. The index
 retains each payload's exact offset, length, self-hash and complete derivation.
-A fresh process reads the pair once, then independently verifies every entry
-it restores. A changed pair signature reloads the snapshot; verified protected
-reads remain scoped to their run. GC invalidates the manifest/index before
+A fresh Python process reads the pair once, then independently verifies every
+entry it restores. If a native worker updates only the access clock, Python
+rereads the index and keeps the existing payload segments. Changes to the
+payload refresh the full snapshot. Verified protected reads remain scoped to
+their run. GC invalidates the manifest/index before
 relocating bytes and publishes the replacement index after the payload. A torn
 index is a miss. Reservations cover the payload and index growth before writes.
 Entries retain the canonical key material needed to reconstruct the key.
@@ -67,13 +69,17 @@ append, compaction or quarantine. Rendering runs outside the lock. A Python
 sequence keeps its verified input bytes and refreshes the on-disk offsets
 before publishing new results. Workers can still compute the same miss.
 
-On Unix the lock uses `flock` on the store directory. On Windows the workers
-use conflicting directory handles on the permanent `quarantine` directory,
-with the store root used during first creation. Closing the handle or exiting
-releases the lock. No lock file counts against the store budget. All workers
-must use the same locking protocol. Stop older writers before sharing a store,
-and keep caches separate on filesystems without these locking semantics.
-An interrupted write can still require rebuilding derived entries.
+On Unix each operation explicitly releases its directory `flock` before
+closing the descriptor, even if a forked child inherited a copy. On Windows
+the workers use conflicting handles on the permanent `quarantine` directory,
+with the store root used during first creation. Closing the Windows handle
+releases the lock. No lock file counts against the store budget.
+
+Every cache requires a local filesystem with these locking semantics. Use
+`cache=None` where they are unavailable. Stop older workers before sharing a
+store and leave its directories in place while workers run. I/O and budget
+errors still propagate to the caller. An interrupted write can require
+rebuilding derived entries.
 
 An oversized store is admitted by eviction before any write. Its starting
 excess is reported separately as `admission_cleanup`; admission raises if the
@@ -84,8 +90,8 @@ access logs reserve space before creation or growth. The bound covers staging
 and publication, rather than only the final tree after eviction.
 
 Warm sequence builds keep a bounded, signature-checked in-process L1 for stores
-they just populated. A changed data or index signature reloads the packed
-snapshot and routes entries through normal integrity/quarantine checks. Unchanged
+they just populated. A changed data or index signature invalidates remembered
+hits and routes entries through normal integrity and quarantine checks. Unchanged
 ancestors committed by a restored descendant key are elided; only terminal
 outputs and the direct inputs of actual misses are materialized. LRU touches
 are appended once per sequence to the shared `access.log` journal, which both

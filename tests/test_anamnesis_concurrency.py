@@ -1,7 +1,9 @@
 """Shared packed stores must never expose an in-progress publication."""
 
+import json
 import multiprocessing
 import os
+from pathlib import Path
 
 import pytest
 
@@ -160,3 +162,136 @@ def test_protected_hits_dont_reopen_pack_after_external_eviction(tmp_path, monke
             patch.setattr(an, "lock_store", lambda root: pytest.fail("unexpected disk access"))
             assert store.get(key)[0] == b"seed"
     assert store.get(key) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires inherited Unix descriptors")
+def test_forked_child_does_not_keep_another_threads_lock(tmp_path):
+    import fcntl
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    acquired, release = threading.Event(), threading.Event()
+
+    def owner():
+        with an.lock_store(tmp_path):
+            acquired.set()
+            assert release.wait(30)
+
+    ctx = multiprocessing.get_context("fork")
+    stop = ctx.Event()
+    child = ctx.Process(target=stop.wait, args=(30,))
+    with ThreadPoolExecutor(1) as pool:
+        held = pool.submit(owner)
+        try:
+            assert acquired.wait(10)
+            child.start()
+            release.set()
+            held.result(10)
+            # A second open description must acquire immediately while the
+            # child still has its copy of the first one. Never block CI here.
+            fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert child.is_alive()
+            finally:
+                os.close(fd)
+        finally:
+            release.set()
+            stop.set()
+            if child.pid is not None:
+                child.join(10)
+                if child.is_alive():
+                    child.terminate()
+                    child.join(10)
+    assert child.exitcode == 0
+
+
+def test_native_clock_update_reuses_python_payload_segments(tmp_path, monkeypatch):
+    import forge3d
+
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    key = an.leaf_key(b"seed")
+    store.put_leaf(key, b"seed", label="test")
+    # Force a real native edit even on a same-millisecond hit, and a
+    # distinct mtime even on filesystems with coarse timestamps.
+    index = tmp_path / store.INDEX
+    records = json.loads(index.read_bytes())
+    records["entries"][key]["metadata"]["last_access_unix_ms"] = 1_000_000_000_000
+    index.write_text(json.dumps(records, separators=(",", ":")), encoding="utf-8")
+    os.utime(index, (1, 1))
+    assert store.get(key)[0] == b"seed"
+    payload = store._data
+    signature = store._signature
+    assert forge3d.anamnesis_store_get(tmp_path, key, store.max_bytes) == b"seed"
+    assert store._packed_signature() != signature
+    read = Path.read_bytes
+
+    def check(path):
+        assert path != tmp_path / store.DATA, "clock update reread the entire payload"
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", check)
+        store.put_leaf(an.leaf_key(b"next"), b"next", label="test")
+        assert store._data is payload
+        assert store.get(key)[0] == b"seed"
+    assert store.verify() == {"valid": 2, "quarantined": 0, "bytes_checked": 8}
+
+
+@pytest.mark.parametrize("filename", [an._Store.INDEX, an._Store.DATA])
+def test_transient_refresh_failure_does_not_quarantine_valid_data(tmp_path, monkeypatch, filename):
+    import errno
+
+    store = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    key = an.leaf_key(b"original")
+    store.put_leaf(key, b"original", label="test")
+    other = an._Store(tmp_path, store.max_bytes, True)
+    other.put_leaf(an.leaf_key(b"new"), b"new", label="test")
+    read = Path.read_bytes
+
+    def fail_once(path):
+        if path == tmp_path / filename:
+            raise OSError(errno.EMFILE, "temporary descriptor exhaustion")
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", fail_once)
+        with pytest.raises(OSError, match="temporary descriptor exhaustion"):
+            store.get(key)
+    assert store.get(key)[0] == b"original"
+    assert store.get(an.leaf_key(b"new"))[0] == b"new"
+    assert not list((tmp_path / "quarantine").iterdir())
+
+
+def test_open_joins_finishing_preload_before_taking_directory_lock(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    seed = an._Store(tmp_path, an._DEFAULT_MAX_BYTES, True)
+    key = an.leaf_key(b"seed")
+    seed.put_leaf(key, b"seed", label="test")
+    snapshot = an._load_packed_snapshot(tmp_path)
+    assert snapshot is not None
+
+    class FinishingRead(Future):
+        # Model the gap between the preload closing its handle and the
+        # executor publishing the return value.
+        def result(self, timeout=None):
+            if not self.done():
+                self.set_result(snapshot)
+            return super().result(timeout)
+
+    pending = FinishingRead()
+    lock, read = an.lock_store, Path.read_bytes
+
+    def checked_lock(root):
+        assert pending.done(), "joining a blocked preload inside the lock can deadlock"
+        return lock(root)
+
+    def checked_read(path):
+        assert path.name not in (seed.INDEX, seed.DATA), "preloaded files were read twice"
+        return read(path)
+
+    monkeypatch.setattr(an._PACKED_PRELOADS, "pending", {os.path.abspath(tmp_path): pending}, raising=False)
+    monkeypatch.setattr(an, "lock_store", checked_lock)
+    monkeypatch.setattr(Path, "read_bytes", checked_read)
+    assert an._Store(tmp_path, seed.max_bytes, True).get(key)[0] == b"seed"

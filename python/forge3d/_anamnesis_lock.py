@@ -62,7 +62,15 @@ else:
     def lock_store(root):
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
+            owner = os.getpid()
             fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
+            try:
+                yield
+            finally:
+                # Another thread can fork even while flock is waiting. The
+                # child shares our open file description, so close alone
+                # would leave the lock in place until the child exits.
+                if os.getpid() == owner:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)

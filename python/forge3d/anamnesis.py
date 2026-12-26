@@ -272,11 +272,29 @@ def _signature_executor():
 
 _PACKED_PRELOADS = threading.local()
 
+
+class _FileSignature(NamedTuple):
+    size: int
+    modified: int
+    changed: int
+    device: int
+    inode: int
+
+
+class _PackedSignature(NamedTuple):
+    data: _FileSignature
+    index: _FileSignature
+
+
+def _file_signature(path):
+    stat = path.stat()
+    return _FileSignature(stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+
+
 def _packed_signature(root):
     try:
-        data, index = (root / _Store.DATA).stat(), (root / _Store.INDEX).stat()
-        return data.st_size, data.st_mtime_ns, index.st_size, index.st_mtime_ns
-    except OSError:
+        return _PackedSignature(_file_signature(root / _Store.DATA), _file_signature(root / _Store.INDEX))
+    except FileNotFoundError:
         return None
 
 def _native_packed_snapshot(index, data):
@@ -321,9 +339,8 @@ def _load_packed_snapshot(root):
 
 def _manifest_signature(path):
     try:
-        stat = path.stat()
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-    except OSError:
+        return _file_signature(path)
+    except FileNotFoundError:
         return None
 
 
@@ -467,6 +484,12 @@ class _Store:
             directory_bytes = 0 if os.name == "nt" else self._index_bytes()
             self._check_footprint(2 * directory_bytes)
             self.root.mkdir(parents=True, exist_ok=True)
+        # A preload can still be finishing after releasing the directory.
+        # Join before locking, then validate each result against live files.
+        for kind in ("pending", "manifests"):
+            pending = getattr(_PACKED_PRELOADS, kind, {}).get(os.path.abspath(self.root))
+            if pending is not None:
+                pending.result()
         self._open()
 
     @_serialized
@@ -517,6 +540,15 @@ class _Store:
         signature = self._packed_signature()
         if signature is not None and signature == self._signature:
             return
+        # A native access-time patch changes only the index. Keep the owned
+        # segments, but revalidate every lookup against the new metadata.
+        payload = None
+        if (signature is not None and self._signature is not None and not self._invalid_index
+                and signature.data == self._signature.data and signature.data.size == len(self._data)):
+            payload = self._data
+        # Never leave a failed read marked as current. A transient I/O error
+        # must surface and be retried, not turn into evidence of corruption.
+        self._signature = None
         self._admitted_limit = None
         self._memory_entries.clear()
         self._records, self._data, self._resident_keys = {}, _PackedBytes(), set()
@@ -531,20 +563,26 @@ class _Store:
                 snapshot = pending.result() if pending is not None and pending.done() else None
                 if snapshot is not None and snapshot[0] == signature:
                     _, self._bad_index_bytes, index, data, self._native_snapshot = snapshot
+                    payload = _PackedBytes(data)
                 else:
                     self._bad_index_bytes = (self.root / self.INDEX).read_bytes()
                     index = json.loads(self._bad_index_bytes)
-                    data = (self.root / self.DATA).read_bytes()
-                    self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
-                if index.get("schema") != self.SCHEMA or not isinstance(index.get("entries"), dict):
+                    if payload is None and snapshot is not None and snapshot[0].data == signature.data:
+                        payload = _PackedBytes(snapshot[3])
+                    if payload is None:
+                        data = (self.root / self.DATA).read_bytes()
+                        payload = _PackedBytes(data)
+                        self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
+                if (not isinstance(index, dict) or index.get("schema") != self.SCHEMA
+                        or not isinstance(index.get("entries"), dict)):
                     raise ValueError("unsupported packed index")
                 if signature != self._packed_signature():
                     raise RuntimeError("ANAMNESIS packed store changed while opening")
-                self._records, self._data = index["entries"], _PackedBytes(data)
+                self._records, self._data = index["entries"], payload
                 self._appendable_index = (next(reversed(index)) == "entries"
                                           and self._bad_index_bytes.endswith(b"}}"))
                 self._resident_keys = self._resident_inventory()
-            except (OSError, ValueError, TypeError):
+            except (ValueError, TypeError):
                 self._invalid_index = True
                 (self.root / _LAST_MANIFEST).unlink(missing_ok=True)
         if signature is None:
@@ -822,7 +860,7 @@ class _Store:
             for key, blob, material, frame, elapsed in writes:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=elapsed)
             return
-        old_index_size = self._signature[2]
+        old_index_size = self._signature.index.size
         try:
             with (self.root / self.DATA).open("ab") as stream:
                 stream.writelines(blob for _, blob, _ in prepared)
@@ -835,7 +873,8 @@ class _Store:
                     stream.write(fragment)
                 stream.write(b"}}")
             signature = self._packed_signature()
-            if signature is None or signature[0] != offset or signature[2] != old_index_size + index_growth:
+            if (signature is None or signature.data.size != offset
+                    or signature.index.size != old_index_size + index_growth):
                 raise OSError("ANAMNESIS packed batch was not fully published")
         except BaseException:
             self._signature, self._native_snapshot = None, None
@@ -865,7 +904,7 @@ class _Store:
         while True:
             records = dict(self._records)
             records[key] = {"offset": len(self._data), "length": len(blob), "metadata": meta}
-            old_size = self._signature[2]
+            old_size = self._signature.index.size
             append = None
             if self._appendable_index and key not in self._records:
                 entry = canonical_json_bytes({key: records[key]}, error_context="ANAMNESIS packed record")[1:-1]

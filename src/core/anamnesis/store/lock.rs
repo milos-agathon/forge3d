@@ -1,11 +1,26 @@
 //! Coordinate with Python's _anamnesis_lock using a stable directory handle.
 //! It survives compaction and quarantine, needs no space before admission, and
-//! the OS drops the lock on close or process exit. Never lock a replaceable
-//! index or payload, or hold the lock across rendering.
+//! releases the lock before closing a potentially inherited Unix descriptor.
+//! Never lock a replaceable index or payload, or hold the lock across rendering.
 
 use std::{fs::File, io, path::Path, time::Duration};
 
-pub(super) fn acquire(root: &Path) -> io::Result<File> {
+#[cfg(windows)]
+pub(super) type Guard = File;
+
+#[cfg(not(windows))]
+pub(super) struct Guard(File);
+
+#[cfg(not(windows))]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // flock is shared with any child forked by another thread. Closing
+        // our handle alone would leave the store locked until the child exits.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn acquire(root: &Path) -> io::Result<Guard> {
     let mut delay = Duration::from_millis(1);
     loop {
         if let Some(guard) = try_acquire(root)? {
@@ -56,10 +71,10 @@ fn try_directory(root: &Path) -> io::Result<Option<File>> {
 }
 
 #[cfg(not(windows))]
-fn try_acquire(root: &Path) -> io::Result<Option<File>> {
+fn try_acquire(root: &Path) -> io::Result<Option<Guard>> {
     let file = File::open(root)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(Guard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(err)) => Err(err),
     }
@@ -77,4 +92,20 @@ fn wait(delay: Duration) {
         return pyo3::Python::with_gil(|py| py.allow_threads(|| std::thread::sleep(delay)));
     }
     std::thread::sleep(delay);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn releases_lock_while_a_duplicate_descriptor_survives() {
+    let root = std::env::temp_dir().join(format!("forge3d-flock-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let guard = acquire(&root).unwrap();
+    // dup and fork both retain the same open file description.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(try_acquire(&root).unwrap().is_none());
+    drop(guard);
+    let next = try_acquire(&root).unwrap();
+    drop(inherited);
+    drop(next.expect("a child must not keep the parent locked"));
+    std::fs::remove_dir(&root).unwrap();
 }
