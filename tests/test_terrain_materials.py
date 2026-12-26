@@ -158,6 +158,8 @@ class TestMaterialLayerConfig:
     def test_wetness_strength_validation(self):
         """Test that wetness_strength outside [0, 1] raises error."""
         with pytest.raises(ValueError, match="wetness_strength must be in"):
+            MaterialLayerSettings(wetness_strength=-0.1)
+        with pytest.raises(ValueError, match="wetness_strength must be in"):
             MaterialLayerSettings(wetness_strength=1.5)
 
     def test_subsurface_strength_validation(self):

@@ -187,9 +187,11 @@ jobs:
           (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
           apt_pid=$!
           if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
+            # Install pip and the test dependencies in one pass. Python
+            # compiles modules to bytecode as the tests import them.
+            python -m venv --without-pip .venv
+            python -m pip --python .venv install --no-compile -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
             echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
           fi
           wait "$apt_pid"
       - name: Check formatting and routine Rust contracts
