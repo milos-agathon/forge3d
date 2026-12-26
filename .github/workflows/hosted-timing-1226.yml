@@ -61,11 +61,12 @@ jobs:
         run: |
           test ! -e "$CARGO_TARGET_DIR"
           mkdir "$RUNNER_TEMP/$CASE"
-          python -m pytest -q --tb=short --durations=2 --basetemp="$RUNNER_TEMP/$CASE/inputs" \
+          python -m pytest -q --tb=short --durations=2 --basetemp="$RUNNER_TEMP/exact-fixture-inputs" \
             tests/test_vt_out_of_core.py::test_sparse_store_declares_at_least_256_gib_without_allocating_it \
             tests/test_vt_out_of_core.py::test_page_payloads_are_keyed_by_page_identity \
             --junitxml="$RUNNER_TEMP/$CASE/results.xml"
           python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/$CASE/results.xml"
+          mv "$RUNNER_TEMP/exact-fixture-inputs" "$RUNNER_TEMP/$CASE/inputs"
       - name: Apply only the reviewed fallback change
         shell: bash
         run: |
@@ -101,17 +102,18 @@ jobs:
         run: |
           test ! -e "$CARGO_TARGET_DIR"
           mkdir "$RUNNER_TEMP/$CASE"
-          python -m pytest -q --tb=short --durations=2 --basetemp="$RUNNER_TEMP/$CASE/inputs" \
+          python -m pytest -q --tb=short --durations=2 --basetemp="$RUNNER_TEMP/exact-fixture-inputs" \
             tests/test_vt_out_of_core.py::test_sparse_store_declares_at_least_256_gib_without_allocating_it \
             tests/test_vt_out_of_core.py::test_page_payloads_are_keyed_by_page_identity \
             --junitxml="$RUNNER_TEMP/$CASE/results.xml"
           python scripts/assert_junit_zero_skips.py "$RUNNER_TEMP/$CASE/results.xml"
+          mv "$RUNNER_TEMP/exact-fixture-inputs" "$RUNNER_TEMP/$CASE/inputs"
       - name: Require identical manifests and stores
         shell: python
         run: |
           from xml.etree import ElementTree as ET
           from pathlib import Path
-          import os, hashlib
+          import os, hashlib, json
           def collect(tag):
               folder = Path(os.environ["RUNNER_TEMP"])/tag
               tests = list(ET.parse(folder/'results.xml').iter('testcase'))
@@ -119,6 +121,11 @@ jobs:
               named = sorted((t.get('classname'),t.get('name')) for t in tests)
               hashes = sorted((p.name,hashlib.sha256(p.read_bytes()).hexdigest()) for p in (folder/'inputs').rglob('switzerland-procedural.*') if p.is_file())
               assert len(hashes)==4, hashes
+              for path in (folder/"inputs").rglob("switzerland-procedural.manifest.json"):
+                  data=json.loads(path.read_text())
+                  expected=folder.parent/"exact-fixture-inputs"/path.parent.name/"switzerland-procedural.f3dvt"
+                  assert data["path"] == str(expected) and data["page_count"]==4167
+                  print("Stored path", data["path"])
               print(tag, named, hashes)
               return named, hashes
           assert collect('default')==collect('fallback')
