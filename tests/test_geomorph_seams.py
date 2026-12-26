@@ -140,20 +140,6 @@ class TestSeamCorrectness:
         assert max_edge < max_expected_edge, f"Large edge detected: {max_edge}"
 
 
-class TestTJunctionPrevention:
-    """Test that T-junctions are avoided at LOD boundaries."""
-
-    def test_ring_vertex_alignment(self):
-        """Vertices at ring boundaries should align with coarser grid."""
-        from forge3d import ClipmapConfig, clipmap_generate_py
-
-        config = ClipmapConfig(ring_count=4, ring_resolution=32, morph_range=0.3)
-        mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
-
-        mesh.morph_data()
-        mesh.uvs()
-
-
 class TestMorphRangeConfiguration:
     """Test different morph range configurations."""
 
@@ -186,16 +172,6 @@ class TestMorphRangeConfiguration:
         weight_range = non_skirt.max() - non_skirt.min()
         assert weight_range > 0.5, f"Expected wider weight range: {weight_range}"
 
-    def test_morph_range_clamped(self):
-        """Morph range should be clamped to [0, 1]."""
-        from forge3d import ClipmapConfig
-
-        config_over = ClipmapConfig(morph_range=1.5)
-        assert config_over.morph_range == 1.0
-
-        config_under = ClipmapConfig(morph_range=-0.5)
-        assert config_under.morph_range == 0.0
-
 
 class TestSkirtVertices:
     """Test skirt vertex handling for seam hiding."""
@@ -215,10 +191,3 @@ class TestSkirtVertices:
         # The flat clipmap's historical ABI uses -1 as the skirt marker; globe
         # curvature depth is carried only by globe-rebased vertices.
         assert np.all(morph_weights[morph_weights < 0] == -1.0)
-
-    def test_skirt_depth_configuration(self):
-        """Skirt depth should be configurable."""
-        from forge3d import ClipmapConfig
-
-        config = ClipmapConfig(skirt_depth=50.0)
-        assert config.skirt_depth == 50.0

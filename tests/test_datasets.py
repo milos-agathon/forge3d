@@ -1,7 +1,5 @@
 """Tests for the bundled and on-demand Phase 2 dataset registry."""
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
