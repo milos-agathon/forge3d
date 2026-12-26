@@ -7341,6 +7341,208 @@
   },
   "review": "APPROVED by Milos for #84. The exact changes cover the viewer GeoTIFF snapshot camera, shadow grid, terrain sample lattice, vector height sampling, and camera projection. Reversing the recorded changes restores the approved AUTOCHIRON main inventory."
  },
+  "raster_msdf": {
+    "raster_parent": "terrain_shadow_relief_lut",
+    "review": "The sample row is reused across each row of the glyph atlas and the subcell test reuses each row crossing. The same integer atlas pixel coordinates, bounds and distance scales supply these conversions.",
+    "result_count": 1967,
+    "result_digest": "fbc8a339a886b9c1a6a9ab6f26e599bda84939a842fb97bd21bde77f92046e4f",
+    "files": {
+      "src/labels/msdf/atlas.rs": {
+        "base": [
+          [
+            "src/labels/msdf/atlas.rs",
+            "prepare_glyph",
+            "as_f32",
+            1,
+            "font_index, glyph_id, })? as f32 * scale"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            1,
+            "let offset_x = glyph.bounds[0].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            2,
+            "let offset_y = glyph.bounds[1].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            3,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            4,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            5,
+            "let sample = Point::new(pixel_x as f32 + 0.5, pixel_y as f32 + 0.5)"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            6,
+            "let sample = Point::new(pixel_x as f32 + 0.5, pixel_y as f32 + 0.5)"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            7,
+            "} } let corrections = collision_mask( &contours, &edges, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            8,
+            "} } let corrections = collision_mask( &contours, &edges, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            9,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            10,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ]
+        ],
+        "result": [
+          [
+            "src/labels/msdf/atlas.rs",
+            "prepare_glyph",
+            "as_f32",
+            1,
+            "font_index, glyph_id, })? as f32 * scale"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            1,
+            "let offset_x = glyph.bounds[0].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            2,
+            "let offset_y = glyph.bounds[1].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            3,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            4,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            5,
+            "let sample_y = (y + local_y) as f32 + 0.5"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            6,
+            "let sample = Point::new(pixel_x as f32 + 0.5, sample_y)"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            7,
+            "} } let corrections = collision_mask_for_blocks( &contours, &blocks, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            8,
+            "} } let corrections = collision_mask_for_blocks( &contours, &blocks, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            9,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            10,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ]
+        ]
+      },
+      "src/labels/msdf/distance.rs": {
+        "base": [
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let sample = Point::new( origin.x + x as f32 + 0.5 + fx, origin.y + y as f32 + 0.5 + fy, )"
+          ],
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let sample = Point::new( origin.x + x as f32 + 0.5 + fx, origin.y + y as f32 + 0.5 + fy, )"
+          ]
+        ],
+        "result": [
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let rows = SUBCELL_SAMPLES.map(|fy| Scanline::new(contours, origin.y + y as f32 + 0.5 + fy))"
+          ],
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "sample_clashes(blocks, row, origin.x + x as f32 + 0.5 + fx, reconstructed)"
+          ]
+        ]
+      }
+    }
+  },
   "littera_delivery": {
     "raw_base_count": 1942,
     "raw_base_digest": "9edcc6da84f3a5570286e2d44cd3efd8324c5be35ce7822f61f744d858796b09",
@@ -7773,6 +7975,9 @@
     "base_revision": "6c5d038d79ff265a29f6a481b6cdc0ae991c9f36",
     "review": "Five existing AETHER sample and pixel conversions moved into the generation-checked dispatch method. Rust lifetime syntax hid 22 unchanged sensor-rectangle conversions from the historical lexer. All 84 Rust renderer and 14 Python binding sites match the parent under the lifetime-aware scanner.",
     "lifetime_aware_files": [
+      "src/labels/msdf/atlas.rs",
+      "src/labels/msdf/bounds.rs",
+      "src/labels/msdf/distance.rs",
       "src/path_tracing/hybrid_compute/render_terrain.rs",
       "src/py_functions/path_tracing/terrain_reference.rs"
     ],

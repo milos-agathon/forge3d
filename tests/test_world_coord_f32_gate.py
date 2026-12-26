@@ -2298,6 +2298,29 @@ def test_rust_lifetimes_do_not_hide_conversions_between_signatures():
     assert sites == [("source.rs", "sample", "as_f32", 1, "value.count as f32")]
 
 
+def test_msdf_lifetimes_do_not_hide_new_narrowing_casts():
+    lifetime_aware = _ledger_data()["resurgam"]["lifetime_aware_files"]
+    cases = (
+        ("distance", "sample_clashes"),
+        ("bounds", "edge_blocks"),
+        ("atlas", "field"),
+    )
+    for module, function in cases:
+        path = f"src/labels/msdf/{module}.rs"
+        source = _read(path)
+        # Inject within the body after the signature's anonymous lifetime.
+        signature = source.index(f"fn {function}(")
+        start = source.index("{", signature) + 1
+        assert "'_" in source[signature:start]
+        mutated = source[:start] + "\n    let _probe = narrowing_probe as f32;" + source[start:]
+        settings = {"rust_lifetimes": path in lifetime_aware}
+        before = _conversion_inventory_text(path, source, **settings)
+        after = _conversion_inventory_text(path, mutated, **settings)
+        assert not any("narrowing_probe" in site[4] for site in before)
+        detected = [site for site in after if site[2] == "as_f32" and "narrowing_probe" in site[4]]
+        assert len(detected) == 1, path
+
+
 def test_vacuum_inventory_transition_rejects_unreviewed_sites():
     import pytest
 
