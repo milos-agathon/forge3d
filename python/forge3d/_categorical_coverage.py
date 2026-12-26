@@ -301,13 +301,14 @@ def _axis_edges(scale, offset, source_size, terrain_size, step, denominator):
     return index, np.minimum(index + 1, source_size), remainder
 
 
-def _axis_categorical_levels(indices, shape, transform, denominators):
+def _axis_categorical_levels(indices, shape, transform, denominators, priority=(), minimum=None):
     """Integrate axis-parallel rectangles in integer multiples of source-cell area."""
     a, _, c, _, e, f = transform
     dx, dy = denominators
     height, width = indices.shape
     classes = np.unique(indices)
     classes = classes[classes != 0]
+    ranks = {index: rank for rank, index in enumerate(priority)}
     prefix = np.zeros((height + 1, width + 1), dtype=np.int64)
     for step, result in _level_grids(shape):
         x0, x1, rx = _axis_edges(a, c, width, shape[1], step, dx)
@@ -321,13 +322,28 @@ def _axis_categorical_levels(indices, shape, transform, denominators):
             right = prefix[rows[:, None], x1]
             return left * dx + (right - left) * rx
 
-        for index in classes:
-            np.cumsum(indices == index, axis=0, dtype=np.int64, out=prefix[1:, 1:])
+        def areas(mask):
+            np.cumsum(mask, axis=0, dtype=np.int64, out=prefix[1:, 1:])
             np.cumsum(prefix[1:, 1:], axis=1, out=prefix[1:, 1:])
             lower, upper = at_rows(y0), at_rows(y1)
             cumulative = lower * dy + (upper - lower) * ry[:, None]
-            covered = np.abs(np.diff(np.diff(cumulative, axis=1), axis=0))
+            return np.abs(np.diff(np.diff(cumulative, axis=1), axis=0))
+
+        if priority:
+            valid = areas(indices != 0)
+            valid[valid == 0] = 1  # Empty cells cannot have a positive class area.
+            rank = np.full(result.shape, len(priority), dtype=np.intp)
+        for index in classes:
+            covered = areas(indices == index)
             better = covered > best
+            if priority:
+                # Ordinary ties retain the lowest ID. A qualifying priority
+                # class wins in declaration order, independent of ID order.
+                better &= rank == len(priority)
+                if index in ranks:
+                    wins = (covered > 0) & (rank > ranks[index]) & (covered / valid >= minimum)
+                    rank[wins] = ranks[index]
+                    better |= wins
             result[better] = index
             best[better] = covered[better]
         yield result
@@ -336,13 +352,24 @@ def _axis_categorical_levels(indices, shape, transform, denominators):
 def affine_categorical_levels(indices, shape, transform, priority=(), minimum=None):
     """Reduce each terrain level independently against the original source."""
     a, b, c, d, e, f = transform
-    if not (b or d or priority):
+    if not (b or d) and all(hasattr(value, "denominator") for value in (a, c, e, f)):
         dx = lcm(a.denominator, c.denominator)
         dy = lcm(e.denominator, f.denominator)
         # The prefix can include the entire source, even for a tiny target
         # footprint. Use arbitrary-precision overlap if its bound is too large.
-        if indices.size * dx * dy <= np.iinfo(np.int64).max:
-            yield from _axis_categorical_levels(indices, shape, transform, (dx, dy))
+        bound = indices.size * dx * dy
+        # A priority threshold compares a correctly rounded ratio. Both
+        # integer operands must convert to binary64 without rounding first.
+        eligible = bound <= np.iinfo(np.int64).max
+        if priority:
+            # Keep clipping for very large grids or palettes. Prefixes use
+            # one source table and several destination-sized corner arrays.
+            source_cells = (indices.shape[0] + 1) * (indices.shape[1] + 1)
+            target_cells = (shape[0] + 1) * (shape[1] + 1)
+            eligible = (bound <= 2**53 and 16 * source_cells + 96 * target_cells <= 128 * 1024**2
+                        and indices.max(initial=0) <= 128)
+        if eligible:
+            yield from _axis_categorical_levels(indices, shape, transform, (dx, dy), priority, minimum)
             return
 
     def source_corner(x, y):

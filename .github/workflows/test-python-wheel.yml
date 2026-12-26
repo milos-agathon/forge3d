@@ -187,29 +187,9 @@ jobs:
           subprocess.check_call([sys.executable, "scripts/install_compatible_wheel.py", "dist"])
           subprocess.check_call([sys.executable, "-m", "pip", "install", "pytest", "pyyaml", "numpy", "pillow", "mypy", "pyproj", "rasterio"])
 
-      - name: Install DEM repair test dependency
+      - name: Install full-suite scientific and graphics dependencies
         if: inputs.test_mode == 'full'
-        run: python -m pip install scipy
-
-      - name: Install vector-overlay test dependency
-        if: inputs.test_mode == 'full'
-        run: python -m pip install shapely
-
-      - name: Install Windows timezone data
-        if: inputs.test_mode == 'full' && runner.os == 'Windows'
-        shell: python
-        run: |
-          import subprocess
-          import sys
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "tzdata"])
-
-      - name: Install system fonts
-        if: inputs.test_mode == 'full' && runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
-
-      - name: Install Vulkan runtime for native constructor tests
-        if: inputs.test_mode == 'full' && runner.os == 'Linux'
-        run: sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+        run: python scripts/install_full_wheel_dependencies.py
 
       - name: Require physical NVIDIA Vulkan terrain adapter
         if: inputs.physical_windows_gpu
@@ -321,6 +301,7 @@ jobs:
           ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
           ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
+          ${{ matrix.shard != 'all' && runner.os == 'Linux' && inputs.prebuilt_vtpack && '--forge3d-shard-weights=tests/ci_linux_shard_weights.json' || '' }}
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
