@@ -68,3 +68,9 @@ def test_hook_configuration_always_inspects_the_index():
     assert "entry: python scripts/pre_commit_clippy.py" in config
     assert "pass_filenames: false" in config
     assert "always_run: true" in config
+
+
+def test_clippy_hook_uses_pre_commit_managed_python():
+    config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    hook_config = config.split("- id: cargo-clippy\n", 1)[1].split("\n      - id:", 1)[0]
+    assert "        language: python\n" in hook_config
