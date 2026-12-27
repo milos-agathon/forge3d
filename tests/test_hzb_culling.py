@@ -112,33 +112,41 @@ def test_two_phase_conservativeness_is_backed_by_the_real_shader():
 
 @requires_terrain
 def test_two_phase_hzb_is_bitwise_identical_to_unculled_render():
+    modes = ("none", "hzb_two_phase")
+    warmup_pairs = 2
+    measured_pairs = 11
+    frames = {}
+    timings = {mode: [] for mode in modes}
     with tempfile.TemporaryDirectory() as td:
         hdr_path = Path(td) / "probe.hdr"
         _write_test_hdr(hdr_path)
         ibl = f3d.IBL.from_hdr(str(hdr_path), intensity=1.0)
         dem = _canyon_dem()
 
-        baseline_renderer = f3d.TerrainRenderer(f3d.Session(window=False))
-        baseline_timings = []
-        for _ in range(7):
-            baseline = _render_rgba(baseline_renderer, _win2_params("none"), dem, ibl)
-            baseline_timings.append(_terrain_main_gpu_ms())
-        baseline_gpu_ms = float(np.median(baseline_timings[2:]))
+        renderers = {}
+        try:
+            for mode in modes:
+                renderers[mode] = f3d.TerrainRenderer(f3d.Session(window=False))
+            # Alternate the order so changes in GPU load affect both modes.
+            # The last pair ends with the culled render for the evidence below.
+            for pair in range(warmup_pairs + measured_pairs):
+                order = modes if pair % 2 == 0 else modes[::-1]
+                for mode in order:
+                    frames[mode] = _render_rgba(renderers[mode], _win2_params(mode), dem, ibl)
+                    if pair >= warmup_pairs:
+                        timings[mode].append(_terrain_main_gpu_ms())
+            stats = culling_stats()
+            certificate = render_certificate(sign=False)
+        finally:
+            # Pytest can retain this frame's locals when an assertion fails.
+            renderers.clear()
+            del ibl
 
-        culled_renderer = f3d.TerrainRenderer(f3d.Session(window=False))
-        culled_timings = []
-        for _ in range(7):
-            culled = _render_rgba(
-                culled_renderer, _win2_params("hzb_two_phase"), dem, ibl
-            )
-            culled_timings.append(_terrain_main_gpu_ms())
-        culled_gpu_ms = float(np.median(culled_timings[2:]))
-
-    np.testing.assert_array_equal(culled, baseline)
-    stats = culling_stats()
+    baseline_gpu_ms = float(np.median(timings["none"]))
+    culled_gpu_ms = float(np.median(timings["hzb_two_phase"]))
+    np.testing.assert_array_equal(frames["hzb_two_phase"], frames["none"])
     assert stats["cull_percent"] >= 60.0, stats
     assert stats["phase1_drawn"] + stats["phase2_recovered"] == stats["final_drawn"]
-    certificate = render_certificate(sign=False)
     assert "timestamp_query" in certificate["capabilities"]["granted"], certificate[
         "capabilities"
     ]
