@@ -468,7 +468,10 @@ def _srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
 
 
 def _delta_e2000(rgb1: np.ndarray, rgb2: np.ndarray) -> np.ndarray:
-    lab1, lab2 = _srgb_to_lab(rgb1), _srgb_to_lab(rgb2)
+    return _delta_e2000_lab(_srgb_to_lab(rgb1), _srgb_to_lab(rgb2))
+
+
+def _delta_e2000_lab(lab1: np.ndarray, lab2: np.ndarray) -> np.ndarray:
     l1, a1, b1 = np.moveaxis(lab1, -1, 0)
     l2, a2, b2 = np.moveaxis(lab2, -1, 0)
     c1, c2 = np.hypot(a1, b1), np.hypot(a2, b2)
@@ -502,31 +505,10 @@ def _delta_e2000(rgb1: np.ndarray, rgb2: np.ndarray) -> np.ndarray:
 
 
 def test_delta_e2000_numpy_reference_vector():
-    # Sharma et al. pair 1: expected 2.0425.
-    lab1 = np.array([[[50.0, 2.6772, -79.7751]]])
-    lab2 = np.array([[[50.0, 0.0, -82.7485]]])
-    # Exercise the CIEDE2000 algebra directly by temporarily converting helper internals.
-    # The RGB parity test below independently exercises the sRGB->Lab transform.
-    l1, a1, b1 = lab1[0, 0]
-    l2, a2, b2 = lab2[0, 0]
-    cbar = (math.hypot(a1, b1) + math.hypot(a2, b2)) / 2.0
-    g = 0.5 * (1.0 - math.sqrt(cbar**7 / (cbar**7 + 25.0**7)))
-    ap1, ap2 = (1 + g) * a1, (1 + g) * a2
-    cp1, cp2 = math.hypot(ap1, b1), math.hypot(ap2, b2)
-    hp1, hp2 = math.degrees(math.atan2(b1, ap1)) % 360, math.degrees(math.atan2(b2, ap2)) % 360
-    dhp = hp2 - hp1
-    if dhp > 180: dhp -= 360
-    if dhp < -180: dhp += 360
-    dl, dc = l2 - l1, cp2 - cp1
-    dh = 2 * math.sqrt(cp1 * cp2) * math.sin(math.radians(dhp / 2))
-    lp, cp = (l1 + l2) / 2, (cp1 + cp2) / 2
-    hp = (hp1 + hp2) / 2 if abs(hp1 - hp2) <= 180 else (hp1 + hp2 + 360) / 2
-    t = 1 - 0.17 * math.cos(math.radians(hp - 30)) + 0.24 * math.cos(math.radians(2 * hp)) + 0.32 * math.cos(math.radians(3 * hp + 6)) - 0.20 * math.cos(math.radians(4 * hp - 63))
-    sl = 1 + 0.015 * (lp - 50) ** 2 / math.sqrt(20 + (lp - 50) ** 2)
-    sc, sh = 1 + 0.045 * cp, 1 + 0.015 * cp * t
-    rt = -2 * math.sqrt(cp**7 / (cp**7 + 25**7)) * math.sin(math.radians(60 * math.exp(-((hp - 275) / 25) ** 2)))
-    delta = math.sqrt((dl / sl) ** 2 + (dc / sc) ** 2 + (dh / sh) ** 2 + rt * dc / sc * dh / sh)
-    assert delta == pytest.approx(2.0425, abs=5e-5)
+    # Sharma et al. pair 1 from the CIEDE2000 reference data.
+    lab1 = np.array([50.0, 2.6772, -79.7751])
+    lab2 = np.array([50.0, 0.0, -82.7485])
+    assert _delta_e2000_lab(lab1, lab2) == pytest.approx(2.0425, abs=5e-5)
 
 
 def test_poster_equivalence_se_europe_spike(obliqua_artifact_dir):
