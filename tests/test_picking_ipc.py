@@ -8,12 +8,9 @@ Tests the Plan 3 picking functionality including:
 """
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
 from forge3d.viewer_ipc import (
     launch_viewer,

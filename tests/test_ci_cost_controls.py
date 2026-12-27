@@ -1099,6 +1099,15 @@ def test_physical_lane_executes_native_coarse_ao_parity() -> None:
     assert set(['terrain::renderer::resources::ao::tests::coarse_ao_matches_full_kernel_including_edges_and_wrapped_rows']) <= _physical_optimization_rust_checks()
 
 
+def test_physical_lane_executes_native_forward_pipeline_and_reflection_contract() -> None:
+    assert set(['terrain::renderer::aov::output_mask_tests::terrain_pipeline_refuses_incompatible_colour_before_drawing', 'terrain::renderer::pipeline_cache::forward_shader_tests::terrain_pipeline_use_records_atlas_fallback_in_each_capture']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_material_vt_runtime_reuse_check() -> None:
+    case = "terrain::renderer::virtual_texture::bounded_feedback_tests::reused_material_vt_runtime_reports_atlas_fallbacks"
+    assert case in _physical_optimization_rust_checks()
+
+
 def test_isolated_rust_checks_require_one_real_pass_per_process() -> None:
     from io import BytesIO
     from unittest.mock import MagicMock, patch

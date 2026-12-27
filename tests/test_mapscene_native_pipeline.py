@@ -67,6 +67,62 @@ def test_deterministic_device_renders_taa_and_rejects_unavailable_clipmap_featur
     assert json.loads(evidence.read_text())["taa_rendered"]
 
 
+def test_concordia_records_the_atlas_fallback_in_each_frame(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    require_gpu()
+    backend = f3d.device_probe()["backend"].lower()
+    script = textwrap.dedent('''
+        import json
+        import sys
+
+        import numpy as np
+
+        import forge3d as f3d
+        from forge3d.determinism import (
+            _canonical_params_config, canonical_heightmap, write_canonical_hdr,
+        )
+        from forge3d.diagnostics import render_certificate
+
+        hdr = sys.argv[1]
+        write_canonical_hdr(hdr)
+        renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+        inputs = dict(
+            material_set=f3d.MaterialSet.terrain_default(),
+            env_maps=f3d.IBL.from_hdr(hdr, intensity=1.0, quality="low"),
+            params=f3d.TerrainRenderParams(_canonical_params_config()(64, 64)),
+            heightmap=np.ascontiguousarray(canonical_heightmap(), dtype=np.float32),
+        )
+        device = f3d.capabilities()
+        assert device["granted"] == [], device
+        assert device["limits"]["max_bind_groups"] >= 8, device
+        frames = []
+        fallbacks = []
+        for _ in range(2):
+            rgba = renderer.render_interactive(**inputs).to_numpy()
+            assert rgba.shape == (64, 64, 4)
+            assert np.any(rgba[..., :3])
+            assert json.loads(renderer.interactive_pipeline_info())["backend"] == "native_concordia"
+            frames.append(rgba.copy())
+            fallbacks.append({
+                entry["name"] for entry in render_certificate(sign=False)["degradations"]
+                if entry["kind"] == "rendering_fallback"
+            })
+        assert np.array_equal(*frames)
+        assert all("terrain_vt_bindless_atlas" in frame for frame in fallbacks), fallbacks
+    ''')
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "environment.hdr")],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "FORGE3D_DETERMINISTIC": "1", "WGPU_BACKEND": backend, "WGPU_BACKENDS": backend},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_native_path_has_no_cpu_surrogate_calls():
     for function in (ms._render_native_offscreen_result, ms._render_terrain_renderer_result_impl):
         tree = ast.parse(inspect.getsource(function))
