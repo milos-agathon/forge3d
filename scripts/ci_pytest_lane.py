@@ -8,10 +8,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from collections import deque
-from os import environ
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,10 +107,13 @@ def full_lane_files() -> list[str]:
 
 def fast_lane_files() -> list[str]:
     """Focused routine checks for permanent contracts and CPU acceptance gates."""
-    missing = [path for path in FAST_LANE_FILES if not (ROOT / path).is_file()]
+    files = list(FAST_LANE_FILES)
+    if hasattr(os, "fork"):
+        files.append("tests/test_anamnesis_fork.py")
+    missing = [path for path in files if not (ROOT / path).is_file()]
     if missing:
         raise RuntimeError(f"fast CENSOR lane names missing tests: {missing}")
-    return list(FAST_LANE_FILES)
+    return files
 
 
 def profile_files(profile: str) -> list[str]:
@@ -184,7 +187,7 @@ def main(argv: list[str]) -> int:
         print(line, end="", flush=True)
         tail.append(line.rstrip("\n"))
     code = proc.wait()
-    if code and environ.get("GITHUB_ACTIONS") == "true":
+    if code and os.environ.get("GITHUB_ACTIONS") == "true":
         message = "\n".join(tail)
         if len(message) > 3500:
             message = message[-3500:]
