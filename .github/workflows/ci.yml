@@ -1825,7 +1825,8 @@ jobs:
           $features = 'default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,extension-module'
           $checks = @(
             'scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha',
-            'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row'
+            'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row',
+            'terrain::renderer::resources::ao::tests::coarse_ao_matches_full_kernel_including_edges_and_wrapped_rows'
           )
           $isolated = "target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
           $log = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'native-optimization-rust-checks.log'
