@@ -29,7 +29,6 @@
   "tests/test_anamnesis_incremental.py::test_store_bound_during_smaller_budget_and_consecutive_edits[smaller_budget]": 5.0,
   "tests/test_astro_night_golden.py::test_night_golden_is_cross_process_repeatable_on_pinned_backend": 3.5,
   "tests/test_atmosphere_lut_handoff.py::test_custom_bake_handle_reaches_terrain_decoder": 30.0,
-  "tests/test_bidi_conformance.py::test_bidi_conformance": 464.0,
   "tests/test_boolean_overlay.py::test_one_hundred_thousand_pairs_are_valid_conservative_and_deterministic": 15.0,
   "tests/test_c01_completion_gpu.py::test_building_beauty_is_independent_of_aov_route[display]": 50.5,
   "tests/test_c01_completion_gpu.py::test_normal_map_matches_real_tilted_geometry[toward-east]": 50.0,

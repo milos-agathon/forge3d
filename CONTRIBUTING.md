@@ -31,7 +31,15 @@ cargo forge3d-clippy
 
 # Rust tests
 cargo test --workspace --all-features
+
+# Run the Unicode bidi algorithm against the complete vendored corpus
+cargo test --lib bidi_conformance_corpus -- --nocapture
 ```
+
+The scheduled and manual full Rust suites run the bidi corpus on Linux, macOS and Windows.
+A manual core run also executes the native bidi corpus on Linux.
+The Python test checks the Unicode fixture digests and table generator.
+Run the focused Cargo command above when changing bidirectional text layout.
 
 If `tests/conftest.py` can't import a working native extension, it installs
 maturin and builds one before any test runs. Set `FORGE3D_NO_BOOTSTRAP=1` to

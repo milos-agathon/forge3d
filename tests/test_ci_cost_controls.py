@@ -411,6 +411,24 @@ def test_fast_contract_requires_both_lanes_before_core_success() -> None:
     assert "test '${{ needs.test-fast-contract.result }}' = success" in gate["steps"][0]["run"]
 
 
+def test_manual_core_executes_the_native_bidi_corpus() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["test-fast-contract"]
+    step = next((s for s in job["steps"] if s.get("name") == "Run native bidi conformance on manual core"), None)
+    assert step is not None
+    assert step["if"] == (
+        "matrix.lane == 'rust' && github.event_name == 'workflow_dispatch' && inputs.scope == 'core'"
+    )
+    assert "scripts/run_isolated_rust_checks.py" in step["run"]
+    assert "--isolated-checks labels::shape::bidi::conformance::bidi_conformance_corpus" in step["run"]
+    shape = (ROOT / "src/labels/shape/mod.rs").read_text(encoding="utf-8")
+    bidi = (ROOT / "src/labels/shape/bidi.rs").read_text(encoding="utf-8")
+    corpus = (ROOT / "src/labels/shape/bidi_conformance_tests.rs").read_text(encoding="utf-8")
+    assert "pub mod bidi;" in shape
+    assert '#[path = "bidi_conformance_tests.rs"]' in bidi
+    assert "mod conformance;" in bidi
+    assert "fn bidi_conformance_corpus()" in corpus
+
+
 def test_only_the_small_core_jobs_can_run_on_pr_or_push_events() -> None:
     """Any new CI job is acceptance-only until this allowlist is reviewed."""
     workflow = _workflow("ci.yml")

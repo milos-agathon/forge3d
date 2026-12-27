@@ -17,5 +17,5 @@
     "tests/test_msdf_fidelity.py::test_true_rgb_msdf_printable_latin_matches_pillow_freetype_oracle",
     "tests/test_msdf_fidelity.py::test_true_rgb_msdf_representative_scripts_match_pillow_freetype_oracle"
   ],
-  "review": "2026-12-13: tests/test_bidi_conformance.py runs a cargo subprocess with no device; tests/test_msdf_fidelity.py bakes and rasterizes MSDF text on the CPU, except test_live_gpu_shader_readback_matches_independent_quad_oracle, test_physical_gpu_msdf_outline_fidelity and test_physical_magnified_msdf_sharp_corner_ablation, which render on the device and stay physical. Timings: run 49004640038 (all four Windows versions)."
+  "review": "The Python bidi tests check the pinned Unicode inputs on CPU. The Rust suite exercises the complete corpus. The MSDF suite bakes and rasterizes MSDF text on the CPU, except test_live_gpu_shader_readback_matches_independent_quad_oracle, test_physical_gpu_msdf_outline_fidelity and test_physical_magnified_msdf_sharp_corner_ablation, which render on the device and stay physical. Timings: run 49004640038 (all four Windows versions)."
 }

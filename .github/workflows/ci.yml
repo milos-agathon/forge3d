@@ -200,6 +200,14 @@ jobs:
           cargo fmt --check
           cargo forge3d-clippy
           cargo check --locked --features resurgam-test-hooks
+      - name: Run native bidi conformance on manual core
+        if: matrix.lane == 'rust' && github.event_name == 'workflow_dispatch' && inputs.scope == 'core'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          isolated="target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
+          cargo --config "$isolated" test --locked --lib -- --isolated-checks labels::shape::bidi::conformance::bidi_conformance_corpus
       - name: Build the development extension once
         if: matrix.lane == 'python'
         run: maturin develop --config .cargo/fast-contract.toml
