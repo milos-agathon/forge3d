@@ -158,9 +158,12 @@ fn mesh_camera_from_dict(
 }
 
 /// Render an instanced mesh to RGBA8 using GPU instancing (feature-gated).
+///
+/// `return_depth` returns `(rgba, depth)`, with depth in the convention of the
+/// terrain depth AOV: linear view depth over near..far, 0 where nothing is drawn.
 #[cfg(all(feature = "extension-module", feature = "enable-gpu-instancing"))]
 #[pyfunction]
-#[pyo3(signature = (width, height, mesh, transforms, certificate=None, cache=None, pbr=None, camera=None))]
+#[pyo3(signature = (width, height, mesh, transforms, certificate=None, cache=None, pbr=None, camera=None, return_depth=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn geometry_instance_mesh_gpu_render_py(
     py: Python<'_>,
@@ -172,6 +175,7 @@ pub fn geometry_instance_mesh_gpu_render_py(
     cache: Option<Bound<'_, PyAny>>,
     pbr: Option<Bound<'_, PyDict>>,
     camera: Option<Bound<'_, PyDict>>,
+    return_depth: bool,
 ) -> PyResult<Py<PyAny>> {
     use crate::core::error::value_error;
     use crate::core::gpu_types::{
@@ -321,7 +325,7 @@ pub fn geometry_instance_mesh_gpu_render_py(
     let color =
         g.device.tracked_sampled_readback_target("instanced_color", [width, height], color_format)?;
     let color_view = color.default_view();
-    let depth = g.device.tracked_attachment(
+    let depth = g.device.tracked_readback_target(
         "instanced_depth", [width, height], wgpu::TextureFormat::Depth32Float,
     )?;
     let depth_view = depth.default_view();
@@ -385,9 +389,39 @@ pub fn geometry_instance_mesh_gpu_render_py(
     // Return numpy array (H,W,4)
     let arr1 = PyArray1::<u8>::from_vec_bound(py, rgba);
     let out = arr1.reshape([height as usize, width as usize, 4])?;
+    let out = if return_depth {
+        let (near, far) = caller_camera.map_or(
+            (
+                crate::render::mesh_camera::DEFAULT_NEAR,
+                crate::render::mesh_camera::DEFAULT_FAR,
+            ),
+            |camera| (camera.near, camera.far),
+        );
+        let bytes = crate::core::texture_readback::read_texture_sync(
+            &g.device,
+            &g.queue,
+            &depth,
+            width,
+            height,
+            wgpu::TextureFormat::Depth32Float,
+            "instanced_depth_readback",
+        )
+        .map_err(value_error)?;
+        let linear = crate::util::map_collect(bytes.chunks_exact(4), |b| {
+            let device = f32::from_le_bytes(b.try_into().unwrap());
+            // The cleared value 1 is background, which the terrain AOV stores as 0.
+            select_value!(device >= 1.0 => 0.0; otherwise
+                near * device / (far * (1.0 - device) + near * device))
+        });
+        let linear = PyArray1::<f32>::from_vec_bound(py, linear)
+            .reshape([height as usize, width as usize])?;
+        (out, linear).into_py(py)
+    } else {
+        out.into_py(py)
+    };
     apply_if!(!timing.record_into_certificate() =>
         crate::core::certificate::record_pass("geometry.instanced_mesh", 0.0, 1));
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
-    Ok(out.into_py(py))
+    Ok(out)
 }

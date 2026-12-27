@@ -293,7 +293,8 @@ def instance_mesh_gpu_render(
     cache: str | None = None,
     pbr: Dict[str, Any] | None = None,
     camera: Dict[str, Any] | None = None,
-) -> np.ndarray:
+    return_depth: bool = False,
+) -> np.ndarray | Tuple[np.ndarray, np.ndarray]:
     """Render an instanced mesh via the native GPU instancing path, returning an RGBA8 image.
 
     Parameters
@@ -325,11 +326,20 @@ def instance_mesh_gpu_render(
         eye equal to target, a zero or view-parallel ``up``, ``fov_deg``
         outside [0.01, 179], a non-positive ``aspect`` or ``near``, ``near >=
         far`` and unknown keys raise ``ValueError``.
+    return_depth : bool, default False
+        Also return the mesh's depth in the terrain depth AOV's convention
+        (``AovFrame.depth()``): view depth mapped linearly from near..far to
+        0..1, and 0 where nothing is drawn. With the terrain's camera, near and
+        far, the mesh pixels that terrain does not hide are
+        ``(depth > 0) & ((terrain == 0) | (depth <= terrain))``. The terrain
+        AOV is stored in half precision, so surfaces closer than about
+        ``(far - near) / 2048`` may not separate.
 
     Returns
     -------
-    np.ndarray
-        Image array of shape (height, width, 4), dtype=uint8 (RGBA).
+    np.ndarray or (np.ndarray, np.ndarray)
+        Image array of shape (height, width, 4), dtype=uint8 (RGBA). With
+        ``return_depth``, also the float32 depth of shape (height, width).
 
     Notes
     -----
@@ -352,6 +362,8 @@ def instance_mesh_gpu_render(
     options = {} if pbr is None else {"pbr": pbr}
     if native_camera is not None:
         options["camera"] = native_camera
+    if return_depth:
+        options["return_depth"] = True
     return fn(int(width), int(height), payload, arr, certificate=certificate, **options)
 
 

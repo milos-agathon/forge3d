@@ -20,7 +20,7 @@ NATIVE_IMPORT_ERROR: Optional[BaseException] = None
 #: Native contracts this Python package calls into. An extension that does
 #: not export every one in ``_forge3d.__contracts__`` was built from another
 #: source and is refused at import (see `NativeExtensionMismatch`).
-REQUIRED_NATIVE_CONTRACTS = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
+REQUIRED_NATIVE_CONTRACTS = ("mesh-gpu-camera/1", "mesh-gpu-depth/1", "sky-hdri/1", "ibl-intensity/1")
 
 
 class NativeExtensionMismatch(ImportError):
