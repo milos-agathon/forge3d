@@ -42,7 +42,7 @@ _DEFAULT_ENVIRONMENT = threading.local()
 
 
 @contextmanager
-def _native_preparation(cache, *, enabled):
+def _native_preparation(cache, *, enabled, single_frame=False):
     from ._native import get_native_module
     from .anamnesis import _preload_packed_store, _signature_executor
     initializer = getattr(get_native_module(), "_anamnesis_prepare_context", None) if enabled else None
@@ -52,7 +52,7 @@ def _native_preparation(cache, *, enabled):
         started = _signature_executor().submit(initializer)
         _DEFAULT_ENVIRONMENT.context_future = started
     try:
-        with _preload_packed_store(cache if initializer is not None else None):
+        with _preload_packed_store(cache if initializer is not None else None, single_frame=single_frame):
             yield
     finally:
         import sys
@@ -996,7 +996,8 @@ def try_render_sequence(recipe, frames, cache, *, dry_run, max_bytes, verify_rea
         return None
     from .anamnesis import render_sequence
     from .map_scene import MapScene, _shared_terrain_render_context
-    with (_native_preparation(cache, enabled=cache is not None and not dry_run and capabilities is None),
+    with (_native_preparation(cache, enabled=cache is not None and not dry_run and capabilities is None,
+                              single_frame=len(frames) == 1),
           _LazyScratch() as scratch, _shared_terrain_render_context()):
         capture = isinstance(recipe, MapScene) and len(frames) == 1
         adapter = _SceneExecution(scenes, frames, scratch, cache_requested=cache is not None, capture_results=capture)

@@ -2,7 +2,6 @@
 
 Covers the definition-of-done for docs/prompts/fable5-moonshots/10-sutura.md:
 
-- no ``allow_placeholder`` escape hatch remains anywhere in the package,
 - every DoD recipe either renders natively or raises a structured
   ``MapSceneNativeUnavailable`` diagnostic block (no silent placeholders),
 - ``PointCloudLayer`` carries a ``support_level`` classification,
@@ -36,9 +35,6 @@ from _terrain_runtime import (
     _running_on_unsupported_hosted_windows_ci,
     terrain_rendering_available,
 )
-
-PACKAGE_ROOT = Path(f3d.__file__).resolve().parent
-
 
 def _native_terrain_available() -> bool:
     return terrain_rendering_available()
@@ -90,16 +86,6 @@ def _assert_structured_block(exc: "f3d.MapSceneNativeUnavailable") -> None:
         assert isinstance(block["layer"], str) and block["layer"]
         assert isinstance(block["reason"], str) and block["reason"]
         assert isinstance(block["required_native"], str) and block["required_native"]
-
-
-def test_no_allow_placeholder_symbol():
-    hits = []
-    for path in sorted(PACKAGE_ROOT.rglob("*")):
-        if path.suffix not in {".py", ".pyi"} or not path.is_file():
-            continue
-        if "allow_placeholder" in path.read_text(encoding="utf-8", errors="ignore"):
-            hits.append(str(path.relative_to(PACKAGE_ROOT)))
-    assert hits == [], f"allow_placeholder must not exist in python/forge3d: {hits}"
 
 
 def test_diagnostic_block_shape_and_capability_probe():

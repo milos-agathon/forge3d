@@ -411,6 +411,24 @@ def test_fast_contract_requires_both_lanes_before_core_success() -> None:
     assert "test '${{ needs.test-fast-contract.result }}' = success" in gate["steps"][0]["run"]
 
 
+def test_manual_core_executes_the_native_bidi_corpus() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["test-fast-contract"]
+    step = next((s for s in job["steps"] if s.get("name") == "Run native bidi conformance on manual core"), None)
+    assert step is not None
+    assert step["if"] == (
+        "matrix.lane == 'rust' && github.event_name == 'workflow_dispatch' && inputs.scope == 'core'"
+    )
+    assert "scripts/run_isolated_rust_checks.py" in step["run"]
+    assert "--isolated-checks labels::shape::bidi::conformance::bidi_conformance_corpus" in step["run"]
+    shape = (ROOT / "src/labels/shape/mod.rs").read_text(encoding="utf-8")
+    bidi = (ROOT / "src/labels/shape/bidi.rs").read_text(encoding="utf-8")
+    corpus = (ROOT / "src/labels/shape/bidi_conformance_tests.rs").read_text(encoding="utf-8")
+    assert "pub mod bidi;" in shape
+    assert '#[path = "bidi_conformance_tests.rs"]' in bidi
+    assert "mod conformance;" in bidi
+    assert "fn bidi_conformance_corpus()" in corpus
+
+
 def test_only_the_small_core_jobs_can_run_on_pr_or_push_events() -> None:
     """Any new CI job is acceptance-only until this allowlist is reviewed."""
     workflow = _workflow("ci.yml")
@@ -1055,6 +1073,39 @@ def test_physical_gpu_rust_checks_share_one_build_but_run_in_isolation() -> None
         "cargo test --release --lib --features $globeFeatures $globeCheck -- --exact"
         in run
     )
+
+
+def _physical_optimization_rust_checks() -> set[str]:
+    job = _workflow_data("ci.yml")["jobs"]["test-golden-images-nvidia"]
+    step = next(
+        (s for s in job["steps"] if s.get("name") == "Run native optimization regression checks"),
+        None,
+    )
+    assert step is not None
+    run = step["run"]
+    assert ",enable-globe,extension-module'" in run
+    assert "scripts/run_isolated_rust_checks.py" in run
+    assert "cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks" in run
+    assert "exit $LASTEXITCODE" in run
+    listed = run.split("$checks = @(", 1)[1].split(")", 1)[0]
+    return set(re.findall(r"'(\w+(?:::\w+)+)'", listed))
+
+
+def test_physical_lane_executes_native_postfx_parity() -> None:
+    assert set(['scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha', 'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_native_coarse_ao_parity() -> None:
+    assert set(['terrain::renderer::resources::ao::tests::coarse_ao_matches_full_kernel_including_edges_and_wrapped_rows']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_native_forward_pipeline_and_reflection_contract() -> None:
+    assert set(['terrain::renderer::aov::output_mask_tests::terrain_pipeline_refuses_incompatible_colour_before_drawing', 'terrain::renderer::pipeline_cache::forward_shader_tests::terrain_pipeline_use_records_atlas_fallback_in_each_capture']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_material_vt_runtime_reuse_check() -> None:
+    case = "terrain::renderer::virtual_texture::bounded_feedback_tests::reused_material_vt_runtime_reports_atlas_fallbacks"
+    assert case in _physical_optimization_rust_checks()
 
 
 def test_isolated_rust_checks_require_one_real_pass_per_process() -> None:

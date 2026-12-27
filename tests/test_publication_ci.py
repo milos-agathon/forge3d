@@ -1,6 +1,7 @@
 """Publication regressions must be selected by the real hosted test profiles."""
 import importlib.util
 from pathlib import Path
+import shlex
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,14 @@ def test_fast_profile_executes_publication_regressions():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     fast_job = workflow.split("  test-fast-contract:", 1)[1].split("  test-orbis-wasm:", 1)[0]
     assert "--profile fast" in fast_job
-    assert "pip install -U pip maturin pytest numpy pillow pyproj" in fast_job
+    installed_packages = set()
+    for line in fast_job.splitlines():
+        command = line.strip()
+        if command.startswith(("pip ", "python -m pip ")):
+            words = shlex.split(command, comments=True)
+            if "install" in words:
+                installed_packages.update(words[words.index("install") + 1:])
+    assert {"pip", "maturin", "pytest", "numpy", "pillow", "pyproj"} <= installed_packages
 
 
 def test_physical_gpu_lane_executes_publication_with_zero_skips():

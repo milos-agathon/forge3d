@@ -21,9 +21,6 @@ from typing import Any
 
 import pytest
 
-# Add the python package to path
-sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
-
 from forge3d.bundle import BundleManifest, LoadedBundle, ReviewLayer, SceneState, SceneVariant
 from forge3d.viewer import (
     ViewerHandle,

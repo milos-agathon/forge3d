@@ -345,7 +345,10 @@ impl TerrainScene {
         {
             let mut pass =
                 encoder.begin_compute_pass(&descriptor::compute_pass("orbis.metric.probe"));
-            crate::core::shader_registry::record_shader_use("orbis.metric.probe.shader");
+            Self::record_terrain_pipeline_use(
+                self.device.features(),
+                "orbis.metric.probe.shader",
+            );
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, terrain_bind_group, &[]);
             for (index, empty) in empty_bind_groups.iter().enumerate() {

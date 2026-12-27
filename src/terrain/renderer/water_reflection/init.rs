@@ -22,7 +22,9 @@ pub(in crate::terrain::renderer) fn create_water_reflection_init_resources(
         "terrain.water_reflection.uniform_buffer", &WaterReflectionUniforms::disabled(),
     )?;
 
-    let water_reflection_resolution = 512u32;
+    // A view must be bindable even when the reflection pass is disabled.
+    // Allocate the half-resolution attachments only on an enabled draw.
+    let water_reflection_resolution = 1u32;
     let water_reflection_texture = device.tracked_sampled_target(
         "terrain.water_reflection.texture",
         [water_reflection_resolution, water_reflection_resolution], color_format,

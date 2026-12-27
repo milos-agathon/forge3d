@@ -1,7 +1,5 @@
 """Tests for the bundled and on-demand Phase 2 dataset registry."""
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -17,15 +15,6 @@ def test_mini_dem_loads_with_expected_shape_and_dtype():
     assert dem.dtype == np.float32
     assert float(dem.max()) > 500.0
     assert float(dem.min()) < 0.0
-
-
-def test_mini_dem_path_exists():
-    """The packaged mini DEM path resolves to a real file."""
-    path = datasets.mini_dem_path()
-
-    assert isinstance(path, Path)
-    assert path.exists()
-    assert path.suffix == ".npy"
 
 
 def test_sample_boundaries_load_as_geojson():

@@ -9,6 +9,11 @@
 5. Build the extension in development mode: `maturin develop`
 6. Install git hooks: `pre-commit install`
 
+The tracked pre-commit hook avoids starting Cargo for staged changes limited
+to Python sources, workflow YAML and documentation. Mixed commits, deletions
+of Rust inputs and unrecognized files still run Clippy. To force a check
+independently of the staged diff, run `cargo forge3d-clippy`.
+
 Optional extras:
 
 - `python -m pip install -e ".[jupyter]"`
@@ -26,7 +31,15 @@ cargo forge3d-clippy
 
 # Rust tests
 cargo test --workspace --all-features
+
+# Run the Unicode bidi algorithm against the complete vendored corpus
+cargo test --lib bidi_conformance_corpus -- --nocapture
 ```
+
+The scheduled and manual full Rust suites run the bidi corpus on Linux, macOS and Windows.
+A manual core run also executes the native bidi corpus on Linux.
+The Python test checks the Unicode fixture digests and table generator.
+Run the focused Cargo command above when changing bidirectional text layout.
 
 If `tests/conftest.py` can't import a working native extension, it installs
 maturin and builds one before any test runs. Set `FORGE3D_NO_BOOTSTRAP=1` to

@@ -144,13 +144,22 @@ impl TerrainScene {
             || pipeline_cache.color_format != color_format
         {
             let light_buffer = self.lock_light_buffer()?;
-            pipeline_cache.pipeline = Some(Self::create_forward_pipeline(
-                self.device.as_ref(),
-                self.terrain_layouts(light_buffer.bind_group_layout()),
-                color_format,
-                effective_msaa,
-                ForwardGeometry::Grid(shader),
-            )?);
+            let light = light_buffer.bind_group_layout();
+            let grid = if effective_msaa == 1
+                && color_format == self.color_format
+                && shader == crate::terrain::renderer::pipeline_cache::ForwardShader::General
+            {
+                Arc::clone(self.shared_grid_pipeline(light)?)
+            } else {
+                Arc::new(Self::create_forward_pipeline(
+                    self.device.as_ref(),
+                    self.terrain_layouts(light),
+                    color_format,
+                    effective_msaa,
+                    ForwardGeometry::Grid(shader),
+                )?)
+            };
+            pipeline_cache.pipeline = Some(grid);
             pipeline_cache.forward_shader = shader;
             // Invalidate so the clipmap variant is rebuilt at the new sample
             // count on next use.

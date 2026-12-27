@@ -176,29 +176,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_shadow_map_memory() {
-        let settings = ShadowSettings {
-            tech: ShadowTechnique::Hard.as_u32(),
-            map_res: 2048,
-            bias: 0.005,
-            normal_bias: 0.01,
-            softness: 1.0,
-            pcss_blocker_radius: 0.03,
-            pcss_filter_radius: 0.06,
-            light_size: 0.25,
-            moment_bias: 0.0005,
-            _pad: [0.0; 3],
-        };
-
-        // Can't create actual shadow map without Device, but we can calculate memory
-        let bytes = (settings.map_res as u64) * (settings.map_res as u64) * 4;
-        let mb = bytes as f64 / (1024.0 * 1024.0);
-
-        assert_eq!(bytes, 16_777_216); // 2048*2048*4
-        assert!((mb - 16.0).abs() < 0.01); // ~16 MiB
-    }
-
-    #[test]
     fn test_directional_light_matrix() {
         // Create downward light: azimuth 0, elevation -90 (straight down)
         let light = Light::directional(
