@@ -1,13 +1,11 @@
 """Tests for camera-sun alignment warning and rainier_showcase preset.
 
 These tests verify that:
-1. The alignment warning triggers when camera and sun are nearly aligned (dot > 0.7)
-2. The warning does NOT trigger when sufficiently offset
+1. Near-aligned camera and sun directions exceed the warning threshold (dot > 0.7)
+2. Sufficiently offset directions stay below it
 3. The rainier_showcase preset loads correctly
-4. The check_camera_sun_alignment function computes correct dot products
 """
 
-import pytest
 from forge3d.terrain_demo import check_camera_sun_alignment
 from forge3d import presets
 
@@ -88,8 +86,6 @@ class TestCameraSunAlignment:
         # This is 105° offset in azimuth, but elevation is same
         # The reported dot was 0.503, which is below warning threshold
         assert 0.4 < dot < 0.6, f"Expected dot ~0.5 for this config, got {dot}"
-        # Should NOT trigger warning (below 0.7 threshold)
-        assert dot < 0.7, f"This config should not trigger warning"
 
     def test_dot_product_range(self):
         """Verify dot product is always in valid range [-1, 1]."""
@@ -139,58 +135,3 @@ class TestRainierShowcasePreset:
             cfg = presets.get(alias)
             assert cfg["shadows"]["technique"] == "pcss"
             assert cfg["shadows"]["cascades"] == 4
-
-
-class TestCLIIntegration:
-    """Test CLI integration (requires subprocess)."""
-
-    @pytest.mark.skipif(True, reason="Requires DEM file - run manually")
-    def test_warning_printed_when_aligned(self):
-        """Verify warning is printed when camera-sun are aligned."""
-        import subprocess
-        import sys
-        
-        # Run with aligned config
-        result = subprocess.run(
-            [
-                sys.executable, "-B", "examples/terrain_demo.py",
-                "--dem", "assets/Gore_Range_Albers_1m.tif",
-                "--hdr", "assets/hdri/snow_field_4k.hdr",
-                "--size", "64", "64",
-                "--cam-phi", "90",
-                "--sun-azimuth", "90",  # Same as camera - should trigger warning
-                "--output", "examples/output/test_aligned.png",
-                "--overwrite",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=".",
-        )
-        # Warning should be in output
-        assert "[WARNING]" in result.stdout or "[WARNING]" in result.stderr
-        assert "nearly aligned" in result.stdout.lower() or "nearly aligned" in result.stderr.lower()
-
-    @pytest.mark.skipif(True, reason="Requires DEM file - run manually")
-    def test_no_warning_when_offset(self):
-        """Verify no warning when camera-sun are offset."""
-        import subprocess
-        import sys
-        
-        # Run with offset config
-        result = subprocess.run(
-            [
-                sys.executable, "-B", "examples/terrain_demo.py",
-                "--dem", "assets/Gore_Range_Albers_1m.tif",
-                "--hdr", "assets/hdri/snow_field_4k.hdr",
-                "--size", "64", "64",
-                "--cam-phi", "0",
-                "--sun-azimuth", "135",  # 135° offset - should NOT trigger warning
-                "--output", "examples/output/test_offset.png",
-                "--overwrite",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=".",
-        )
-        # Warning should NOT be in output
-        assert "[WARNING]" not in result.stdout
