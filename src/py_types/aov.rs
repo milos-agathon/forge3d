@@ -28,34 +28,16 @@ pub struct AovFrame {
 }
 
 #[cfg(feature = "images")]
-fn build_terrain_exr_channels(
-    beauty: &[f32],
-    albedo: Option<&[f32]>,
-    normal: Option<&[f32]>,
-    depth: Option<&[f32]>,
-    media: [Option<&[f32]>; 4],
+fn terrain_exr_channels(
+    name: &str,
+    rgba: &[f32],
 ) -> anyhow::Result<Vec<exr_write::ExrChannelData>> {
-    let mut channels = exr_write::rgba_channels::<4>("beauty", beauty)?;
-    for (name, values) in [("albedo", albedo), ("normal", normal)] {
-        apply_if!(let Some(rgba) = values =>
-            channels.extend(exr_write::rgba_channels::<3>(name, rgba)?));
+    match name {
+        "beauty" => exr_write::rgba_channels::<4>(name, rgba),
+        // The depth attachment stores linear depth in its first component.
+        "depth" => exr_write::rgba_channels::<1>(name, rgba),
+        _ => exr_write::rgba_channels::<3>(name, rgba),
     }
-    apply_if!(let Some(values) = depth =>
-        channels.extend(exr_write::scalar_channels("depth", values)?));
-    for (name, values) in [
-        "transmittance",
-        "in_scatter",
-        "cloud_shadow",
-        "optical_depth",
-    ]
-    .into_iter()
-    .zip(media)
-    {
-        apply_if!(let Some(rgba) = values =>
-            channels.extend(exr_write::rgba_channels::<3>(name, rgba)?));
-    }
-
-    Ok(channels)
 }
 
 impl AovFrame {
@@ -563,45 +545,34 @@ impl AovFrame {
                 (self.width, self.height)
             )));
 
-        let beauty = beauty_frame.read_rgba_f32()
-            .map_err(detailed_context("beauty readback failed"))?;
-
-        let read_rgba = |texture: Option<&crate::core::resource_tracker::TrackedTexture>,
-                          name: &str|
-         -> PyResult<Option<Vec<f32>>> {
-            texture
-                .map(|texture| {
-                    self.read_texture_rgba_f32(texture).map_err(|err| {
-                        PyRuntimeError::new_err(format!("{name} readback failed: {err:#}"))
-                    })
-                })
-                .transpose()
+        // Keep only the planar EXR channels between readbacks. At 4K each
+        // temporary RGBA32F attachment would otherwise retain another 127 MiB.
+        let mut channels = {
+            let beauty = beauty_frame
+                .read_rgba_f32()
+                .map_err(detailed_context("beauty readback failed"))?;
+            terrain_exr_channels("beauty", &beauty)
+                .map_err(detailed_context("EXR channel build failed"))?
         };
-        let albedo = read_rgba(self.albedo_texture.as_ref(), "albedo")?;
-        let normal = read_rgba(self.normal_texture.as_ref(), "normal")?;
-        let depth = self
-            .depth_texture
-            .as_ref()
-            .map(|_| {
-                self.read_depth_data().map_err(detailed_context("depth readback failed"))
-            })
-            .transpose()?;
-        let transmittance = read_rgba(self.transmittance_texture.as_ref(), "transmittance")?;
-        let in_scatter = read_rgba(self.in_scatter_texture.as_ref(), "in_scatter")?;
-        let cloud_shadow = read_rgba(self.cloud_shadow_texture.as_ref(), "cloud_shadow")?;
-        let optical_depth = read_rgba(self.optical_depth_texture.as_ref(), "optical_depth")?;
-        let channels = build_terrain_exr_channels(
-            &beauty,
-            albedo.as_deref(),
-            normal.as_deref(),
-            depth.as_deref(),
-            [
-                transmittance.as_deref(),
-                in_scatter.as_deref(),
-                cloud_shadow.as_deref(),
-                optical_depth.as_deref(),
-            ],
-        ).map_err(detailed_context("EXR channel build failed"))?;
+        for (name, texture) in [
+            ("albedo", &self.albedo_texture),
+            ("normal", &self.normal_texture),
+            ("depth", &self.depth_texture),
+            ("transmittance", &self.transmittance_texture),
+            ("in_scatter", &self.in_scatter_texture),
+            ("cloud_shadow", &self.cloud_shadow_texture),
+            ("optical_depth", &self.optical_depth_texture),
+        ] {
+            if let Some(texture) = texture {
+                let rgba = self.read_texture_rgba_f32(texture).map_err(|err| {
+                    PyRuntimeError::new_err(format!("{name} readback failed: {err:#}"))
+                })?;
+                channels.extend(
+                    terrain_exr_channels(name, &rgba)
+                        .map_err(detailed_context("EXR channel build failed"))?,
+                );
+            }
+        }
 
         exr_write::write_exr_f32_channels(Path::new(path), self.width, self.height, channels)
             .map_err(detailed_context("failed to write EXR"))?;
@@ -684,16 +655,22 @@ mod tests {
         let normal = vec![
             0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0,
         ];
-        let depth = vec![0.1, 0.3, 0.6, 0.9];
-
-        let channels = build_terrain_exr_channels(
-            &beauty,
-            Some(&albedo),
-            Some(&normal),
-            Some(&depth),
-            [None; 4],
-        )
-        .expect("channel assembly should succeed");
+        let depth = vec![
+            0.1, 2.0, 3.0, 4.0, 0.3, 2.0, 3.0, 4.0, 0.6, 2.0, 3.0, 4.0, 0.9, 2.0, 3.0, 4.0,
+        ];
+        let mut channels = Vec::new();
+        for (name, rgba) in [
+            ("beauty", &beauty),
+            ("albedo", &albedo),
+            ("normal", &normal),
+            ("depth", &depth),
+            ("transmittance", &albedo),
+            ("in_scatter", &albedo),
+            ("cloud_shadow", &albedo),
+            ("optical_depth", &albedo),
+        ] {
+            channels.extend(terrain_exr_channels(name, rgba).expect("channel assembly"));
+        }
         let expected_channels: BTreeMap<String, Vec<f32>> = channels
             .iter()
             .map(|channel| (channel.name.clone(), channel.data.clone()))
@@ -706,6 +683,11 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!((width, height), (2, 2));
+        assert_eq!(actual_channels.len(), 23);
+        assert_eq!(actual_channels["beauty.A"], [1., 0.75, 0.5, 0.125]);
+        assert_eq!(actual_channels["normal.Z"], [1., 0., 0., 0.]);
+        assert_eq!(actual_channels["depth.Z"], [0.1, 0.3, 0.6, 0.9]);
+        assert_eq!(actual_channels["optical_depth.R"], [0.9, 0.8, 0.7, 0.6]);
         assert_eq!(actual_channels, expected_channels);
     }
 }

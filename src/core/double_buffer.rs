@@ -318,31 +318,4 @@ mod tests {
         let triple_config = uniform_config.with_triple_buffering();
         assert_eq!(triple_config.buffer_count, 3);
     }
-
-    #[test]
-    fn test_buffer_swapping() {
-        // This test would require a GPU device, so we just test the logic
-        let config = DoubleBufferConfig::uniform(256);
-        assert_eq!(config.buffer_count, 2);
-
-        // For double-buffering: read/write indices should be different
-        // Initial: write=0, read=1
-        // After swap: write=1, read=0
-    }
-
-    #[test]
-    fn test_triple_buffering_indices() {
-        // Test triple-buffering index rotation
-        // Initial: write=0, read=2
-        // After swap 1: write=1, read=0
-        // After swap 2: write=2, read=1
-        // After swap 3: write=0, read=2 (back to start)
-    }
-
-    #[test]
-    fn test_write_safety() {
-        // Test that write_safe logic works correctly
-        // For double-buffering: write != read should always be true
-        // For triple-buffering: same rule applies
-    }
 }

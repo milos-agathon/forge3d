@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 import textwrap
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -85,11 +87,32 @@ def _workflow(name: str) -> str:
     return (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
 
 
+@lru_cache(maxsize=32)
+def _parse_workflow(text: str):
+    return yaml.load(text, Loader=yaml.BaseLoader)
+
+
 def _workflow_data(name: str) -> dict:
-    data = yaml.load(_workflow(name), Loader=yaml.BaseLoader)
+    # Read the judged tree on every call. Only identical YAML can reuse a parse,
+    # and no caller gets to mutate another test's jobs or steps.
+    data = deepcopy(_parse_workflow(_workflow(name)))
     assert isinstance(data, dict), f"{name} is not a workflow mapping"
     assert isinstance(data.get("jobs"), dict), f"{name} has no jobs mapping"
     return data
+
+
+def test_workflow_data_is_isolated_and_follows_file_changes(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    folder = tmp_path / ".github" / "workflows"
+    folder.mkdir(parents=True)
+    path = folder / "test.yml"
+    path.write_text("jobs: {build: {steps: [one]}}", encoding="utf-8")
+    _workflow_data(path.name)["jobs"]["build"]["steps"].append("local")
+    hits = _parse_workflow.cache_info().hits
+    assert _workflow_data(path.name)["jobs"]["build"]["steps"] == ["one"]
+    assert _parse_workflow.cache_info().hits == hits + 1
+    path.write_text("jobs: {build: {steps: [two]}}", encoding="utf-8")
+    assert _workflow_data(path.name)["jobs"]["build"]["steps"] == ["two"]
 
 
 def test_anamnesis_public_scene_lane_enables_verified_windows_terrain() -> None:
@@ -232,7 +255,7 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     ):
         assert "needs: preflight" in _job(workflow, job_name)
     for job_name in ("test-rust", "test-orbis-wasm"):
-        assert _workflow_data("ci.yml")["jobs"][job_name]["needs"] in _drift_needs("preflight"), job_name
+        assert jobs[job_name]["needs"] in _drift_needs("preflight"), job_name
 
     for platform in ("windows", "linux", "macos", "linux-arm"):
         job = _job(workflow, f"build-wheel-{platform}")
@@ -350,6 +373,62 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     )
 
 
+def test_fast_contract_requires_both_lanes_before_core_success() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    fast = jobs["test-fast-contract"]
+    assert fast["needs"] == "preflight"
+    assert set(fast["strategy"]["matrix"]["lane"]) == {"rust", "python"}
+    assert fast["strategy"]["fail-fast"] == "false"
+    assert not fast.get("continue-on-error")
+    assert not any(step.get("continue-on-error") for step in fast["steps"])
+    cache = next(s for s in fast["steps"] if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+    assert cache["with"]["key"] == "${{ matrix.lane }}"
+    assert cache["with"]["save-if"] == "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+    commands = {
+        lane: "\n".join(
+            step.get("run", "") for step in fast["steps"]
+            if step.get("if") == f"matrix.lane == '{lane}'"
+        )
+        for lane in ("rust", "python")
+    }
+    assert "cargo fmt --check" in commands["rust"]
+    assert "cargo forge3d-clippy" in commands["rust"]
+    assert "cargo check --locked --features resurgam-test-hooks" in commands["rust"]
+    assert "maturin develop --config .cargo/fast-contract.toml" in commands["python"]
+    config = (ROOT / ".cargo/fast-contract.toml").read_text(encoding="utf-8")
+    assert "[profile.dev.package.lyon_tessellation]\nopt-level = 2" in config
+    assert "scripts/ci_pytest_lane.py --profile fast" in commands["python"]
+    setup = next(step for step in fast["steps"] if step.get("name") == "Install system and lane dependencies")
+    assert setup["env"]["LANE"] == "${{ matrix.lane }}"
+    assert "pytest-xdist" in setup["run"] and "pyyaml" in setup["run"]
+    assert 'wait "$apt_pid"' in setup["run"]
+    assert "-n 4 --dist worksteal" in commands["python"]
+    assert "tests/test_label_optimal_solver.py" in commands["python"]
+    assert "tests/test_cartographer_prime_evidence.py" in commands["python"]
+    assert "scripts/assert_junit_zero_skips.py" in commands["python"]
+    gate = jobs["pr-core-success"]
+    assert set(gate["needs"]) == {"preflight", "test-fast-contract"}
+    assert "test '${{ needs.test-fast-contract.result }}' = success" in gate["steps"][0]["run"]
+
+
+def test_manual_core_executes_the_native_bidi_corpus() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["test-fast-contract"]
+    step = next((s for s in job["steps"] if s.get("name") == "Run native bidi conformance on manual core"), None)
+    assert step is not None
+    assert step["if"] == (
+        "matrix.lane == 'rust' && github.event_name == 'workflow_dispatch' && inputs.scope == 'core'"
+    )
+    assert "scripts/run_isolated_rust_checks.py" in step["run"]
+    assert "--isolated-checks labels::shape::bidi::conformance::bidi_conformance_corpus" in step["run"]
+    shape = (ROOT / "src/labels/shape/mod.rs").read_text(encoding="utf-8")
+    bidi = (ROOT / "src/labels/shape/bidi.rs").read_text(encoding="utf-8")
+    corpus = (ROOT / "src/labels/shape/bidi_conformance_tests.rs").read_text(encoding="utf-8")
+    assert "pub mod bidi;" in shape
+    assert '#[path = "bidi_conformance_tests.rs"]' in bidi
+    assert "mod conformance;" in bidi
+    assert "fn bidi_conformance_corpus()" in corpus
+
+
 def test_only_the_small_core_jobs_can_run_on_pr_or_push_events() -> None:
     """Any new CI job is acceptance-only until this allowlist is reviewed."""
     workflow = _workflow("ci.yml")
@@ -422,6 +501,21 @@ def test_aether_closure_lane_is_explicit_and_optional_on_metal() -> None:
     # an explicitly opt-in diagnostic and therefore must not gate the summary.
     assert "needs.test-golden-images.outputs.aether_lane" not in summary
     assert "test-golden-images," not in summary.split("\n    runs-on:", 1)[0]
+
+
+def test_rust_optimization_keeps_workspace_coverage_and_serial_execution() -> None:
+    rust = _workflow_data("ci.yml")["jobs"]["test-rust"]
+    assert rust["env"]["CARGO_PROFILE_TEST_DEBUG"] == "0"
+    steps = {step.get("name"): step for step in rust["steps"]}
+    portable = steps["Run cargo test (skip GPU-dependent tests)"]["run"]
+    bake = steps["Run AETHER offline-bake acceptance tests"]["run"]
+    assert "cargo test --workspace --features" in portable
+    assert "--lib" not in portable
+    assert "cargo test --workspace --lib " in bake
+    for cmd in (portable, bake):
+        assert "--config profile.test.package.forge3d.opt-level=1" in cmd
+        assert "-- --test-threads=1" in cmd
+    assert "cargo test --doc --workspace" in steps["Run doctests (proves the MENSURA compile_fail contracts)"]["run"]
 
 
 def test_aether_offline_bake_feature_is_explicit_in_acceptance_and_wheel() -> None:
@@ -812,7 +906,7 @@ def test_physical_selection_truth_table_and_job_conditions() -> None:
 def test_full_python_lane_records_measured_timings_and_skips(tmp_path) -> None:
     from scripts.summarize_python_lane import summarize
 
-    workflow = yaml.load(_workflow("test-python-wheel.yml"), Loader=yaml.BaseLoader)
+    workflow = _workflow_data("test-python-wheel.yml")
     job = workflow["jobs"]["test"]
     # Owner-approved hosted allowances: 35 or 45 minutes; physical Windows stays 90.
     physical_timeouts = (
@@ -857,6 +951,11 @@ def test_full_python_matrix_uses_the_required_exact_head_vtpack_fixture() -> Non
     assert fixture["steps"][0]["with"]["ref"] == "${{ " + exact_head + " }}"
     build = next(step for step in fixture["steps"] if "cargo build" in step.get("run", ""))
     assert "cargo build --locked --release --bin forge3d-vtpack" in build["run"]
+    assert build["env"]["CARGO_PROFILE_RELEASE_LTO"] == "off"
+    assert build["env"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] == "16"
+    assert build["env"]["CARGO_PROFILE_RELEASE_OPT_LEVEL"] == "1"
+    assert build["env"]["EXPECTED_HEAD"] == "${{ " + exact_head + " }}"
+    assert 'test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"' in build["run"]
     upload = next(
         step for step in fixture["steps"] if step.get("uses") == "actions/upload-artifact@v4"
     )
@@ -950,6 +1049,117 @@ def test_approved_physical_python_routing_has_a_required_nvidia_destination(
     assert "python -m scripts.ci_required_nvidia_python --artifact-dir" in step["run"]
     assert "exit $LASTEXITCODE" in step["run"]
     assert "if" not in step and "continue-on-error" not in step
+
+
+def test_physical_gpu_rust_checks_share_one_build_but_run_in_isolation() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["test-golden-images-nvidia"]
+    step = next(
+        s for s in job["steps"] if s.get("name", "").startswith("Run GPU-only Rust")
+    )
+    run = step["run"]
+    checks = re.findall(r"'(\w+(?:::\w+)+)'", run.split("$log =", 1)[0])
+    assert len(set(checks)) == len(checks) >= 41
+    assert "scripts/run_isolated_rust_checks.py" in run
+    assert "foreach" not in run
+    assert (
+        run.count(
+            "cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks"
+        )
+        == 1
+    )
+    assert run.count("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }") == 2
+    assert '$globeFeatures = "$features,enable-globe,extension-module"' in run
+    assert (
+        "cargo test --release --lib --features $globeFeatures $globeCheck -- --exact"
+        in run
+    )
+
+
+def _physical_optimization_rust_checks() -> set[str]:
+    job = _workflow_data("ci.yml")["jobs"]["test-golden-images-nvidia"]
+    step = next(
+        (s for s in job["steps"] if s.get("name") == "Run native optimization regression checks"),
+        None,
+    )
+    assert step is not None
+    run = step["run"]
+    assert ",enable-globe,extension-module'" in run
+    assert "scripts/run_isolated_rust_checks.py" in run
+    assert "cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks" in run
+    assert "exit $LASTEXITCODE" in run
+    listed = run.split("$checks = @(", 1)[1].split(")", 1)[0]
+    return set(re.findall(r"'(\w+(?:::\w+)+)'", listed))
+
+
+def test_physical_lane_executes_native_postfx_parity() -> None:
+    assert set(['scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha', 'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_native_coarse_ao_parity() -> None:
+    assert set(['terrain::renderer::resources::ao::tests::coarse_ao_matches_full_kernel_including_edges_and_wrapped_rows']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_native_forward_pipeline_and_reflection_contract() -> None:
+    assert set(['terrain::renderer::aov::output_mask_tests::terrain_pipeline_refuses_incompatible_colour_before_drawing', 'terrain::renderer::pipeline_cache::forward_shader_tests::terrain_pipeline_use_records_atlas_fallback_in_each_capture']) <= _physical_optimization_rust_checks()
+
+
+def test_physical_lane_executes_material_vt_runtime_reuse_check() -> None:
+    case = "terrain::renderer::virtual_texture::bounded_feedback_tests::reused_material_vt_runtime_reports_atlas_fallbacks"
+    assert case in _physical_optimization_rust_checks()
+
+
+def test_isolated_rust_checks_require_one_real_pass_per_process() -> None:
+    from io import BytesIO
+    from unittest.mock import MagicMock, patch
+
+    import pytest
+    from scripts.run_isolated_rust_checks import run
+
+    def child(output: bytes, status: int = 0):
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.stdout = BytesIO(output)
+        proc.wait.return_value = status
+        return proc
+
+    args = ["test binary", "--isolated-checks", "gpu::first", "gpu::second"]
+    success = (
+        b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out\n"
+    )
+    log = BytesIO()
+    with patch(
+        "subprocess.Popen", side_effect=[child(success), child(success)]
+    ) as spawn:
+        assert run(args, log) == 0
+        assert [c.args[0][:4] for c in spawn.call_args_list] == [
+            [args[0], name, "--exact", "--nocapture"] for name in args[2:]
+        ]
+    assert (
+        log.getvalue()
+        == b"running gpu::first\n" + success + b"running gpu::second\n" + success
+    )
+
+    for out in (
+        b"",
+        success.replace(b"1 passed", b"0 passed"),
+        success.replace(b"0 ignored", b"1 ignored"),
+        success * 2,
+    ):
+        with patch("subprocess.Popen", return_value=child(out)) as spawn:
+            with pytest.raises(SystemExit, match="exactly one passing test"):
+                run(args, BytesIO())
+            spawn.assert_called_once()
+    with patch("subprocess.Popen", return_value=child(b"GPU error\n", 101)) as spawn:
+        assert run(args, BytesIO()) == 101
+        spawn.assert_called_once()
+    for bad in (
+        args[:2],
+        [args[0], "--exact", *args[2:]],
+        args + [args[2]],
+        args + ["--list"],
+    ):
+        with pytest.raises(SystemExit):
+            run(bad, BytesIO())
 
 
 def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_path) -> None:
@@ -1174,6 +1384,25 @@ def test_publish_requires_full_ci_before_every_other_job() -> None:
     assert "!(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')" in jobs["release-assets"]["if"]
 
 
+def test_wheel_cache_keeps_exact_head_and_excludes_certificate_refresh() -> None:
+    steps = _workflow_data("build-wheel.yml")["jobs"]["build"]["steps"]
+    toolchain = next(s for s in steps if s.get("id") == "wheel-rust")
+    cache = next(s for s in steps if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+    proof = next(s for s in steps if s.get("name") == "Prove exact-head checkout")
+    build = next(s for s in steps if s.get("uses") == "PyO3/maturin-action@v1")
+    assert steps.index(toolchain) < steps.index(cache) < steps.index(proof) < steps.index(build)
+    assert toolchain["if"] == (
+        "github.workflow == 'CI' && "
+        "(inputs.target == 'x86_64-unknown-linux-gnu' || inputs.target == 'universal2-apple-darwin')"
+    )
+    assert toolchain["uses"] == "dtolnay/rust-toolchain@" + build["with"]["rust-toolchain"]
+    assert cache["if"] == "steps.wheel-rust.outcome == 'success'"
+    assert cache["with"]["key"] == "wheel-${{ inputs.target }}"
+    assert cache["with"]["cache-workspace-crates"] == "false"
+    assert cache["with"]["save-if"] == "${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}"
+    assert "if" not in build and "if" not in proof
+
+
 def test_wheels_use_the_reviewed_full_ci_rust_toolchain() -> None:
     rust = _workflow_data("ci.yml")["jobs"]["test-rust"]
     reviewed = next(step["uses"].split("@", 1)[1] for step in rust["steps"]
@@ -1306,6 +1535,36 @@ def test_python_wheel_checkout_proof_is_native_and_rejects_wrong_head(tmp_path) 
             assert "runner.os == 'Linux'" in step.get("if", "")
 
 
+def _wheel_probe_environments(job: dict):
+    # The executable, probe, working directory and parent environment stay fixed.
+    # All job and step variables matter, including overrides on later steps.
+    seen = set()
+    for step in job["steps"]:
+        env = {**job.get("env", {}), **step.get("env", {})}
+        key = tuple(env.items())
+        if key not in seen:
+            seen.add(key)
+            yield step.get("name", step.get("uses")), env
+
+
+def test_wheel_probes_keep_distinct_step_overrides():
+    job = {
+        "env": {"PYTHONNOUSERSITE": "1"},
+        "steps": [
+            {"name": "inherit"},
+            {"name": "same", "env": {"PYTHONNOUSERSITE": "1"}},
+            {"name": "override", "env": {"PYTHONNOUSERSITE": ""}},
+            {"uses": "action", "env": {"PYTHONPATH": "src"}},
+            {"name": "inherit again"},
+        ],
+    }
+    assert list(_wheel_probe_environments(job)) == [
+        ("inherit", {"PYTHONNOUSERSITE": "1"}),
+        ("override", {"PYTHONNOUSERSITE": ""}),
+        ("action", {"PYTHONNOUSERSITE": "1", "PYTHONPATH": "src"}),
+    ]
+
+
 def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> None:
     import json
     import subprocess
@@ -1337,12 +1596,11 @@ def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> N
         [python, "-c", probe], env=baseline, cwd=tmp_path, text=True,
     )
     assert json.loads(control) == [True, True]
-    for step in job["steps"]:
-        environment = {**baseline, **job.get("env", {}), **step.get("env", {})}
+    for name, overrides in _wheel_probe_environments(job):
         result = subprocess.check_output(
-            [python, "-c", probe], env=environment, cwd=tmp_path, text=True,
+            [python, "-c", probe], env={**baseline, **overrides}, cwd=tmp_path, text=True,
         )
-        assert json.loads(result) == [False, False], step.get("name", step.get("uses"))
+        assert json.loads(result) == [False, False], name
 
 
 def test_python_wheel_install_stops_before_dependencies_when_wheel_fails() -> None:
@@ -1374,6 +1632,54 @@ def test_python_wheel_install_stops_before_dependencies_when_wheel_fails() -> No
                 else:
                     raise AssertionError("Installation failure must stop the workflow step")
                 assert check_call.call_count == failing_call
+
+
+def test_full_wheel_dependencies_keep_platform_packages_and_propagate_failures() -> None:
+    import subprocess
+    import sys
+    from unittest.mock import call, patch
+
+    import pytest
+
+    from scripts.install_full_wheel_dependencies import main
+
+    steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
+    step = next(
+        s for s in steps
+        if s.get("name") == "Install full-suite scientific and graphics dependencies"
+    )
+    assert step["if"] == "inputs.test_mode == 'full'"
+    assert step["run"] == "python scripts/install_full_wheel_dependencies.py"
+    assert not step.get("continue-on-error")
+    apt = [
+        call(["sudo", "apt-get", "update"]),
+        call([
+            "sudo", "apt-get", "install", "-y",
+            "fonts-dejavu-core", "libvulkan1", "mesa-vulkan-drivers",
+        ]),
+    ]
+    for platform in ("linux", "win32", "darwin"):
+        packages = ["scipy", "shapely"] + (["tzdata"] if platform == "win32" else [])
+        for status in (0, 17):
+            with (
+                patch.object(sys, "platform", platform),
+                patch("subprocess.Popen") as pip,
+                patch("subprocess.check_call") as run,
+            ):
+                pip.return_value.__enter__.return_value.wait.return_value = status
+                assert main() == status
+                pip.assert_called_once_with([sys.executable, "-m", "pip", "install", *packages])
+                assert run.call_args_list == (apt if platform == "linux" else [])
+
+    with (
+        patch.object(sys, "platform", "linux"),
+        patch("subprocess.Popen") as pip,
+        patch("subprocess.check_call") as run,
+    ):
+        run.side_effect = subprocess.CalledProcessError(42, "apt-get")
+        with pytest.raises(subprocess.CalledProcessError):
+            main()
+        pip.return_value.__exit__.assert_called_once()
 
 
 def test_gpu_scope_requires_the_rerun_admission() -> None:

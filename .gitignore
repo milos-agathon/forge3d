@@ -443,6 +443,7 @@ tests/test_*examples*.py
 !tests/test_splat_fused_map_example.py
 .superpowers/
 scripts/*
+!scripts/pre_commit_clippy.py
 !scripts/aether_acceptance_evidence.py
 !scripts/summarize_m06_evidence.py
 !scripts/check_anamnesis_portability.py
@@ -455,6 +456,7 @@ scripts/*
 !scripts/write_orbis_evidence.py
 !scripts/helios_evidence_report.py
 !scripts/run_nvidia_visual_acceptance.py
+!scripts/run_isolated_rust_checks.py
 !scripts/run_nvidia_determinism_acceptance.py
 !scripts/run_browser_probe.py
 !scripts/windows_native_diagnosis.py
@@ -496,11 +498,13 @@ landuse/landuse/glad_cropland_2019.tif
 !scripts/nephele_acceptance.py
 !scripts/release_timing.py
 !scripts/ci_isolated_python.py
+!scripts/install_full_wheel_dependencies.py
 !scripts/check_contract_migration.py
 !scripts/gpu_reservation.py
 !scripts/release_bundle.py
 !scripts/release.py
 !scripts/runner_readiness.py
+!scripts/watch_ci.py
 !scripts/runner_recovery.ps1
 !scripts/ci_memory_trace.py
 !scripts/release_drift_check.py

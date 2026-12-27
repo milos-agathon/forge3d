@@ -299,10 +299,6 @@ fn record_committed_selection(
                 )
             })
         });
-    let placed_keys: Vec<(u64, u32)> = placed_boxes
-        .iter()
-        .map(|(label_id, candidate_index, _, _)| (*label_id, *candidate_index))
-        .collect();
     let mut records = Vec::new();
     let mut sorted_groups: Vec<(usize, &LabelGroup)> = groups.iter().enumerate().collect();
     sorted_groups.sort_by_key(|(_, group)| group.label_id);
@@ -310,11 +306,13 @@ fn record_committed_selection(
         match selection[group_pos] {
             Some(pos) => {
                 let chosen = &group.candidates[pos];
+                // Both the greedy incumbent and search reject a pair of winners
+                // with this same symmetric conflict test and margin. A conflict
+                // from another label must therefore be an unchosen candidate.
                 let displaced_candidates: Vec<&SolverCandidate> =
                     crate::util::filter_collect(ordered.iter(), |other| {
                         other.visible
                             && other.label_id != group.label_id
-                            && !placed_keys.contains(&(other.label_id, other.candidate_index))
                             && boxes_conflict_q(&chosen.bounds_q, &other.bounds_q, margin_q)
                     });
                 let mut displaced: Vec<(u64, u32, i128)> = Vec::new();
@@ -1195,6 +1193,38 @@ mod tests {
         let (priority_lost, blocking) = dropped.expect("label 2 dropped");
         assert!(priority_lost);
         assert_eq!(blocking, vec![(1u64, 0u32, 80i128 * 160i128)]);
+    }
+
+    #[test]
+    fn rationale_keeps_conflicting_alternatives_of_placed_labels() {
+        let candidates = [
+            cand(7, 3, [0.0, 0.0, 10.0, 10.0], 9.0),
+            // This alternative touches the first box's margin but has zero area overlap.
+            cand(11, 0, [11.0, 0.0, 21.0, 10.0], 5.0),
+            cand(11, 1, [12.0, 0.0, 22.0, 10.0], 4.0),
+        ];
+        for node_budget in [Some(0), None] {
+            let config = DeclutterConfig {
+                margin: 1.0,
+                node_budget,
+                ..config()
+            };
+            let outcome = solve(&candidates, &config);
+            assert_eq!(outcome.placements, vec![(7, 3), (11, 1)]);
+            let displaced: Vec<_> = outcome
+                .rationale
+                .iter()
+                .filter_map(|record| match record {
+                    RationaleRecord::Placed {
+                        label_id,
+                        displaced,
+                        ..
+                    } => Some((*label_id, displaced.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(displaced, vec![(7, vec![(11, 0, 0)]), (11, vec![])]);
+        }
     }
 
     #[test]

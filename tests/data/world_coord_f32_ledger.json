@@ -2063,6 +2063,305 @@
     "source_commit": "f7581b9c08a351d3db2f7d28cf2b3285d7d80fd2",
     "review": "Main PR #216 changes the adjacent light_view matrix packing from to_cols_array_2d() to to_cols_array(). All 1836 narrowing operations and operands are unchanged. Reversing this exact single statement-context replacement restores the prior frozen digest; every historical ledger record is preserved."
   },
+  "raster_postfx": {
+    "raster_parent": "terrain_shadow_relief_lut",
+    "review": "The row-pair blend and ring filter move conversions of RGBA8 components, row indices and bounded tap offsets. The reference tests repeat pixel, row and offset conversions. The inventory includes both production and test files.",
+    "result_count": 1967,
+    "result_digest": "61c89a4748a15c5f559e541e575cd081cc58791820fc615e2cf9af1203162060",
+    "files": {
+      "src/scene/postfx_cpu.rs": {
+        "base": [
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            1,
+            "let step_factor = (settings.ray_steps as f32 / 96.0).clamp(0.2, 1.0)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            2,
+            "let r = px[0] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            3,
+            "let g = px[1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            4,
+            "let b = px[2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            1,
+            "let h1 = height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            2,
+            "let y_norm = y as f32 / h1"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            3,
+            "let cr = source[idx] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            4,
+            "let cg = source[idx + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            5,
+            "let cb = source[idx + 2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            6,
+            "let rr = source[ridx] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            7,
+            "let rg = source[ridx + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            8,
+            "let rb = source[ridx + 2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            1,
+            "let r = source[p] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            2,
+            "let g = source[p + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            3,
+            "let bl = source[p + 2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            4,
+            "let w = 1.0 / (1.0 + dx.unsigned_abs() as f32)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            5,
+            "let w = 1.0 / (1.0 + dy.unsigned_abs() as f32)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            6,
+            "let r = source[p] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            7,
+            "let g = source[p + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            8,
+            "let bl = source[p + 2] as f32 / 255.0"
+          ]
+        ],
+        "result": [
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            1,
+            "let step_factor = (settings.ray_steps as f32 / 96.0).clamp(0.2, 1.0)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            2,
+            "let r = px[0] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            3,
+            "let g = px[1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            4,
+            "let b = px[2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            1,
+            "let h1 = height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            2,
+            "let edge_weight = (y as f32 / h1).powf(1.0 + edge_fade * 2.0)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            3,
+            "} let a = original as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            4,
+            "let b = reflected as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            1,
+            "let weights: Vec<f32> = (0..=2 * radius) .map(|tap| 1.0 / (1.0 + tap.abs_diff(radius) as f32)) .collect()"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            2,
+            "let value = *channel as f32 / 255.0 + blur / weight_sum * strength"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let r = px[0] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let g = px[1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "<module>",
+            "as_f32",
+            3,
+            "let b = px[2] as f32 / 255.0"
+          ]
+        ]
+      },
+      "src/scene/postfx_cpu/tests.rs": {
+        "base": [],
+        "result": [
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reference_bloom",
+            "as_f32",
+            1,
+            "let rgb = [px[0], px[1], px[2]].map(|c| c as f32 / 255.0)"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reference_bloom",
+            "as_f32",
+            2,
+            "let weight = 1.0 / (1.0 + step.unsigned_abs() as f32)"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reference_bloom",
+            "as_f32",
+            3,
+            "let value = source[4 * i + c] as f32 / 255.0 + sample * strength"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            1,
+            "let norm = y as f32 / height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            2,
+            "let norm = y as f32 / height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            3,
+            "let value = source[i] as f32 / 255.0 * (1.0 - mix) + source[j] as f32 / 255.0 * mix * tint"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            4,
+            "let value = source[i] as f32 / 255.0 * (1.0 - mix) + source[j] as f32 / 255.0 * mix * tint"
+          ]
+        ]
+      }
+    }
+  },
   "texture_layout_stats": {
     "base_count": 1836,
     "base_digest": "3d58d0cb7decfff40b2c22299813cb565fc3ecdbed2afa1f0559a52855cfb489",
@@ -7042,6 +7341,208 @@
   },
   "review": "APPROVED by Milos for #84. The exact changes cover the viewer GeoTIFF snapshot camera, shadow grid, terrain sample lattice, vector height sampling, and camera projection. Reversing the recorded changes restores the approved AUTOCHIRON main inventory."
  },
+  "raster_msdf": {
+    "raster_parent": "terrain_shadow_relief_lut",
+    "review": "The sample row is reused across each row of the glyph atlas and the subcell test reuses each row crossing. The same integer atlas pixel coordinates, bounds and distance scales supply these conversions.",
+    "result_count": 1967,
+    "result_digest": "fbc8a339a886b9c1a6a9ab6f26e599bda84939a842fb97bd21bde77f92046e4f",
+    "files": {
+      "src/labels/msdf/atlas.rs": {
+        "base": [
+          [
+            "src/labels/msdf/atlas.rs",
+            "prepare_glyph",
+            "as_f32",
+            1,
+            "font_index, glyph_id, })? as f32 * scale"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            1,
+            "let offset_x = glyph.bounds[0].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            2,
+            "let offset_y = glyph.bounds[1].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            3,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            4,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            5,
+            "let sample = Point::new(pixel_x as f32 + 0.5, pixel_y as f32 + 0.5)"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            6,
+            "let sample = Point::new(pixel_x as f32 + 0.5, pixel_y as f32 + 0.5)"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            7,
+            "} } let corrections = collision_mask( &contours, &edges, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            8,
+            "} } let corrections = collision_mask( &contours, &edges, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            9,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            10,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ]
+        ],
+        "result": [
+          [
+            "src/labels/msdf/atlas.rs",
+            "prepare_glyph",
+            "as_f32",
+            1,
+            "font_index, glyph_id, })? as f32 * scale"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            1,
+            "let offset_x = glyph.bounds[0].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            2,
+            "let offset_y = glyph.bounds[1].floor() - margin as f32"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            3,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            4,
+            "let contours = translated( &glyph.contours, Point::new(x as f32 - offset_x, y as f32 - offset_y), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            5,
+            "let sample_y = (y + local_y) as f32 + 0.5"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            6,
+            "let sample = Point::new(pixel_x as f32 + 0.5, sample_y)"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            7,
+            "} } let corrections = collision_mask_for_blocks( &contours, &blocks, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            8,
+            "} } let corrections = collision_mask_for_blocks( &contours, &blocks, &fields, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            9,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ],
+          [
+            "src/labels/msdf/atlas.rs",
+            "bake_prepared",
+            "as_f32",
+            10,
+            "} correct_interpolation_artifacts( &mut fields, &edges, cell_width as usize, cell_height as usize, Point::new(x as f32, y as f32), )"
+          ]
+        ]
+      },
+      "src/labels/msdf/distance.rs": {
+        "base": [
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let sample = Point::new( origin.x + x as f32 + 0.5 + fx, origin.y + y as f32 + 0.5 + fy, )"
+          ],
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let sample = Point::new( origin.x + x as f32 + 0.5 + fx, origin.y + y as f32 + 0.5 + fy, )"
+          ]
+        ],
+        "result": [
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let rows = SUBCELL_SAMPLES.map(|fy| Scanline::new(contours, origin.y + y as f32 + 0.5 + fy))"
+          ],
+          [
+            "src/labels/msdf/distance.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "sample_clashes(blocks, row, origin.x + x as f32 + 0.5 + fx, reconstructed)"
+          ]
+        ]
+      }
+    }
+  },
   "littera_delivery": {
     "raw_base_count": 1942,
     "raw_base_digest": "9edcc6da84f3a5570286e2d44cd3efd8324c5be35ce7822f61f744d858796b09",
@@ -7474,6 +7975,9 @@
     "base_revision": "6c5d038d79ff265a29f6a481b6cdc0ae991c9f36",
     "review": "Five existing AETHER sample and pixel conversions moved into the generation-checked dispatch method. Rust lifetime syntax hid 22 unchanged sensor-rectangle conversions from the historical lexer. All 84 Rust renderer and 14 Python binding sites match the parent under the lifetime-aware scanner.",
     "lifetime_aware_files": [
+      "src/labels/msdf/atlas.rs",
+      "src/labels/msdf/bounds.rs",
+      "src/labels/msdf/distance.rs",
       "src/path_tracing/hybrid_compute/render_terrain.rs",
       "src/py_functions/path_tracing/terrain_reference.rs"
     ],
@@ -8543,6 +9047,41 @@
             "as_f32",
             4,
             "} sample_bilinear_premultiplied( &bytes, dimensions.0, dimensions.1, (x as f32 + 0.5) / dimensions.0 as f32, (y as f32 + 0.5) / dimensions.1 as f32, 1.0, )"
+          ]
+        ]
+      }
+    }
+  },
+  "raster_coarse_ao": {
+    "raster_parent": "terrain_shadow_relief_lut",
+    "review": "The 17 by 17 footprint uses a 9 by 9 distance table indexed by absolute offsets from 0 to 8. The largest squared distance is 128. The sample count, at most 288, now converts losslessly from u16. These are neighborhood indices and counts.",
+    "result_count": 1966,
+    "result_digest": "e99437a05f4fda30b65917b570aabd582cfcfe585d6aab13fecb2e6bed7f6bd2",
+    "files": {
+      "src/terrain/renderer/resources/ao.rs": {
+        "base": [
+          [
+            "src/terrain/renderer/resources/ao.rs",
+            "compute_coarse_ao_from_heightmap",
+            "as_f32",
+            1,
+            "} let dist = ((dx * dx + dy * dy) as f32).sqrt()"
+          ],
+          [
+            "src/terrain/renderer/resources/ao.rs",
+            "compute_coarse_ao_from_heightmap",
+            "as_f32",
+            2,
+            "let avg_occlusion = occlusion / sample_count as f32"
+          ]
+        ],
+        "result": [
+          [
+            "src/terrain/renderer/resources/ao.rs",
+            "coarse_ao",
+            "as_f32",
+            1,
+            "R + 1] = std::array::from_fn(|dy| std::array::from_fn(|dx| ((dx * dx + dy * dy) as f32).sqrt()))"
           ]
         ]
       }

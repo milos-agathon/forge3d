@@ -21,9 +21,6 @@ from typing import Any
 
 import pytest
 
-# Add the python package to path
-sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
-
 from forge3d.bundle import BundleManifest, LoadedBundle, ReviewLayer, SceneState, SceneVariant
 from forge3d.viewer import (
     ViewerHandle,
@@ -930,6 +927,53 @@ def command_client(request):
 
 class TestViewerCommandTransport:
     """Both public callers exercise the same transport through its socket seam."""
+
+    def test_fragmented_reply_scans_each_byte_once_and_keeps_next_line(self, command_client):
+        from forge3d import _viewer_transport
+
+        class CountingBuffer(bytearray):
+            searched = 0
+
+            def __contains__(self, value):
+                self.searched += len(self)
+                return super().__contains__(value)
+
+            def find(self, value, start=0):
+                self.searched += len(self) - start
+                return super().find(value, start)
+
+        _, send = command_client
+        prefix = b'{"ok":true,"text":"'
+        fragments = [b"x" * 1024] * 128
+        tail = b'\xc3\xa9"}\n{"ok":true,"id":2}\n'
+        sock = _ScriptedSocket([*fragments, tail[:1], tail[1:]])
+        buffer = CountingBuffer(prefix)
+        _viewer_transport._receive_buffers[sock] = buffer
+
+        assert send(sock, {"cmd": "first"}) == {"ok": True, "text": "x" * (128 * 1024) + "é"}
+        # Bound the search work directly, independent of host timing.
+        assert buffer.searched <= len(prefix) + 128 * 1024 + len(tail)
+        assert send(sock, {"cmd": "second"}) == {"ok": True, "id": 2}
+        assert sock.recv_count == 130
+
+    def test_disconnect_after_buffered_prefix_does_not_poison_next_reply(self, command_client):
+        name, send = command_client
+        sock = _ScriptedSocket([
+            b'{"ok":true,"id":1}\n  {"ok":true,"data":"',
+            *([b"x" * 4096] * 16),
+            ConnectionResetError("lost connection"),
+            b'{"ok":true,"id":3}\n',
+        ])
+        assert send(sock, {"cmd": "first"}) == {"ok": True, "id": 1}
+        if name == "handle":
+            with pytest.raises(ConnectionResetError, match="lost connection"):
+                send(sock, {"cmd": "second"})
+        else:
+            assert send(sock, {"cmd": "second"}) == {
+                "ok": False, "error": "Receive failed: lost connection"
+            }
+        assert send(sock, {"cmd": "third"}) == {"ok": True, "id": 3}
+        assert sock.recv_count == 19
 
     def test_fragmented_utf8_reply_and_ndjson_request(self, command_client):
         _, send = command_client

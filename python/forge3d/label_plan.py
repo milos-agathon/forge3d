@@ -339,6 +339,10 @@ def _rects_intersect(left: Sequence[float] | None, right: Sequence[float] | None
     right_bounds = _rect_bounds(right)
     if left_bounds is None or right_bounds is None:
         return False
+    return _bounds_intersect(left_bounds, right_bounds)
+
+
+def _bounds_intersect(left_bounds: Sequence[float], right_bounds: Sequence[float]) -> bool:
     return (
         left_bounds[0] <= right_bounds[2]
         and left_bounds[2] >= right_bounds[0]
@@ -2315,6 +2319,71 @@ def _translate_native_rationale(
     return records
 
 
+class _PlacementIndex:
+    """Find intersecting winners in insertion order, including touching edges."""
+
+    _LINEAR_LIMIT = 16
+
+    def __init__(self) -> None:
+        self._entries: list[tuple[list[float], AcceptedLabel]] = []
+        self._buckets: dict[tuple[int, int], list[int]] = {}
+        self._oversized: list[int] = []
+
+    @staticmethod
+    def _cells(bounds: list[float]) -> list[tuple[int, int]] | None:
+        # Bound the cost even for extreme coordinates or viewport-sized boxes.
+        if not all(map(math.isfinite, bounds)):
+            return None
+        x0, y0, x1, y1 = (math.floor(value / 64) for value in bounds)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 16:
+            return None
+        return [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
+
+    def add(self, label: AcceptedLabel) -> None:
+        bounds = _rect_bounds(label.screen_bounds)
+        if bounds is None:
+            return
+        index = len(self._entries)
+        self._entries.append((bounds, label))
+        if index == self._LINEAR_LIMIT:
+            # Small winner sets are cheaper to scan. Build the buckets once
+            # when the set grows enough to benefit from the broad phase.
+            for entry_index, (entry_bounds, _) in enumerate(self._entries):
+                self._add_to_buckets(entry_index, entry_bounds)
+        elif index > self._LINEAR_LIMIT:
+            self._add_to_buckets(index, bounds)
+
+    def _add_to_buckets(self, index: int, bounds: list[float]) -> None:
+        cells = self._cells(bounds)
+        if cells is None:
+            self._oversized.append(index)
+        else:
+            for cell in cells:
+                self._buckets.setdefault(cell, []).append(index)
+
+    def intersections(self, value: Sequence[float] | None) -> Iterable[AcceptedLabel]:
+        if not self._entries:
+            return
+        bounds = _rect_bounds(value)
+        if bounds is None:
+            return
+        cells = self._cells(bounds) if len(self._entries) > self._LINEAR_LIMIT else None
+        indices: Iterable[int]
+        if cells is None:
+            indices = range(len(self._entries))
+        else:
+            # A winner may span several cells. Preserve the old linear scan's
+            # first blocker and tie order, independent of bucket traversal.
+            nearby = set(self._oversized)
+            for cell in cells:
+                nearby.update(self._buckets.get(cell, ()))
+            indices = sorted(nearby)
+        for index in indices:
+            other, label = self._entries[index]
+            if _bounds_intersect(bounds, other):
+                yield label
+
+
 def _resolve_label_placements_optimal(
     accepted: Sequence[AcceptedLabel],
     solver: Any,
@@ -2358,6 +2427,10 @@ def _resolve_label_placements_optimal(
         for index, candidate_index in sorted(placed_choices)
     ]
     winners = dict(selected)
+    blockers = _PlacementIndex()
+    if len(winners) < len(ordered):
+        for _, winner in selected:
+            blockers.add(winner)
     rejections: list[RejectedLabel] = []
     for index, label in enumerate(ordered):
         if index in winners:
@@ -2366,8 +2439,7 @@ def _resolve_label_placements_optimal(
             (candidate, winner)
             for candidate in label.candidates
             if _candidate_visible(candidate)
-            for _, winner in selected
-            if _rects_intersect(candidate.bounds, winner.screen_bounds)
+            for winner in blockers.intersections(candidate.bounds)
         )
         candidate, blocker = min(
             conflicts, key=lambda pair: _placement_priority(pair[1]), default=(label.candidate, None),
@@ -2413,15 +2485,14 @@ def _resolve_label_placements(
             continue
         visible_fallback.append(_place_candidate(label, candidate))
     winners: list[AcceptedLabel] = []
+    blockers = _PlacementIndex()
     rejections: list[RejectedLabel] = []
     records: list[dict[str, Any]] = []
     for label in sorted(visible_fallback, key=_placement_priority):
-        winner = next(
-            (placed for placed in winners if _rects_intersect(label.screen_bounds, placed.screen_bounds)),
-            None,
-        )
+        winner = next(blockers.intersections(label.screen_bounds), None)
         if winner is None:
             winners.append(label)
+            blockers.add(label)
             continue
         rejection = _placement_rejection(label, label.candidate, winner)
         rejections.append(rejection)

@@ -563,6 +563,84 @@ def _sample_mask(mask: np.ndarray, source: TerrainScatterSource, row: float, col
     return float(np.clip(bilinear_sample(mask, mask_row, mask_col), 0.0, 1.0))
 
 
+def _unfiltered_transforms(source, count, rng, filters, yaw_range, scale_range, *, grid=None):
+    """Batch placements that consume exactly four consecutive draws per instance."""
+    if (count < 64 or type(source) is not TerrainScatterSource
+            or type(filters) is not TerrainScatterFilters
+            or any(value is not None for value in vars(filters).values())):
+        return None
+    # Keep custom sampling and coordinate conversions on the public hooks.
+    if any(name in vars(source) for name in (
+        "sample_height", "sample_slope_degrees", "contract_to_pixel",
+        "pixel_to_contract", "pixel_to_contract_xz",
+    )):
+        return None
+    fields = (source.heightmap, source.slope_degrees, source._scaled_heights)
+    if any(type(field) is not np.ndarray or field.dtype != np.float32
+           or field.shape != (source.height, source.width) for field in fields):
+        return None
+    if type(yaw_range) not in (tuple, list) or len(yaw_range) != 2:
+        return None
+    if any(type(value) not in (int, float) for value in yaw_range):
+        return None
+    yaw_min, yaw_max = map(float, yaw_range)
+    if (not np.isfinite(yaw_max - yaw_min) or yaw_max < yaw_min
+            or not np.isfinite(scale_range).all()):
+        return None
+
+    max_row, max_col = source.height - 1, source.width - 1
+    if max_row < 1 or max_col < 1:
+        return None
+    if grid is None:
+        low, high = (0.0, 0.0), (max_row, max_col)
+    else:
+        side, spacing, jitter = grid
+        if not np.isfinite(2.0 * jitter):
+            return None
+        low, high = (-jitter, -jitter), (jitter, jitter)
+
+    # A missing tap may reject a candidate, changing the draw order. Restore
+    # the initial generator state before handing that case to the scalar loop.
+    initial = rng.bit_generator.state
+    transforms = np.zeros((count, 16), dtype=np.float32)
+    for first in range(0, count, 4096):
+        block = transforms[first:first + 4096]
+        a, b, yaw, scale = rng.uniform(
+            (*low, yaw_min, scale_range[0]), (*high, yaw_max, scale_range[1]),
+            size=(len(block), 4),
+        ).T
+        if grid is None:
+            row, col = a, b
+        else:
+            indices = np.arange(first, first + len(block))
+            x = np.clip((indices % side + 0.5) * spacing + a, 0.0, source.terrain_width)
+            z = np.clip((indices // side + 0.5) * spacing + b, 0.0, source.terrain_width)
+            row = (z / max(source.terrain_width, 1e-6)) * max_row
+            col = (x / max(source.terrain_width, 1e-6)) * max_col
+
+        r, c = row.astype(np.intp), col.astype(np.intp)
+        r1, c1 = np.minimum(r + 1, max_row), np.minimum(c + 1, max_col)
+        taps = ((r, c), (r, c1), (r1, c), (r1, c1))
+        if any(not np.isfinite(field[tap]).all() for field in fields for tap in taps):
+            rng.bit_generator.state = initial
+            return None
+        # Match the order of the scalar bilinear_sample operations in float64.
+        tr, tc = row - r, col - c
+        v00, v01, v10, v11 = (source._scaled_heights[tap].astype(np.float64) for tap in taps)
+        top = (1.0 - tc) * v00 + tc * v01
+        bottom = (1.0 - tc) * v10 + tc * v11
+        angle = np.deg2rad(yaw)
+        block[:, 0] = block[:, 10] = np.cos(angle) * scale
+        block[:, 2] = np.sin(angle) * scale
+        block[:, 8] = -block[:, 2]
+        block[:, 5] = scale
+        block[:, 3] = (col / max_col) * source.terrain_width
+        block[:, 7] = (1.0 - tr) * top + tr * bottom
+        block[:, 11] = (row / max_row) * source.terrain_width
+        block[:, 15] = 1.0
+    return transforms
+
+
 def seeded_random_transforms(
     source: TerrainScatterSource,
     *,
@@ -583,6 +661,11 @@ def seeded_random_transforms(
     rng = np.random.default_rng(int(seed))
     limit = int(max_attempts) if max_attempts is not None else max(count * 10, count + 1)
     _reject_if(limit <= 0, "max_attempts must be positive when provided")
+
+    if not edge_margin and limit >= count:
+        batched = _unfiltered_transforms(source, count, rng, filters, yaw_range_deg, scale_range)
+        if batched is not None:
+            return batched
 
     transforms: list[np.ndarray] = []
     attempts = 0
@@ -682,6 +765,16 @@ def _grid_transforms(
     rng = np.random.default_rng(int(seed))
     half_jitter = spacing * 0.5 * jitter
     cells = int(np.ceil(source.terrain_width / spacing))
+
+    if density_mask is None and not edge_margin:
+        # The final cell in either dimension may have its centre outside the grid.
+        side = cells - int((cells - 0.5) * spacing > source.terrain_width)
+        batched = _unfiltered_transforms(
+            source, side * side, rng, filters, yaw_range_deg, scale_range,
+            grid=(side, spacing, half_jitter),
+        )
+        if batched is not None:
+            return batched
 
     transforms: list[np.ndarray] = []
     for z_index in range(cells):

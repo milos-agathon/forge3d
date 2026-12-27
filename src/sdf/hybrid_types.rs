@@ -118,14 +118,8 @@ mod tests {
         metrics.triangle_tests = 50;
 
         let overhead = metrics.performance_overhead();
-        assert!(overhead >= 0.0, "Overhead should be non-negative");
-    }
-
-    #[test]
-    fn test_ray_creation() {
-        let ray = Ray::new(glam::Vec3::ZERO, glam::Vec3::Z, 0.001, 100.0);
-        assert_eq!(ray.origin, glam::Vec3::ZERO);
-        assert_eq!(ray.direction, glam::Vec3::Z);
+        // 500 two-unit SDF steps add 1,000 cost units to 350 mesh-only units.
+        assert!((overhead - 1_000.0 / 350.0).abs() < 1e-6);
     }
 
     #[test]

@@ -257,13 +257,23 @@ class _NativeSymbolMissing(AttributeError):
     """
 
 
+# Loading the optional Jupyter integration also initializes IPython.
+_WIDGET_EXPORTS = {"widgets", "ViewerWidget", "widgets_available"}
+
+
+def __dir__():
+    return sorted(set(globals()) | _WIDGET_EXPORTS)
+
+
 def __getattr__(name: str):
-    if name in {"anamnesis", "film_audit"}:
+    if name in {"anamnesis", "film_audit"} or name in _WIDGET_EXPORTS:
         import importlib
 
-        module = importlib.import_module(f".{name}", __name__)
-        globals()[name] = module
-        return module
+        module_name = "widgets" if name in _WIDGET_EXPORTS else name
+        module = importlib.import_module(f".{module_name}", __name__)
+        value = module if name == module_name else getattr(module, name)
+        globals()[name] = value
+        return value
     if name in _NATIVE_ONLY_EXPORTS:
         native = _get_native_module()
         if native is not None and hasattr(native, name):
@@ -393,7 +403,6 @@ from . import (
     colors,
     interactive,
     datasets,
-    widgets,
     sky,
     smoke,
     verify,
@@ -414,7 +423,6 @@ from .datasets import (
     sample_boundaries,
     sample_boundaries_path,
 )
-from .widgets import ViewerWidget, widgets_available
 from ._license import LicenseError, set_license_key
 from . import terrain_scatter
 

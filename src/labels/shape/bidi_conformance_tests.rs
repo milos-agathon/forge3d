@@ -2,15 +2,16 @@ use super::{line_levels, resolve_bidi, visual_order};
 use std::fs;
 use std::path::PathBuf;
 
-const REQUIRED: usize = 2_000;
-
 #[test]
 fn bidi_conformance_corpus() {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/unicode");
     let character_count = check_character_tests(&data.join("BidiCharacterTest.txt"));
-    let bidi_count = check_class_tests(&data.join("BidiTest.txt"));
-    assert!(character_count >= REQUIRED);
-    assert!(bidi_count >= REQUIRED);
+    let (bidi_rows, bidi_count) = check_class_tests(&data.join("BidiTest.txt"));
+    // Pin both rows and executed paragraph directions. One BidiTest row
+    // may exercise up to three paragraph levels. Update with the fixtures.
+    assert_eq!(character_count, 91_707);
+    assert_eq!(bidi_rows, 490_846);
+    assert_eq!(bidi_count, 770_241);
     println!("BidiCharacterTest.txt={character_count} BidiTest.txt={bidi_count} failures=0");
 }
 
@@ -45,10 +46,11 @@ fn check_character_tests(path: &std::path::Path) -> usize {
     count
 }
 
-fn check_class_tests(path: &std::path::Path) -> usize {
+fn check_class_tests(path: &std::path::Path) -> (usize, usize) {
     let input = fs::read_to_string(path).unwrap();
     let mut levels = "";
     let mut reorder = "";
+    let mut rows = 0;
     let mut count = 0;
     for line in input.lines() {
         if let Some(value) = line.strip_prefix("@Levels:") {
@@ -56,6 +58,7 @@ fn check_class_tests(path: &std::path::Path) -> usize {
         } else if let Some(value) = line.strip_prefix("@Reorder:") {
             reorder = value;
         } else if !line.starts_with('#') && line.contains(';') {
+            rows += 1;
             let fields: Vec<_> = line.split(';').collect();
             let text: String = fields[0].split_whitespace().map(class_character).collect();
             let bitset = u8::from_str_radix(fields[1].trim(), 16).unwrap();
@@ -67,7 +70,7 @@ fn check_class_tests(path: &std::path::Path) -> usize {
             }
         }
     }
-    count
+    (rows, count)
 }
 
 fn check_case(
@@ -83,6 +86,11 @@ fn check_case(
         assert_eq!(paragraph.paragraph_level, expected, "{source}");
     }
     let resolved = line_levels(&paragraph, 0..paragraph.levels.len());
+    assert_eq!(
+        resolved.len(),
+        expected_levels.split_whitespace().count(),
+        "{source}"
+    );
     for (actual, expected) in resolved.iter().zip(expected_levels.split_whitespace()) {
         if expected != "x" {
             assert_eq!(*actual, expected.parse::<u8>().unwrap(), "{source}");

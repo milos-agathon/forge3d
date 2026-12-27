@@ -13,8 +13,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Check label solver inputs
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.diff.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          sparse-checkout: .github/scripts/cartographer_prime_scope.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Compare the full PR diff
+        id: diff
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python .github/scripts/cartographer_prime_scope.py
+
   runner-evidence:
     name: Runner evidence (${{ matrix.config }})
+    needs: scope
+    # Only an explicit negative decision skips evidence. Manual runs always build.
+    if: needs.scope.outputs.required != 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -93,8 +117,8 @@ jobs:
 
   verify-three-runners:
     name: Verify three hosted runner configurations
-    needs: runner-evidence
-    if: always()
+    needs: [scope, runner-evidence]
+    if: always() && needs.scope.outputs.required != 'false'
     runs-on: ubuntu-latest
     env:
       CARTOGRAPHER_EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -103,6 +127,10 @@ jobs:
         if: always()
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            .github/scripts/verify_cartographer_prime_evidence.py
+            tests/golden/labels/optimal_plan_hash.json
+          sparse-checkout-cone-mode: false
 
       - name: Prove verifier is at the exact head
         if: always()

@@ -723,7 +723,7 @@ impl TerrainScene {
                 select_value!(load_depth => wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(1.0)),
             )),
         );
-        crate::core::shader_registry::record_shader_use("terrain_visbuffer_write.shader");
+        Self::record_terrain_pipeline_use(self.device.features(), "terrain_visbuffer_write.shader");
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         let draw_calls = draw_source.draw(geometry, &mut pass, draw_mode);
@@ -756,7 +756,7 @@ impl TerrainScene {
                 wgpu::LoadOp::Load,
             )),
         );
-        crate::core::shader_registry::record_shader_use("terrain_visbuffer_resolve.shader");
+        Self::record_terrain_pipeline_use(self.device.features(), "terrain_visbuffer_resolve.shader");
         pass.set_pipeline(pipeline);
         bindings.bind(&mut pass, light_bind_group);
         pass.set_bind_group(7, &resolve_bind_group, &[]);
@@ -844,11 +844,14 @@ impl TerrainScene {
                 )),
             );
 
-            crate::core::shader_registry::record_shader_use(select_value! {
-                render_targets.concordia.is_some() => "concordia.geometry.shader",
-                geometry.is_clipmap() => "terrain_pbr_pom.clipmap.shader";
-                otherwise pipeline_cache.forward_shader.label(),
-            });
+            let shader_label = if render_targets.concordia.is_some() {
+                "concordia.geometry.shader"
+            } else if geometry.is_clipmap() {
+                "terrain_pbr_pom.clipmap.shader"
+            } else {
+                pipeline_cache.forward_shader.label()
+            };
+            Self::record_terrain_pipeline_use(self.device.features(), shader_label);
             pass.set_pipeline(if let Some(frame) = render_targets.concordia.as_ref() {
                 &frame.geometry_pipeline
             } else if geometry.is_clipmap() {

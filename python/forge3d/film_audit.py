@@ -251,9 +251,14 @@ class _Preview:
     ridge: np.ndarray
 
 
-def _preview(rgba: np.ndarray, grid: _Grid) -> _Preview:
+def _preview(
+    rgba: np.ndarray, grid: _Grid, previous: _Preview | None = None
+) -> _Preview:
     if rgba.shape[:2] != grid.shape:
         raise ValueError(f"all source PNGs must have size {grid.shape[::-1]}")
+    digest = hashlib.sha256(rgba).digest()
+    if previous is not None and digest == previous.digest:
+        return previous
     rgb = rgba[..., :3]
     alpha = rgba[..., 3]
     if not np.all(alpha == 255):
@@ -270,7 +275,7 @@ def _preview(rgba: np.ndarray, grid: _Grid) -> _Preview:
     lab_luma = np.concatenate((srgb_to_lab(srgb), luminance[..., None]), axis=2)
     spectrum = np.fft.rfft2((luminance - luminance.mean()) * grid.window)
     return _Preview(
-        hashlib.sha256(rgba).digest(), rgb, lab_luma, spectrum, line_ridges(luminance)
+        digest, rgb, lab_luma, spectrum, line_ridges(luminance)
     )
 
 
@@ -412,33 +417,47 @@ def _measure(
         recent: deque[_Preview] = deque(maxlen=3)
         previous_luma: np.ndarray | None = None
         for i in range(start, stop):
-            rgba = first if i == 0 else _read(sources[i])
-            current = _preview(rgba, grid)
+            if i == 0:
+                rgba = first
+                del first
+            else:
+                rgba = _read(sources[i])
+            current = _preview(rgba, grid, recent[-1] if recent else None)
             measure = measures[i]
-            luma = (
-                current.lab_luma[..., 3]
-                if rgba.shape[:2] == grid.window.shape
-                else source_luminance(rgba)
-            )
             measure.decoded_sha256 = current.digest.hex()
-            measure.luminance = float(luma.mean())
-            measure.tile_luminance = tiled(luma)
-            if recent:
-                measure.exact_repeat = current.digest == recent[-1].digest
-                measure.pair_difference = (
-                    0.0
-                    if measure.exact_repeat
-                    else float(
+            if recent and current is recent[-1]:
+                # Every source was decoded, size-checked and hashed. The
+                # same pixels within this shot have exactly zero change.
+                measure.exact_repeat = True
+                measure.luminance = measures[i - 1].luminance
+                measure.tile_luminance = measures[i - 1].tile_luminance.copy()
+                measure.pair_difference = 0.0
+                measure.mean_absolute_luminance_change = 0.0
+                measure.tile_absolute_luminance_change = np.zeros_like(area, dtype=np.float64)
+                measure.changed_fraction = 0.0
+            else:
+                luma = (
+                    current.lab_luma[..., 3]
+                    if rgba.shape[:2] == grid.window.shape
+                    else source_luminance(rgba)
+                )
+                measure.luminance = float(luma.mean())
+                measure.tile_luminance = tiled(luma)
+                if recent:
+                    measure.exact_repeat = False
+                    measure.pair_difference = float(
                         np.abs(current.rgb - recent[-1].rgb).mean(dtype=np.float64)
                     )
-                )
-                change = np.abs(luma - previous_luma)
-                measure.mean_absolute_luminance_change = float(change.mean())
-                measure.tile_absolute_luminance_change = tiled(change)
-                measure.changed_fraction = float(
-                    np.mean(change > settings.changed_luminance)
-                )
-            previous_luma = luma
+                    change = luma - previous_luma
+                    np.abs(change, out=change)
+                    measure.mean_absolute_luminance_change = float(change.mean())
+                    measure.tile_absolute_luminance_change = tiled(change)
+                    measure.changed_fraction = float(
+                        np.mean(change > settings.changed_luminance)
+                    )
+                    del change
+                previous_luma = luma
+            del rgba
             recent.append(current)
             if len(recent) == 3:
                 center = measures[i - 1]
