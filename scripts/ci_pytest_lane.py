@@ -27,12 +27,14 @@ from _toml_compat import load_toml  # noqa: E402
 
 FAST_LANE_FILES = [
     "tests/test_aether_acceptance_evidence.py",
+    "tests/test_anamnesis_concurrency.py",
     "tests/test_nephele_acceptance.py",
     "tests/test_nephele_fixture_contracts.py",
     "tests/test_nephele_public_api.py",
     "tests/test_install_smoke.py",
     "tests/test_license.py",
     "tests/test_api_contracts.py",
+    "tests/test_bloom_effect.py",
     "tests/test_dem_audit.py",
     "tests/test_publication.py",
     "tests/test_observation_time.py",

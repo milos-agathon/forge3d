@@ -449,6 +449,64 @@ def _translate_frame_for_camera_motion(
     return top + (bottom - top) * fy
 
 
+def _vertical_delta_e(
+    previous: np.ndarray, current: np.ndarray, crop: int, dy: np.ndarray
+) -> float | None:
+    """Compare the flythrough's vertical reprojection or fixed-camera pair."""
+    # Keep the original interpolation path for nonfinite/out-of-range input,
+    # including a nonfinite neighbour just outside the crop.
+    frames = []
+    for frame in (previous, current):
+        rgb = frame[..., :3]
+        if rgb.dtype != np.uint8:
+            rgb = rgb.astype(np.float32, copy=False)
+            if not (rgb.min() >= 0 and rgb.max() <= 255):
+                return None
+        frames.append(rgb)
+    left, right = (frame[crop:-crop, crop:-crop] for frame in frames)
+    if dy.ndim or dy != 0:
+        if not np.isfinite(dy).all():
+            return None
+        # Integer x means the horizontal interpolation has zero weight.
+        # Match the general path's float32 grid and float64 interpolation.
+        # Keep the whole aligned crop for its global RGB scale, but gather
+        # and interpolate just a band of rows at a time.
+        left = np.empty(right.shape, dtype=np.float64)
+        x = np.arange(crop, previous.shape[1] - crop)
+        offsets = dy[crop:-crop, crop:-crop] if dy.ndim else dy
+        for start in range(0, len(left), 32):
+            stop = min(start + 32, len(left))
+            y = np.arange(start + crop, stop + crop, dtype=np.float32)[:, None]
+            sample_y = y + (offsets[start:stop] if dy.ndim else offsets)
+            y0 = sample_y.astype(np.intp)
+            top = frames[0][y0, x].astype(np.float64)
+            bottom = frames[0][y0 + 1, x].astype(np.float64)
+            left[start:stop] = top + (bottom - top) * (sample_y - y0)[..., None]
+    # srgb_to_lab chooses the scale from each *whole crop*. Even equal
+    # samples could differ after conversion if the two scales disagree.
+    byte_scale = left.max() > 1
+    if byte_scale != (right.max() > 1):
+        return None
+
+    maximum = 0.0
+    for start in range(0, len(left), 32):
+        a = left[start:start + 32]
+        b = right[start:start + 32]
+        changed = np.any(a != b, axis=-1)
+        if not changed.any():
+            continue
+        # Equal samples have exactly zero distance. Scale the others before
+        # conversion so a dark subset cannot be interpreted as unit RGB.
+        a = a[changed].astype(np.float64)
+        b = b[changed].astype(np.float64)
+        if byte_scale:
+            a /= 255.0
+            b /= 255.0
+        distances = delta_e_2000(srgb_to_lab(a), srgb_to_lab(b))
+        maximum = max(maximum, float(distances.max()))
+    return maximum
+
+
 def _motion_compensated_delta_e(
     previous: np.ndarray,
     current: np.ndarray,
@@ -480,6 +538,11 @@ def _motion_compensated_delta_e(
             f"motion max {max_motion} exceeds the "
             f"{crop_px}px registration crop"
         )
+
+    if sample_dx_px == 0:
+        vertical = _vertical_delta_e(previous, current, crop_px, dy)
+        if vertical is not None:
+            return vertical
 
     out_height = height - 2 * crop_px
     out_width = width - 2 * crop_px
@@ -515,17 +578,23 @@ def _motion_compensated_delta_e(
 
 
 def _box_filter_rgb(frame: np.ndarray) -> np.ndarray:
-    """Suppress isolated raster-quantization pixels, not coherent terrain pops."""
+    """Apply the separable three-sample filter with replicated edges."""
     rgb = np.asarray(frame)[..., :3].astype(np.float32)
-    height, width = rgb.shape[:2]
-    padded_x = np.pad(rgb, ((0, 0), (1, 1), (0, 0)), mode="edge")
-    horizontal = (
-        padded_x[:, :width] + padded_x[:, 1 : width + 1] + padded_x[:, 2:]
-    ) / np.float32(3.0)
-    padded_y = np.pad(horizontal, ((1, 1), (0, 0), (0, 0)), mode="edge")
-    return (
-        padded_y[:height] + padded_y[1 : height + 1] + padded_y[2:]
-    ) / np.float32(3.0)
+    if 0 in rgb.shape[:2]:
+        raise ValueError("the box filter requires non-empty spatial dimensions")
+    horizontal = np.empty_like(rgb)
+    # Reuse the input copy for the output. Add left + center, then right,
+    # including both duplicated edge samples in the original order.
+    for source, target in (
+        (rgb.swapaxes(0, 1), horizontal.swapaxes(0, 1)),
+        (horizontal, rgb),
+    ):
+        np.add(source[:-1], source[1:], out=target[1:])
+        np.add(source[0], source[0], out=target[0])
+        target[:-1] += source[1:]
+        target[-1] += source[-1]
+        target /= np.float32(3.0)
+    return rgb
 
 
 def _previous_frame_sample_dy(current_depth: np.ndarray) -> np.ndarray:
@@ -613,6 +682,50 @@ def test_fractal_dem_is_deterministic_and_inside_the_seam_budget():
             "power of two) before raising them"
         ),
     }
+
+
+def test_box_filter_matches_replicated_padding():
+    rng = np.random.default_rng(907)
+    for height, width in ((1, 1), (1, 5), (5, 1), (2, 2), (37, 46)):
+        raw = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
+        for frame in (raw, raw[:, ::-1], raw.astype(np.float32) / 255.0):
+            frame.setflags(write=False)
+            rgb = frame[..., :3].astype(np.float32)
+            x = np.pad(rgb, ((0, 0), (1, 1), (0, 0)), mode="edge")
+            horizontal = (x[:, :-2] + x[:, 1:-1] + x[:, 2:]) / np.float32(3.0)
+            y = np.pad(horizontal, ((1, 1), (0, 0), (0, 0)), mode="edge")
+            expected = (y[:-2] + y[1:-1] + y[2:]) / np.float32(3.0)
+            actual = _box_filter_rgb(frame)
+            assert actual.dtype == expected.dtype
+            assert actual.tobytes() == expected.tobytes()
+
+
+def test_vertical_and_fixed_camera_match_bilinear_reprojection(monkeypatch):
+    rng = np.random.default_rng(1904)
+    original = rng.integers(0, 256, (81, 64, 4), dtype=np.uint8)
+    noisy = rng.integers(0, 256, original.shape, dtype=np.uint8)
+    sparse = original.copy()
+    sparse[42, 16, :3] = 255
+    sparse[0, 0, :3] = 0  # Outside the crop.
+    sparse[..., 3] = 0  # Alpha is not part of this metric.
+    dark = np.zeros_like(original)
+    dark[11, 12, 0] = 255
+    changed = dark.copy()
+    changed[45, 28, 1] = 1  # Dark-only change with a bright pixel elsewhere.
+    field = rng.uniform(-1.9, 1.9, original.shape[:2]).astype(np.float32)
+    for a, b in (
+        (original, original), (original, sparse), (original, noisy),
+        (_box_filter_rgb(original), _box_filter_rgb(sparse)),
+        (original / 255., noisy / 255.), (dark, changed),
+        (dark.clip(0, 1), changed.clip(0, 1)), (changed, changed.clip(0, 1)),
+    ):
+        for dy in (0.0, 0.75, -0.5, field):
+            actual = _motion_compensated_delta_e(a, b, 0.0, dy, crop_px=4)
+            with monkeypatch.context() as patch:
+                patch.setitem(globals(), "_vertical_delta_e", lambda *args: None)
+                reference = _motion_compensated_delta_e(a, b, 0.0, dy, crop_px=4)
+            assert actual == pytest.approx(reference, abs=1e-12)
+    assert _motion_compensated_delta_e(original, sparse, 0.0, crop_px=4) > 1
 
 
 def test_motion_compensation_removes_known_shift_and_detects_fallback_flash():

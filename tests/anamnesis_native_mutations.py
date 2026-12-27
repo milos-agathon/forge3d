@@ -6,6 +6,7 @@ from dataclasses import asdict, fields, is_dataclass, replace
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import random
 import shutil
@@ -348,6 +349,30 @@ def _parameter_mutations(config, root, rng, max_dimension):
     return categories, rejected, bypasses, inventory
 
 
+def _pack_optional_store(store: Path) -> subprocess.CompletedProcess:
+    """Use the same explicit fixture tool as the out-of-core tests."""
+    prebuilt = os.environ.get("FORGE3D_TEST_VTPACK")
+    env = os.environ.copy()
+    if prebuilt is not None:
+        # A supplied path is a requirement. Never silently build a replacement.
+        command = [str(Path(prebuilt).resolve(strict=True))]
+    else:
+        command = ["cargo", "run", "--quiet", "--locked", "--release", "--bin", "forge3d-vtpack", "--"]
+        if env.get("GITHUB_ACTIONS") == "true":
+            # Match build-vtpack-fixture without changing the renderer's profile
+            # or invalidating a developer's existing release build.
+            env.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
+            env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
+            env.setdefault("CARGO_PROFILE_RELEASE_OPT_LEVEL", "1")
+    return subprocess.run([
+        *command,
+        "--procedural", "--output", str(store), "--virtual-width", "128",
+        "--virtual-height", "128", "--tile-size", "128", "--tile-border", "0",
+        "--seed", "19", "--coarse-min-mip", "0", "--detail-max-mip", "0",
+        "--detail-window-pages", "0",
+    ], cwd=Path(__file__).resolve().parents[1], env=env, check=False, capture_output=True, text=True)
+
+
 def _optional_bypass_controls(config, root, heights, mask, ibl, material):
     """Execute the two opaque/contextual optional inputs on real resources."""
     handle = f3d.atmosphere_bake_luts()
@@ -358,13 +383,7 @@ def _optional_bypass_controls(config, root, heights, mask, ibl, material):
     from forge3d.media import Medium
 
     print("ANAMNESIS optional controls: packing the real VT store", flush=True)
-    packed = subprocess.run([
-        "cargo", "run", "--quiet", "--release", "--bin", "forge3d-vtpack", "--",
-        "--procedural", "--output", str(store), "--virtual-width", "128",
-        "--virtual-height", "128", "--tile-size", "128", "--tile-border", "0",
-        "--seed", "19", "--coarse-min-mip", "0", "--detail-max-mip", "0",
-        "--detail-window-pages", "0",
-    ], cwd=Path(__file__).resolve().parents[1], check=False, capture_output=True, text=True)
+    packed = _pack_optional_store(store)
     pack_log = root / "optional-vtpack.log"
     pack_log.write_text(packed.stdout + "\n" + packed.stderr, encoding="utf-8")
     assert packed.returncode == 0, f"VT packer failed; see {pack_log}"

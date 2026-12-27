@@ -149,7 +149,7 @@ def test_dense_reopen_uses_single_read_and_keeps_trailing_bytes(tmp_path, monkey
     assert len(store._data) == path.stat().st_size
 
 
-def test_reopen_one_frame_preserves_prediction_and_skips_renderer(tmp_path, monkeypatch):
+def _seed_sequence(tmp_path, monkeypatch):
     from collections import OrderedDict
 
     calls = []
@@ -172,6 +172,11 @@ def test_reopen_one_frame_preserves_prediction_and_skips_renderer(tmp_path, monk
     assert calls == list(range(12))
     an._STORE_POOL.clear()
     calls.clear()
+    return kwargs, initial, calls
+
+
+def test_reopen_one_frame_preserves_prediction_and_skips_renderer(tmp_path, monkeypatch):
+    kwargs, initial, calls = _seed_sequence(tmp_path, monkeypatch)
     reads = _payload_reads(monkeypatch, tmp_path / an._Store.DATA)
     for _ in range(2):
         hit = an.render_sequence(**kwargs, frames=[9])
@@ -179,3 +184,44 @@ def test_reopen_one_frame_preserves_prediction_and_skips_renderer(tmp_path, monk
         assert hit.predicted_recompute == hit.observed_recompute == []
     assert not calls
     assert [length for _, length in reads] == [4096]
+
+
+def test_public_dense_sequence_reopens_payload_once(tmp_path, monkeypatch):
+    kwargs, initial, calls = _seed_sequence(tmp_path, monkeypatch)
+    path = tmp_path / an._Store.DATA
+    tracked_open = Path.open
+    opens = []
+
+    def track(file, mode="r", *args, **kwargs):
+        if file == path and mode == "rb":
+            opens.append(mode)
+        return tracked_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
+    result = an.render_sequence(**kwargs, frames=range(12))
+    assert result.frame_blobs == initial.frame_blobs
+    assert result.predicted_recompute == result.observed_recompute == []
+    assert opens == ["rb"]
+    assert calls == []
+
+
+def test_sparse_sequence_owns_verified_bytes_before_eviction(tmp_path, monkeypatch):
+    kwargs, initial, calls = _seed_sequence(tmp_path, monkeypatch)
+    prefetch = an._Store.prefetch_reads
+    evictions = []
+
+    def evict_before_prefetch(store, keys, *, subset=None):
+        assert subset and all(read is not None for read in subset.values())
+        assert not getattr(store._locking, "held", False)
+        contender = an._Store(tmp_path, 2**24, True)
+        contender.gc(0)
+        assert not contender.entries()
+        evictions.append(True)
+        return prefetch(store, keys, subset=subset)
+
+    monkeypatch.setattr(an._Store, "prefetch_reads", evict_before_prefetch)
+    result = an.render_sequence(**kwargs, frames=[9])
+    assert result.frame_blobs == [initial.frame_blobs[9]]
+    assert result.predicted_recompute == result.observed_recompute == []
+    assert evictions == [True]
+    assert calls == []

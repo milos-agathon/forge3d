@@ -5,7 +5,6 @@
     "tests/test_anamnesis_hermeticity.py::test_native_parameter_inventory_covers_optional_inputs_and_validator_domains": 8.9,
     "tests/test_atmosphere_lut_handoff.py::test_custom_bake_handle_reaches_terrain_decoder": 39.0,
     "tests/test_atmosphere_lut_handoff.py::test_handle_reaches_live_terrain_renderer": 31.2,
-    "tests/test_bidi_conformance.py::test_bidi_conformance": 92.9,
     "tests/test_boolean_overlay.py::test_one_hundred_thousand_pairs_are_valid_conservative_and_deterministic": 5.1,
     "tests/test_c01_completion_gpu.py::test_building_beauty_is_independent_of_aov_route[display]": 89.8,
     "tests/test_c01_completion_gpu.py::test_building_beauty_is_independent_of_aov_route[offline-hdr]": 119.5,

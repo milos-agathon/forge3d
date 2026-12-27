@@ -58,11 +58,7 @@ fn ensure_complete_provenance_feedback(overflow: u32) -> Result<(), String> {
 }
 
 pub(super) fn bindless_bc_supported(device: &wgpu::Device) -> bool {
-    let features = device.features();
-    features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-        && features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
-        && features
-            .contains(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
+    crate::core::capabilities::bindless_bc_atlas_supported(device.features())
 }
 
 /// A registered VT source.
@@ -1364,25 +1360,28 @@ impl TerrainMaterialVT {
                 // capacity and the per-family budgets both pick it up.
                 && runtime.residency_budget_mb == vt.residency_budget_mb
         });
-        return_if!(runtime_matches => Ok(()));
-
-        let runtime = TerrainMaterialVTRuntime::new(
-            device,
-            queue,
-            &self.sources,
-            self.source_generation,
-            layers,
-            layer,
-            family_mask,
-            layer_fallbacks,
-            material_count,
-            vt.atlas_size,
-            vt.residency_budget_mb,
-            max_mip_levels,
-            vt.use_feedback,
-        )?;
-        self.last_stats = runtime.stats;
-        self.runtime = Some(runtime);
+        if !runtime_matches {
+            let runtime = TerrainMaterialVTRuntime::new(
+                device,
+                queue,
+                &self.sources,
+                self.source_generation,
+                layers,
+                layer,
+                family_mask,
+                layer_fallbacks,
+                material_count,
+                vt.atlas_size,
+                vt.residency_budget_mb,
+                max_mip_levels,
+                vt.use_feedback,
+            )?;
+            self.last_stats = runtime.stats;
+            self.runtime = Some(runtime);
+        }
+        if categorical_levels.is_none() {
+            crate::core::capabilities::record_bindless_bc_fallbacks(device.features());
+        }
         Ok(())
     }
 }
@@ -1421,25 +1420,6 @@ impl TerrainMaterialVTRuntime {
         let pages_y0 = ceil_div(layer.virtual_size.1, layer.tile_size);
         let categorical_levels = sources.values().find_map(|source| source.categorical_levels);
         let bindless_bc = categorical_levels.is_none() && bindless_bc_supported(device.as_ref());
-        if !bindless_bc && categorical_levels.is_none() {
-            let features = device.features();
-            apply_if!(!features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) =>
-                crate::core::degradation::record_degradation(
-                    "rendering_fallback",
-                    "terrain_vt_bc_atlas",
-                    "adapter lacks TEXTURE_COMPRESSION_BC; using raw RGBA8 atlas uploads",
-                ));
-            apply_if! {
-                !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
-                    || !features.contains(
-                        wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
-                    ) => crate::core::degradation::record_degradation(
-                    "rendering_fallback",
-                    "terrain_vt_bindless_atlas",
-                    "adapter lacks descriptor indexing; using the single-atlas compatibility path",
-                ),
-            }
-        }
         reject_if! {
             bindless_bc && (!atlas_size.is_multiple_of(4) || !slot_size.is_multiple_of(4)) =>
                 "BC atlas_size and tile_size + 2*tile_border must be multiples of four".to_string(),
@@ -2938,6 +2918,68 @@ impl TerrainMaterialVT {
 #[cfg(all(test, feature = "extension-module"))]
 mod bounded_feedback_tests {
     use super::*;
+
+    #[test]
+    fn reused_material_vt_runtime_reports_atlas_fallbacks() {
+        use crate::core::degradation::{begin_degradation_capture, finish_degradation_capture};
+
+        let backends = wgpu::util::backend_bits_from_env().unwrap_or(wgpu::Backends::PRIMARY);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: crate::core::gpu::instance_flags(backends),
+            ..Default::default()
+        });
+        let (_, device, queue) = crate::core::gpu::default_test_device(&instance, None, None)
+            .expect("material VT compatibility test requires a GPU device");
+        assert!(device.features().is_empty());
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+
+        let vt = TerrainVTSettingsNative {
+            enabled: true,
+            layers: vec![VTLayerFamilyNative {
+                family: String::from("albedo"),
+                virtual_size: (32, 32),
+                tile_size: 32,
+                tile_border: 0,
+                fallback: [1.0; 4],
+            }],
+            atlas_size: 64,
+            max_mip_levels: 1,
+            use_feedback: false,
+            ..Default::default()
+        };
+        let mut material_vt = TerrainMaterialVT::new();
+        material_vt
+            .register_source(
+                0,
+                String::from("albedo"),
+                (32, 32),
+                vec![255; 32 * 32 * 4],
+                [1.0; 4],
+            )
+            .expect("register the albedo VT source");
+        let layers = TerrainMaterialVT::active_layers(&vt).expect("one active albedo layer");
+        let capture_frame = |material_vt: &mut TerrainMaterialVT| {
+            begin_degradation_capture();
+            let result = material_vt.ensure_runtime(&device, &queue, &layers, 1, &vt);
+            let degradations = finish_degradation_capture();
+            result.expect("prepare the material VT runtime");
+            degradations
+                .into_iter()
+                .filter(|entry| entry.kind == "rendering_fallback")
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+
+        let expected = ["terrain_vt_bc_atlas", "terrain_vt_bindless_atlas"];
+        assert_eq!(capture_frame(&mut material_vt), expected);
+        let runtime_id = material_vt.runtime.as_ref().unwrap().residency_owner_id;
+        assert_eq!(capture_frame(&mut material_vt), expected, "settled VT frame");
+        assert_eq!(
+            material_vt.runtime.as_ref().unwrap().residency_owner_id,
+            runtime_id
+        );
+    }
 
     /// The `vt_uniforms` allocation in `constructor.rs` must cover the struct
     /// the shader declares. It was a hand-written `96` until `config3` was

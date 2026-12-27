@@ -511,12 +511,14 @@ def test_e_validation_profiles_are_exhaustive_and_honest():
     fast_lane = set(ci_pytest_lane.fast_lane_files())
     expected_fast = {
         "tests/test_aether_acceptance_evidence.py",
+        "tests/test_anamnesis_concurrency.py",
         "tests/test_nephele_acceptance.py",
         "tests/test_nephele_fixture_contracts.py",
         "tests/test_nephele_public_api.py",
         "tests/test_install_smoke.py",
         "tests/test_license.py",
         "tests/test_api_contracts.py",
+        "tests/test_bloom_effect.py",
         "tests/test_dem_audit.py",
         "tests/test_publication.py",
         "tests/test_publication_ci.py",

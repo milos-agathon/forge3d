@@ -11,7 +11,7 @@ from forge3d.terrain_params import (
     AovSettings, DetailSettings, HeightAoSettings, PomSettings,
     ReflectionSettings, make_terrain_params_config,
 )
-from tests._terrain_runtime import _build_heightmap, _write_test_hdr, terrain_rendering_available
+from _terrain_runtime import _build_heightmap, _write_test_hdr, terrain_rendering_available
 
 
 pytestmark = pytest.mark.skipif(

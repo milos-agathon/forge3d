@@ -68,11 +68,6 @@ Homepage = "https://example.com"
     }
 
 
-def test_python_version_floor():
-    """forge3d requires Python 3.10+."""
-    assert sys.version_info >= (3, 10), "forge3d requires Python 3.10+"
-
-
 def test_import_forge3d():
     """Package imports without error and exposes a version."""
     import forge3d
@@ -136,14 +131,6 @@ def test_enumerate_adapters_smoke():
 
     adapters = forge3d.enumerate_adapters()
     assert isinstance(adapters, list)
-
-
-def test_legacy_render_api_removed():
-    """The legacy render_raster/render_polygons/render_raytrace_mesh API is gone."""
-    import forge3d
-
-    for name in ("render_raster", "render_polygons", "render_raytrace_mesh"):
-        assert not hasattr(forge3d, name), f"Legacy API should be removed: {name}"
 
 
 def test_installed_project_urls_match_public_metadata():

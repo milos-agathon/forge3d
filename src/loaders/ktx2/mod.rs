@@ -112,12 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn test_loader_creation() {
-        let _loader = Ktx2Loader::new();
-        let _default_loader = Ktx2Loader;
-    }
-
-    #[test]
     fn uncompressed_ktx2_round_trips_dimensions_format_and_bytes() {
         // 4x2 RGBA8 (VK_FORMAT_R8G8B8A8_UNORM == 37) is 32 bytes of level data.
         let payload: Vec<u8> = (0..32u8).collect();

@@ -49,38 +49,46 @@ impl Scene {
         settings: &crate::lighting::screen_space::SSRSettings,
     ) {
         return_if!(width == 0 || height == 0);
-        let source = pixels.to_vec();
         let base_mix = (settings.intensity / 8.0).clamp(0.0, 1.0) * 0.45;
         let roughness_fade = settings.roughness_fade.clamp(0.0, 1.0);
         let edge_fade = settings.edge_fade.clamp(0.0, 1.0);
         let h1 = height.saturating_sub(1).max(1) as f32;
+        let mix_at = |y: usize| {
+            let edge_weight = (y as f32 / h1).powf(1.0 + edge_fade * 2.0);
+            base_mix * edge_weight * (1.0 - roughness_fade * 0.5)
+        };
+        let blend = |original: u8, reflected: u8, mix: f32, tint: f32| {
+            if mix <= 0.0 {
+                return original;
+            }
+            let a = original as f32 / 255.0;
+            let b = reflected as f32 / 255.0;
+            ((a * (1.0 - mix) + b * mix * tint).clamp(0.0, 1.0) * 255.0) as u8
+        };
 
-        for y in 0..height {
-            let y_norm = y as f32 / h1;
-            let edge_weight = y_norm.powf(1.0 + edge_fade * 2.0);
-            let mix = base_mix * edge_weight * (1.0 - roughness_fade * 0.5);
-            continue_if!(mix <= 0.0);
-            let mirror_y = height - 1 - y;
-            for x in 0..width {
-                let idx = (y * width + x) * 4;
-                let ridx = (mirror_y * width + x) * 4;
-
-                let cr = source[idx] as f32 / 255.0;
-                let cg = source[idx + 1] as f32 / 255.0;
-                let cb = source[idx + 2] as f32 / 255.0;
-
-                let rr = source[ridx] as f32 / 255.0;
-                let rg = source[ridx + 1] as f32 / 255.0;
-                let rb = source[ridx + 2] as f32 / 255.0;
-
-                let out_r = (cr * (1.0 - mix) + rr * mix * 0.85).clamp(0.0, 1.0);
-                let out_g = (cg * (1.0 - mix) + rg * mix * 0.90).clamp(0.0, 1.0);
-                let out_b = (cb * (1.0 - mix) + rb * mix).clamp(0.0, 1.0);
-
-                pixels[idx] = (out_r * 255.0) as u8;
-                pixels[idx + 1] = (out_g * 255.0) as u8;
-                pixels[idx + 2] = (out_b * 255.0) as u8;
-                pixels[idx + 3] = source[idx + 3];
+        // Read both originals before writing either side. An odd middle row
+        // mirrors itself, but still needs the reflection tint.
+        const TINT: [f32; 3] = [0.85, 0.90, 1.0];
+        let mut rows = pixels.chunks_exact_mut(width * 4).enumerate();
+        while let Some((y, row)) = rows.next() {
+            let mix = mix_at(y);
+            if let Some((mirror_y, other)) = rows.next_back() {
+                let mirror_mix = mix_at(mirror_y);
+                continue_if!(mix <= 0.0 && mirror_mix <= 0.0);
+                for (p, q) in row.chunks_exact_mut(4).zip(other.chunks_exact_mut(4)) {
+                    for (i, tint) in TINT.into_iter().enumerate() {
+                        let a = p[i];
+                        let b = q[i];
+                        p[i] = blend(a, b, mix, tint);
+                        q[i] = blend(b, a, mirror_mix, tint);
+                    }
+                }
+            } else {
+                for px in row.chunks_exact_mut(4) {
+                    for (i, tint) in TINT.into_iter().enumerate() {
+                        px[i] = blend(px[i], px[i], mix, tint);
+                    }
+                }
             }
         }
     }
@@ -93,91 +101,95 @@ impl Scene {
     ) {
         return_if!(width == 0 || height == 0);
 
-        let count = width * height;
-        let source = pixels.to_vec();
-        let mut bright = vec![0.0_f32; count * 3];
-        let mut tmp = vec![0.0_f32; count * 3];
-        let mut blurred = vec![0.0_f32; count * 3];
-
         let threshold = config.threshold.max(0.0);
         let softness = config.softness.clamp(0.0, 1.0);
         let knee = (threshold * softness).max(1e-5);
-        for i in 0..count {
-            let p = i * 4;
-            let b = i * 3;
-            let r = source[p] as f32 / 255.0;
-            let g = source[p + 1] as f32 / 255.0;
-            let bl = source[p + 2] as f32 / 255.0;
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-            let brightness_factor = if luma < threshold - knee {
-                0.0
-            } else if luma < threshold + knee {
-                let t = ((luma - threshold + knee) / (2.0 * knee)).clamp(0.0, 1.0);
-                t * t
-            } else {
-                1.0
-            };
-            if brightness_factor > 0.0 {
-                bright[b] = r * brightness_factor;
-                bright[b + 1] = g * brightness_factor;
-                bright[b + 2] = bl * brightness_factor;
-            }
-        }
-
-        let radius = config.radius.round().clamp(1.0, 6.0) as i32;
-
-        for (y, x) in crate::util::grid_indices(0..height, 0..width) {
-            let mut sum = [0.0_f32; 3];
-            let mut wsum = 0.0_f32;
-            for dx in -radius..=radius {
-                let sx = (x as i32 + dx).clamp(0, (width - 1) as i32) as usize;
-                let w = 1.0 / (1.0 + dx.unsigned_abs() as f32);
-                let sidx = (y * width + sx) * 3;
-                sum[0] += bright[sidx] * w;
-                sum[1] += bright[sidx + 1] * w;
-                sum[2] += bright[sidx + 2] * w;
-                wsum += w;
-            }
-            let didx = (y * width + x) * 3;
-            tmp[didx] = sum[0] / wsum;
-            tmp[didx + 1] = sum[1] / wsum;
-            tmp[didx + 2] = sum[2] / wsum;
-        }
-
-        for (y, x) in crate::util::grid_indices(0..height, 0..width) {
-            let mut sum = [0.0_f32; 3];
-            let mut wsum = 0.0_f32;
-            for dy in -radius..=radius {
-                let sy = (y as i32 + dy).clamp(0, (height - 1) as i32) as usize;
-                let w = 1.0 / (1.0 + dy.unsigned_abs() as f32);
-                let sidx = (sy * width + x) * 3;
-                sum[0] += tmp[sidx] * w;
-                sum[1] += tmp[sidx + 1] * w;
-                sum[2] += tmp[sidx + 2] * w;
-                wsum += w;
-            }
-            let didx = (y * width + x) * 3;
-            blurred[didx] = sum[0] / wsum;
-            blurred[didx + 1] = sum[1] / wsum;
-            blurred[didx + 2] = sum[2] / wsum;
-        }
-
         let strength = config.strength.clamp(0.0, 4.0) * (0.2 + 0.8 * softness);
-        for i in 0..count {
-            let p = i * 4;
-            let b = i * 3;
-            let r = source[p] as f32 / 255.0;
-            let g = source[p + 1] as f32 / 255.0;
-            let bl = source[p + 2] as f32 / 255.0;
+        let radius = config.radius.round().clamp(1.0, 6.0) as usize;
+        let weights: Vec<f32> = (0..=2 * radius)
+            .map(|tap| 1.0 / (1.0 + tap.abs_diff(radius) as f32))
+            .collect();
+        let weight_sum: f32 = weights.iter().sum();
 
-            let rr = (r + blurred[b] * strength).clamp(0.0, 1.0);
-            let gg = (g + blurred[b + 1] * strength).clamp(0.0, 1.0);
-            let bb = (bl + blurred[b + 2] * strength).clamp(0.0, 1.0);
+        // A source row can be overwritten once its horizontal result is in
+        // the ring. Keep exactly the rows used by the current vertical pass.
+        let rows = height.min(weights.len());
+        let mut horizontal = vec![[0.0; 3]; width * rows];
+        let mut scratch = vec![[0.0; 3]; width + 2 * radius];
+        let stride = width * 4;
+        let mut next = 0;
+        for y in 0..height {
+            while next <= (y + radius).min(height - 1) {
+                let source = &pixels[next * stride..(next + 1) * stride];
+                for (dst, px) in scratch[radius..].iter_mut().zip(source.chunks_exact(4)) {
+                    *dst = bright_rgb(px, threshold, knee);
+                }
+                let first = scratch[radius];
+                let last = scratch[radius + width - 1];
+                scratch[..radius].fill(first);
+                scratch[radius + width..].fill(last);
 
-            pixels[p] = (rr * 255.0) as u8;
-            pixels[p + 1] = (gg * 255.0) as u8;
-            pixels[p + 2] = (bb * 255.0) as u8;
-            pixels[p + 3] = source[p + 3];
+                let slot = (next % rows) * width;
+                let row = &mut horizontal[slot..slot + width];
+                row.fill([0.0; 3]);
+                for (tap, &weight) in weights.iter().enumerate() {
+                    add_weighted_row(row, &scratch[tap..tap + width], weight);
+                }
+                for rgb in row {
+                    for channel in rgb {
+                        *channel /= weight_sum;
+                    }
+                }
+                next += 1;
+            }
+
+            // Reuse the extraction row for the vertical sum. Accumulate taps
+            // in the same order and divide after each pass to preserve bytes.
+            let sum = &mut scratch[..width];
+            sum.fill([0.0; 3]);
+            for (tap, &weight) in weights.iter().enumerate() {
+                let sy = (y + tap).saturating_sub(radius).min(height - 1);
+                let slot = (sy % rows) * width;
+                add_weighted_row(sum, &horizontal[slot..slot + width], weight);
+            }
+            let output = &mut pixels[y * stride..(y + 1) * stride];
+            for (px, rgb) in output.chunks_exact_mut(4).zip(sum) {
+                for (channel, &blur) in px.iter_mut().zip(rgb.iter()) {
+                    let value = *channel as f32 / 255.0 + blur / weight_sum * strength;
+                    *channel = (value.clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
         }
     }
 }
+
+fn bright_rgb(px: &[u8], threshold: f32, knee: f32) -> [f32; 3] {
+    let r = px[0] as f32 / 255.0;
+    let g = px[1] as f32 / 255.0;
+    let b = px[2] as f32 / 255.0;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let factor = if luma < threshold - knee {
+        0.0
+    } else if luma < threshold + knee {
+        let t = ((luma - threshold + knee) / (2.0 * knee)).clamp(0.0, 1.0);
+        t * t
+    } else {
+        1.0
+    };
+    if factor > 0.0 {
+        [r * factor, g * factor, b * factor]
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn add_weighted_row(dst: &mut [[f32; 3]], src: &[[f32; 3]], weight: f32) {
+    for (out, sample) in dst.iter_mut().zip(src) {
+        for i in 0..3 {
+            out[i] += sample[i] * weight;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

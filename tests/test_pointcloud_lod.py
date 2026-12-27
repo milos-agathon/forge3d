@@ -238,6 +238,49 @@ class TestFormatHierarchies:
             assert cls.__module__ == "forge3d.pointcloud"
 
 
+def test_equal_priorities_keep_discovery_order_without_resorting(tmp_path, monkeypatch):
+    root = OctreeKey.root()
+    keys, level = [root], [root]
+    for _ in range(3):
+        level = [key.child(i) for key in level for i in range(8)]
+        keys.extend(level)
+    path = _write_ept_hierarchy(tmp_path / "ept", {str(key): 1 for key in keys})
+    dataset = EptDataset(path)
+    comparisons = 0
+
+    class Priority(float):
+        def __neg__(self):
+            return Priority(-float(self))
+
+        def __lt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    renderer = PointCloudRenderer(point_budget=len(keys) - 3)
+    monkeypatch.setattr(renderer, "_compute_priority", lambda *_: Priority("inf"))
+    nodes = renderer.get_visible_nodes(dataset, ROOT_BOUNDS.center())
+    assert [node.key for node in nodes] == keys[:-3]
+    assert all(node.priority == float("inf") for node in nodes)
+    # A complete stable sort on every pop compares even the already ordered
+    # candidates against each other over a hundred thousand times here.
+    assert comparisons < 20 * len(keys)
+
+
+def test_unordered_priorities_keep_the_existing_stable_sort_order(tmp_path, monkeypatch):
+    counts = dict(HIERARCHY_COUNTS)
+    dataset = EptDataset(_write_ept_hierarchy(tmp_path / "ept", counts))
+    renderer = PointCloudRenderer(point_budget=150)
+    # One child refines while seven other candidates still wait in the queue.
+    priorities = iter((1, 2, 1, 3, 5, 6, 8, 4, 7, float("nan"), 10))
+    monkeypatch.setattr(renderer, "_compute_priority", lambda *_: next(priorities))
+    selected = renderer.get_visible_nodes(dataset, ROOT_BOUNDS.center())
+    assert [str(node.key) for node in selected] == [
+        "0-0-0-0", "1-1-0-1", "1-1-1-1", "1-0-0-1", "1-1-1-0",
+        "1-0-1-1", "1-0-1-0", "1-0-0-0", "1-1-0-0", "2-2-0-2", "2-3-1-3",
+    ]
+
+
 class TestOctreeKey:
     """Tests for OctreeKey."""
 
