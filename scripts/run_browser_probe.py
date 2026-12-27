@@ -100,11 +100,10 @@ def run_browser_probe(timeout_s: int = 60, probe_source: Path | None = None) -> 
         proc = None
         try:
             url = f"http://127.0.0.1:{port}/index.html"
-            # Try SwiftShader first: it is the only adapter guaranteed present
-            # on GPU-less hosted runners, and the whole point of the leg is
-            # that pinned arithmetic gives identical bits even on software.
-            # If this Chrome lacks SwiftShader, retry with the default
-            # (hardware) adapter so local machines can still run the leg.
+            # Select SwiftShader for both Vulkan and ANGLE on GPU-less hosted
+            # runners. Newer headless Chrome builds require explicit opt-in
+            # before loading the bundled software driver. Keep the default
+            # adapter as a second attempt for local machines.
             base = [
                 chrome,
                 "--headless=new",
@@ -115,7 +114,12 @@ def run_browser_probe(timeout_s: int = 60, probe_source: Path | None = None) -> 
             ]
             deadline = time.time() + timeout_s
             for extra in (
-                ["--use-webgpu-adapter=swiftshader", "--use-angle=vulkan"],
+                [
+                    "--use-webgpu-adapter=swiftshader",
+                    "--use-vulkan=swiftshader",
+                    "--use-angle=swiftshader",
+                    "--enable-unsafe-swiftshader",
+                ],
                 [],
             ):
                 received.clear()
