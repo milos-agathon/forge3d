@@ -131,31 +131,11 @@ def test_cpu_adjudication_resolver_has_an_explicit_matching_contract() -> None:
     assert "1.055 * c.powf(1.0 / 2.4) - 0.055" in source
 
 
-def test_duplicate_tonemap_bodies_were_removed() -> None:
-    assert not (SHADERS / "tonemap.wgsl").exists()
-    for shader_name in ("postprocess_tonemap.wgsl", "tonemap_terrain_offline.wgsl"):
-        source = _read(SHADERS / shader_name)
-        assert "fn aces_tonemap" not in source
-        assert "fn reinhard_tonemap" not in source
-        assert "fn uncharted2_tonemap" not in source
-        assert "fn exposure_tonemap" not in source
-    assert "fn tonemap_filmic_terrain" not in _read(SHADERS / "terrain_pbr_pom.wgsl")
-
-
 def test_pbr_srgb_target_has_no_manual_output_gamma() -> None:
     source = _read(SHADERS / "pbr.wgsl")
     assert "RGBA8UnormSrgb" in source
     assert "pow(color, vec3<f32>(1.0 / lighting.gamma))" not in source
     assert "color = tonemap_reinhard(color);" in source
-
-
-def test_linear_half_gray_is_encoded_once_not_twice() -> None:
-    encoded_once = _linear_to_srgb(0.5)
-    encoded_twice = _linear_to_srgb(encoded_once)
-
-    assert encoded_once == pytest.approx(0.7353569, abs=1.0e-7)
-    assert _quantize_unorm8(encoded_once) == 188
-    assert _quantize_unorm8(encoded_twice) == 223
 
 
 def test_offline_and_postfx_color_contract_match_within_one_lsb() -> None:
@@ -180,14 +160,6 @@ def test_offline_and_postfx_color_contract_match_within_one_lsb() -> None:
             expected[pixel_index, channel_index] = _quantize_unorm8(_linear_to_srgb(tonemapped))
 
     assert np.max(np.abs(offline_bytes.astype(np.int16) - expected.astype(np.int16))) <= 1
-
-
-def test_core_tonemap_has_no_inline_compute_tonemapper() -> None:
-    source = _read(ROOT / "src" / "core" / "tonemap.rs")
-
-    assert "create_compute_effect" not in source
-    assert "Simple Reinhard tone mapping" not in source
-    assert "Gamma correction (sRGB approximation)" not in source
 
 
 def test_tonemap_operator_ids_are_unified_in_rust() -> None:

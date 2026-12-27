@@ -7,51 +7,13 @@ Verifies that:
 3. The velocity shader implements reprojection, encoding, and clamping
 """
 
-import pytest
 from pathlib import Path
-import tempfile
 
-# Skip if forge3d not built
-pytest.importorskip("forge3d")
-
-
-class TestMotionVectorsInfrastructure:
-    """Test P1.1 motion vector infrastructure exists."""
-
-    def test_gbuffer_has_velocity_format(self):
-        """Verify GBufferConfig includes velocity_format field."""
-        import forge3d
-        # Check that the module loads without error - the velocity texture
-        # is created internally in Rust, we verify via successful render
-        assert hasattr(forge3d, 'render_terrain') or hasattr(forge3d, 'Scene')
-
-    def test_camera_params_struct_size(self):
-        """Verify CameraParams has correct size with prev_view_proj_matrix.
-        
-        Expected layout (per AGENTS.md rule 25):
-        - view_matrix: 64 bytes (mat4x4)
-        - inv_view_matrix: 64 bytes
-        - proj_matrix: 64 bytes
-        - inv_proj_matrix: 64 bytes
-        - prev_view_proj_matrix: 64 bytes (NEW in P1.1)
-        - camera_pos: 12 bytes (vec3)
-        - frame_index: 4 bytes (u32)
-        Total: 336 bytes
-        """
-        # This is verified at compile time in Rust via bytemuck derive
-        # The test passes if the module compiles successfully
-        import forge3d
-        assert forge3d is not None
+import pytest
 
 
 class TestMotionVectorsBehavior:
-    """Test motion vector computation behavior."""
-
-    @pytest.fixture
-    def temp_output_dir(self):
-        """Create a temporary directory for test outputs."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    """Check motion vector shader and renderer wiring."""
 
     def test_velocity_shader_exists(self):
         """Verify velocity.wgsl shader file exists."""

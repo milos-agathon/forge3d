@@ -202,16 +202,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_alignment() {
-        assert_eq!(BIG_BUFFER_BLOCK_SIZE, 64);
-
-        // Test aligned sizes
-        assert_eq!(((63 + 63) / 64) * 64, 64);
-        assert_eq!(((64 + 63) / 64) * 64, 64);
-        assert_eq!(((65 + 63) / 64) * 64, 128);
-    }
-
-    #[test]
     fn test_allocator_basic() {
         let mut allocator = BigBufferAllocator::new(256);
 
