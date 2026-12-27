@@ -2063,6 +2063,305 @@
     "source_commit": "f7581b9c08a351d3db2f7d28cf2b3285d7d80fd2",
     "review": "Main PR #216 changes the adjacent light_view matrix packing from to_cols_array_2d() to to_cols_array(). All 1836 narrowing operations and operands are unchanged. Reversing this exact single statement-context replacement restores the prior frozen digest; every historical ledger record is preserved."
   },
+  "raster_postfx": {
+    "raster_parent": "terrain_shadow_relief_lut",
+    "review": "The row-pair blend and ring filter move conversions of RGBA8 components, row indices and bounded tap offsets. The reference tests repeat pixel, row and offset conversions. The inventory includes both production and test files.",
+    "result_count": 1967,
+    "result_digest": "61c89a4748a15c5f559e541e575cd081cc58791820fc615e2cf9af1203162060",
+    "files": {
+      "src/scene/postfx_cpu.rs": {
+        "base": [
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            1,
+            "let step_factor = (settings.ray_steps as f32 / 96.0).clamp(0.2, 1.0)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            2,
+            "let r = px[0] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            3,
+            "let g = px[1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            4,
+            "let b = px[2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            1,
+            "let h1 = height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            2,
+            "let y_norm = y as f32 / h1"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            3,
+            "let cr = source[idx] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            4,
+            "let cg = source[idx + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            5,
+            "let cb = source[idx + 2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            6,
+            "let rr = source[ridx] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            7,
+            "let rg = source[ridx + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            8,
+            "let rb = source[ridx + 2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            1,
+            "let r = source[p] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            2,
+            "let g = source[p + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            3,
+            "let bl = source[p + 2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            4,
+            "let w = 1.0 / (1.0 + dx.unsigned_abs() as f32)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            5,
+            "let w = 1.0 / (1.0 + dy.unsigned_abs() as f32)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            6,
+            "let r = source[p] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            7,
+            "let g = source[p + 1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            8,
+            "let bl = source[p + 2] as f32 / 255.0"
+          ]
+        ],
+        "result": [
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            1,
+            "let step_factor = (settings.ray_steps as f32 / 96.0).clamp(0.2, 1.0)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            2,
+            "let r = px[0] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            3,
+            "let g = px[1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssgi_cpu",
+            "as_f32",
+            4,
+            "let b = px[2] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            1,
+            "let h1 = height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            2,
+            "let edge_weight = (y as f32 / h1).powf(1.0 + edge_fade * 2.0)"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            3,
+            "} let a = original as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_ssr_cpu",
+            "as_f32",
+            4,
+            "let b = reflected as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            1,
+            "let weights: Vec<f32> = (0..=2 * radius) .map(|tap| 1.0 / (1.0 + tap.abs_diff(radius) as f32)) .collect()"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "apply_bloom_cpu",
+            "as_f32",
+            2,
+            "let value = *channel as f32 / 255.0 + blur / weight_sum * strength"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let r = px[0] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let g = px[1] as f32 / 255.0"
+          ],
+          [
+            "src/scene/postfx_cpu.rs",
+            "<module>",
+            "as_f32",
+            3,
+            "let b = px[2] as f32 / 255.0"
+          ]
+        ]
+      },
+      "src/scene/postfx_cpu/tests.rs": {
+        "base": [],
+        "result": [
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reference_bloom",
+            "as_f32",
+            1,
+            "let rgb = [px[0], px[1], px[2]].map(|c| c as f32 / 255.0)"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reference_bloom",
+            "as_f32",
+            2,
+            "let weight = 1.0 / (1.0 + step.unsigned_abs() as f32)"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reference_bloom",
+            "as_f32",
+            3,
+            "let value = source[4 * i + c] as f32 / 255.0 + sample * strength"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            1,
+            "let norm = y as f32 / height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            2,
+            "let norm = y as f32 / height.saturating_sub(1).max(1) as f32"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            3,
+            "let value = source[i] as f32 / 255.0 * (1.0 - mix) + source[j] as f32 / 255.0 * mix * tint"
+          ],
+          [
+            "src/scene/postfx_cpu/tests.rs",
+            "reflection_matches_immutable_source_including_odd_middle_row",
+            "as_f32",
+            4,
+            "let value = source[i] as f32 / 255.0 * (1.0 - mix) + source[j] as f32 / 255.0 * mix * tint"
+          ]
+        ]
+      }
+    }
+  },
   "texture_layout_stats": {
     "base_count": 1836,
     "base_digest": "3d58d0cb7decfff40b2c22299813cb565fc3ecdbed2afa1f0559a52855cfb489",
