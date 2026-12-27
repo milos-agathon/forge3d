@@ -187,9 +187,11 @@ jobs:
           (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
           apt_pid=$!
           if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
+            # Install pip and the test dependencies in one pass. Python
+            # compiles modules to bytecode as the tests import them.
+            python -m venv --without-pip .venv
+            python -m pip --python .venv install --no-compile -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
             echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
           fi
           wait "$apt_pid"
       - name: Check formatting and routine Rust contracts
@@ -783,6 +785,21 @@ jobs:
       - name: Run cargo check (system PROJ feature)
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --workspace --features proj
+
+      - name: Run reprojection tests (system PROJ feature)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/proj-reprojection-tests.log"
+          cargo test --locked --lib --features proj geo::reproject::tests:: \
+            -- --format=pretty --color never | tee "$log"
+          # Cargo can succeed when a test is missing, filtered out, or ignored.
+          for test_name in test_parse_epsg_code test_reproject_wgs84_to_utm test_roundtrip; do
+            if ! grep -Fxq "test geo::reproject::tests::$test_name ... ok" "$log"; then
+              echo "::error::Expected a passing PROJ reprojection test: $test_name"
+              exit 1
+            fi
+          done
 
       - name: Run cargo test (skip GPU-dependent tests)
         # Optimize the CPU-heavy checks in forge3d only. Dependencies stay at

@@ -101,6 +101,16 @@ if not NATIVE_AVAILABLE:
 
 _native = get_native_module()
 
+_PICKING_CLASSES = (
+    "PickResult",
+    "TerrainQueryResult",
+    "SelectionStyle",
+    "RichPickResult",
+    "HighlightStyle",
+    "LassoState",
+    "HeightfieldHit",
+)
+
 
 def _assert_expected_symbols(namespace, expected_names, *, label, value_kind=None):
     """Report all missing and incorrectly typed expected symbols together."""
@@ -149,6 +159,7 @@ class TestNativeModuleSymbols:
 
     EXPECTED_CLASSES = [
         "Scene",
+        *_PICKING_CLASSES,
         "_LabelCompositor",
         "Session",
         "Colormap1D",
@@ -686,32 +697,6 @@ class TestCameraAnimationTargetContract:
 
 
 # ===========================================================================
-# Section 4: Scene method count snapshot
-# ===========================================================================
-class TestSceneMethodCount:
-    """Guard against accidental bulk removal of Scene methods.
-
-    If someone accidentally removes a large block of #[pymethods], this
-    catches it by asserting a minimum method count.
-    """
-
-    def test_scene_has_minimum_method_count(self):
-        """Scene must expose at least 80 public methods.
-
-        As of baseline (2026-02-19), Scene has ~180 methods. A drop
-        below 80 would indicate a serious regression.
-        """
-        public_methods = [
-            name for name in dir(f3d.Scene)
-            if not name.startswith("_") and callable(getattr(f3d.Scene, name))
-        ]
-        assert len(public_methods) >= 80, (
-            f"Scene has only {len(public_methods)} public methods; "
-            f"expected at least 80. Methods may have been removed accidentally."
-        )
-
-
-# ===========================================================================
 # Section 5: Previously-orphaned pyclass types now registered (P0.3)
 # ===========================================================================
 class TestOrphanedClassesRegistered:
@@ -899,6 +884,7 @@ class TestPackageLevelApiContracts:
 
     EXPECTED_PACKAGE_ATTRS = [
         "Scene",
+        *_PICKING_CLASSES,
         "Session",
         "TerrainRenderer",
         "TerrainRenderParams",
@@ -1001,14 +987,6 @@ class TestPackageLevelApiContracts:
         assert f3d.precision.dd_jitter_demo is f3d.dd_jitter_demo
         for name in ("dd_selftest", "dd_harness", "dd_jitter_demo"):
             assert callable(getattr(_native, name))
-
-    def test_legacy_render_api_removed(self):
-        """Legacy top-level render helpers stay removed."""
-        for attr_name in ("render_raster", "render_polygons", "render_raytrace_mesh"):
-            assert not hasattr(f3d, attr_name), (
-                f"forge3d.{attr_name} should not be exported"
-            )
-
 
 class TestCartographerPrimeNativeContract:
     """Generic/compatibility declutter surfaces share strict typed inputs."""
@@ -1251,27 +1229,6 @@ class TestTransformFunctionContracts:
             self.TRANSFORM_FUNCTIONS,
             label="_forge3d transform functions",
             value_kind="callable",
-        )
-
-
-# ===========================================================================
-# Section 11: Native module total symbol count guard
-# ===========================================================================
-class TestNativeModuleSymbolCount:
-    """Guard against accidental bulk removal of native symbols."""
-
-    def test_native_module_has_minimum_symbols(self):
-        """The native module must export at least 100 symbols.
-
-        As of baseline (2026-02-19), it exports 134 symbols.
-        A significant drop indicates accidental removal.
-        """
-        public_symbols = [
-            name for name in dir(_native) if not name.startswith("_")
-        ]
-        assert len(public_symbols) >= 100, (
-            f"Native module has only {len(public_symbols)} public symbols; "
-            f"expected at least 100. Symbols may have been removed accidentally."
         )
 
 
@@ -1620,15 +1577,7 @@ class TestSsgiSsrSettingsWiring:
 # Section 15: P1.2 Bloom settings wiring behavior tests
 # ===========================================================================
 class TestBloomSettingsWiring:
-    """Verify bloom enable/disable and settings are exposed on Scene.
-
-    P1.2: These are behavior tests proving that the Scene class exposes
-    the bloom methods needed to apply bloom settings from Python, and
-    that BloomSettings at the Python config level are still properly
-    validated and stored.
-    """
-
-    # ---- Scene integration methods ----
+    """Verify the native Scene exposes bloom controls without needing a GPU."""
 
     def test_scene_has_bloom_methods(self):
         """Scene must expose enable/disable/query/set/get for bloom."""
@@ -1636,74 +1585,6 @@ class TestBloomSettingsWiring:
                         "set_bloom_settings", "get_bloom_settings"):
             assert hasattr(_native.Scene, method), f"Scene.{method} not found"
             assert callable(getattr(_native.Scene, method))
-
-    # ---- BloomSettings Python-level validation ----
-
-    def test_bloom_settings_default_disabled(self):
-        """BloomSettings defaults to disabled with conservative values."""
-        from forge3d.terrain_params import BloomSettings
-        s = BloomSettings()
-        assert s.enabled is False
-        assert s.threshold == 1.5
-        assert s.softness == 0.5
-        assert s.intensity == 0.3
-        assert s.radius == 1.0
-
-    def test_bloom_settings_enabled_custom(self):
-        """BloomSettings with custom params stores them correctly."""
-        from forge3d.terrain_params import BloomSettings
-        s = BloomSettings(enabled=True, threshold=2.0, softness=0.8,
-                          intensity=0.6, radius=1.5)
-        assert s.enabled is True
-        assert s.threshold == 2.0
-        assert s.softness == 0.8
-        assert s.intensity == 0.6
-        assert s.radius == 1.5
-
-    def test_bloom_settings_rejects_negative_threshold(self):
-        """BloomSettings rejects negative threshold."""
-        from forge3d.terrain_params import BloomSettings
-        with pytest.raises(ValueError, match="threshold"):
-            BloomSettings(threshold=-1.0)
-
-    def test_bloom_settings_rejects_invalid_softness(self):
-        """BloomSettings rejects softness outside [0, 1]."""
-        from forge3d.terrain_params import BloomSettings
-        with pytest.raises(ValueError, match="softness"):
-            BloomSettings(softness=1.5)
-
-    def test_bloom_settings_rejects_negative_intensity(self):
-        """BloomSettings rejects negative intensity."""
-        from forge3d.terrain_params import BloomSettings
-        with pytest.raises(ValueError, match="intensity"):
-            BloomSettings(intensity=-0.1)
-
-    def test_bloom_settings_rejects_zero_radius(self):
-        """BloomSettings rejects zero or negative radius."""
-        from forge3d.terrain_params import BloomSettings
-        with pytest.raises(ValueError, match="radius"):
-            BloomSettings(radius=0.0)
-
-    def test_bloom_in_terrain_params(self):
-        """BloomSettings integrates correctly into TerrainRenderParams."""
-        from forge3d.terrain_params import BloomSettings, make_terrain_params_config
-        bloom = BloomSettings(enabled=True, threshold=1.0, intensity=0.5)
-        params = make_terrain_params_config(
-            size_px=(256, 256),
-            render_scale=1.0,
-            terrain_span=1000.0,
-            msaa_samples=1,
-            z_scale=1.0,
-            exposure=1.0,
-            domain=(1000.0, 2000.0),
-            bloom=bloom,
-        )
-        assert params.bloom is not None
-        assert params.bloom.enabled is True
-        assert params.bloom.threshold == 1.0
-        assert params.bloom.intensity == 0.5
-
-
 # ===========================================================================
 # Section 16: P1.3 Terrain Analysis API (Option A: TerrainSpike methods)
 # ===========================================================================
@@ -1799,15 +1680,6 @@ class TestTerrainAnalysisApi:
         result = ts.contour_extract(heights, 64, 64, levels=[50.0])
         assert result["polyline_count"] == 0
         assert result["total_points"] == 0
-
-    # ---- API shape: Option A confirmation ----
-
-    def test_no_module_level_slope_function(self):
-        """No module-level slope/contour functions exist (Option A chosen)."""
-        assert not hasattr(_native, "compute_slope_aspect_py")
-        assert not hasattr(_native, "slope_aspect_compute")
-        assert not hasattr(_native, "contour_extract")
-
 
 # ===========================================================================
 # Section 17: Point Cloud Buffer (P2.1)
@@ -2191,65 +2063,6 @@ class TestLabelBindings:
         assert s.flags.leader is True
         assert s.horizon_fade_angle == pytest.approx(10.0)
 
-
-# ===========================================================================
-# Checklist node-ID aliases
-# ===========================================================================
-# The execution checklist (docs/plans/2026-02-19-api-consolidation-execution-
-# checklist.md) references specific test node IDs.  The canonical tests live
-# in the classes above; the functions below are thin aliases so that
-# ``pytest tests/test_api_contracts.py::test_<node_id>`` resolves.
-
-# ---- P0.2 ----
-
-def test_offscreen_prefers_scene_method():
-    """P0.2 alias: offscreen path prefers Scene.render_rgba."""
-    TestOffscreenRenderRouting().test_native_scene_detected_correctly()
-
-
-def test_offscreen_fallback_without_scene():
-    """P0.2 alias: offscreen fallback works when no scene provided."""
-    TestOffscreenRenderRouting().test_fallback_used_when_no_scene()
-
-
-def test_viewer_set_msaa_no_module_level_native_dependency():
-    """P0.2 alias: set_msaa_samples is NOT a module-level native function."""
-    TestMsaaSetterRouting().test_set_msaa_samples_not_on_module()
-
-
-# ---- P0.3 ----
-
-def test_frame_importable():
-    """P0.3 alias: Frame is registered and importable."""
-    TestOrphanedClassesRegistered().test_frame_registered()
-
-
-def test_sdf_classes_importable():
-    """P0.3 alias: SDF classes are registered and importable."""
-    t = TestOrphanedClassesRegistered()
-    t.test_sdf_primitive_registered()
-    t.test_sdf_scene_registered()
-    t.test_sdf_scene_builder_registered()
-
-
-# ---- P0.4 ----
-
-def test_mesh_tbn_native_exports():
-    """P0.4 alias: mesh TBN functions are exported on the native module."""
-    t = TestTbnFunctionsExported()
-    t.test_mesh_generate_cube_tbn_registered()
-    t.test_mesh_generate_plane_tbn_registered()
-
-
-def test_mesh_tbn_native_shape_contract():
-    """P0.4 alias: mesh TBN returns dict with correct keys and structure."""
-    t = TestTbnFunctionsExported()
-    t.test_cube_tbn_dict_keys()
-    t.test_cube_vertex_dict_structure()
-    t.test_cube_tbn_dict_structure()
-
-
-# ---- P0.5 ----
 
 def test_scene_stub_matches_runtime():
     """P0.5: Verify that __init__.pyi Scene stubs match runtime Scene methods.

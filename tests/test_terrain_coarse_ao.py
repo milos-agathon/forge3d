@@ -7,7 +7,7 @@ import pytest
 import forge3d as f3d
 from forge3d.diagnostics import render_certificate
 from forge3d.terrain_params import HeightAoSettings, make_terrain_params_config
-from tests._terrain_runtime import _build_heightmap, _write_test_hdr, terrain_rendering_available
+from _terrain_runtime import _build_heightmap, _write_test_hdr, terrain_rendering_available
 
 
 pytestmark = pytest.mark.skipif(
