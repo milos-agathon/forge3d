@@ -844,16 +844,14 @@ impl TerrainScene {
                 )),
             );
 
-            if render_targets.concordia.is_some() {
-                crate::core::shader_registry::record_shader_use("concordia.geometry.shader");
+            let shader_label = if render_targets.concordia.is_some() {
+                "concordia.geometry.shader"
+            } else if geometry.is_clipmap() {
+                "terrain_pbr_pom.clipmap.shader"
             } else {
-                let shader_label = if geometry.is_clipmap() {
-                    "terrain_pbr_pom.clipmap.shader"
-                } else {
-                    pipeline_cache.forward_shader.label()
-                };
-                Self::record_terrain_pipeline_use(self.device.features(), shader_label);
-            }
+                pipeline_cache.forward_shader.label()
+            };
+            Self::record_terrain_pipeline_use(self.device.features(), shader_label);
             pass.set_pipeline(if let Some(frame) = render_targets.concordia.as_ref() {
                 &frame.geometry_pipeline
             } else if geometry.is_clipmap() {

@@ -336,7 +336,7 @@ impl TerrainScene {
             crate::core::degradation::record_degradation(
                 "rendering_fallback",
                 "terrain_vt_bindless_atlas",
-                "adapter lacks descriptor indexing; using the single-atlas compatibility path",
+                "adapter lacks required BC or descriptor indexing features; using the single-atlas compatibility path",
             );
         }
         crate::core::shader_registry::record_shader_use(label);
