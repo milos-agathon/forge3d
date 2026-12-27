@@ -360,16 +360,46 @@ def _native_packed_snapshot(index, data):
 def _verify_packed_reads(snapshot, keys):
     return snapshot.verify(keys)
 
-def _preload_locked(load, root):
+
+_EAGER_PAYLOAD_LIMIT = 64 * 1024 * 1024
+
+
+def _packed_reads_are_sparse(records, keys, payload_size):
+    entries = total_bytes = 0
+    for key in keys:
+        if key not in records:
+            continue
+        record = records[key]
+        length = record.get("length") if isinstance(record, dict) else None
+        if type(length) is not int or length < 0:
+            return False
+        entries += 1
+        total_bytes += length
+        if entries > 64 or total_bytes > payload_size // 4:
+            return False
+    return True
+
+
+def _open_payload(root, signature, raw, *, defer_large, native_snapshot=True):
+    path = root / _Store.DATA
+    if defer_large and signature.data.size >= _EAGER_PAYLOAD_LIMIT:
+        # Validate accessibility without retaining a handle across operations.
+        with path.open("rb"):
+            return None, None
+    data = path.read_bytes()
+    return data, _native_packed_snapshot(raw, data) if native_snapshot else None
+
+
+def _preload_locked(load, root, **kwargs):
     # Speculation cannot create a store or surface errors before admission.
     try:
         with lock_store(root):
-            return load(root)
+            return load(root, **kwargs)
     except OSError:
         return None
 
 
-def _load_packed_snapshot(root):
+def _load_packed_snapshot(root, *, single_frame=False):
     # Read only: neither admission nor entry verification may run ahead of
     # scene validation and the independently frozen recompute prediction.
     signature = _packed_signature(root)
@@ -378,8 +408,7 @@ def _load_packed_snapshot(root):
     try:
         raw = (root / _Store.INDEX).read_bytes()
         index = json.loads(raw)
-        data = (root / _Store.DATA).read_bytes()
-        snapshot = _native_packed_snapshot(raw, data)
+        data, snapshot = _open_payload(root, signature, raw, defer_large=single_frame)
         return (signature, raw, index, data, snapshot) if signature == _packed_signature(root) else None
     except (OSError, ValueError, TypeError):
         return None
@@ -406,7 +435,7 @@ def _load_manifest_snapshot(root):
 
 
 @contextmanager
-def _preload_packed_store(root):
+def _preload_packed_store(root, *, single_frame=False):
     previous = getattr(_PACKED_PRELOADS, "pending", {})
     previous_manifests = getattr(_PACKED_PRELOADS, "manifests", {})
     pending = dict(previous)
@@ -418,7 +447,9 @@ def _preload_packed_store(root):
         # checks its signatures and refreshes synchronously if maintenance ran.
         pooled = any(os.path.abspath(store.root) == key for store in list(_STORE_POOL.values()))
         if key not in pending and not pooled:
-            started = _signature_executor().submit(_preload_locked, _load_packed_snapshot, Path(root))
+            started = _signature_executor().submit(
+                _preload_locked, _load_packed_snapshot, Path(root), single_frame=single_frame
+            )
             pending[key] = started
             manifest_started = _signature_executor().submit(_preload_locked, _load_manifest_snapshot, Path(root))
             manifests[key] = manifest_started
@@ -511,14 +542,14 @@ class _Store:
     INDEX = "index.v2.json"
     SCHEMA = "forge3d.anamnesis.packed-index/2"
 
-    def __init__(self, root, max_bytes, verify_reads):
+    def __init__(self, root, max_bytes, verify_reads, *, output_keys=()):
         if int(max_bytes) <= 0:
             raise ValueError("ANAMNESIS max_bytes must be positive")
         self.root, self.max_bytes, self.verify_reads = Path(root), int(max_bytes), bool(verify_reads)
         self._memory_entries, self._protected_reads, self._pending_reads = {}, {}, {}
         self._touched_keys, self._active_plan_keys, self._resident_keys = set(), set(), set()
         self._key_material = {}
-        self._records, self._data, self._signature = {}, _PackedBytes(), None
+        self._records, self._loaded_data, self._signature = {}, _PackedBytes(), None
         self._appendable_index = False
         self._native_snapshot = None
         self._invalid_index = False
@@ -539,21 +570,21 @@ class _Store:
             pending = getattr(_PACKED_PRELOADS, kind, {}).get(os.path.abspath(self.root))
             if pending is not None:
                 pending.result()
-        self._open()
+        self._open(output_keys=output_keys)
 
-    @_serialized
-    def _open(self):
-        self._admit()
-        quarantine = self.root / "quarantine"
-        if not quarantine.exists():
-            growth = 0 if os.name == "nt" and not any(self.root.iterdir()) else 2 * self._index_bytes()
-            self._reserve_growth(growth)
-            quarantine.mkdir()
-        self._current_bytes = self.disk_bytes()
-        self._root_identity = self._identity()
+    def _open(self, *, output_keys=()):
+        with self._transaction(output_keys=output_keys):
+            self._admit()
+            quarantine = self.root / "quarantine"
+            if not quarantine.exists():
+                growth = 0 if os.name == "nt" and not any(self.root.iterdir()) else 2 * self._index_bytes()
+                self._reserve_growth(growth)
+                quarantine.mkdir()
+            self._current_bytes = self.disk_bytes()
+            self._root_identity = self._identity()
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, output_keys=None):
         # Admission, compaction and quarantine call each other. Only the
         # outer operation can refresh offsets or acquire the directory.
         if getattr(self._locking, "held", False):
@@ -562,7 +593,7 @@ class _Store:
         with lock_store(self.root):
             self._locking.held = True
             try:
-                self._refresh_residency()
+                self._refresh_residency(output_keys=output_keys)
                 if self._batch_depth and self._control_signature() != self._batch_controls:
                     self._admitted_limit = None
                 yield
@@ -577,28 +608,43 @@ class _Store:
     def _packed_signature(self):
         return _packed_signature(self.root)
 
-    def _resident_inventory(self):
+    def _load_full_payload(self):
+        data = (self.root / self.DATA).read_bytes()
+        if (self._signature is None or self._packed_signature() != self._signature
+                or len(data) != self._signature.data.size):
+            raise RuntimeError("ANAMNESIS packed store changed while opening")
+        self._loaded_data = _PackedBytes(data)
+        return data
+
+    @property
+    def _data(self):
+        # Mutations and explicit verification use the complete owned payload.
+        if self._loaded_data is None:
+            self._load_full_payload()
+        return self._loaded_data
+
+    def _resident_inventory(self, size):
         return {key for key, record in self._records.items()
                 if isinstance(record, dict)
                 and type(record.get("offset")) is int and type(record.get("length")) is int
-                and 0 <= record["offset"] <= record["offset"] + record["length"] <= len(self._data)
+                and 0 <= record["offset"] <= record["offset"] + record["length"] <= size
                 and isinstance(record.get("metadata"), dict)
                 and record["metadata"].get("schema") == "forge3d.anamnesis.store/2"}
 
-    def _refresh_residency(self):
+    def _refresh_residency(self, *, output_keys=None):
         signature = self._packed_signature()
         if signature is not None and signature == self._signature:
             return
         payload = previous = before = None
         if (signature is not None and self._signature is not None and not self._invalid_index
-                and self._signature.data.size == len(self._data)):
-            payload, previous, before = self._data, self._records, self._signature.data
+                and self._loaded_data is not None and self._signature.data.size == len(self._loaded_data)):
+            payload, previous, before = self._loaded_data, self._records, self._signature.data
         # Never leave a failed read marked as current. A transient I/O error
         # must surface and be retried, not turn into evidence of corruption.
         self._signature = None
         self._admitted_limit = None
         self._memory_entries.clear()
-        self._records, self._data, self._resident_keys = {}, _PackedBytes(), set()
+        self._records, self._loaded_data, self._resident_keys = {}, _PackedBytes(), set()
         self._appendable_index = False
         self._native_snapshot = None
         self._invalid_index = False
@@ -611,11 +657,12 @@ class _Store:
                 complete = snapshot is not None and snapshot[0] == signature
                 if complete:
                     _, self._bad_index_bytes, index, data, self._native_snapshot = snapshot
-                    payload = _PackedBytes(data)
+                    payload = _PackedBytes(data) if data is not None else None
                 else:
                     self._bad_index_bytes = (self.root / self.INDEX).read_bytes()
                     index = json.loads(self._bad_index_bytes)
-                    if (payload is None and snapshot is not None and len(snapshot[3]) == snapshot[0].data.size
+                    if (payload is None and snapshot is not None and snapshot[3] is not None
+                            and len(snapshot[3]) == snapshot[0].data.size
                             and isinstance(snapshot[2], dict)
                             and snapshot[2].get("schema") == self.SCHEMA):
                         payload, previous = _PackedBytes(snapshot[3]), snapshot[2].get("entries")
@@ -631,16 +678,21 @@ class _Store:
                         payload.reused_until = before.size
                 elif not complete:
                     payload = previous = None  # Release the stale copy before loading the new one.
-                    data = (self.root / self.DATA).read_bytes()
-                    payload = _PackedBytes(data)
-                    if not self._batch_depth:
-                        self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
+                    # Planned terminal keys only choose how to open the pack.
+                    # The locked manifest independently determines what to restore.
+                    defer_large = (output_keys is not None and signature.data.size >= _EAGER_PAYLOAD_LIMIT
+                                   and _packed_reads_are_sparse(index["entries"], output_keys, signature.data.size))
+                    data, self._native_snapshot = _open_payload(
+                        self.root, signature, self._bad_index_bytes, defer_large=defer_large,
+                        native_snapshot=not self._batch_depth,
+                    )
+                    payload = _PackedBytes(data) if data is not None else None
                 if signature != self._packed_signature():
                     raise RuntimeError("ANAMNESIS packed store changed while opening")
-                self._records, self._data = index["entries"], payload
+                self._records, self._loaded_data = index["entries"], payload
                 self._appendable_index = (next(reversed(index)) == "entries"
                                           and self._bad_index_bytes.endswith(b"}}"))
-                self._resident_keys = self._resident_inventory()
+                self._resident_keys = self._resident_inventory(signature.data.size)
             except (ValueError, TypeError):
                 self._invalid_index = True
                 (self.root / _LAST_MANIFEST).unlink(missing_ok=True)
@@ -680,9 +732,9 @@ class _Store:
         value = self.root.stat()
         return value.st_dev, value.st_ino
 
-    def reusable(self):
+    def reusable(self, *, output_keys=()):
         try:
-            with self._transaction():
+            with self._transaction(output_keys=output_keys):
                 if self._identity() != self._root_identity:
                     return False
                 self._admit()
@@ -743,8 +795,14 @@ class _Store:
         except (KeyError, TypeError, ValueError):
             return None
 
-    def _read_entry(self, key):
-        return self._verified_entry(key, self._raw_entry(key))
+    def _read_entry(self, key, stream=None):
+        if stream is None:
+            restored = self._raw_entry(key)
+        else:
+            record = self._records[key]
+            blob = _read_payload_range(stream, record["offset"], record["length"])
+            restored = blob, dict(record["metadata"])
+        return self._verified_entry(key, restored)
 
     def _verified_entry(self, key, restored):
         try:
@@ -777,8 +835,30 @@ class _Store:
             self._protected_reads = previous
             self._batch_depth -= 1
 
+    def _read_subset(self, required):
+        if self._loaded_data is not None:
+            return {}
+        selected = []
+        for key in required:
+            cached = self._memory_entries.get(key)
+            if (cached is None or cached[2] != self._signature) and key in self._records:
+                selected.append(key)
+        if not selected:
+            return {}
+        if (not self._resident_keys.issuperset(selected)
+                or not _packed_reads_are_sparse(self._records, selected, self._signature.data.size)):
+            data = self._load_full_payload()
+            self._native_snapshot = _native_packed_snapshot(self._bad_index_bytes, data)
+            return {}
+        # The caller holds the store lock until the requested bytes are owned.
+        with (self.root / self.DATA).open("rb") as stream:
+            subset = {key: self._read_entry(key, stream) for key in selected}
+        if self._packed_signature() != self._signature:
+            raise RuntimeError("ANAMNESIS packed store changed while opening")
+        return subset
+
     @contextmanager
-    def prefetch_reads(self, keys):
+    def prefetch_reads(self, keys, *, subset=None):
         previous = self._pending_reads
         pending = dict(previous)
         # One packed snapshot removes per-entry opens; full entry verification
@@ -791,10 +871,17 @@ class _Store:
                     self._protected_reads[key] = cached
             elif key not in pending:
                 required.append(key)
+        if subset is None:
+            subset = {}
+            if self._loaded_data is None:
+                with self._transaction():
+                    subset = self._read_subset(required)
         verified = (_verify_packed_reads(self._native_snapshot, [key for key in required if key in self._records])
                     if self._native_snapshot is not None else {})
         for key in required:
-            if key in verified:
+            if key in subset:
+                read = subset[key]
+            elif key in verified:
                 blob = verified[key]
                 read = ((blob, dict(self._records[key]["metadata"]), self._signature)
                         if blob is not None else None)
@@ -1075,9 +1162,9 @@ class _Store:
             for chunk in data.chunks:
                 stream.write(chunk)
         (self.root / self.INDEX).write_bytes(index)
-        self._records, self._data = rewritten, data
+        self._records, self._loaded_data = rewritten, data
         self._appendable_index = True
-        self._resident_keys = self._resident_inventory()
+        self._resident_keys = self._resident_inventory(len(data))
         self._signature = self._packed_signature()
         self._current_bytes = self.disk_bytes()
 
@@ -1121,7 +1208,7 @@ class _Store:
                 self._invalidate_manifest()
                 for name in (self.INDEX, self.DATA):
                     (self.root / name).unlink(missing_ok=True)
-                self._records, self._data, self._resident_keys, self._signature = {}, _PackedBytes(), set(), None
+                self._records, self._loaded_data, self._resident_keys, self._signature = {}, _PackedBytes(), set(), None
         if not records and not self._keep_packed_files and self.disk_bytes() > target:
             for name in (self.INDEX, self.DATA):
                 (self.root / name).unlink(missing_ok=True)
@@ -1164,7 +1251,7 @@ class _Store:
         self._invalidate_manifest()
         for name in (self.INDEX, self.DATA):
             (self.root / name).unlink(missing_ok=True)
-        self._records, self._data, self._resident_keys, self._signature = {}, _PackedBytes(), set(), None
+        self._records, self._loaded_data, self._resident_keys, self._signature = {}, _PackedBytes(), set(), None
         self._invalid_index, self._bad_index_bytes = False, b""
         self._memory_entries.clear()
         self._current_bytes = self.disk_bytes()
@@ -1429,11 +1516,13 @@ def _pooled_store(
     root: str | os.PathLike[str],
     max_bytes: int,
     verify_reads: bool,
+    *,
+    output_keys=(),
 ) -> _Store:
     key = _store_pool_key(root, max_bytes, verify_reads)
     remembered = _STORE_POOL.pop(key, None)
-    if remembered is None or not remembered.reusable():
-        remembered = _Store(root, max_bytes, verify_reads)
+    if remembered is None or not remembered.reusable(output_keys=output_keys):
+        remembered = _Store(root, max_bytes, verify_reads, output_keys=output_keys)
     _STORE_POOL[key] = remembered
     while len(_STORE_POOL) > _STORE_POOL_LIMIT:
         _STORE_POOL.popitem(last=False)
@@ -1631,6 +1720,43 @@ def _read_manifest(root: Path) -> dict[str, str]:
 
 def _instance_name(frame: int, label: str) -> str:
     return f"{frame}:{label}"
+
+
+def _sequence_prediction(previous_manifest, plans, plans_by_instance, output_instances):
+    predicted_plans = [
+        plan for plan in plans if previous_manifest.get(plan.instance) != plan.key
+    ]
+    predicted_instances = {plan.instance for plan in predicted_plans}
+
+    # An unchanged cached node is already represented by its Merkle key in a
+    # cached descendant. Restore only terminal outputs and the direct inputs
+    # needed by actual misses; reading every shadow/shade/accumulation ancestor
+    # would turn a 600-frame label edit into thousands of pointless filesystem
+    # operations. Elided ancestors remain logical hits because the restored
+    # descendant key commits to them transitively.
+    required_instances = set(output_instances)
+    pending_instances = list(output_instances)
+    while pending_instances:
+        instance = pending_instances.pop()
+        plan = plans_by_instance[instance]
+        if instance not in predicted_instances:
+            continue
+        for _, input_instance in plan.inputs:
+            if input_instance not in required_instances:
+                required_instances.add(input_instance)
+                pending_instances.append(input_instance)
+
+    # A resident descendant commits to all its ancestors. A partial manifest
+    # need not keep their evicted payloads, unless an actual miss needs them.
+    predicted_plans = [plan for plan in predicted_plans if plan.instance in required_instances]
+    predicted_instances = {plan.instance for plan in predicted_plans}
+
+    # Only the required keys are verified, after prediction is frozen.
+    restore_keys = tuple(dict.fromkeys(
+        plan.key for plan in plans
+        if plan.instance in required_instances and plan.instance not in predicted_instances
+    ))
+    return predicted_plans, predicted_instances, required_instances, restore_keys
 
 
 def render_sequence(
@@ -1907,46 +2033,28 @@ def render_sequence(
     # explicit prediction mismatch instead of silently redefining prediction
     # from the same store lookup used by execution.
     if cache_root is not None and not dry_run:
-        store = _pooled_store(cache_root, max_bytes, verify_reads)
+        output_keys = tuple(dict.fromkeys(plans_by_instance[instance].key for instance in output_instances))
+        store = _pooled_store(cache_root, max_bytes, verify_reads, output_keys=output_keys)
         store._active_plan_keys = {plan.key for plan in plans}
     # Initial budget enforcement can invalidate the prior manifest. Read it
     # after maintenance, before independently freezing the recompute set.
+    prediction = sparse_reads = None
     if store is not None:
-        # Freeze the manifest and owned pack together. Prediction, verification
-        # and execution can then run without keeping other processes waiting.
-        with store._transaction():
+        # Freeze the manifest with the owned pack or requested bytes before
+        # releasing the lock. Other workers can proceed during rendering.
+        with store._transaction(output_keys=output_keys):
             store._prepare_batch()
             previous_manifest = _load_manifest(cache_root)
+            if store._loaded_data is None:
+                prediction = _sequence_prediction(previous_manifest, plans, plans_by_instance, output_instances)
+                _, _, _, restore_keys = prediction
+                sparse_reads = store._read_subset(restore_keys)
     else:
         previous_manifest = _load_manifest(cache_root)
-    predicted_plans = [
-        plan for plan in plans if previous_manifest.get(plan.instance) != plan.key
-    ]
-    predicted_instances = {plan.instance for plan in predicted_plans}
-
-    # An unchanged cached node is already represented by its Merkle key in a
-    # cached descendant. Restore only terminal outputs and the direct inputs
-    # needed by actual misses; reading every shadow/shade/accumulation ancestor
-    # would turn a 600-frame label edit into thousands of pointless filesystem
-    # operations. Elided ancestors remain logical hits because the restored
-    # descendant key commits to them transitively.
-    required_instances = set(output_instances)
-    pending_instances = list(output_instances)
-    while pending_instances:
-        instance = pending_instances.pop()
-        plan = plans_by_instance[instance]
-        if instance not in predicted_instances:
-            continue
-        for _, input_instance in plan.inputs:
-            if input_instance not in required_instances:
-                required_instances.add(input_instance)
-                pending_instances.append(input_instance)
-
-    # A resident descendant commits to all its ancestors. A partial manifest
-    # need not keep their evicted payloads, unless an actual miss needs them.
-    predicted_plans = [plan for plan in predicted_plans if plan.instance in required_instances]
+    if prediction is None:
+        prediction = _sequence_prediction(previous_manifest, plans, plans_by_instance, output_instances)
+    predicted_plans, predicted_instances, required_instances, restore_keys = prediction
     predicted = [(plan.frame, plan.label) for plan in predicted_plans]
-    predicted_instances = {plan.instance for plan in predicted_plans}
 
     if store is not None:
         # Restored descendants commit to elided ancestors. Retain the bytes
@@ -1955,11 +2063,6 @@ def render_sequence(
         # terminal outputs solely because its key is still in the full DAG.
         store._active_plan_keys = {plan.key for plan in plans if plan.instance in required_instances}
 
-    # Only the required keys are verified, after prediction is frozen.
-    restore_keys = tuple(dict.fromkeys(
-        plan.key for plan in plans
-        if plan.instance in required_instances and plan.instance not in predicted_instances
-    ))
     observed: list[tuple[int, str]] = []
     blobs_by_instance: dict[str, bytes] = {}
     memo: dict[str, bytes] = {}
@@ -1979,7 +2082,7 @@ def render_sequence(
             writer = store.batched_pass_writes(cold=cold_store)
     with (prepare_executors(predicted_plans) if store is not None and not dry_run and prepare_executors is not None else nullcontext(),
           store.protect_reads(protected_keys, frozen=True) if store is not None and not dry_run else nullcontext(),
-          store.prefetch_reads(restore_keys) if store is not None and not dry_run else nullcontext(),
+          store.prefetch_reads(restore_keys, subset=sparse_reads) if store is not None and not dry_run else nullcontext(),
           writer as write_pass):
         if not dry_run:
             for plan in plans:
@@ -2159,7 +2262,7 @@ def _explain_tree(store: _Store, key: str, seen: set[str]) -> dict[str, Any]:
 
 def explain(key: str, cache: str | os.PathLike[str] = ".forge3d/cache") -> dict[str, Any]:
     """Print and return a key's recursive derivation tree."""
-    tree = _explain_tree(_Store(cache, _MAINTENANCE_MAX_BYTES, False), key.lower(), set())
+    tree = _explain_tree(_Store(cache, _MAINTENANCE_MAX_BYTES, False, output_keys=None), key.lower(), set())
     print(json.dumps(tree, indent=2, sort_keys=True))
     return tree
 
@@ -2173,7 +2276,7 @@ def gc(max_bytes: int, cache: str | os.PathLike[str] = ".forge3d/cache") -> int:
     if native is not None and hasattr(native, "anamnesis_store_gc"):
         removed = int(native.anamnesis_store_gc(os.fspath(cache), target))
     else:
-        store = _Store(cache, _MAINTENANCE_MAX_BYTES, False)
+        store = _Store(cache, _MAINTENANCE_MAX_BYTES, False, output_keys=None)
         removed = store.gc(target)
     # The store invalidates its manifest inside the same transaction. An
     # unlocked unlink here could delete a later renderer's new manifest.
@@ -2191,7 +2294,7 @@ def verify(cache: str | os.PathLike[str] = ".forge3d/cache") -> dict[str, int]:
             )
         )
     else:
-        result = _Store(cache, _MAINTENANCE_MAX_BYTES, True).verify()
+        result = _Store(cache, _MAINTENANCE_MAX_BYTES, True, output_keys=None).verify()
     return result
 
 
