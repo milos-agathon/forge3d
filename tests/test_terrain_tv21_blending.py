@@ -143,7 +143,9 @@ def _build_case(case_name: str) -> Tv21Case:
             ),
             levels=[TerrainScatterLevel(mesh=mesh)],
         )
-        return Tv21Case(case_name, heightmap, batch, source.z_scale, 84.0, 140.0, 58.0, 180)
+        # Frame the rocks closely enough for the contact bands to register in
+        # the full-image comparison while keeping all four rocks visible.
+        return Tv21Case(case_name, heightmap, batch, source.z_scale, 68.0, 140.0, 58.0, 180)
 
     if case_name == "road_edge":
         heightmap = _heightmap_road_edge()
