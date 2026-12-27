@@ -349,6 +349,7 @@ from . import terrain
 from . import animation
 from . import gis
 from . import thematic
+from . import rainfall
 from . import camera_rigs
 from . import codec
 
