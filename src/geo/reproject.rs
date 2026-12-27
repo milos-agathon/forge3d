@@ -200,9 +200,13 @@ mod tests {
         let wgs84 = vec![[138.7274, 35.3606]];
         let utm = reproject_coords(&wgs84, "EPSG:4326", "EPSG:32654").unwrap();
 
-        // UTM zone 54N coordinates should be roughly in the range
-        assert!(utm[0][0] > 300_000.0 && utm[0][0] < 500_000.0);
-        assert!(utm[0][1] > 3_900_000.0 && utm[0][1] < 4_000_000.0);
+        // UTM zone 54N reference from Snyder's Transverse Mercator series (USGS PP 1395).
+        let [easting, northing] = utm[0];
+        assert!((easting - 293_517.347).abs() < 0.1, "easting {easting} m");
+        assert!(
+            (northing - 3_915_404.017).abs() < 0.1,
+            "northing {northing} m"
+        );
     }
 
     #[cfg(feature = "proj")]

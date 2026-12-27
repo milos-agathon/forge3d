@@ -136,6 +136,35 @@ mod output_mask_tests {
         );
     }
 
+    // Exercise both users of the grid pipeline on the scene that the
+    // validation check already constructed. No extra shader build is needed.
+    fn check_reflection_targets(scene: &TerrainScene) -> Result<()> {
+        // Tracked textures already account for the actual color and depth targets.
+        let ledger = crate::core::resource_tracker::ledger_snapshot();
+        assert!(!ledger
+            .by_label
+            .contains_key("src/terrain/renderer/constructor.rs:673"));
+        assert!(!ledger
+            .by_label
+            .contains_key("src/terrain/renderer/constructor.rs:674"));
+        for (w, h, enabled, changed, expected) in [
+            (3840, 2160, false, false, (1, 1)),
+            (259, 171, true, true, (129, 85)),
+            (259, 171, true, false, (129, 85)),
+            (259, 171, false, true, (1, 1)),
+            (1, 1, true, false, (1, 1)),
+            (64, 32, true, true, (32, 16)),
+        ] {
+            assert_eq!(scene.ensure_reflection_texture_size(w, h, enabled)?, changed);
+            assert_eq!(*scene.water_reflection_size.lock().unwrap(), expected);
+            let color = scene.water_reflection_texture.lock().unwrap();
+            let depth = scene.water_reflection_depth_texture.lock().unwrap();
+            assert_eq!((color.width(), color.height()), expected);
+            assert_eq!((depth.width(), depth.height()), expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn terrain_pipeline_refuses_incompatible_colour_before_drawing() -> Result<()> {
         // The Windows debug shader compiler overflows libtest's default thread stack.
@@ -149,6 +178,13 @@ mod output_mask_tests {
                     context.adapter.clone(),
                 )?;
                 let original = scene.pipeline.lock().unwrap().color_format;
+                let lazy = super::super::pipeline_cache::needs_fxc_specialization(&scene.adapter);
+                assert_eq!(scene.shared_grid_pipeline.get().is_none(), lazy);
+                if let Some(shared) = scene.shared_grid_pipeline.get() {
+                    let active = scene.pipeline.lock().unwrap();
+                    assert!(Arc::ptr_eq(shared, active.pipeline.as_ref().unwrap()));
+                }
+                check_reflection_targets(&scene)?;
                 // fs_main writes floating-point colour. An integer target must fail validation.
                 let error = scene
                     .ensure_pipeline_sample_count(1, false, wgpu::TextureFormat::R32Uint)
@@ -159,7 +195,13 @@ mod output_mask_tests {
                         if detail.contains("terrain_pbr_pom.pipeline")
                 ));
                 assert_eq!(scene.pipeline.lock().unwrap().color_format, original);
-                scene.ensure_pipeline_sample_count(1, false, original)
+                // Force the same path as a return from a different MSAA mode.
+                scene.pipeline.lock().unwrap().pipeline = None;
+                scene.ensure_pipeline_sample_count(1, false, original)?;
+                let shared = scene.shared_grid_pipeline.get().unwrap();
+                let active = scene.pipeline.lock().unwrap();
+                assert!(Arc::ptr_eq(shared, active.pipeline.as_ref().unwrap()));
+                Ok(())
             })?
             .join()
             .expect("terrain validation thread panicked")
@@ -549,7 +591,8 @@ impl TerrainScene {
                 )),
             );
 
-            crate::core::shader_registry::record_shader_use(
+            Self::record_terrain_pipeline_use(
+                self.device.features(),
                 AOV_SHADER_LABELS[usize::from(history_view.is_some())],
             );
             pass.set_pipeline(pipeline);

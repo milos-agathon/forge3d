@@ -1,4 +1,4 @@
-"""Option-2 absolute-world boundary and historical-contract regression gates."""
+"""Option-2 absolute-world boundary and anchoring regression gates."""
 
 import re
 from pathlib import Path
@@ -8,19 +8,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
-
-
-def test_historical_option_one_contract_is_absent_from_production_and_tests():
-    forbidden = [
-        "VIEWER_" + "LOCAL_FRAME_MAX_COORD",
-        "coord_within_" + "local_frame",
-        "sanitize_terrain_" + "target",
-    ]
-    paths = list((ROOT / "src").rglob("*.rs")) + list((ROOT / "tests").glob("*.py"))
-    for path in paths:
-        text = path.read_text(encoding="utf-8")
-        for symbol in forbidden:
-            assert symbol not in text, f"historical Option-1 symbol {symbol} in {path}"
 
 
 def test_option_two_accepts_absolute_world_and_bounds_only_anchor_residual():

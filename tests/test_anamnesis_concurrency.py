@@ -11,6 +11,49 @@ import pytest
 from forge3d import anamnesis as an
 
 
+def _spawn_context(monkeypatch):
+    # Spawn copies sys.path, including paths added by unrelated collected tests.
+    # Give the child the same package root as the parent's cache module.
+    monkeypatch.syspath_prepend(str(Path(an.__file__).resolve().parents[1]))
+    return multiprocessing.get_context("spawn")
+
+
+def _package_origin(pipe):
+    import forge3d
+
+    with pipe:
+        pipe.send(Path(forge3d.__file__).resolve())
+
+
+def test_spawned_cache_worker_loads_the_parent_package(tmp_path, monkeypatch):
+    import forge3d
+
+    # Collection in another test can leave a source package first on sys.path.
+    shadow = tmp_path / "forge3d"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text(
+        "from types import SimpleNamespace\n"
+        'anamnesis = SimpleNamespace(_Store=SimpleNamespace(INDEX="index", DATA="data"))\n',
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    ctx = _spawn_context(monkeypatch)
+    parent, child = ctx.Pipe(duplex=False)
+    worker = ctx.Process(target=_package_origin, args=(child,))
+    worker.start()
+    child.close()
+    try:
+        assert parent.poll(30), "child never reported its Forge3D package"
+        assert parent.recv() == Path(forge3d.__file__).resolve()
+        worker.join(30)
+        assert worker.exitcode == 0
+    finally:
+        parent.close()
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(10)
+
+
 def _reader(root, key, backend, pipe):
     import forge3d
 
@@ -35,7 +78,7 @@ def test_reader_waits_for_compaction_before_deciding_to_quarantine(tmp_path, mon
     store.put_leaf(survivor, b"survivor", label="newer")
     store._active_plan_keys.add(survivor)
 
-    ctx = multiprocessing.get_context("spawn")
+    ctx = _spawn_context(monkeypatch)
     parent, child = ctx.Pipe()
     reader = ctx.Process(target=_reader, args=(tmp_path, survivor, backend, child))
     reader.start()
@@ -88,8 +131,8 @@ def _write_and_touch(root, worker, ready):
             assert forge3d.anamnesis_store_put_leaf(root, blob, "native", budget) == an.leaf_key(blob)
 
 
-def test_processes_share_hits_and_publish_each_append_once(tmp_path):
-    ctx = multiprocessing.get_context("spawn")
+def test_processes_share_hits_and_publish_each_append_once(tmp_path, monkeypatch):
+    ctx = _spawn_context(monkeypatch)
     ready = ctx.Barrier(3)
     # Race first admission as well as a shared insertion, touches and appends.
     root = tmp_path / "cold"
@@ -140,9 +183,9 @@ def _contend_for_gil(root):
         assert result.result(10) == b"seed"
 
 
-def test_native_wait_does_not_hold_the_gil(tmp_path):
+def test_native_wait_does_not_hold_the_gil(tmp_path, monkeypatch):
     # Bound a regression that would otherwise hang the whole test runner.
-    child = multiprocessing.get_context("spawn").Process(target=_contend_for_gil, args=(tmp_path,))
+    child = _spawn_context(monkeypatch).Process(target=_contend_for_gil, args=(tmp_path,))
     child.start()
     try:
         child.join(60)

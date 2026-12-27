@@ -640,8 +640,9 @@ def _pre_vacuum_inventory():
 
 
 def _main_production_inventory():
-    """The current tree with this branch's shadow-only transition removed."""
-    return _undo_studio_branch_transition(_current_production_inventory())
+    """Reconstruct the production inventory before the raster and shadow changes."""
+    sites = _pre_raster_inventory(_current_production_inventory())
+    return _undo_studio_branch_transition(sites)
 
 
 def _undo_littera_delivery(sites):
@@ -725,6 +726,25 @@ def _undo_splat_env_map_transition(sites):
     for site in added:
         assert sites.count(site) == 1, f"env-map conversion missing or duplicated: {site}"
     return [site for site in sites if site not in added]
+
+
+def _raster_transitions():
+    # These independent changes share the same parent and touch disjoint files.
+    return {
+        key: record for key, record in _ledger_data().items()
+        if isinstance(record, dict) and record.get("raster_parent") == "terrain_shadow_relief_lut"
+    }
+
+
+def _pre_raster_inventory(sites):
+    seen = set()
+    for key, record in _raster_transitions().items():
+        files = record["files"]
+        assert files and record["review"]
+        assert SANCTIONED not in files and seen.isdisjoint(files)
+        seen.update(files)
+        sites = _restore_file_inventories(sites, files, key)
+    return sites
 
 
 def _undo_studio_branch_transition(sites):
@@ -1422,6 +1442,34 @@ def test_splat_fused_env_map_inventory_transition_is_exact():
         assert current[site] > 0, f"recorded addition missing: {site}"
 
 
+def _check_raster_digests(parent):
+    import pytest
+
+    records = _raster_transitions()
+    assert records
+    for key, record in records.items():
+        # Replay just this change. Its full-tree digest stays fixed even if
+        # another disjoint change lands against the same parent.
+        forward = {}
+        for path, change in record["files"].items():
+            assert change["base"] != change["result"]
+            for site in change["base"] + change["result"]:
+                assert site[0] == path and site[2] == "as_f32"
+            forward[path] = {"result": change["base"], "base": change["result"]}
+        result = _restore_file_inventories(parent, forward, key)
+        assert (len(result), _inventory_digest(result)) == (
+            record["result_count"], record["result_digest"],
+        )
+        for change in record["files"].values():
+            row = tuple(change["result"][0])
+            i = result.index(row)
+            for replacement in ([], [row, row], [(*row[:4], "unreviewed as f32")]):
+                with pytest.raises(AssertionError, match="drift"):
+                    _restore_file_inventories(
+                        result[:i] + replacement + result[i + 1:], record["files"], key,
+                    )
+
+
 def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
     """The studio branch's own increment, recorded and verified in both
     directions — nothing of it narrows a world position."""
@@ -1432,7 +1480,8 @@ def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
     # (the scale-relative split experiment is out of this PR), so it is back to
     # its base inventory and is not part of this record.
     assert set(files) == {"src/terrain/renderer/shadows/render.rs"}
-    sites = _current_production_inventory()
+    sites = _pre_raster_inventory(_current_production_inventory())
+    _check_raster_digests(sites)
     assert (len(sites), _inventory_digest(sites)) == (
         record["result_count"], record["result_digest"],
     )
@@ -2247,6 +2296,29 @@ def test_rust_lifetimes_do_not_hide_conversions_between_signatures():
     """
     sites = _conversion_inventory_text("source.rs", source, rust_lifetimes=True)
     assert sites == [("source.rs", "sample", "as_f32", 1, "value.count as f32")]
+
+
+def test_msdf_lifetimes_do_not_hide_new_narrowing_casts():
+    lifetime_aware = _ledger_data()["resurgam"]["lifetime_aware_files"]
+    cases = (
+        ("distance", "sample_clashes"),
+        ("bounds", "edge_blocks"),
+        ("atlas", "field"),
+    )
+    for module, function in cases:
+        path = f"src/labels/msdf/{module}.rs"
+        source = _read(path)
+        # Inject within the body after the signature's anonymous lifetime.
+        signature = source.index(f"fn {function}(")
+        start = source.index("{", signature) + 1
+        assert "'_" in source[signature:start]
+        mutated = source[:start] + "\n    let _probe = narrowing_probe as f32;" + source[start:]
+        settings = {"rust_lifetimes": path in lifetime_aware}
+        before = _conversion_inventory_text(path, source, **settings)
+        after = _conversion_inventory_text(path, mutated, **settings)
+        assert not any("narrowing_probe" in site[4] for site in before)
+        detected = [site for site in after if site[2] == "as_f32" and "narrowing_probe" in site[4]]
+        assert len(detected) == 1, path
 
 
 def test_vacuum_inventory_transition_rejects_unreviewed_sites():

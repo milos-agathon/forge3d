@@ -9,9 +9,13 @@ impl TerrainScene {
         &self,
         width: u32,
         height: u32,
+        enabled: bool,
     ) -> Result<bool> {
-        let target_width = (width / 2).max(1);
-        let target_height = (height / 2).max(1);
+        let (target_width, target_height) = if enabled {
+            ((width / 2).max(1), (height / 2).max(1))
+        } else {
+            (1, 1)
+        };
 
         let mut size = self.water_reflection_size.lock()
             .or_failure("water_reflection_size mutex poisoned")?;
@@ -20,7 +24,7 @@ impl TerrainScene {
 
         log::info!(
             target: "terrain.water_reflection",
-            "P4: Recreating reflection textures: {}x{} -> {}x{} (half of {}x{})",
+            "P4: Recreating reflection textures: {}x{} -> {}x{} (frame {}x{}, enabled={enabled})",
             size.0, size.1, target_width, target_height, width, height
         );
 

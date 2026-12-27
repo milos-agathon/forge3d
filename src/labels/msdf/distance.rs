@@ -1,3 +1,4 @@
+use super::bounds::{edge_blocks, EdgeBlock};
 use super::edge::{Contour, Edge};
 use lyon_path::math::Point;
 
@@ -54,23 +55,55 @@ pub fn signed_pseudo_distance(point: Point, edge: Edge) -> f32 {
     edge_distance(point, edge).pseudo_distance
 }
 
+fn winding_step(from: Point, to: Point, point: Point) -> i32 {
+    let side = cross(
+        Point::new(to.x - from.x, to.y - from.y),
+        Point::new(point.x - from.x, point.y - from.y),
+    );
+    if from.y <= point.y {
+        i32::from(to.y > point.y && side > 0.0)
+    } else {
+        -i32::from(to.y <= point.y && side < 0.0)
+    }
+}
+
 pub fn contains(contours: &[Contour], point: Point) -> bool {
-    let mut winding = 0i32;
-    for contour in contours {
-        for points in contour.points.windows(2) {
-            let (from, to) = (points[0], points[1]);
-            let side = cross(
-                Point::new(to.x - from.x, to.y - from.y),
-                Point::new(point.x - from.x, point.y - from.y),
-            );
-            if from.y <= point.y {
-                apply_if!(to.y > point.y && side > 0.0 => winding += 1)
-            } else if to.y <= point.y && side < 0.0 {
-                winding -= 1;
+    contours
+        .iter()
+        .flat_map(|c| c.points.windows(2))
+        .map(|pair| winding_step(pair[0], pair[1], point))
+        .sum::<i32>()
+        != 0
+}
+
+// Store crossings once per sample row. Keep the original f32 side test
+// at each sample rather than dividing to obtain intersection coordinates.
+pub(super) struct Scanline {
+    y: f32,
+    crossings: Vec<(Point, Point)>,
+}
+
+impl Scanline {
+    pub(super) fn new(contours: &[Contour], y: f32) -> Self {
+        let mut crossings = Vec::new();
+        for contour in contours {
+            for pair in contour.points.windows(2) {
+                if (pair[0].y <= y) != (pair[1].y <= y) {
+                    crossings.push((pair[0], pair[1]));
+                }
             }
         }
+        Self { y, crossings }
     }
-    winding != 0
+
+    pub(super) fn contains(&self, x: f32) -> bool {
+        let point = Point::new(x, self.y);
+        self.crossings
+            .iter()
+            .map(|&(from, to)| winding_step(from, to, point))
+            .sum::<i32>()
+            != 0
+    }
 }
 
 pub fn median(values: [f32; 3]) -> f32 {
@@ -115,12 +148,27 @@ fn bilinear(values: [[f32; 3]; 4], x: f32, y: f32) -> [f32; 3] {
     output
 }
 
-fn scalar_truth(contours: &[Contour], edges: &[Edge], point: Point) -> f32 {
-    let nearest = edges
-        .iter()
-        .map(|edge| edge_distance(point, *edge).true_distance.abs())
-        .fold(f32::INFINITY, f32::min);
-    nearest.copysign(if contains(contours, point) { 1.0 } else { -1.0 })
+// Collision detection only needs the sign and whether the nearest distance
+// exceeds |reconstructed| + 0.75. If every block is farther away, infinity
+// gives the same positive clash verdict. Exact zero (including signed zero)
+// and all samples within the threshold use the original distance calculation.
+fn sample_clashes(blocks: &[EdgeBlock<'_>], row: &Scanline, x: f32, reconstructed: f32) -> bool {
+    let point = Point::new(x, row.y);
+    let threshold = reconstructed.abs() + 0.75;
+    let mut nearest = f32::INFINITY;
+    for block in blocks {
+        if block.beyond(point, threshold.min(nearest)) {
+            continue;
+        }
+        for &edge in block.edges {
+            nearest = nearest.min(edge_distance(point, edge).true_distance.abs());
+        }
+    }
+    if threshold < nearest {
+        return true;
+    }
+    let truth = nearest.copysign(if row.contains(x) { 1.0 } else { -1.0 });
+    (reconstructed >= 0.0) != (truth >= 0.0)
 }
 
 /// Detect interpolation sign clashes using neighboring texels and independent
@@ -134,10 +182,23 @@ pub fn collision_mask(
     height: usize,
     origin: Point,
 ) -> Vec<bool> {
+    collision_mask_for_blocks(contours, &edge_blocks(edges), fields, width, height, origin)
+}
+
+pub(super) fn collision_mask_for_blocks(
+    contours: &[Contour],
+    blocks: &[EdgeBlock<'_>],
+    fields: &[[f32; 3]],
+    width: usize,
+    height: usize,
+    origin: Point,
+) -> Vec<bool> {
     let mut mask = vec![false; width.saturating_mul(height)];
-    return_if!(width < 2 || height < 2 || fields.len() != mask.len() || edges.is_empty() => mask);
+    return_if!(width < 2 || height < 2 || fields.len() != mask.len() || blocks.is_empty() => mask);
     const SUBCELL_SAMPLES: [f32; 2] = [0.25, 0.75];
     for y in 0..height - 1 {
+        let rows =
+            SUBCELL_SAMPLES.map(|fy| Scanline::new(contours, origin.y + y as f32 + 0.5 + fy));
         for x in 0..width - 1 {
             let indices = [
                 y * width + x,
@@ -146,27 +207,12 @@ pub fn collision_mask(
                 (y + 1) * width + x + 1,
             ];
             let values = [0, 1, 2, 3].map(|i| fields[indices[i]]);
-            let mut clash = false;
-            for fy in SUBCELL_SAMPLES {
-                for fx in SUBCELL_SAMPLES {
-                    let sample = Point::new(
-                        origin.x + x as f32 + 0.5 + fx,
-                        origin.y + y as f32 + 0.5 + fy,
-                    );
+            let clash = rows.iter().zip(SUBCELL_SAMPLES).any(|(row, fy)| {
+                SUBCELL_SAMPLES.into_iter().any(|fx| {
                     let reconstructed = median(bilinear(values, fx, fy));
-                    let truth = scalar_truth(contours, edges, sample);
-                    // A collision is not limited to a literal sign flip. Color
-                    // pseudo-distances can interpolate close to zero far from
-                    // the outline, producing long halo/fill rays even while
-                    // every texel retains the correct sign. Correct only
-                    // dangerous underestimation (the reconstructed boundary
-                    // is materially closer than the independent scalar
-                    // boundary), preserving genuine corner separation.
-                    let sign_clash = (reconstructed >= 0.0) != (truth >= 0.0);
-                    let distance_clash = reconstructed.abs() + 0.75 < truth.abs();
-                    apply_if!(sign_clash || distance_clash => clash = true)
-                }
-            }
+                    sample_clashes(blocks, row, origin.x + x as f32 + 0.5 + fx, reconstructed)
+                })
+            });
             if clash {
                 for index in indices {
                     mask[index] = true;
@@ -179,11 +225,11 @@ pub fn collision_mask(
 
 fn roots(quadratic: f64, linear: f64, constant: f64) -> Vec<f64> {
     return_if!(quadratic == 0.0 =>
-        if linear == 0.0 {
-            Vec::new()
-        } else {
-            vec![-constant / linear]
-        });
+    if linear == 0.0 {
+        Vec::new()
+    } else {
+        vec![-constant / linear]
+    });
     let discriminant = linear * linear - 4.0 * quadratic * constant;
     return_if!(discriminant < 0.0 => Vec::new());
     let q = -0.5 * (linear + discriminant.sqrt().copysign(linear));
@@ -208,9 +254,9 @@ fn interpolation_artifact(
         select_value!(diagonal =>
             f64::from(b[i]) + f64::from(c[i]) - 2.0 * a[i]; otherwise d[i] - a[i])
     });
-    let quadratic: [f64; 3] = std::array::from_fn(|i| {
-        select_value!(diagonal => a[i] + d[i] - f64::from(b[i]) - f64::from(c[i]); otherwise 0.0)
-    });
+    let quadratic: [f64; 3] = std::array::from_fn(
+        |i| select_value!(diagonal => a[i] + d[i] - f64::from(b[i]) - f64::from(c[i]); otherwise 0.0),
+    );
     let value = |t: f64| {
         let p: [f64; 3] = std::array::from_fn(|i| a[i] + t * (linear[i] + t * quadratic[i]));
         p[0].max(p[1].min(p[2])).min(p[1].max(p[2]))
@@ -323,6 +369,55 @@ pub fn correct_interpolation_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_collision_decisions_match_full_outline_queries() {
+        use super::super::edge::color_contours;
+        let mut points: Vec<_> = (0..127)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 127.;
+                Point::new(6.0 + a.cos() * 4.0, 7.0 + a.sin() * 5.0)
+            })
+            .collect();
+        points.push(points[0]);
+        let contours = [
+            Contour { points },
+            Contour {
+                points: vec![
+                    Point::new(5.75, 6.75),
+                    Point::new(5.75, 8.75),
+                    Point::new(8.75, 8.75),
+                    Point::new(8.75, 6.75),
+                    Point::new(5.75, 6.75),
+                ],
+            },
+        ];
+        let edges = color_contours(&contours);
+        let blocks = edge_blocks(&edges);
+        assert!(blocks.len() > 1);
+        for y in 0..28 {
+            let row = Scanline::new(&contours, y as f32 * 0.5 + 0.25);
+            for x in 0..28 {
+                let p = Point::new(x as f32 * 0.5 + 0.25, row.y);
+                let inside = contains(&contours, p);
+                assert_eq!(row.contains(p.x), inside);
+                let nearest = edges
+                    .iter()
+                    .map(|&e| edge_distance(p, e).true_distance.abs())
+                    .fold(f32::INFINITY, f32::min);
+                let truth = nearest.copysign(if inside { 1.0 } else { -1.0 });
+                for value in [-0.0, 0.5, -1.0, truth, nearest - 0.75, 0.75 - nearest] {
+                    let expected =
+                        (value >= 0.0) != (truth >= 0.0) || value.abs() + 0.75 < truth.abs();
+                    assert_eq!(
+                        sample_clashes(&blocks, &row, p.x, value),
+                        expected,
+                        "sample {p:?}, value {value}, truth {truth}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn channel_exchange_extrema_are_corrected_without_moving_texel_medians() {

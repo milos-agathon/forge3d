@@ -15,6 +15,42 @@ import pytest
 import forge3d.anamnesis as anamnesis
 
 
+def test_optional_store_reuses_explicit_tool_and_scopes_fixture_profile(tmp_path, monkeypatch):
+    from anamnesis_native_mutations import _pack_optional_store
+
+    calls = []
+    monkeypatch.setattr("subprocess.run", lambda cmd, **kw: calls.append((cmd, kw["env"])))
+    tool = tmp_path / "fixture tool.exe"
+    store = tmp_path / "optional-material.f3dvt"
+    monkeypatch.setenv("FORGE3D_TEST_VTPACK", str(tool))
+    with pytest.raises(FileNotFoundError):
+        _pack_optional_store(store)
+    assert not calls
+    tool.touch()
+    _pack_optional_store(store)
+    direct, _ = calls.pop()
+    assert direct[:4] == [str(tool.resolve()), "--procedural", "--output", str(store)]
+
+    monkeypatch.delenv("FORGE3D_TEST_VTPACK")
+    profile = {"CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+               "CARGO_PROFILE_RELEASE_OPT_LEVEL": "1"}
+    for key in profile:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    _pack_optional_store(store)
+    local, local_env = calls.pop()
+    assert not profile.keys() & local_env.keys()
+    assert local == ["cargo", "run", "--quiet", "--locked", "--release", "--bin", "forge3d-vtpack", "--", *direct[1:]]
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    _pack_optional_store(store)
+    hosted, hosted_env = calls.pop()
+    assert hosted == local and profile.items() <= hosted_env.items()
+    assert not profile.keys() & os.environ.keys()
+    monkeypatch.setenv("CARGO_PROFILE_RELEASE_OPT_LEVEL", "2")
+    _pack_optional_store(store)
+    assert calls.pop()[1]["CARGO_PROFILE_RELEASE_OPT_LEVEL"] == "2"
+
+
 def test_native_parameter_inventory_covers_optional_inputs_and_validator_domains(tmp_path, monkeypatch):
     from dataclasses import dataclass
     from anamnesis_native_mutations import (

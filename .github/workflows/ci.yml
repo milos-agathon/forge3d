@@ -187,9 +187,11 @@ jobs:
           (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
           apt_pid=$!
           if [[ "$LANE" == "python" ]]; then
-            python -m venv .venv
+            # Install pip and the test dependencies in one pass. Python
+            # compiles modules to bytecode as the tests import them.
+            python -m venv --without-pip .venv
+            python -m pip --python .venv install --no-compile -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
             echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-            .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy pytest-xdist pyyaml
           fi
           wait "$apt_pid"
       - name: Check formatting and routine Rust contracts
@@ -198,6 +200,14 @@ jobs:
           cargo fmt --check
           cargo forge3d-clippy
           cargo check --locked --features resurgam-test-hooks
+      - name: Run native bidi conformance on manual core
+        if: matrix.lane == 'rust' && github.event_name == 'workflow_dispatch' && inputs.scope == 'core'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          isolated="target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
+          cargo --config "$isolated" test --locked --lib -- --isolated-checks labels::shape::bidi::conformance::bidi_conformance_corpus
       - name: Build the development extension once
         if: matrix.lane == 'python'
         run: maturin develop --config .cargo/fast-contract.toml
@@ -250,7 +260,7 @@ jobs:
   # Hosted matrix jobs start on fresh machines. Fetching LFS in every checkout
   # multiplied the same download across all 12 Python jobs plus visual/M-06
   # lanes. Resolve the exact union once, package lane-specific subsets, and let
-  # consumers restore those subsets from one short-lived Actions artifact.
+  # consumers download only the short-lived artifact for their lane.
   # ============================================================================
   prepare-lfs-fixtures:
     name: Prepare LFS Fixtures
@@ -261,6 +271,10 @@ jobs:
        (inputs.scope == 'core' || inputs.scope == 'full' || inputs.scope == 'm06' ||
         inputs.scope == 'helios' || inputs.scope == 'nephele'))
     runs-on: ubuntu-latest
+    env:
+      PYTHON_TIFFS_REQUIRED: ${{ github.event_name == 'schedule' || inputs.scope == 'full' || inputs.scope == 'core' || inputs.scope == 'helios' }}
+      M06_DEM_REQUIRED: ${{ github.event_name == 'schedule' || inputs.scope == 'full' || inputs.scope == 'm06' }}
+      NEPHELE_DEM_REQUIRED: ${{ github.event_name == 'schedule' || inputs.scope == 'full' || inputs.scope == 'nephele' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -269,23 +283,27 @@ jobs:
 
       - name: Download the required LFS objects once
         shell: bash
-        env:
-          NEPHELE_DEM_REQUIRED: ${{ github.event_name == 'schedule' || inputs.scope == 'full' || inputs.scope == 'nephele' }}
         run: |
           media_base="https://media.githubusercontent.com/media/milos-agathon/forge3d/92a86baa3c8f6ba3c3a7368e4f80d4004905a433"
           selene_media_base="https://media.githubusercontent.com/media/milos-agathon/forge3d/19028116dfbe9b954eac63e0a211be0d544226aa"
           while read -r sha256 fixture; do
             fixture_base="$media_base"
-            if [ "$fixture" = "assets/tif/moon_south_pole_lola.tif" ]; then
-              fixture_base="$selene_media_base"
-            fi
             if [ "$fixture" = "assets/tif/Gore_Range_Albers_1m.tif" ]; then
               if [ "$NEPHELE_DEM_REQUIRED" != "true" ]; then continue; fi
               fixture_base="https://media.githubusercontent.com/media/milos-agathon/forge3d/75051e850d11135f04f12f2c25d81be95673cf42"
+            elif [ "$PYTHON_TIFFS_REQUIRED" != "true" ]; then
+              # M-06 shares one fixture with Python. NEPHELE shares none.
+              if [ "$M06_DEM_REQUIRED" != "true" ] || [ "$fixture" != "assets/tif/switzerland_dem.tif" ]; then continue; fi
+            elif [ "$fixture" = "assets/tif/moon_south_pole_lola.tif" ]; then
+              fixture_base="$selene_media_base"
             fi
             curl --fail --location --retry 3 \
               --output "$fixture" "$fixture_base/$fixture"
             echo "$sha256  $fixture" | sha256sum --check -
+            if [ "$(wc -c < "$fixture")" -le 1024 ]; then
+              echo "::error::$fixture is still an LFS pointer"
+              exit 1
+            fi
           done <<'EOF'
           cff39b4e02d7ba13c48f3d8b1a4080d40ada753ade62fa951459fe4e01e98b48 assets/tif/Mount_Fuji_30m.tif
           875b243474b151175f76037acd60c2149ac2e46fba9ba2bbce0c9a6998015dd3 assets/tif/dem_rainier.tif
@@ -294,39 +312,59 @@ jobs:
           bcacfdfabefc7ef4e7b9a9cefe12375b491fe1769218ad3c3ddd3ae30f9d93bc assets/tif/Gore_Range_Albers_1m.tif
           EOF
 
-          for fixture in \
-            assets/tif/Mount_Fuji_30m.tif \
-            assets/tif/dem_rainier.tif \
-            assets/tif/switzerland_dem.tif \
-            assets/tif/moon_south_pole_lola.tif; do
-            if [ "$(wc -c < "$fixture")" -le 1024 ]; then
-              echo "::error::$fixture is still an LFS pointer"
-              exit 1
-            fi
-          done
+          mkdir -p lfs-fixture-bundles
 
-      - name: Package lane-specific fixture subsets
+      - name: Package Python TIFFs
+        if: env.PYTHON_TIFFS_REQUIRED == 'true'
         shell: bash
         run: |
-          mkdir -p lfs-fixture-bundles
           zip -q lfs-fixture-bundles/python-tiffs.zip \
             assets/tif/Mount_Fuji_30m.tif \
             assets/tif/dem_rainier.tif \
             assets/tif/switzerland_dem.tif \
             assets/tif/moon_south_pole_lola.tif
+
+      - name: Package the M-06 DEM
+        if: env.M06_DEM_REQUIRED == 'true'
+        shell: bash
+        run: |
           zip -q lfs-fixture-bundles/m06-dem.zip \
             assets/tif/switzerland_dem.tif
 
       - name: Package the full-resolution NEPHELE DEM
-        if: github.event_name == 'schedule' || inputs.scope == 'full' || inputs.scope == 'nephele'
+        if: env.NEPHELE_DEM_REQUIRED == 'true'
         shell: bash
         run: zip -q lfs-fixture-bundles/nephele-dem.zip assets/tif/Gore_Range_Albers_1m.tif
 
-      - name: Upload shared LFS fixture bundles
+      # Each consumer needs just one ZIP. Store these already compressed
+      # archives separately so matrix legs only download their own inputs.
+      - name: Upload Python TIFF fixtures
+        if: env.PYTHON_TIFFS_REQUIRED == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: lfs-fixture-bundles
-          path: lfs-fixture-bundles/*.zip
+          path: lfs-fixture-bundles/python-tiffs.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload M-06 DEM
+        if: env.M06_DEM_REQUIRED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lfs-m06-dem
+          path: lfs-fixture-bundles/m06-dem.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload NEPHELE DEM
+        if: env.NEPHELE_DEM_REQUIRED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lfs-nephele-dem
+          path: lfs-fixture-bundles/nephele-dem.zip
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
@@ -747,6 +785,21 @@ jobs:
       - name: Run cargo check (system PROJ feature)
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --workspace --features proj
+
+      - name: Run reprojection tests (system PROJ feature)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/proj-reprojection-tests.log"
+          cargo test --locked --lib --features proj geo::reproject::tests:: \
+            -- --format=pretty --color never | tee "$log"
+          # Cargo can succeed when a test is missing, filtered out, or ignored.
+          for test_name in test_parse_epsg_code test_reproject_wgs84_to_utm test_roundtrip; do
+            if ! grep -Fxq "test geo::reproject::tests::$test_name ... ok" "$log"; then
+              echo "::error::Expected a passing PROJ reprojection test: $test_name"
+              exit 1
+            fi
+          done
 
       - name: Run cargo test (skip GPU-dependent tests)
         # Optimize the CPU-heavy checks in forge3d only. Dependencies stay at
@@ -1751,11 +1804,11 @@ jobs:
             'viewer::terrain::render::offscreen::registration_tests::viewer_categorical_uses_minified_source_class_for_colour_and_id'
           )
           $log = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'physical-rust-gpu-checks.log'
-          foreach ($check in $checks) {
-            "running $check" | Tee-Object -FilePath $log -Append
-            cargo test --release --lib --features $features $check -- --exact --nocapture *>&1 | Tee-Object -FilePath $log -Append
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          # Cargo picks the test executable and sets DLL paths once. The runner
+          # starts one fresh process per name. Bare libtest rejects the marker.
+          $isolated = "target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
+          cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks *>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The renderer tree is #[cfg(feature = "extension-module")]-gated and
           # extension-module cannot link a test binary on hosted Linux, so the
           # ORBIS upload-capacity contract runs here on the physical Windows
@@ -1765,6 +1818,23 @@ jobs:
           "running $globeCheck" | Tee-Object -FilePath $log -Append
           cargo test --release --lib --features $globeFeatures $globeCheck -- --exact --nocapture *>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run native optimization regression checks
+        shell: pwsh
+        run: |
+          $features = 'default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,extension-module'
+          $checks = @(
+            'scene::postfx_cpu::tests::bloom_matches_full_frame_for_wrapped_rows_clamped_edges_and_alpha',
+            'scene::postfx_cpu::tests::reflection_matches_immutable_source_including_odd_middle_row',
+            'terrain::renderer::resources::ao::tests::coarse_ao_matches_full_kernel_including_edges_and_wrapped_rows',
+            'terrain::renderer::aov::output_mask_tests::terrain_pipeline_refuses_incompatible_colour_before_drawing',
+            'terrain::renderer::pipeline_cache::forward_shader_tests::terrain_pipeline_use_records_atlas_fallback_in_each_capture'
+            'terrain::renderer::virtual_texture::bounded_feedback_tests::reused_material_vt_runtime_reports_atlas_fallbacks'
+          )
+          $isolated = "target.'cfg(all())'.runner = ['python', 'scripts/run_isolated_rust_checks.py']"
+          $log = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'native-optimization-rust-checks.log'
+          cargo --config $isolated test --release --lib --features $features -- --isolated-checks @checks *>&1 | Tee-Object -FilePath $log
+          exit $LASTEXITCODE
 
       - name: Run strict OBLIQUA NVIDIA Vulkan gates
         shell: pwsh
@@ -2082,7 +2152,7 @@ jobs:
       - name: Download shared LFS fixture artifact
         uses: actions/download-artifact@v4
         with:
-          name: lfs-fixture-bundles
+          name: lfs-m06-dem
           path: lfs-fixture-bundles
 
       - name: Restore the M-06 DEM only
@@ -3172,10 +3242,10 @@ jobs:
           $dirty = (git status --porcelain | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $dirty) { throw "NEPHELE source is dirty before capture: $dirty" }
           $actual | Set-Content "$artifactDir/checked-out-head.txt"
-      - name: Download the shared DEM fixture bundle
+      - name: Download the NEPHELE DEM
         uses: actions/download-artifact@v4
         with:
-          name: lfs-fixture-bundles
+          name: lfs-nephele-dem
           path: ${{ runner.temp }}/nephele-lfs-fixtures
       - name: Restore the full-resolution DEM
         shell: pwsh
