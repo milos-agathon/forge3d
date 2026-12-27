@@ -1,8 +1,13 @@
+use super::bounds::{edge_blocks, EdgeBlock};
 use super::distance::{
-    collision_mask, contains, correct_collision, correct_interpolation_artifacts, edge_distance,
+    collision_mask_for_blocks, correct_collision, correct_interpolation_artifacts, edge_distance,
+    Scanline,
 };
 use super::edge::{color_contours, flatten_path_with_tolerance, Contour, Edge};
-use crate::labels::{font::{FontCollection, FontGlyph, TextError}, shape::ShapedText};
+use crate::labels::{
+    font::{FontCollection, FontGlyph, TextError},
+    shape::ShapedText,
+};
 use lyon_path::math::Point;
 use std::{collections::BTreeMap, time::Instant};
 use ttf_parser::GlyphId;
@@ -136,35 +141,51 @@ fn prepare_character(
 
 fn translated(contours: &[Contour], offset: Point) -> Vec<Contour> {
     crate::util::map_collect(contours.iter(), |contour| Contour {
-        points: crate::util::map_collect(
-            contour.points.iter(),
-            |point| Point::new(point.x + offset.x, point.y + offset.y),
-        ),
+        points: crate::util::map_collect(contour.points.iter(), |point| {
+            Point::new(point.x + offset.x, point.y + offset.y)
+        }),
     })
 }
 
-fn field(edges: &[Edge], point: Point, inside: bool) -> ([f32; 3], f32) {
-    let mut channels = [f32::INFINITY; 3];
-    let mut channel_true = [f32::INFINITY; 3];
-    let mut nearest = f32::INFINITY;
-    let sign = if inside { 1.0 } else { -1.0 };
+fn orientation(edges: &[Edge]) -> f32 {
     let orientation = edges
         .iter()
         .map(|edge| edge.from.x * edge.to.y - edge.from.y * edge.to.x)
         .sum::<f32>()
         .signum();
-    let orientation = if orientation == 0.0 { 1.0 } else { orientation };
-    for edge in edges {
-        let distance = edge_distance(point, *edge);
-        nearest = nearest.min(distance.true_distance.abs());
-        for (channel, value) in channels.iter_mut().enumerate() {
-            if edge.color & (1 << channel) != 0
-                && distance.true_distance.abs() < channel_true[channel]
-            {
-                channel_true[channel] = distance.true_distance.abs();
-                // Keep the oriented tangent extension in each channel. The
-                // independent containment sign belongs only to scalar truth.
-                *value = distance.pseudo_distance * edge.winding * orientation;
+    if orientation == 0.0 {
+        1.0
+    } else {
+        orientation
+    }
+}
+
+fn field(
+    blocks: &[EdgeBlock<'_>],
+    orientation: f32,
+    point: Point,
+    inside: bool,
+) -> ([f32; 3], f32) {
+    let mut channels = [f32::INFINITY; 3];
+    let mut channel_true = [f32::INFINITY; 3];
+    let mut nearest = f32::INFINITY;
+    let sign = if inside { 1.0 } else { -1.0 };
+    for block in blocks {
+        if block.outside_channels(point, nearest, channel_true) {
+            continue;
+        }
+        for edge in block.edges {
+            let distance = edge_distance(point, *edge);
+            nearest = nearest.min(distance.true_distance.abs());
+            for (channel, value) in channels.iter_mut().enumerate() {
+                if edge.color & (1 << channel) != 0
+                    && distance.true_distance.abs() < channel_true[channel]
+                {
+                    channel_true[channel] = distance.true_distance.abs();
+                    // Keep the oriented tangent extension in each channel. The
+                    // independent containment sign belongs only to scalar truth.
+                    *value = distance.pseudo_distance * edge.winding * orientation;
+                }
             }
         }
     }
@@ -211,24 +232,27 @@ fn bake_prepared(
             Point::new(x as f32 - offset_x, y as f32 - offset_y),
         );
         let edges = color_contours(&contours);
+        let blocks = edge_blocks(&edges);
+        let glyph_orientation = orientation(&edges);
         let mut fields = Vec::with_capacity(cell_width as usize * cell_height as usize);
         let mut scalar_fields = Vec::with_capacity(fields.capacity());
         for local_y in 0..cell_height {
+            let sample_y = (y + local_y) as f32 + 0.5;
+            let row = Scanline::new(&contours, sample_y);
             for local_x in 0..cell_width {
                 let pixel_x = x + local_x;
-                let pixel_y = y + local_y;
-                let sample = Point::new(pixel_x as f32 + 0.5, pixel_y as f32 + 0.5);
+                let sample = Point::new(pixel_x as f32 + 0.5, sample_y);
                 let (rgb, scalar) = select_value! {
                     edges.is_empty() => ([-px_range; 3], -px_range);
-                    otherwise field(&edges, sample, contains(&contours, sample)),
+                    otherwise field(&blocks, glyph_orientation, sample, row.contains(sample.x)),
                 };
                 fields.push(rgb);
                 scalar_fields.push(scalar);
             }
         }
-        let corrections = collision_mask(
+        let corrections = collision_mask_for_blocks(
             &contours,
-            &edges,
+            &blocks,
             &fields,
             cell_width as usize,
             cell_height as usize,
@@ -297,10 +321,9 @@ pub fn bake_msdf_atlas(
 ) -> Result<BakedMsdfAtlas, TextError> {
     let started = Instant::now();
     let margin = padding + px_range.ceil() as u32;
-    let prepared = crate::util::try_map_vec(
-        characters.iter().copied(),
-        |character| prepare_character(fonts, character, font_size, margin),
-    )?;
+    let prepared = crate::util::try_map_vec(characters.iter().copied(), |character| {
+        prepare_character(fonts, character, font_size, margin)
+    })?;
     Ok(bake_prepared(
         started, prepared, font_size, px_range, padding,
     ))
@@ -329,8 +352,9 @@ pub fn bake_msdf_atlas_from_shaped(
             .entry((glyph.font_index, glyph.glyph_id))
             .or_insert(codepoint);
     }
-    let prepared =
-        crate::util::try_map_vec(identities.into_iter(), |((font_index, glyph_id), codepoint)| {
+    let prepared = crate::util::try_map_vec(
+        identities.into_iter(),
+        |((font_index, glyph_id), codepoint)| {
             prepare_glyph(
                 &shaped.fonts,
                 font_index,
@@ -339,7 +363,8 @@ pub fn bake_msdf_atlas_from_shaped(
                 font_size,
                 margin,
             )
-        })?;
+        },
+    )?;
     Ok(bake_prepared(
         started, prepared, font_size, px_range, padding,
     ))
@@ -347,7 +372,7 @@ pub fn bake_msdf_atlas_from_shaped(
 
 #[cfg(test)]
 mod tests {
-    use super::{bake_msdf_atlas_from_shaped, field};
+    use super::{bake_msdf_atlas_from_shaped, edge_blocks, field, orientation};
     use crate::labels::font::{FontCollection, FontRequest};
     use crate::labels::msdf::distance::contains;
     use crate::labels::msdf::edge::{color_edges, Contour};
@@ -364,10 +389,11 @@ mod tests {
 
     fn assert_scalar_field_sign(contours: &[Contour], samples: &[(f32, f32)]) {
         let edges: Vec<_> = contours.iter().flat_map(color_edges).collect();
+        let blocks = edge_blocks(&edges);
         for &(x, y) in samples {
             let point = Point::new(x, y);
             let inside = contains(contours, point);
-            let scalar = field(&edges, point, inside).1;
+            let scalar = field(&blocks, orientation(&edges), point, inside).1;
             assert_eq!(
                 scalar >= 0.0,
                 inside,
