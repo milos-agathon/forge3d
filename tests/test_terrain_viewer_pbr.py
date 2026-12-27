@@ -305,23 +305,17 @@ class TestTerrainViewerPbr:
         
         with tempfile.TemporaryDirectory() as tmpdir:
             snap_path = Path(tmpdir) / "legacy.png"
-            
-            # Wait for render to settle
-            time.sleep(0.3)
-            
-            # Take snapshot in legacy mode
-            send_ipc(sock, {
+            response = send_ipc(sock, {
                 "cmd": "snapshot",
                 "path": str(snap_path),
                 "width": 640,
                 "height": 480,
             })
-            
-            # Give time for snapshot to be written
-            time.sleep(0.5)
-            
-            assert snap_path.exists(), "Legacy snapshot not created"
-            assert snap_path.stat().st_size > 1000, "Legacy snapshot too small"
+            assert response.get("ok"), response
+            assert wait_for_snapshot(snap_path), "Legacy snapshot did not finish writing"
+            with Image.open(snap_path) as snapshot:
+                assert snapshot.size == (640, 480)
+                snapshot.verify()
             print(f"[test] Legacy snapshot: {snap_path.stat().st_size} bytes")
 
     def test_pbr_mode_enables(self, viewer_context):
