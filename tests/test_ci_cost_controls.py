@@ -329,8 +329,13 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     for job, artifact in physical_artifacts:
         assert "retention-days: 90" in _artifact_step(_job(workflow, job), artifact)
 
+    # Accept both runner labels while the base-owned contract and diagnostic jobs
+    # land through separate protected PRs.
+    metal_runner = jobs["test-substratia-gpu"]["runs-on"]
+    assert metal_runner in {"macos-14", "macos-15"}
+    assert jobs["test-golden-images"]["runs-on"] == metal_runner
+
     substratia = _job(workflow, "test-substratia-gpu")
-    assert "runs-on: macos-14" in substratia
     assert "inputs.scope == 'full'" in substratia
     assert "FORGE3D_ALLOW_SOFTWARE_GOLDENS" not in substratia
     assert "substratia_evidence_report.py" in substratia
