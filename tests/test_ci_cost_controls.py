@@ -198,7 +198,7 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     assert "types: [opened, synchronize, reopened, ready_for_review]" in trigger
     assert "labeled" not in trigger
     assert "unlabeled" not in trigger
-    scopes = ["core", "full", "determinism", "m06", "f3dz", "anamnesis", "helios"]
+    scopes = ["core", "full", "determinism", "m06", "f3dz", "anamnesis", "helios", "metal"]
     if tessella_enabled:
         scopes.append("tessella")
     for scope in scopes:
@@ -329,11 +329,15 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     for job, artifact in physical_artifacts:
         assert "retention-days: 90" in _artifact_step(_job(workflow, job), artifact)
 
-    # Accept both runner labels while the base-owned contract and diagnostic jobs
-    # land through separate protected PRs.
-    metal_runner = jobs["test-substratia-gpu"]["runs-on"]
-    assert metal_runner in {"macos-14", "macos-15"}
-    assert jobs["test-golden-images"]["runs-on"] == metal_runner
+    assert "inputs.scope == 'metal'" in jobs["build-wheel-macos"]["if"]
+    for diagnostic in ("test-golden-images", "test-substratia-gpu"):
+        metal = jobs[diagnostic]
+        assert metal["runs-on"] == "macos-15"
+        assert metal["continue-on-error"] == "true"
+        assert "inputs.scope == 'metal'" in metal["if"]
+        assert "vars.FORGE3D_RUN_METAL_DIAGNOSTIC" in metal["if"]
+        assert diagnostic not in jobs["pr-core-success"]["needs"]
+        assert diagnostic not in jobs["full-acceptance-summary"]["needs"]
 
     substratia = _job(workflow, "test-substratia-gpu")
     assert "inputs.scope == 'full'" in substratia
