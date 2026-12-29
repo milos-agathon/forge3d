@@ -128,6 +128,60 @@ class TestTransformCoords:
             assert "backend" in str(e).lower()
 
 
+def test_multipoint_uses_one_coordinate_array(monkeypatch):
+    shapely = pytest.importorskip("shapely", minversion="2.0")
+    from forge3d import crs
+
+    points = np.random.default_rng(16).uniform([138, 34], [140, 36], (4096, 2))
+    points[2] = points[0]
+    original = shapely.set_srid(shapely.multipoints(points), 4326)
+    saved = shapely.to_wkb(original, include_srid=True)
+    calls = []
+
+    def observe(xy, *args, **kwargs):
+        calls.append(xy.shape)
+        return transform_coords(xy, *args, **kwargs)
+
+    monkeypatch.setattr(crs, "transform_coords", observe)
+    args = ("EPSG:4326", "EPSG:32654")
+    projected = crs.reproject_geom(original, *args)
+    assert calls == [(4096, 2)]
+    assert type(projected) is shapely.MultiPoint
+    expected = shapely.MultiPoint(transform_coords(points, *args))
+    assert shapely.to_wkb(projected, include_srid=True) == shapely.to_wkb(expected, include_srid=True)
+    assert shapely.to_wkb(original, include_srid=True) == saved
+    assert crs.reproject_geom(original, args[0], args[0]) is original
+    with pytest.raises(ValueError, match="invalid_latitude_range"):
+        crs.reproject_geom(shapely.MultiPoint([(3, 5), (1, 92)]), args[0], "EPSG:3857")
+
+
+def test_multipoint_preserves_empty_and_non_xy_parts(monkeypatch):
+    shapely = pytest.importorskip("shapely", minversion="2.0")
+    from forge3d import crs
+    from shapely import ops
+
+    seen = []
+
+    def observe(fn, geom):
+        seen.append(geom)
+        return geom
+
+    monkeypatch.setattr(ops, "transform", observe)
+    for geom in [
+        shapely.MultiPoint([]),
+        shapely.from_wkt("MULTIPOINT ((1 2), EMPTY)"),
+        shapely.MultiPoint([(3, 5, 1), (7, 9, 2)]),
+        shapely.Point(1, 2),
+    ]:
+        assert crs.reproject_geom(geom, "EPSG:4326", "EPSG:3857") is geom
+        assert seen.pop() is geom
+
+    plain = shapely.MultiPoint([(1, 2), (3, 4)])
+    monkeypatch.delattr(shapely, "get_parts")
+    assert crs.reproject_geom(plain, "EPSG:4326", "EPSG:3857") is plain
+    assert seen.pop() is plain
+
+
 class TestEdgeCases:
     """Edge case tests for CRS module."""
 

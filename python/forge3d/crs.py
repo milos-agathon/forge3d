@@ -181,6 +181,7 @@ def reproject_geom(
     >>> pt_utm = reproject_geom(pt_wgs84, "EPSG:4326", "EPSG:32654")
     """
     try:
+        import shapely
         from shapely import ops as shapely_ops
     except ImportError as e:
         raise ImportError("shapely is required for geometry reprojection") from e
@@ -188,6 +189,21 @@ def reproject_geom(
     # Skip if same CRS
     if _crs_equal(from_crs, to_crs):
         return geom
+
+    # Shapely 2 can extract and rebuild a whole point collection. The generic
+    # walker constructs a new Python geometry for each point. Preserve its
+    # handling of mixed dimensions and empty parts instead of dropping them.
+    if (
+        type(geom) is getattr(shapely, "MultiPoint", None)
+        and hasattr(shapely, "get_parts")
+        and type(from_crs) is str and type(to_crs) is str
+        and not geom.is_empty
+    ):
+        dimensions = shapely.get_coordinate_dimension(shapely.get_parts(geom))
+        if np.all(dimensions == 2):
+            xy = shapely.get_coordinates(geom)
+            if len(xy) == len(dimensions):
+                return shapely.multipoints(transform_coords(xy, from_crs, to_crs))
 
     # MENSURA: reproject through the built-in pure-Rust engine only (no pyproj).
     transformer = _crs_transform(from_crs, to_crs, always_xy=True)
