@@ -145,6 +145,26 @@ def transform_coords(
     # unsupported/unregistered CRS raises rather than silently falling back to
     # pyproj. This is the same native-only path as ``reproject_geom``.
     transformer = _crs_transform(from_crs, to_crs, always_xy=always_xy)
+    batch = getattr(transformer, "_transform_xy_inplace", None)
+    if batch is not None:
+        # A private copy keeps read-only, strided and unaligned inputs safe,
+        # including when projection fails partway through the coordinates.
+        result = coords.copy(order="K")
+        # Return to Python between bounded calls so large projections don't
+        # hold the GIL for the entire array. Row slices of Fortran-order
+        # results need a contiguous temporary and a copy back.
+        block_size = 16384
+        for start in range(0, len(result), block_size):
+            block = result[start:start + block_size]
+            if block.flags.c_contiguous or block.flags.f_contiguous:
+                batch(block)
+            else:
+                temp = block.copy()
+                batch(temp)
+                block[:] = temp
+        return result
+
+    # Older extensions provide the same native engine one point at a time.
     result = np.empty_like(coords)
     for i in range(coords.shape[0]):
         tx, ty = transformer.transform_point(float(coords[i, 0]), float(coords[i, 1]))
