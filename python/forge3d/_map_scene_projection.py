@@ -2,6 +2,7 @@
 from __future__ import annotations
 import copy
 from collections.abc import Mapping
+from functools import cached_property
 import math
 import numpy as np
 
@@ -141,6 +142,15 @@ class TerrainProjector:
         bottom = float(self.heightmap[y1, x0]) * (1.0 - tx) + float(self.heightmap[y1, x1]) * tx
         return top * (1.0 - ty) + bottom * ty
 
+    @cached_property
+    def _outside_height(self) -> float:
+        # A projector belongs to one fixed terrain frame. Only absolute XYZ
+        # points outside its footprint need a reference height.
+        valid = self.heightmap
+        if self.nodata_height_below is not None:
+            valid = valid[valid >= self.nodata_height_below]
+        return float(np.min(valid))
+
     def project(self, point, *, viewport=None, allow_outside=False):
         uv = self.uv(point, allow_outside=allow_outside)
         if not self._three_dimensional and self._pixel_area_grid:
@@ -149,7 +159,7 @@ class TerrainProjector:
         inside = 0.0 <= uv[0] <= 1.0 and 0.0 <= uv[1] <= 1.0
         if not inside and len(point) < 3:
             raise ValueError('points outside the terrain footprint require absolute elevation')
-        height = self.height(uv) if inside else float(np.min(self.heightmap if self.nodata_height_below is None else self.heightmap[self.heightmap >= self.nodata_height_below]))
+        height = self.height(uv) if inside else self._outside_height
         offset = float(point[2]) - height if len(point) > 2 else 0.0
         _reject_if(not math.isfinite(offset), 'world overlay elevation must be finite')
         value = self.params.project_terrain_points([[uv[0], uv[1], height, offset]], shared_frame=self.shared_frame)[0]
