@@ -199,12 +199,14 @@ class MaterialTexture:
     def sample(self, grid: MaterialGrid, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
         x = grid.origin[0] + np.arange(shape[1]) * grid.spacing[0]
         y = grid.origin[1] - np.arange(shape[0]) * grid.spacing[1]
-        xx, yy = np.meshgrid(x, y)
-        return self.sample_points(xx, yy, footprint_m=grid.spacing)
+        return self.sample_points(x[None, :], y[:, None], footprint_m=grid.spacing)
 
     def sample_points(self, x: Any, y: Any, *, footprint_m: tuple[float, float] | None = None) -> tuple[np.ndarray, np.ndarray]:
-        x, y = np.broadcast_arrays(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64))
-        if not np.isfinite(x).all() or not np.isfinite(y).all():
+        east = np.asarray(x, dtype=np.float64)
+        north = np.asarray(y, dtype=np.float64)
+        x, y = np.broadcast_arrays(east, north)
+        # Check each axis once, without allocating a dense mask for a grid.
+        if x.size and (not np.isfinite(east).all() or not np.isfinite(north).all()):
             raise ValueError("material texture coordinates must be finite projected metres")
         from PIL import Image
         with Image.open(self.resolved_path) as image:
@@ -223,13 +225,13 @@ class MaterialTexture:
                 else:
                     pixels[..., :3] = _linear(pixels[..., :3]) * pixels[..., 3:4]
         h, w = pixels.shape[:2]
-        world_u = (x - self.anchor[0]) / self.repeat_m[0]
-        world_v = (self.anchor[1] - y) / self.repeat_m[1]
+        uniform = np.all(pixels == pixels[0, 0])
         integral = None
         if footprint_m is not None:
             if len(footprint_m) != 2 or any(_finite(v, "footprint_m") <= 0 for v in footprint_m):
                 raise ValueError("footprint_m needs two positive metre dimensions")
-            integral = np.pad(pixels.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0), (0, 0)))
+            if not uniform:
+                integral = np.pad(pixels.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0), (0, 0)))
             du, dv = footprint_m[0] / self.repeat_m[0] * w, footprint_m[1] / self.repeat_m[1] * h
 
         def prefix(u, v):
@@ -238,15 +240,25 @@ class MaterialTexture:
             # fractional edge texels as well as footprints larger than a tile.
             qx, qy = np.floor(u / w), np.floor(v / h)
             rx, ry = u - qx * w, v - qy * h
-            def partial(a, b):
-                ix, iy = np.floor(a).astype(np.int64), np.floor(b).astype(np.int64)
-                jx, jy = np.minimum(ix + 1, w), np.minimum(iy + 1, h)
-                fx, fy = (a - ix)[..., None], (b - iy)[..., None]
-                return ((integral[iy, ix] * (1-fx) + integral[iy, jx] * fx) * (1-fy)
-                        + (integral[jy, ix] * (1-fx) + integral[jy, jx] * fx) * fy)
-            return (qx[..., None] * qy[..., None] * integral[h, w]
-                    + qx[..., None] * partial(np.full_like(rx, w), ry)
-                    + qy[..., None] * partial(rx, np.full_like(ry, h)) + partial(rx, ry))
+            ix, iy = np.floor(rx).astype(np.int64), np.floor(ry).astype(np.int64)
+            jx, jy = np.minimum(ix + 1, w), np.minimum(iy + 1, h)
+            fx, fy = (rx - ix)[..., None], (ry - iy)[..., None]
+            result = ((integral[iy, ix] * (1-fx) + integral[iy, jx] * fx) * (1-fy)
+                      + (integral[jy, ix] * (1-fx) + integral[jy, jx] * fx) * fy)
+
+            # Only corners outside the base tile need complete repeats and
+            # edge strips. Each strip interpolates along just one table edge.
+            wrapped = (qx != 0) | (qy != 0)
+            if np.any(wrapped):
+                select = Ellipsis if np.all(wrapped) else wrapped
+                tiles_x, tiles_y = qx[select, None], qy[select, None]
+                dx, dy = fx[select], fy[select]
+                result[select] += (
+                    tiles_x * tiles_y * integral[h, w]
+                    + tiles_x * (integral[iy[select], w] * (1-dy) + integral[jy[select], w] * dy)
+                    + tiles_y * (integral[h, ix[select]] * (1-dx) + integral[h, jx[select]] * dx)
+                )
+            return result
 
         def sample_phase(u, v):
             u, v = np.remainder(u, 1) * w, np.remainder(v, 1) * h
@@ -260,11 +272,11 @@ class MaterialTexture:
             bottom = pixels[(iy+1) % h, ix % w]*(1-fx) + pixels[(iy+1) % h, (ix+1) % w]*fx
             return top*(1-fy) + bottom*fy
 
-        if np.all(pixels == pixels[0, 0]):
-            sampled = np.broadcast_to(pixels[0, 0], (*x.shape, pixels.shape[2])).copy()
-        elif self.variation_seed is None:
-            sampled = sample_phase(world_u, world_v)
-        else:
+        mean = None
+        if not uniform and self.variation_seed is not None and self.channel == "albedo" and np.all(pixels[..., -1] == 1):
+            mean = pixels[..., :-1].mean(axis=(0, 1))
+
+        def blend_phases(world_u, world_v):
             # Four smoothly blended random phases remove the observed 16-cell
             # lattice. Cell identities depend only on world coordinates/seed;
             # crops and derivative halos cannot change phase or blend weights.
@@ -278,30 +290,58 @@ class MaterialTexture:
                 word = ((word ^ (word >> np.uint64(16)))*np.uint64(0x7feb352d)) & np.uint64(0xffffffff)
                 word = ((word ^ (word >> np.uint64(15)))*np.uint64(0x846ca68b)) & np.uint64(0xffffffff)
                 return (word ^ (word >> np.uint64(16))).astype(np.float64) / 2**32
-            sampled = np.zeros((*x.shape, pixels.shape[2]), np.float64)
-            squared_weights = np.zeros(x.shape, np.float64)
+            sampled = np.zeros((*world_u.shape, pixels.shape[2]), np.float64)
+            squared_weights = np.zeros(world_u.shape, np.float64)
             for j in (0, 1):
                 for i in (0, 1):
                     weight = (fx if i else 1-fx) * (fy if j else 1-fy)
                     squared_weights += weight*weight
                     sampled += sample_phase(world_u+phase(cx+i, cy+j, 0), world_v+phase(cx+i, cy+j, 1)) * weight[..., None]
-            if self.channel == "albedo" and np.all(pixels[..., -1] == 1):
+            if mean is not None:
                 # Blending independent phases reduces variance by sum(w²).
                 # Restore opaque albedo contrast around the source's linear
                 # mean. Coverage and nonopaque premultiplied colour retain
                 # their ordinary area averages; normal vectors are normalized
                 # separately rather than treated as colour distributions.
-                mean = pixels[..., :-1].mean(axis=(0, 1))
                 sampled[..., :-1] = np.clip(mean + (sampled[..., :-1]-mean)/np.sqrt(squared_weights)[..., None], 0, 1)
-        sampled[..., -1] = np.clip(sampled[..., -1], 0, 1)
-        if self.channel == "normal":
-            length = np.linalg.norm(sampled[..., :3], axis=-1, keepdims=True)
-            if np.any(length == 0) or np.any(sampled[..., 2] <= 0):
-                raise ValueError("normal samples require a nonzero outward tangent direction")
-            return sampled[..., :3] / length, sampled[..., 3]
-        data = np.divide(sampled[..., :-1], sampled[..., -1:],
-                         out=np.zeros_like(sampled[..., :-1]), where=sampled[..., -1:] > 0)
-        return data, sampled[..., -1]
+            return sampled
+
+        def sample_block(east, north):
+            world_u = (east - self.anchor[0]) / self.repeat_m[0]
+            world_v = (self.anchor[1] - north) / self.repeat_m[1]
+            if uniform:
+                sampled = np.broadcast_to(pixels[0, 0], (*east.shape, pixels.shape[2])).copy()
+            elif self.variation_seed is None:
+                sampled = sample_phase(world_u, world_v)
+            else:
+                sampled = blend_phases(world_u, world_v)
+            sampled[..., -1] = np.clip(sampled[..., -1], 0, 1)
+            if self.channel == "normal":
+                length = np.linalg.norm(sampled[..., :3], axis=-1, keepdims=True)
+                if np.any(length == 0) or np.any(sampled[..., 2] <= 0):
+                    raise ValueError("normal samples require a nonzero outward tangent direction")
+                return sampled[..., :3] / length, sampled[..., 3]
+            data = np.divide(sampled[..., :-1], sampled[..., -1:],
+                             out=np.zeros_like(sampled[..., :-1]), where=sampled[..., -1:] > 0)
+            return data, sampled[..., -1]
+
+        # A flat slice traverses broadcast and strided arrays in row-major
+        # order without materializing either coordinate grid. Reuse the same
+        # decoded texture and integral for every block.
+        block_size = 32_768
+        if x.size <= block_size:
+            return sample_block(x, y)
+        # A higher-precision footprint can promote the filtered samples.
+        first_values, first_alpha = sample_block(x.flat[:block_size], y.flat[:block_size])
+        channels = first_values.shape[-1]
+        values = np.empty((x.size, channels), dtype=first_values.dtype)
+        alpha = np.empty(x.size, dtype=first_alpha.dtype)
+        values[:block_size], alpha[:block_size] = first_values, first_alpha
+        del first_values, first_alpha
+        for start in range(block_size, x.size, block_size):
+            block = slice(start, start + block_size)
+            values[block], alpha[block] = sample_block(x.flat[block], y.flat[block])
+        return values.reshape((*x.shape, channels)), alpha.reshape(x.shape)
 
 
 @dataclass(frozen=True)
