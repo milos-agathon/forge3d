@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -128,18 +130,39 @@ def _shader_hash(source: str) -> str:
     return hashlib.sha256(source.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
-def _assemble_geometry(root: Path) -> list[str]:
+@pytest.fixture(scope="module")
+def shader_target():
+    # Each source tree gets its own scratch crate. Let Cargo reuse unchanged
+    # dependencies, then discard our target unless the caller supplied one.
+    if "CARGO_TARGET_DIR" in os.environ:
+        yield os.environ["CARGO_TARGET_DIR"]
+    else:
+        with TemporaryDirectory(prefix="shader-target-") as target:
+            yield target
+
+
+def _assemble_geometry(root: Path, target: str) -> list[str]:
     from scripts.nephele_shader_analyzer import _assignment, _balanced
     from scripts.nephele_shader_builders import execute_builders
 
     # terrain_source(false), terrain_source(true): the two certificate variants.
-    return [_shader_hash(source) for source in execute_builders(root, _balanced, _assignment)["terrain_source"]]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CARGO_TARGET_DIR", target)
+        sources = execute_builders(root, _balanced, _assignment)["terrain_source"]
+    return [_shader_hash(source) for source in sources]
+
+
+@pytest.fixture(scope="module")
+def clean_geometry(shader_target) -> tuple[str, ...]:
+    return tuple(_assemble_geometry(ROOT, shader_target))
 
 
 @pytest.mark.slow
-def test_real_include_edit_fails_the_shader_check_with_pixel_review_guidance(tmp_path, monkeypatch, capsys):
+def test_real_include_edit_fails_the_shader_check_with_pixel_review_guidance(
+    tmp_path, monkeypatch, capsys, clean_geometry, shader_target,
+):
     """Edit an include in a copy of the tree, rerun the production assembly, run the check."""
-    clean = _assemble_geometry(ROOT)
+    clean = list(clean_geometry)
     certificates = ROOT / rdc.CERTIFICATES
     # Current, independent comparison: the signed certificates hold hashes a
     # physical render registered while compiling real pipelines. This tree's
@@ -154,7 +177,7 @@ def test_real_include_edit_fails_the_shader_check_with_pixel_review_guidance(tmp
     include = tree / GEOMETRY_INCLUDE
     include.write_text(include.read_text(encoding="utf-8")
                        + "\nfn release_drift_probe() -> f32 {\n    return 0.5;\n}\n", encoding="utf-8")
-    edited = _assemble_geometry(tree)
+    edited = _assemble_geometry(tree, shader_target)
     assert set(edited).isdisjoint(clean), "the include edit must change both assembled variants"
 
     problems, _ = rdc.shader_problems(certificates, {GEOMETRY: edited})
@@ -168,9 +191,10 @@ def test_real_include_edit_fails_the_shader_check_with_pixel_review_guidance(tmp
 
 
 @pytest.mark.slow
-def test_installed_build_assembles_what_the_source_builders_assemble():
+def test_installed_build_assembles_what_the_source_builders_assemble(request):
     """The exact-head wheel's assembly and the source builders agree on this tree."""
     native = _native_hashes()
     if native is None:
         pytest.skip("needs the native extension that exposes _certificate_shader_hashes")
-    assert sorted(native()[GEOMETRY]) == sorted(_assemble_geometry(ROOT))
+    # A standalone run without the native extension should skip before building.
+    assert sorted(native()[GEOMETRY]) == sorted(request.getfixturevalue("clean_geometry"))
