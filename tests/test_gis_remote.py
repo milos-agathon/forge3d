@@ -148,6 +148,34 @@ def test_extensionless_url_finds_only_an_exact_cached_file(tmp_path: Path):
         gis.fetch_remote_geodata(url, cache=tmp_path, checksum="0" * 64)
 
 
+def test_cache_writer_leaves_another_download_in_progress(tmp_path: Path):
+    url = "https://example.test/tiles.geojson"
+    key = hashlib.sha256(url.encode()).hexdigest()
+    # A writer using the previous release can still be staging this URL.
+    pending = tmp_path / f".{key}.geojson.tmp"
+    pending.write_bytes(b"partial")
+    body = b'{"type":"FeatureCollection","features":[]}'
+    result = gis.fetch_remote_geodata(url, cache={"cache_dir": tmp_path, "mock_body": body})
+
+    assert Path(result["cache_path"]).read_bytes() == body
+    assert pending.read_bytes() == b"partial"
+    assert list(tmp_path.glob("*.tmp")) == [pending]
+
+
+def test_cache_writer_cleans_up_only_its_own_failed_replace(tmp_path: Path):
+    url = "https://example.test/tiles.geojson"
+    key = hashlib.sha256(url.encode()).hexdigest()
+    occupied = tmp_path / f"{key}.geojson"
+    occupied.mkdir()
+    sentinel = occupied / "keep"
+    sentinel.write_bytes(b"original")
+
+    with pytest.raises(OSError):
+        gis.fetch_remote_geodata(url, cache={"cache_dir": tmp_path, "mock_body": b"{}"})
+    assert sentinel.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [occupied]
+
+
 def test_fetch_remote_geodata_validates_checksum_on_cache_hit(tmp_path: Path):
     body = json.dumps({"type": "FeatureCollection", "features": []}).encode("utf-8")
     url = "http://example.test/data.geojson"

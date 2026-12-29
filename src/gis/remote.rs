@@ -330,29 +330,27 @@ fn validate_checksum(actual_hex: &str, expected: Option<&str>) -> GisResult<()> 
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> GisResult<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
     apply_if!(let Some(parent) = path.parent() => fs::create_dir_all(parent)?);
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("cache")
-    ));
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        if err.kind() == std::io::ErrorKind::AlreadyExists && path.exists() {
-            fs::remove_file(path)?;
-            fs::rename(&tmp, path).inspect_err(|_| {
-                let _ = fs::remove_file(&tmp);
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
+    // Concurrent downloads can target the same cache entry. Exclusive creation
+    // also protects a pending file left by a previous process with this PID.
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".geodata-{}-{id}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
-    }
+    };
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    // A failed replacement must leave any previously published data intact.
+    written.and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
     if let Some(parent) = path.parent() {
         let _ = File::open(parent).and_then(|file| file.sync_all());
     }
