@@ -22,6 +22,10 @@ def _function(text: str, name: str) -> str:
 
 
 def test_rebase_callback_invalidates_every_named_temporal_consumer():
+    rebase = _function(
+        _read("src/viewer/render/main_loop/frame_anchor.rs"), "refresh_after_rebase"
+    )
+    assert "self.invalidate_viewport_histories(self.config.width, self.config.height)" in rebase
     resize = _function(_read("src/viewer/render_targets.rs"), "install")
     assert "viewer.invalidate_viewport_histories(self.width, self.height)" in resize
 

@@ -202,6 +202,9 @@ jobs:
           wait "$apt_pid"
           wait "$rust_pid"
           rustup default "$TOOLCHAIN"
+          # rust-cache includes an explicitly set Cargo home in its key.
+          # Match the environment used to populate the existing main caches.
+          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
       - name: Restore Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

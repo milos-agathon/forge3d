@@ -400,7 +400,11 @@ def test_fast_contract_requires_both_lanes_before_core_success() -> None:
     setup = next(step for step in fast["steps"] if step.get("name") == "Install system and lane dependencies")
     assert setup["env"]["LANE"] == "${{ matrix.lane }}"
     assert "pytest-xdist" in setup["run"] and "pyyaml" in setup["run"]
+    assert fast["steps"].index(setup) < fast["steps"].index(cache)
+    assert setup["env"]["TOOLCHAIN"] == "1.97.1"
     assert 'wait "$apt_pid"' in setup["run"]
+    assert setup["run"].index('wait "$rust_pid"') < setup["run"].index('rustup default "$TOOLCHAIN"')
+    assert 'echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"' in setup["run"]
     assert "-n 4 --dist worksteal" in commands["python"]
     assert "tests/test_label_optimal_solver.py" in commands["python"]
     assert "tests/test_cartographer_prime_evidence.py" in commands["python"]

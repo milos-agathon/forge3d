@@ -1466,6 +1466,13 @@ def _check_raster_digests(parent):
             record["result_count"], record["result_digest"],
         )
         for change in record["files"].values():
+            if not change["result"]:
+                # When the last cast was removed, adding it back must still fail.
+                with pytest.raises(AssertionError, match="drift"):
+                    _restore_file_inventories(
+                        [*result, tuple(change["base"][0])], record["files"], key,
+                    )
+                continue
             row = tuple(change["result"][0])
             i = result.index(row)
             for replacement in ([], [row, row], [(*row[:4], "unreviewed as f32")]):

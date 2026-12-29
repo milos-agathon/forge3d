@@ -2376,11 +2376,19 @@ fn main_helios_production_terrain_trace_proof(@builtin(global_invocation_id) gid
         };
         assert!(brute_2d_hit(&heights, ray));
 
-        // A grazing ray enters leaf (254, 137) within 0.061 mm of its boundary.
-        // Check traversal of the production hierarchy against the brute-force hit.
+        // Check the CPU traversal of the min/max hierarchy against the brute-force hit.
         let mips =
             build_minmax_mips(&heights, PROOF_DEM_SIDE as u32, PROOF_DEM_SIDE as u32).unwrap();
         assert!(descent_2d_hit(&heights, &mips, ray));
+
+        // On NVIDIA Vulkan the ray entered leaf (254, 137) 0.061 mm below
+        // the surface. The CPU can round the entry above the surface instead.
+        assert!(deviation_span_hit(
+            -0.000_061_035,
+            -0.663_696_3,
+            -1.318_298_3,
+            true,
+        ));
     }
 
     #[test]
