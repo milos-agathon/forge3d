@@ -20,7 +20,7 @@ def prepared_fixture(tmp_path, heights=None, source_grid=None, *, void=False):
     dem = elevation(tmp_path, source_grid, heights)
     if void:
         np.save(tmp_path / "valid.npy", np.isfinite(heights))
-    classes = np.tile(np.array([0, 1] * 4, dtype=np.uint8), (8, 1))
+    classes = np.broadcast_to(np.arange(source_grid.width) % 2, heights.shape).astype(np.uint8)
     category = PreparationSource("landcover", raster(tmp_path / "cover.tif", classes, source_grid), "categorical")
     return prepare_scene(PreparationRecipe(source_grid, (dem, category), "NAP"))
 
@@ -144,6 +144,40 @@ def test_editor_verifier_detects_shift_and_height_error(tmp_path):
         with pytest.raises(PreparationError, match="landscape_editor_mismatch"):
             verify_landscape_import(root, shifted, editor_version="controlled test fixture",
                                      measurement_tolerance_m=tolerance)
+
+
+def test_editor_verifier_keeps_peak_errors_in_different_strips(tmp_path):
+    layout = LandscapeLayout(127, 1, 2, 3)
+    height, width = layout.shape
+    prepared = prepared_fixture(tmp_path, np.full(layout.shape, 12.), grid(width, height, spacing=2))
+    root = export_landscape(prepared, tmp_path / "landscape", layout=layout,
+                            origin=(100_000, 440_000, 0), categorical_source="landcover",
+                            material_layers={0: "Water", 1: "Land"})
+    positions = np.empty((height, width, 3), dtype=np.float32)
+    positions[..., 0] = np.arange(width) * 200 + 100
+    positions[..., 1] = np.arange(height)[:, None] * 200 + 100
+    positions[..., 2] = 1200
+    positions[0, 0, :2] += [3, 4]
+    positions[-1, -1, 2] += 9
+    result = verify_landscape_import(root, positions, editor_version="fixture", measurement_tolerance_m=.1)
+    assert result["max_xy_error_m"] == pytest.approx(.05)
+    assert result["max_z_error_m"] == pytest.approx(.09)
+    with pytest.raises(PreparationError, match="landscape_editor_mismatch"):
+        verify_landscape_import(root, positions, editor_version="fixture", measurement_tolerance_m=.08)
+    positions[-1, -1, 2] = np.nan
+    with pytest.raises(PreparationError, match="invalid_editor_samples"):
+        verify_landscape_import(root, positions, editor_version="fixture", measurement_tolerance_m=0)
+
+
+def test_editor_verifier_rejects_dimensions_that_would_broadcast(tmp_path):
+    root = export(prepared_fixture(tmp_path), tmp_path / "landscape")
+    path = root / "landscape.json"
+    manifest = json.loads(path.read_text())
+    manifest["geographic"]["grid"]["height"] = 1
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(PreparationError, match="landscape_height_encoding"):
+        verify_landscape_import(root, np.zeros((1, 8, 3)), editor_version="fixture",
+                                measurement_tolerance_m=10_000)
 
 
 def test_package_hashes_protect_editor_comparison(tmp_path):
