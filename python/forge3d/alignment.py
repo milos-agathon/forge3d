@@ -31,6 +31,22 @@ def _plain_position(point: Any) -> bool:
     )
 
 
+def _plain_point_feature(feature: Any) -> bool:
+    geometry = feature.get("geometry") if type(feature) is dict else None
+    return (
+        type(geometry) is dict
+        and type(geometry.get("type")) is str and geometry["type"] == "Point"
+        and _plain_position(geometry.get("coordinates"))
+    )
+
+
+def _position_batches(values):
+    # Bound temporary XY arrays independently of the size of the input.
+    size = 4096
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
+
+
 def _transform_points(points: Sequence[Any], from_crs: str, to_crs: str) -> list[list[float]]:
     xy = np.asarray([[float(point[0]), float(point[1])] for point in points], dtype=np.float64)
     transformed = transform_coords(xy, from_crs, to_crs)
@@ -64,12 +80,9 @@ def transform_geometry(geometry: Mapping[str, Any], from_crs: str, to_crs: str) 
         if (depth == 1 and type(value) in (list, tuple) and len(value) > 1
                 and type(from_crs) is str and type(to_crs) is str
                 and all(_plain_position(point) for point in value)):
-            # Share CRS lookup across a part and bound temporary XY arrays
-            # independently of the size of the line or ring.
             result = []
-            batch_size = 4096
-            for start in range(0, len(value), batch_size):
-                result.extend(_transform_points(value[start:start + batch_size], from_crs, to_crs))
+            for batch in _position_batches(value):
+                result.extend(_transform_points(batch, from_crs, to_crs))
             return result
         return [transform(child, depth - 1) for child in value]
 
@@ -84,6 +97,17 @@ def transform_features(
     """Transform GeoJSON-like feature geometries into ``to_crs``."""
 
     transformed_features = []
+    if (type(features) in (list, tuple) and len(features) > 1
+            and type(from_crs) is str and type(to_crs) is str
+            and all(_plain_point_feature(feature) for feature in features)):
+        for batch in _position_batches(features):
+            points = [feature["geometry"]["coordinates"] for feature in batch]
+            projected = _transform_points(points, from_crs, to_crs)
+            for feature, point in zip(batch, projected, strict=True):
+                geometry = {**feature["geometry"], "coordinates": point}
+                transformed_features.append({**feature, "geometry": geometry})
+        return transformed_features
+
     for feature in features or ():
         item = dict(feature)
         geometry = item.get("geometry")

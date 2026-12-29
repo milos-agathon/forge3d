@@ -61,3 +61,33 @@ def test_transform_preserves_scalar_error_order_and_conversion_hooks():
         line((0, 45), [1])
     with pytest.raises(OverflowError):
         line((1, 45, 2**4096), (0, 92))
+
+
+def test_transform_batches_point_features_and_keeps_each_record(monkeypatch):
+    from forge3d import alignment
+
+    calls = []
+    transform = alignment.transform_coords
+
+    def observe(xy, *args):
+        calls.append(len(xy))
+        return transform(xy, *args)
+
+    features = [
+        {"id": i, "properties": {"name": str(i)}, "geometry": {
+            "type": "Point", "coordinates": [10., 45., i], "source": "test",
+        }} for i in range(4097)
+    ]
+    args = ("EPSG:4326", "EPSG:3857")
+    target = transform_geometry(features[0]["geometry"], *args)["coordinates"][:2]
+    monkeypatch.setattr(alignment, "transform_coords", observe)
+    out = alignment.transform_features(features, *args)
+    assert calls == [4096, 1]
+    for i, record in enumerate(out):
+        assert record["id"] == i and record["properties"] is features[i]["properties"]
+        assert record["geometry"] == {"type": "Point", "coordinates": [*target, float(i)], "source": "test"}
+        assert features[i]["geometry"]["coordinates"] == [10., 45., i]
+    mixed = [features[0], {"geometry": None}, {"geometry": {"type": "LineString", "coordinates": []}}]
+    assert alignment.transform_features(mixed, *args) == [out[0], *mixed[1:]]
+    with pytest.raises(ValueError, match="Invalid geometry position"):
+        alignment.transform_features([features[0], {"geometry": {"type": "Point", "coordinates": []}}], *args)
