@@ -230,6 +230,29 @@ def test_mixed_frame_preserves_compiled_labels_and_full_resolution():
         assert labels.index("concordia.output_transform")<labels.index("concordia.labels")
 
 
+@pytest.mark.parametrize("alpha,edl", [(0,False),(128,False),(128,True)])
+def test_transparent_points_preserve_opaque_depth(alpha, edl):
+    base = scene(effects=("taa",), cartography=False, height_ao=False)
+    before, opaque = capture(base)
+    base.recipe.layers = [*base.recipe.layers, f3d.PointCloudLayer(layer_id="transparent", crs="EPSG:32610",
+        point_count=3, support_level="supported", metadata={"coordinate_space":"world",
+            "positions":[[-8.0,-8.0,5.0],[0.0,0.0,15.0],[8.0,8.0,-5.0]],
+            "color":[255,40,20,alpha],"point_size":18.0,"edl":edl})]
+    after, points = capture(base)
+    np.testing.assert_array_equal(points["depth"], opaque["depth"])
+    np.testing.assert_array_equal(points["surface_kind"], opaque["surface_kind"])
+    assert points["point_depth_convention"] == "normalized_device_depth"
+    assert len(points["point_depths"]) == 1
+    representative = points["point_depths"][0]
+    if alpha == 0:
+        np.testing.assert_array_equal(before.rgba, after.rgba)
+        assert np.all(representative == 1.0)
+    else:
+        assert np.any(representative < 1.0)
+        assert np.any(before.rgba != after.rgba)
+    assert after.metadata["native_pipeline"]["layer_stages"]["point_clouds"] == "post_resolve_depth_aware_unlit"
+
+
 @pytest.mark.parametrize("nodata", [False, True])
 def test_outside_points_share_one_valid_minimum_per_batch(monkeypatch, nodata):
     from types import SimpleNamespace
@@ -277,29 +300,6 @@ def test_outside_points_share_one_valid_minimum_per_batch(monkeypatch, nodata):
     point_batches(recipe)
     assert samples[6:] == [(4, 2)] * len(positions)
     assert len(scans) == 2
-
-
-@pytest.mark.parametrize("alpha,edl", [(0,False),(128,False),(128,True)])
-def test_transparent_points_preserve_opaque_depth(alpha, edl):
-    base = scene(effects=("taa",), cartography=False, height_ao=False)
-    before, opaque = capture(base)
-    base.recipe.layers = [*base.recipe.layers, f3d.PointCloudLayer(layer_id="transparent", crs="EPSG:32610",
-        point_count=3, support_level="supported", metadata={"coordinate_space":"world",
-            "positions":[[-8.0,-8.0,5.0],[0.0,0.0,15.0],[8.0,8.0,-5.0]],
-            "color":[255,40,20,alpha],"point_size":18.0,"edl":edl})]
-    after, points = capture(base)
-    np.testing.assert_array_equal(points["depth"], opaque["depth"])
-    np.testing.assert_array_equal(points["surface_kind"], opaque["surface_kind"])
-    assert points["point_depth_convention"] == "normalized_device_depth"
-    assert len(points["point_depths"]) == 1
-    representative = points["point_depths"][0]
-    if alpha == 0:
-        np.testing.assert_array_equal(before.rgba, after.rgba)
-        assert np.all(representative == 1.0)
-    else:
-        assert np.any(representative < 1.0)
-        assert np.any(before.rgba != after.rgba)
-    assert after.metadata["native_pipeline"]["layer_stages"]["point_clouds"] == "post_resolve_depth_aware_unlit"
 
 
 def test_shared_scatter_buildings_keep_the_y_up_mesh_contract():
