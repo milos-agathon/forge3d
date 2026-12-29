@@ -90,6 +90,12 @@ even if the workflow succeeds. Check the final result before merging
 or releasing. Exit 0 means the workflow succeeded, 1 means it finished
 with another conclusion, and 2 means the command could not check it.
 
+After an unsuccessful attempt, the watcher checks up to three cancelled
+jobs with empty step lists. If GitHub confirms that a job never received
+a hosted runner, the watcher prints a command to retry that job and any
+jobs that depend on it. Check the attempt before using the command.
+The watcher never starts a rerun.
+
 ## Code Style
 
 - Python: keep public signatures typed and match the existing module layout.
