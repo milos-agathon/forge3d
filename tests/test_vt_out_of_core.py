@@ -60,7 +60,9 @@ COARSE_WORKING_SET_PAGES = 3 * (
     PAGES_AT_MIP[COARSE_MIN_MIP] ** 2 + PAGES_AT_MIP[COARSE_MIN_MIP + 1] ** 2
 )
 
-def _build_sparse_store(tmp_path: Path) -> tuple[f3d.VTStore, dict]:
+@pytest.fixture(scope="module")
+def sparse_store_files(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    tmp_path = tmp_path_factory.mktemp("vt-store")
     store_path = tmp_path / "switzerland-procedural.f3dvt"
     manifest_path = tmp_path / "switzerland-procedural.manifest.json"
     root = Path(__file__).resolve().parents[1]
@@ -116,6 +118,13 @@ def _build_sparse_store(tmp_path: Path) -> tuple[f3d.VTStore, dict]:
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    return store_path, manifest_path
+
+
+@pytest.fixture
+def sparse_store(sparse_store_files) -> tuple[f3d.VTStore, dict]:
+    # Share immutable packer output, but keep native state and page records local.
+    store_path, manifest_path = sparse_store_files
     # The manifest carries one digest per page (hundreds of KiB), so it is read
     # from disk rather than from the packer's stdout summary.
     manifest = json.loads(manifest_path.read_text())
@@ -134,13 +143,14 @@ def _manifest_digests(manifest: dict) -> dict[tuple[int, int, int, int], str]:
     }
 
 
-def test_sparse_store_declares_at_least_256_gib_without_allocating_it(tmp_path):
-    store, manifest = _build_sparse_store(tmp_path)
+def test_sparse_store_declares_at_least_256_gib_without_allocating_it(sparse_store):
+    store, manifest = sparse_store
     assert int(manifest["logical_texel_bytes"]) == LOGICAL_BYTES
     assert int(manifest["logical_texel_bytes"]) >= LOGICAL_MIN_BYTES
     assert manifest["procedural"] is True
     assert manifest["page_order"] == "family,mip,morton2"
-    assert Path(store.path).read_bytes()[:8] == b"F3DVT1\0\0"
+    with Path(store.path).open("rb") as stream:
+        assert stream.read(8) == b"F3DVT1\0\0"
     assert all(len(page["sha256"]) == 64 for page in manifest["pages"])
 
     # The store materializes an explicit, recorded plan -- not three aliased
@@ -170,10 +180,10 @@ def test_sparse_store_declares_at_least_256_gib_without_allocating_it(tmp_path):
     assert int(manifest["logical_texel_bytes"]) // size > 5_000
 
 
-def test_page_payloads_are_keyed_by_page_identity(tmp_path):
+def test_page_payloads_are_keyed_by_page_identity(sparse_store):
     """A wrong-tile bug is only detectable if content depends on the full key."""
 
-    _store, manifest = _build_sparse_store(tmp_path)
+    _store, manifest = sparse_store
     digests = _manifest_digests(manifest)
     assert len(set(digests.values())) == len(digests)
 
@@ -206,8 +216,8 @@ def test_page_payloads_are_keyed_by_page_identity(tmp_path):
     not terrain_rendering_available(),
     reason="requires the TESSELLA physical-GPU lane",
 )
-def test_256_gib_store_settles_within_eight_frames_under_host_budget(tmp_path):
-    store, manifest = _build_sparse_store(tmp_path)
+def test_256_gib_store_settles_within_eight_frames_under_host_budget(tmp_path, sparse_store):
+    store, manifest = sparse_store
     hdr = tmp_path / "probe.hdr"
     _write_test_hdr(hdr)
     ibl = f3d.IBL.from_hdr(str(hdr), intensity=1.0)
