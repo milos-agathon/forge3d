@@ -138,11 +138,6 @@ pub(super) fn check_hdr_budget(texture_size: u64, metrics: &MemoryMetrics) -> Re
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn align_copy_bytes_per_row(bytes_per_row: u32) -> u32 {
-    crate::core::texture_layout::align_copy_row(bytes_per_row).expect("Texture row exceeds u32")
-}
-
 pub(super) fn validate_config(config: &HdrTextureConfig) -> RenderResult<()> {
     reject_if!(config.width == 0 || config.height == 0 =>
         RenderError::upload("Texture dimensions must be > 0"));

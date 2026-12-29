@@ -33,21 +33,6 @@ class TestSsgiBehavioralStateChange:
     objects and asserts their fields differ in a meaningful way.
     """
 
-    def test_different_ray_steps_produce_different_state(self):
-        a = _native.SSGISettings(ray_steps=24)
-        b = _native.SSGISettings(ray_steps=96)
-        assert a.ray_steps != b.ray_steps
-
-    def test_different_intensity_produce_different_state(self):
-        a = _native.SSGISettings(intensity=1.0)
-        b = _native.SSGISettings(intensity=4.0)
-        assert a.intensity != b.intensity
-
-    def test_use_half_res_toggle(self):
-        a = _native.SSGISettings(use_half_res=False)
-        b = _native.SSGISettings(use_half_res=True)
-        assert a.use_half_res != b.use_half_res
-
     def test_full_configuration_round_trip(self):
         """Construct with all fields, read back, verify all match."""
         s = _native.SSGISettings(
@@ -66,21 +51,6 @@ class TestSsgiBehavioralStateChange:
 
 class TestSsrBehavioralStateChange:
     """Prove SSRSettings construction produces observably different state."""
-
-    def test_different_max_steps_produce_different_state(self):
-        a = _native.SSRSettings(max_steps=48)
-        b = _native.SSRSettings(max_steps=200)
-        assert a.max_steps != b.max_steps
-
-    def test_different_intensity_produce_different_state(self):
-        a = _native.SSRSettings(intensity=1.0)
-        b = _native.SSRSettings(intensity=0.2)
-        assert a.intensity != b.intensity
-
-    def test_roughness_fade_toggle(self):
-        a = _native.SSRSettings(roughness_fade=0.1)
-        b = _native.SSRSettings(roughness_fade=0.9)
-        assert a.roughness_fade != b.roughness_fade
 
     def test_full_configuration_round_trip(self):
         """Construct with all fields, read back, verify all match."""
@@ -126,16 +96,15 @@ class TestSsgiSceneRoundTrip:
     def scene(self):
         return _native.Scene(64, 64)
 
-    def test_default_ssgi_settings_retrievable(self, scene):
-        settings = scene.get_ssgi_settings()
-        assert isinstance(settings, dict)
-        assert "ray_steps" in settings
-        assert "intensity" in settings
-
     def test_custom_ssgi_settings_round_trip(self, scene):
+        defaults = scene.get_ssgi_settings()
+        assert isinstance(defaults, dict)
+        assert {"ray_steps", "intensity"} <= defaults.keys()
         custom = _native.SSGISettings(ray_steps=64, intensity=3.0, ray_radius=8.0)
         scene.set_ssgi_settings(custom)
         got = scene.get_ssgi_settings()
+        assert got["ray_steps"] != defaults["ray_steps"]
+        assert got["intensity"] != defaults["intensity"]
         assert got["ray_steps"] == 64
         assert got["intensity"] == pytest.approx(3.0)
         assert got["ray_radius"] == pytest.approx(8.0)
@@ -145,15 +114,6 @@ class TestSsgiSceneRoundTrip:
         assert scene.is_ssgi_enabled() is True
         scene.disable_ssgi()
         assert scene.is_ssgi_enabled() is False
-
-    def test_ssgi_settings_differ_from_defaults_after_set(self, scene):
-        """Changing settings produces different get_ssgi_settings output."""
-        defaults = scene.get_ssgi_settings()
-        custom = _native.SSGISettings(ray_steps=100, intensity=4.5)
-        scene.set_ssgi_settings(custom)
-        updated = scene.get_ssgi_settings()
-        assert updated["ray_steps"] != defaults["ray_steps"]
-        assert updated["intensity"] != defaults["intensity"]
 
     def test_ssgi_changes_render_output_when_enabled(self, scene):
         """Enabled SSGI with strong settings changes rendered output."""
@@ -180,16 +140,15 @@ class TestSsrSceneRoundTrip:
     def scene(self):
         return _native.Scene(64, 64)
 
-    def test_default_ssr_settings_retrievable(self, scene):
-        settings = scene.get_ssr_settings()
-        assert isinstance(settings, dict)
-        assert "max_steps" in settings
-        assert "intensity" in settings
-
     def test_custom_ssr_settings_round_trip(self, scene):
+        defaults = scene.get_ssr_settings()
+        assert isinstance(defaults, dict)
+        assert {"max_steps", "intensity"} <= defaults.keys()
         custom = _native.SSRSettings(max_steps=128, intensity=0.5, max_distance=200.0)
         scene.set_ssr_settings(custom)
         got = scene.get_ssr_settings()
+        assert got["max_steps"] != defaults["max_steps"]
+        assert got["intensity"] != defaults["intensity"]
         assert got["max_steps"] == 128
         assert got["intensity"] == pytest.approx(0.5)
         assert got["max_distance"] == pytest.approx(200.0)
@@ -199,15 +158,6 @@ class TestSsrSceneRoundTrip:
         assert scene.is_ssr_enabled() is True
         scene.disable_ssr()
         assert scene.is_ssr_enabled() is False
-
-    def test_ssr_settings_differ_from_defaults_after_set(self, scene):
-        """Changing settings produces different get_ssr_settings output."""
-        defaults = scene.get_ssr_settings()
-        custom = _native.SSRSettings(max_steps=200, intensity=4.0)
-        scene.set_ssr_settings(custom)
-        updated = scene.get_ssr_settings()
-        assert updated["max_steps"] != defaults["max_steps"]
-        assert updated["intensity"] != defaults["intensity"]
 
     def test_ssr_changes_render_output_when_enabled(self, scene):
         """Enabled SSR with strong settings changes rendered output."""

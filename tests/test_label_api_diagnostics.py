@@ -77,6 +77,7 @@ def test_curved_label_and_terrain_unavailable_paths_are_typed_diagnostics():
 
     curved_diagnostic = _assert_diagnostic_result(curved, "experimental_feature")
     terrain_diagnostic = _assert_diagnostic_result(terrain, "experimental_feature")
+    assert curved_diagnostic.support_level == "experimental"
     assert curved_diagnostic.details["feature"] == "curved labels"
     assert terrain_diagnostic.details["feature"] == "terrain-elevated line labels"
     assert commands == []

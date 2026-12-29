@@ -53,8 +53,10 @@ fn test_cpu_culling_distance() {
 
     let frustum = Frustum::from_view_proj(&Mat4::IDENTITY);
     let camera_pos = Vec3::ZERO;
-    let max_distance = 50.0;
+    let instances = std::slice::from_ref(&instance);
 
-    let visible = renderer.cull_cpu(&[instance], &frustum, camera_pos, max_distance);
-    assert_eq!(visible.len(), 0);
+    let visible = renderer.cull_cpu(instances, &frustum, camera_pos, 150.0);
+    assert_eq!(visible.len(), 1);
+    let distant = renderer.cull_cpu(instances, &frustum, camera_pos, 50.0);
+    assert!(distant.is_empty());
 }

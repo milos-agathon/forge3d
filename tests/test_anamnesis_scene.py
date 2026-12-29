@@ -294,23 +294,23 @@ def test_native_snapshot_propagates_copy_errors_and_recursion_limit():
     assert snapshot({0: [1.0]}, ()) == {0: [1.0]}
 
 
-@pytest.mark.parametrize("limit", [200, 400])
-def test_native_snapshot_respects_configured_python_recursion_limit(limit):
+def test_native_snapshot_respects_configured_python_recursion_limit():
     import sys
     from forge3d._native import get_native_module
 
     snapshot = get_native_module()._anamnesis_snapshot_recipes
+    root = [1.0]
+    for _ in range(200):
+        root = [root]
     previous = sys.getrecursionlimit()
     try:
-        sys.setrecursionlimit(limit)
-        root = node = []
-        for _ in range(limit):
-            child = []
-            node.append(child)
-            node = child
+        sys.setrecursionlimit(200)
         with pytest.raises(RecursionError):
             snapshot({0: root}, ())
-        assert snapshot({0: [1.0]}, ()) == {0: [1.0]}
+        sys.setrecursionlimit(600)
+        copied = snapshot({0: root}, ())
+        assert copied == {0: root}
+        assert copied[0] is not root
     finally:
         sys.setrecursionlimit(previous)
 
@@ -651,8 +651,16 @@ def test_frozen_frame_exclusions_exactly_match_the_proof_ledger():
 
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("FORGE3D_RUN_GPU_ANAMNESIS") != "1", reason="exclusion proofs require a physical GPU")
-@pytest.mark.parametrize("field", ["labels", "label_set_hash", "scene_hash", "scene.labels", "scene.label_fade_frames", "scene.scene.layers"])
-def test_frozen_label_fields_do_not_change_native_terrain(tmp_path, field):
+@pytest.mark.parametrize(
+    ("mutation", "fields"),
+    [
+        ("text", ("labels", "label_set_hash", "scene.labels")),
+        ("fade", ("scene.label_fade_frames",)),
+        ("layers", ("scene_hash", "scene.scene.layers")),
+    ],
+    ids=["text", "scene.label_fade_frames", "scene.scene.layers"],
+)
+def test_frozen_label_fields_do_not_change_native_terrain(tmp_path, mutation, fields):
     from copy import deepcopy
     from forge3d._anamnesis_scene import _SceneExecution, _terrain_frame_projection
     from forge3d.chronos import _prepare_frame_scene, _prepare_frozen_frame, _accepted_labels
@@ -663,9 +671,9 @@ def test_frozen_label_fields_do_not_change_native_terrain(tmp_path, field):
     frozen = _prepare_frozen_frame(scene, 1, 7, 1, label_events=events)
     original = json.loads(frozen.to_json())
     changed_scene = deepcopy(original["scene"])
-    if field in {"labels", "label_set_hash", "scene.labels"}:
+    if mutation == "text":
         changed_scene["labels"][0]["payload"]["text"] = "Hill"
-    elif field == "scene.label_fade_frames":
+    elif mutation == "fade":
         changed_scene["label_fade_frames"] += 1
     else:
         changed_scene["scene"]["layers"].append({"kind": "label", "layer_id": "unused", "labels": []})
@@ -679,7 +687,8 @@ def test_frozen_label_fields_do_not_change_native_terrain(tmp_path, field):
             node = node[part]
         return node
 
-    assert at(original, field) != at(revised, field)
+    for field in fields:
+        assert at(original, field) != at(revised, field), field
     assert _terrain_frame_projection(deepcopy(original)) == _terrain_frame_projection(deepcopy(revised))
     f3d.clear_native_degradations()
     with _shared_terrain_render_context():

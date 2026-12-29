@@ -1183,17 +1183,6 @@ mod tests {
     }
 
     #[test]
-    fn total_buffer_bytes_sums_all_components() {
-        let report = TerrainScatterMemoryReport {
-            vertex_buffer_bytes: 10,
-            index_buffer_bytes: 20,
-            instance_buffer_bytes: 30,
-            ..Default::default()
-        };
-        assert_eq!(report.total_buffer_bytes(), 60);
-    }
-
-    #[test]
     fn accumulate_frame_stats_resizes_lod_counts() {
         let mut frame = TerrainScatterFrameStats::default();
         accumulate_frame_stats(
@@ -1439,41 +1428,6 @@ mod tests {
         wind.rigidity = 99.0;
         wind.enabled = false;
         assert!(wind.validate().is_ok());
-    }
-
-    #[test]
-    fn mesh_height_max_uses_vertex_y_max() {
-        // Vertices: y values [0.0, 1.5, 3.0]
-        let positions = [[0.0, 0.0, 0.0], [1.0, 1.5, 0.0], [0.0, 3.0, 1.0]];
-        let y_max = positions
-            .iter()
-            .map(|p| p[1])
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert!((y_max - 3.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn mesh_y_min_warning_threshold() {
-        // Mesh with y_min=0.5, y_max=3.0, extent=2.5 -> 0.5/2.5 = 20% > 5% -> should warn
-        let y_min = 0.5_f32;
-        let y_max = 3.0_f32;
-        let y_extent = y_max - y_min;
-        let deviates = y_extent > 1e-6 && y_min.abs() > 0.05 * y_extent;
-        assert!(deviates, "y_min=0.5 should trigger the >5% warning");
-
-        // Mesh with y_min=0.01, y_max=3.0, extent=2.99 -> 0.01/2.99 ~ 0.3% < 5% -> no warn
-        let y_min = 0.01_f32;
-        let y_extent = 3.0 - y_min;
-        let deviates = y_extent > 1e-6 && y_min.abs() > 0.05 * y_extent;
-        assert!(!deviates, "y_min=0.01 should not trigger warning");
-    }
-
-    #[test]
-    fn hlod_stats_fields_default_to_zero() {
-        let stats = TerrainScatterBatchStats::default();
-        assert_eq!(stats.hlod_cluster_draws, 0);
-        assert_eq!(stats.hlod_covered_instances, 0);
-        assert_eq!(stats.effective_draws, 0);
     }
 
     #[test]

@@ -1,5 +1,3 @@
-import json
-
 import pytest
 
 from forge3d.diagnostics import Diagnostic, LayerSummary, ValidationReport
@@ -69,11 +67,7 @@ def test_validation_report_serialization_is_lossless_and_deterministic():
     restored = ValidationReport.from_dict(payload)
 
     assert restored.to_dict() == payload
-    assert json.dumps(payload, sort_keys=True, separators=(",", ":")) == json.dumps(
-        restored.to_dict(),
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+
 
 
 def test_validation_report_orders_diagnostics_by_stable_sort_key():

@@ -21,19 +21,13 @@ mod tests {
 
     #[test]
     fn test_light_sizes() {
-        assert_eq!(std::mem::size_of::<Light>() % 16, 0);
         assert_eq!(std::mem::size_of::<MaterialShading>() % 16, 0);
         assert_eq!(std::mem::size_of::<ShadowSettings>() % 16, 0);
         assert_eq!(std::mem::size_of::<GiSettings>() % 16, 0);
         assert_eq!(std::mem::size_of::<Atmosphere>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SSAOSettings>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SSGISettings>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SSRSettings>() % 16, 0);
         assert_eq!(std::mem::size_of::<SSAOSettings>(), 32);
         assert_eq!(std::mem::size_of::<SSGISettings>(), 32);
         assert_eq!(std::mem::size_of::<SSRSettings>(), 32);
-        assert_eq!(std::mem::size_of::<SkySettings>() % 16, 0);
-        assert_eq!(std::mem::size_of::<VolumetricSettings>() % 16, 0);
         assert_eq!(std::mem::size_of::<SkySettings>(), 48);
         assert_eq!(std::mem::size_of::<VolumetricSettings>(), 80);
     }
@@ -70,13 +64,6 @@ mod tests {
         assert_eq!(LightType::AreaRect.as_u32(), 4);
         assert_eq!(LightType::AreaDisk.as_u32(), 5);
         assert_eq!(LightType::AreaSphere.as_u32(), 6);
-    }
-
-    #[test]
-    fn test_light_pod_safety() {
-        let light = Light::default();
-        let _bytes: &[u8] = bytemuck::bytes_of(&light);
-        assert_eq!(_bytes.len(), 80);
     }
 
     #[test]

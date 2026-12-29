@@ -189,15 +189,6 @@ pub fn is_weighted_oit_enabled() -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_oit_feature_detection() {
-        #[cfg(feature = "weighted-oit")]
-        assert!(is_weighted_oit_enabled());
-
-        #[cfg(not(feature = "weighted-oit"))]
-        assert!(!is_weighted_oit_enabled());
-    }
-
     #[cfg(feature = "weighted-oit")]
     #[test]
     fn test_weight_calculation() {
@@ -213,6 +204,7 @@ mod tests {
     #[cfg(feature = "weighted-oit")]
     #[test]
     fn test_oit_creation() {
+        assert!(is_weighted_oit_enabled());
         let Some(device) = crate::core::gpu::create_device_for_test() else {
             return;
         };
@@ -223,6 +215,7 @@ mod tests {
     #[cfg(not(feature = "weighted-oit"))]
     #[test]
     fn test_oit_disabled() {
+        assert!(!is_weighted_oit_enabled());
         let Some(device) = crate::core::gpu::create_device_for_test() else {
             return;
         };

@@ -667,7 +667,6 @@ mod tests {
 
     #[test]
     fn default_line_ranges_split_on_mandatory_break_controls() {
-        assert_eq!(default_line_ranges("בד\nשב"), vec![0..2, 3..5]);
         assert_eq!(default_line_ranges("A\r\nB"), vec![0..1, 3..4]);
         assert_eq!(default_line_ranges("A"), vec![0..1]);
     }

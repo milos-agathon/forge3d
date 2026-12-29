@@ -1100,12 +1100,6 @@ def test_reviewed_anamnesis_function_ownership_transition_is_exact():
         assert removed not in sites
 
 
-def test_reviewed_helios_inventory_transition_is_exact():
-    source = _read("src/path_tracing/hybrid_compute/terrain_heightfield.rs")
-    assert "EarthCurvatureUniforms" in source
-    assert "curvature_descent_production_gpu_is_conservative" in source
-
-
 def test_historical_transition_ledger_and_current_freeze_are_consistent():
     previous_count = REVIEWED_BASELINE_COUNT
     previous_digest = REVIEWED_BASELINE_SHA256

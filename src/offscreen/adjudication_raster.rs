@@ -923,51 +923,7 @@ mod tests {
         }
         drop(data);
         readback.unmap();
-        std::fs::create_dir_all("target").ok();
-        std::fs::write(
-            "target/adjudication_shadow_layers.bin",
-            bytemuck::cast_slice(&depths),
-        )
-        .unwrap();
-        for layer in 0..layers as usize {
-            let slice = &depths[layer * layer_stride..(layer + 1) * layer_stride];
-            let occupied = slice.iter().filter(|d| **d < 1.0).count();
-            eprintln!(
-                "  layer{layer}: occupied={occupied} min={:.4}",
-                slice.iter().cloned().fold(1.0f32, f32::min)
-            );
-        }
         let occupied = depths[..layer_stride].iter().filter(|d| **d < 1.0).count();
         assert!(occupied > 0, "shadow map empty");
-
-        // Debug: print the cascade matrix and a probe point's sampled uv/depth.
-        for (i, c) in csm.uniforms.cascades.iter().enumerate() {
-            let m = Mat4::from_cols_array_2d(&c.light_view_proj);
-            eprintln!("cascade{i} lvp = {:?}", m);
-        }
-        for probe in [
-            Vec3::new(0.85, 0.0, 0.25),
-            Vec3::new(0.08, 0.0, -1.52),
-            Vec3::new(0.0, 0.0, -1.5),
-            Vec3::new(0.1, 0.0, -1.48),
-        ] {
-            for (i, c) in csm.uniforms.cascades.iter().enumerate() {
-                if i >= layers as usize {
-                    break;
-                }
-                let m = Mat4::from_cols_array_2d(&c.light_view_proj);
-                let clip = m * probe.extend(1.0);
-                let ndc = clip.truncate() / clip.w;
-                let uu = ndc.x * 0.5 + 0.5;
-                let vv = ndc.y * -0.5 + 0.5;
-                let ix = ((uu * 2047.0) as usize).min(2047);
-                let iy = ((vv * 2047.0) as usize).min(2047);
-                let stored = depths[i * layer_stride + iy * 2048 + ix];
-                eprintln!(
-                    "  probe {probe:?} cascade{i}: ndc={ndc:?} uv=({uu:.4},{vv:.4}) z={:.4} stored={stored:.4}",
-                    clip.z / clip.w
-                );
-            }
-        }
     }
 }

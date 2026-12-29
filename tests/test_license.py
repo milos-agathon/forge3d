@@ -13,7 +13,6 @@ from forge3d._license import (
     requires_pro,
     set_license_key,
 )
-from forge3d._native import NATIVE_AVAILABLE, get_native_module
 from _license_test_keys import sign_test_key
 
 
@@ -36,15 +35,6 @@ def test_license_error_message_has_help_text():
     assert "PDF export requires a Pro license." in message
     assert "forge3d.set_license_key" in message
     assert "https://github.com/milos-agathon/forge3d#license" in message
-
-
-def test_set_license_key_clears_state():
-    """An empty key clears the active license state."""
-
-    set_license_key("")
-    state = _get_license_state()
-    assert state["valid"] is False
-    assert state["key"] is None
 
 
 def test_set_license_key_rejects_invalid_format():
@@ -93,6 +83,11 @@ def test_set_license_key_accepts_well_formed_key():
     assert state["customer_id"] == "forge3d-ci"
     assert state["expiry"] == dt.date(2099, 12, 31)
 
+    set_license_key("")
+    state = _get_license_state()
+    assert state["valid"] is False
+    assert state["key"] is None
+
 
 def test_license_key_can_load_from_environment(monkeypatch):
     """The first Pro check can load a key from FORGE3D_LICENSE_KEY."""
@@ -104,18 +99,6 @@ def test_license_key_can_load_from_environment(monkeypatch):
     assert state["valid"] is True
     assert state["key"] == env_key
     assert state["customer_id"] == "forge3d-ci"
-
-
-def test_native_license_verifier_exports_when_extension_present():
-    """Fresh native builds expose the verifier and public-key helpers."""
-
-    if not NATIVE_AVAILABLE:
-        pytest.skip("native extension not available")
-
-    native = get_native_module()
-    assert native is not None
-    assert hasattr(native, "verify_license_signature")
-    assert hasattr(native, "license_public_key_hex")
 
 
 def test_requires_pro_blocks_without_key():

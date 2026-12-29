@@ -23,30 +23,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semantic_order_is_stable_and_loads_precede_frame_mutations_and_content() {
-        let commands = vec![
-            ViewerCmd::ClearLabels,
-            ViewerCmd::SetCamLookAt {
-                eye: [0.0; 3],
-                target: [0.0; 3],
-                up: [0.0, 1.0, 0.0],
-            },
-            ViewerCmd::LoadPointCloud {
-                path: "p.laz".into(),
-                point_size: 1.0,
-                max_points: 1,
-                color_mode: None,
-            },
-            ViewerCmd::LoadTerrain("t.tif".into()),
-        ];
-        let ordered = order_command_batch(commands);
-        assert!(matches!(ordered[0], ViewerCmd::LoadTerrain(_)));
-        assert!(matches!(ordered[1], ViewerCmd::LoadPointCloud { .. }));
-        assert!(matches!(ordered[2], ViewerCmd::SetCamLookAt { .. }));
-        assert!(matches!(ordered[3], ViewerCmd::ClearLabels));
-    }
-
-    #[test]
     fn every_frame_establisher_permutation_has_one_canonical_order() {
         let commands = [
             ViewerCmd::LoadTerrain("t.tif".into()),
@@ -95,15 +71,17 @@ mod tests {
         ];
 
         for permutation in permutations {
-            let batch = permutation
-                .into_iter()
-                .map(|index| commands[index].clone())
-                .collect();
-            let ordered = order_command_batch(batch);
-            assert!(matches!(ordered[0], ViewerCmd::LoadTerrain(_)));
-            assert!(matches!(ordered[1], ViewerCmd::LoadPointCloud { .. }));
-            assert!(matches!(ordered[2], ViewerCmd::SetCamLookAt { .. }));
-            assert!(matches!(ordered[3], ViewerCmd::SetTransform { .. }));
+            for position in [0, commands.len()] {
+                let mut batch = permutation.map(|index| commands[index].clone()).to_vec();
+                batch.insert(position, ViewerCmd::ClearLabels);
+                let ordered = order_command_batch(batch);
+                assert!(matches!(ordered[0], ViewerCmd::LoadTerrain(_)));
+                assert!(matches!(ordered[1], ViewerCmd::LoadPointCloud { .. }));
+                assert!(matches!(ordered[2], ViewerCmd::SetCamLookAt { .. }));
+                let (clear, transform) = if position == 0 { (3, 4) } else { (4, 3) };
+                assert!(matches!(ordered[clear], ViewerCmd::ClearLabels));
+                assert!(matches!(ordered[transform], ViewerCmd::SetTransform { .. }));
+            }
         }
     }
 }

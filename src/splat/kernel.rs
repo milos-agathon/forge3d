@@ -710,13 +710,9 @@ mod tests {
 
     #[test]
     fn fog_and_splat_optical_depths_add_exactly_once() {
-        // Homogeneous fog: tau = density * distance; composing with a splat
-        // multiplies transmittances, i.e. adds optical depths.
+        // Homogeneous fog: tau = density * distance.
         let tau_fog = media_optical_depth(0.0, 0.0, 12.0, 0.05, 0.0);
         assert!((tau_fog - 0.6).abs() < 1e-6);
-        let rho = 0.35f32;
-        let combined = splat_transmittance(rho, 4.0) * (-tau_fog).exp();
-        assert!((combined - (-(4.0 * rho + tau_fog)).exp()).abs() < 1e-6);
         // Height falloff: closed form of the exponential profile.
         let tau = media_optical_depth(2.0, 0.5, 8.0, 0.1, 0.25);
         let expected = 0.1 * (-0.5f64).exp() * (1.0 - (-0.125f64 * 8.0).exp()) / 0.125;

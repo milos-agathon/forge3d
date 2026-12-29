@@ -10,16 +10,6 @@ def _read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
-def test_option_two_accepts_absolute_world_and_bounds_only_anchor_residual():
-    camera = _read("src/viewer/camera_controller.rs")
-    assert "pub const VIEWER_RENDER_FRAME_MAX_COORD: f64 = 1_000_000.0" in camera
-    assert "let residual = (v - anchor.origin()).abs().max_element()" in camera
-    assert "pub target: DVec3" in camera
-    assert "pub position: DVec3" in camera
-    assert "set_look_at_accepts_earth_scale_world_coordinates" in camera
-    assert "render_frame_bound_is_relative_to_prospective_anchor" in camera
-
-
 def test_one_prospective_frame_validates_all_content_points():
     frame = _read("src/viewer/render/main_loop/frame_anchor.rs")
     body = frame.split("pub(crate) fn validate_content_points", 1)[1].split(

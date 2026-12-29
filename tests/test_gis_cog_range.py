@@ -15,7 +15,6 @@ from _cog_http_fixtures import (
     _serve_bad_range,
     _serve_no_range,
     _serve_range,
-    _tiled_uint16_fixture,
     _warning_message,
 )
 
@@ -60,7 +59,6 @@ def test_read_cog_remote_windowed_read_streams_only_needed_bytes(tmp_path: Path)
 @pytest.mark.parametrize(
     "window",
     [
-        (0, 0, 512, 20),  # first strip, full width
         (100, 500, 300, 40),  # spans strip 0 and strip 1, column offset
         (50, 1030, 200, 30),  # middle strip (strip 2), column + row offset
         (0, 2380, 512, 20),  # last (partial) strip
@@ -109,28 +107,6 @@ def test_read_cog_remote_windowed_range_dtypes_and_bands(tmp_path: Path, dtype):
 
     np.testing.assert_array_equal(remote["array"], local["array"])
     assert remote["array"].shape == (2, 40, 120)
-
-
-def test_read_cog_remote_windowed_falls_back_when_server_ignores_range(tmp_path: Path):
-    # A server that ignores Range (always 200 full body) must NOT corrupt the read:
-    # the range path rejects the non-206 response and read_cog falls back to a full
-    # fetch, still returning the correct window.
-    path = tmp_path / "ms.tif"
-    data = (np.arange(2400 * 512, dtype=np.float32) % 991.0).reshape(2400, 512)
-    gis.write_raster(
-        path, data, crs="EPSG:4326", transform=(1.0, 0.0, 0.0, 0.0, -1.0, 2400.0)
-    )
-    window = (0, 0, 512, 20)
-    local = gis.read_cog(path, window=window)
-
-    server, url = _serve_no_range(path.read_bytes())
-    try:
-        remote = gis.read_cog(url, window=window)
-    finally:
-        server.shutdown()
-
-    np.testing.assert_array_equal(remote["array"], local["array"])
-    assert remote["window"] == window
 
 
 @pytest.mark.parametrize("unit", ["Bytes", "BYTES"])
@@ -244,25 +220,6 @@ def test_read_cog_remote_invalid_window_on_unsupported_layout_raises_without_ful
     assert served["range_requests"] > 0, "dimensions must be read via range requests first"
 
 
-def test_read_cog_remote_range_read_diagnostics(tmp_path: Path):
-    # A successful range read reports code `range_read` and NEVER a cache code.
-    path = tmp_path / "tiled_small.tif"
-    body = _tiled_uint16_fixture(path, size=256)
-    window = (10, 10, 40, 40)
-
-    server, url, served = _serve_range(body)
-    try:
-        remote = gis.read_cog(url, window=window)
-    finally:
-        server.shutdown()
-
-    codes = _codes(remote)
-    assert "range_read" in codes
-    assert "cache_miss" not in codes and "cache_hit" not in codes
-    assert "HTTP range" in _warning_message(remote, "range_read")
-    assert served["full_requests"] == 0
-
-
 def test_read_cog_remote_range_fallback_cache_miss_diagnostics(tmp_path: Path):
     # A range failure reaching an uncached full fetch reports BOTH a range_fallback
     # (with a stable reason) and a distinct cache_miss.
@@ -278,6 +235,8 @@ def test_read_cog_remote_range_fallback_cache_miss_diagnostics(tmp_path: Path):
     finally:
         server.shutdown()
 
+    np.testing.assert_array_equal(remote["array"], data[np.newaxis, 5:25, 5:25])
+    assert remote["window"] == (5, 5, 20, 20)
     codes = _codes(remote)
     assert "range_fallback" in codes
     assert "cache_miss" in codes

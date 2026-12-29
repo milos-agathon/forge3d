@@ -12,47 +12,29 @@ class TestMorphWeightCalculation:
     """Test morph weight calculations for smooth LOD transitions."""
 
     def test_morph_weight_at_inner_boundary(self):
-        """Morph weight should be 0 at inner ring boundary."""
         from forge3d import ClipmapConfig, clipmap_generate_py
 
         config = ClipmapConfig(ring_count=4, ring_resolution=32, morph_range=0.3)
         mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
-
-        morph_data = mesh.morph_data()
-        morph_weights = morph_data[:, 0]
-
-        # Center block vertices should have morph_weight = 0
-        center_weights = morph_weights[morph_data[:, 1] == 0]
-        non_skirt_center = center_weights[center_weights >= 0]
-        
-        if len(non_skirt_center) > 0:
-            # Most center vertices should have low morph weight
-            assert np.mean(non_skirt_center) < 0.5
+        at_center = np.all(mesh.positions() == 0.0, axis=1)
+        assert np.any(at_center)
+        np.testing.assert_array_equal(mesh.morph_data()[at_center, 0], 0.0)
 
     def test_morph_weight_gradual_increase(self):
-        """Morph weights should increase towards outer ring boundary."""
         from forge3d import ClipmapConfig, clipmap_generate_py
 
         config = ClipmapConfig(ring_count=4, ring_resolution=32, morph_range=0.3)
         mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
+        morph = mesh.morph_data()
+        ring = (morph[:, 1] == 1) & (morph[:, 0] >= 0)
+        radii = np.max(np.abs(mesh.positions()[ring]), axis=1)
+        weights = morph[ring, 0][np.argsort(radii)]
 
-        morph_data = mesh.morph_data()
-        positions = mesh.positions()
-
-        # For ring 1 vertices, check that morph weight correlates with distance
-        ring1_mask = (morph_data[:, 1] == 1) & (morph_data[:, 0] >= 0)
-        if np.sum(ring1_mask) > 10:
-            ring1_positions = positions[ring1_mask]
-            ring1_weights = morph_data[ring1_mask, 0]
-
-            # Calculate distance from center
-            distances = np.sqrt(ring1_positions[:, 0]**2 + ring1_positions[:, 1]**2)
-
-            # Correlation should be positive (further = higher weight)
-            if np.std(distances) > 0 and np.std(ring1_weights) > 0:
-                correlation = np.corrcoef(distances, ring1_weights)[0, 1]
-                # Allow for weak positive or no correlation (layout dependent)
-                assert correlation > -0.5, f"Unexpected negative correlation: {correlation}"
+        assert weights.size > 0
+        assert weights[0] == 0.0
+        assert weights[-1] == 1.0
+        assert np.any((0.0 < weights) & (weights < 1.0))
+        assert np.all(np.diff(weights) >= -1e-6)
 
     def test_morph_weights_in_valid_range(self):
         """All non-skirt morph weights should be in [0, 1]."""
@@ -72,19 +54,6 @@ class TestMorphWeightCalculation:
 
 class TestSeamCorrectness:
     """Test that LOD transitions don't produce visual seams."""
-
-    def test_uv_continuity_across_rings(self):
-        """UV coordinates should be continuous across ring boundaries."""
-        from forge3d import ClipmapConfig, clipmap_generate_py
-
-        config = ClipmapConfig(ring_count=4, ring_resolution=32)
-        mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
-
-        uvs = mesh.uvs()
-
-        # All UVs should be in valid range
-        assert uvs.min() >= 0.0, f"UV min {uvs.min()} < 0"
-        assert uvs.max() <= 1.0, f"UV max {uvs.max()} > 1"
 
     def test_no_large_uv_gaps(self):
         """Adjacent vertices should not have large UV gaps."""
@@ -155,6 +124,7 @@ class TestMorphRangeConfiguration:
 
         # All non-skirt weights should be 0
         non_skirt = morph_weights[morph_weights >= 0]
+        assert non_skirt.size > 0
         assert np.all(non_skirt == 0.0), "Non-zero weights with morph_range=0"
 
     def test_full_morph_range(self):

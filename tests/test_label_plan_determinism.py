@@ -40,13 +40,6 @@ def _compile(labels):
     ).to_dict()
 
 
-def test_label_plan_compile_is_stable_for_fixed_inputs():
-    first = _compile(_city_labels(["b", "a", "c"]))
-    second = _compile(_city_labels(["b", "a", "c"]))
-
-    assert second == first
-
-
 def test_label_plan_normalizes_equivalent_source_order():
     forward = _compile(_city_labels(["a", "b", "c"]))
     reverse = _compile(_city_labels(["c", "b", "a"]))

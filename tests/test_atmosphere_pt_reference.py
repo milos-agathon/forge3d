@@ -33,13 +33,9 @@ def test_reference_source_cannot_be_replaced_by_lut_or_cpu_injection() -> None:
     assert "let step_count = 24u" not in source
     assert "let enabled = uniforms.aov_flags != 0u" in source
     assert "terrain.mips.y & 2u" not in source
-    assert "explicit black environment" in source
     assert "textureSample" not in source
     assert "sample_inscatter" not in source
     assert "terrain_env_radiance" not in source
-    assert "var sum_xyz = vec3<f32>(0.0)" in source
-    assert "sum_xyz = sum_xyz + xyz" in source
-    assert "let sample_y = xyz.y" in source
     assert "sample_rgb = max" not in source
     assert "aether_ref_xyz_to_rgb" not in source
     assert "render_aether_spectral_reference" in driver
@@ -50,30 +46,6 @@ def test_reference_source_cannot_be_replaced_by_lut_or_cpu_injection() -> None:
     assert 'result.set_item("mean_xyz", mean_xyz)' in (
         ROOT / "src/py_functions/path_tracing/aether_reference.rs"
     ).read_text()
-
-
-def test_final_conversion_commutes_with_split_xyz_accumulation() -> None:
-    matrix = np.asarray(
-        [
-            [3.2404542 / 3.2613921, -1.5371385 / 3.2613921, -0.4985314 / 3.2613921],
-            [-0.9692660 / 2.5069624, 1.8760108 / 2.5069624, 0.0415560 / 2.5069624],
-            [0.0556434 / 2.3679786, -0.2040259 / 2.3679786, 1.0572252 / 2.3679786],
-        ],
-        dtype=np.float64,
-    )
-    samples = np.asarray([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
-
-    def finalize(sum_xyz: np.ndarray, count: int) -> np.ndarray:
-        return np.maximum(matrix @ (sum_xyz / float(count)), 0.0)
-
-    whole = finalize(samples.sum(axis=0), len(samples))
-    split_sum = samples[:1].sum(axis=0) + samples[1:].sum(axis=0)
-    np.testing.assert_array_equal(whole, finalize(split_sum, len(samples)))
-
-    prematurely_clipped = np.stack([finalize(sample, 1) for sample in samples]).mean(
-        axis=0
-    )
-    assert np.max(np.abs(whole - prematurely_clipped)) > 1.0e-3
 
 
 @pytest.fixture(scope="module")

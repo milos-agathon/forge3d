@@ -320,9 +320,8 @@ mod tests {
         assert_eq!(splits[0], 0.1);
         assert_eq!(splits[4], 100.0);
 
-        // Should be monotonically increasing
-        for i in 1..splits.len() {
-            assert!(splits[i] > splits[i - 1]);
+        for (&actual, expected) in splits[1..4].iter().zip([12.818_67, 26.606_14, 46.403_896]) {
+            assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
         }
     }
 

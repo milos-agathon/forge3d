@@ -14,7 +14,6 @@ def test_fast_profile_executes_publication_regressions():
     spec.loader.exec_module(module)
     args = module.build_pytest_args("fast", [])
     assert "tests/test_publication.py" in args
-    assert "tests/test_publication_ci.py" in args
     assert "tests/test_value_faithful_raster.py" in args
     assert "tests/test_scale_bar_projected_units.py" in args
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

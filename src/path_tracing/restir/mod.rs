@@ -70,13 +70,10 @@ mod tests {
 
     #[test]
     fn test_restir_di_creation() {
-        let config = RestirConfig::default();
-        let restir = RestirDI::new(config.clone());
+        let mut restir = RestirDI::new(RestirConfig::default());
+        assert_eq!(restir.sample_light(0.5, 0.5), None);
 
-        assert_eq!(
-            restir.config().initial_candidates,
-            config.initial_candidates
-        );
-        assert!(restir.lights().is_empty());
+        restir.set_lights(vec![Reservoir::new().sample], &[2.0]);
+        assert_eq!(restir.sample_light(0.5, 0.5), Some((0, 1.0)));
     }
 }

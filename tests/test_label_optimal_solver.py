@@ -354,9 +354,6 @@ class TestCompileTimeOcclusion:
         first_bytes = json.dumps(first.to_dict(), sort_keys=True).encode("utf-8")
         second_bytes = json.dumps(second.to_dict(), sort_keys=True).encode("utf-8")
         assert first_bytes == second_bytes
-        from forge3d._map_scene_common import _stable_hash
-
-        assert _stable_hash(first.to_dict()) == _stable_hash(second.to_dict())
 
 
 class TestRationaleGrounding:

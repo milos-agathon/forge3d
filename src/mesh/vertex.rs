@@ -116,21 +116,46 @@ mod tests {
 
     #[test]
     fn test_tbn_vertex_layout() {
+        use wgpu::VertexFormat::Float32x3;
         let layout = TbnVertex::buffer_layout();
-        assert_eq!(layout.array_stride, std::mem::size_of::<TbnVertex>() as u64);
-        assert_eq!(layout.attributes.len(), 5); // position, uv, normal, tangent, bitangent
+        assert_eq!(layout.array_stride, 56);
+        assert_eq!(layout.step_mode, wgpu::VertexStepMode::Vertex);
+        let attributes: Vec<_> = layout
+            .attributes
+            .iter()
+            .map(|attribute| (attribute.shader_location, attribute.offset, attribute.format))
+            .collect();
+        assert_eq!(
+            attributes,
+            [
+                (0, 0, Float32x3),
+                (1, 12, wgpu::VertexFormat::Float32x2),
+                (2, 20, Float32x3),
+                (3, 32, Float32x3),
+                (4, 44, Float32x3),
+            ]
+        );
     }
 
     #[test]
     fn test_compact_tbn_vertex_layout() {
+        use wgpu::VertexFormat::Float32x3;
         let layout = CompactTbnVertex::buffer_layout();
+        assert_eq!(layout.array_stride, 48);
+        assert_eq!(layout.step_mode, wgpu::VertexStepMode::Vertex);
+        let attributes: Vec<_> = layout
+            .attributes
+            .iter()
+            .map(|attribute| (attribute.shader_location, attribute.offset, attribute.format))
+            .collect();
         assert_eq!(
-            layout.array_stride,
-            std::mem::size_of::<CompactTbnVertex>() as u64
+            attributes,
+            [
+                (0, 0, Float32x3),
+                (1, 12, wgpu::VertexFormat::Float32x2),
+                (2, 20, Float32x3),
+                (3, 32, wgpu::VertexFormat::Float32x4),
+            ]
         );
-        assert_eq!(layout.attributes.len(), 4); // position, uv, normal, tangent+handedness
-
-        // Compact should be smaller
-        assert!(std::mem::size_of::<CompactTbnVertex>() < std::mem::size_of::<TbnVertex>());
     }
 }

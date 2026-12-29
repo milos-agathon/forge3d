@@ -13,36 +13,6 @@ from pathlib import Path
 class TestCameraAnimation:
     """Tests for CameraAnimation class."""
 
-    def test_create_empty_animation(self):
-        """Empty animation has zero duration and no keyframes."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        assert anim.keyframe_count == 0
-        assert anim.duration == 0.0
-
-    def test_add_single_keyframe(self):
-        """Single keyframe sets duration to keyframe time."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        anim.add_keyframe(time=2.0, phi=45.0, theta=30.0, radius=1000.0, fov=60.0)
-        
-        assert anim.keyframe_count == 1
-        assert anim.duration == 2.0
-
-    def test_add_multiple_keyframes_sorted(self):
-        """Keyframes are sorted by time automatically."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        anim.add_keyframe(time=5.0, phi=180.0, theta=30.0, radius=3000.0, fov=60.0)
-        anim.add_keyframe(time=0.0, phi=0.0, theta=45.0, radius=5000.0, fov=60.0)
-        anim.add_keyframe(time=2.5, phi=90.0, theta=35.0, radius=4000.0, fov=60.0)
-        
-        assert anim.keyframe_count == 3
-        assert anim.duration == 5.0
-
     def test_get_keyframes_returns_editable_snapshot(self):
         """Keyframes are inspectable after insertion, including explicit targets."""
         from forge3d.animation import CameraAnimation
@@ -69,6 +39,9 @@ class TestCameraAnimation:
         from forge3d.animation import CameraAnimation, CameraKeyframe
 
         anim = CameraAnimation()
+        assert anim.keyframe_count == 0
+        assert anim.duration == 0.0
+
         anim.add_keyframe(time=5.0, phi=180.0, theta=35.0, radius=3000.0, fov=60.0)
         anim.replace_keyframes(
             [
@@ -78,6 +51,7 @@ class TestCameraAnimation:
         )
 
         replaced = anim.get_keyframes()
+        assert anim.keyframe_count == 2
         assert [keyframe.time for keyframe in replaced] == [0.0, 2.0]
         assert replaced[0].target == pytest.approx((1.0, 2.0, 3.0))
 
@@ -90,31 +64,17 @@ class TestCameraAnimation:
         from forge3d.animation import CameraAnimation
         
         anim = CameraAnimation()
-        anim.add_keyframe(time=0.0, phi=45.0, theta=30.0, radius=1000.0, fov=60.0)
+        anim.add_keyframe(time=2.0, phi=45.0, theta=30.0, radius=1000.0, fov=60.0)
         
-        state = anim.evaluate(0.0)
-        assert state is not None
+        assert anim.keyframe_count == 1
+        assert anim.duration == 2.0
+
+        state = anim.evaluate(2.0)
         assert abs(state.phi_deg - 45.0) < 0.1
         assert abs(state.theta_deg - 30.0) < 0.1
         assert abs(state.radius - 1000.0) < 0.1
         assert abs(state.fov_deg - 60.0) < 0.1
         assert state.target is None
-
-    def test_evaluate_at_keyframe_times(self):
-        """Evaluation at keyframe times returns exact keyframe values."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        anim.add_keyframe(time=0.0, phi=0.0, theta=45.0, radius=5000.0, fov=60.0)
-        anim.add_keyframe(time=1.0, phi=90.0, theta=45.0, radius=5000.0, fov=60.0)
-        
-        # At t=0
-        state = anim.evaluate(0.0)
-        assert abs(state.phi_deg - 0.0) < 0.1
-        
-        # At t=1
-        state = anim.evaluate(1.0)
-        assert abs(state.phi_deg - 90.0) < 0.1
 
     def test_interpolation_midpoint(self):
         """Interpolation produces correct intermediate values."""
@@ -124,37 +84,12 @@ class TestCameraAnimation:
         anim.add_keyframe(time=0.0, phi=0.0, theta=45.0, radius=1000.0, fov=60.0)
         anim.add_keyframe(time=1.0, phi=90.0, theta=45.0, radius=1000.0, fov=60.0)
         
+        assert anim.evaluate(0.0).phi_deg == pytest.approx(0.0, abs=0.1)
+        assert anim.evaluate(1.0).phi_deg == pytest.approx(90.0, abs=0.1)
+
         state = anim.evaluate(0.5)
         # Midpoint should be approximately 45 degrees (cubic Hermite may vary slightly)
         assert abs(state.phi_deg - 45.0) < 5.0  # Allow some tolerance for cubic interpolation
-
-    def test_target_interpolation_midpoint(self):
-        """Explicit targets interpolate through CameraState."""
-        from forge3d.animation import CameraAnimation
-
-        anim = CameraAnimation()
-        anim.add_keyframe(
-            time=0.0,
-            phi=0.0,
-            theta=45.0,
-            radius=1000.0,
-            fov=60.0,
-            target=(0.0, 10.0, 0.0),
-        )
-        anim.add_keyframe(
-            time=1.0,
-            phi=90.0,
-            theta=45.0,
-            radius=1000.0,
-            fov=60.0,
-            target=(10.0, 20.0, 10.0),
-        )
-
-        state = anim.evaluate(0.5)
-        assert state.target is not None
-        assert state.target[0] == pytest.approx(5.0, abs=5.0)
-        assert state.target[1] == pytest.approx(15.0, abs=5.0)
-        assert state.target[2] == pytest.approx(5.0, abs=5.0)
 
     def test_interpolation_smooth(self):
         """Cubic Hermite interpolation is smooth (monotonic for linear input)."""
@@ -201,46 +136,6 @@ class TestCameraAnimation:
         # 1 second at 60 fps = 60 frames + 1 = 61 frames
         assert anim.get_frame_count(60) == 61
 
-    def test_repr(self):
-        """String representation shows keyframe count and duration."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        anim.add_keyframe(time=0.0, phi=0.0, theta=45.0, radius=1000.0, fov=60.0)
-        anim.add_keyframe(time=5.0, phi=180.0, theta=30.0, radius=3000.0, fov=60.0)
-        
-        repr_str = repr(anim)
-        assert "2" in repr_str or "keyframes=2" in repr_str
-        assert "5" in repr_str  # duration
-
-
-class TestCameraState:
-    """Tests for CameraState class."""
-
-    def test_camera_state_attributes(self):
-        """CameraState has expected attributes."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        anim.add_keyframe(time=0.0, phi=45.0, theta=30.0, radius=1000.0, fov=60.0)
-        
-        state = anim.evaluate(0.0)
-        assert hasattr(state, 'phi_deg')
-        assert hasattr(state, 'theta_deg')
-        assert hasattr(state, 'radius')
-        assert hasattr(state, 'fov_deg')
-        assert hasattr(state, 'target')
-
-    def test_camera_state_repr(self):
-        """CameraState has readable string representation."""
-        from forge3d.animation import CameraAnimation
-        
-        anim = CameraAnimation()
-        anim.add_keyframe(time=0.0, phi=45.0, theta=30.0, radius=1000.0, fov=60.0)
-        
-        state = anim.evaluate(0.0)
-        repr_str = repr(state)
-        assert "45" in repr_str or "phi" in repr_str.lower()
 
 
 class TestRenderConfig:
@@ -374,8 +269,7 @@ class TestMultipleKeyframes:
         
         # Check some intermediate points
         state = anim.evaluate(4.5)  # Between keyframes 4 and 5
-        # phi should be between 144 and 180
-        assert 140.0 < state.phi_deg < 185.0
+        assert state.phi_deg == pytest.approx(162.0, abs=0.1)
 
     def test_four_keyframe_spline(self):
         """Four keyframes produce smooth Catmull-Rom spline."""

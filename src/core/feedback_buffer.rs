@@ -480,25 +480,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_empty_feedback_data() {
-        let Some(device) = crate::core::gpu::create_device_for_test() else {
-            return;
-        };
-
-        let buffer = FeedbackBuffer::new(&device, 10, test_layout()).unwrap();
-
-        let empty_data = vec![0u8; 0];
-        let tiles = buffer.parse_feedback_tile_ids(&empty_data);
-        assert!(tiles.is_empty());
-
-        // Two headers + one empty slot.
-        let zero_data = vec![0u8; 12];
-        let tiles = buffer.parse_feedback_tile_ids(&zero_data);
-        assert!(tiles.is_empty());
-        assert_eq!(buffer.last_overflow(), 0);
-    }
-
-    #[test]
     fn test_parse_feedback_deduplicates_and_clamps_tail() {
         let Some(device) = crate::core::gpu::create_device_for_test() else {
             return;
@@ -506,6 +487,11 @@ mod tests {
 
         let layout = test_layout();
         let buffer = FeedbackBuffer::new(&device, 4, layout).unwrap();
+        assert!(buffer.parse_feedback_tile_ids(&[]).is_empty());
+        // Two headers plus one empty slot.
+        assert!(buffer.parse_feedback_tile_ids(&[0; 12]).is_empty());
+        assert_eq!(buffer.last_overflow(), 0);
+
         let mut bytes = 2u32.to_le_bytes().to_vec();
         bytes.extend_from_slice(&0u32.to_le_bytes());
         let key = gpu_key(layout, 0, 0, 1, 3, 9).to_le_bytes();
@@ -595,7 +581,7 @@ mod tests {
         // Two header words + capacity keys, 4 bytes each: 256 KiB, versus the
         // 1,610,612,736 bytes the direct-mapped table used to demand.
         let bytes = (FEEDBACK_MAX_SLOTS as u64 + 2) * 4;
-        assert!(bytes < 512 * 1024 * 1024 / 1000, "{bytes}");
+        assert_eq!(bytes, 262_152);
         assert!(FEEDBACK_MAX_SLOTS.is_power_of_two());
     }
 

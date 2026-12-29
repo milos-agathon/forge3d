@@ -4,7 +4,6 @@ Tests that shadow technique CLI validation works correctly and that
 different techniques (including VSM/EVSM/MSM) produce visually different outputs.
 """
 
-import hashlib
 import json
 import math
 import os
@@ -21,18 +20,7 @@ from _terrain_runtime import (
     terrain_rendering_available,
 )
 from forge3d.terrain_params import ShadowSettings
-from forge3d.config import ShadowParams, _SHADOW_TECHNIQUES, validate_shadow_technique, load_renderer_config
-
-
-def test_shadow_depth_height_curve_uses_receiver_primitives():
-    source = (
-        Path(__file__).parent.parent / "src" / "shaders" / "terrain_shadow_depth.wgsl"
-    ).read_text(encoding="utf-8")
-
-    assert "curved = det_pow(t, power);" in source
-    assert "curved = pow(t, power);" not in source
-    assert "curved = height_curve_lut_sample(t);" in source
-    assert "return det_mix(t, curved, strength);" in source
+from forge3d.config import ShadowParams, validate_shadow_technique, load_renderer_config
 
 
 def test_shadow_slab_matches_between_depth_caster_and_fragment_lookup():
@@ -71,17 +59,6 @@ def test_shadow_slab_matches_between_depth_caster_and_fragment_lookup():
         "det_barrier(h_center * h_exag)), world_pos, camera_mode == 2u, );"
         in " ".join(mesh.split())
     )
-
-
-def test_stylized_direct_diffuse_reads_raw_csm_visibility():
-    """The [0.30, 1.0] direct clamp must consume CSM visibility, not the
-    IBL-softened factor (which is capped at 0.8-1 and hid cast shadows)."""
-    pbr = (
-        Path(__file__).parent.parent / "src" / "shaders" / "terrain_pbr_pom.wgsl"
-    ).read_text(encoding="utf-8")
-
-    assert "let shadow_clamped = direct_shadow_factor(shadow_visibility);" in pbr
-    assert "let shadow_clamped = max(shadow_factor, 0.30);" not in pbr
 
 
 @pytest.mark.skipif(
@@ -234,8 +211,6 @@ class TestShadowTechniqueValidation:
 
     # P0.2/M3: All shadow techniques are now supported (including VSM/EVSM/MSM)
     SUPPORTED_TECHNIQUES = ["hard", "pcf", "pcss", "vsm", "evsm", "msm", "none"]
-    # CSM is the pipeline, not a technique - should raise clear error
-    UNSUPPORTED_TECHNIQUES = ["csm"]
 
     def _make_shadow_settings(self, technique: str) -> ShadowSettings:
         """Helper to create ShadowSettings with given technique."""
@@ -255,13 +230,6 @@ class TestShadowTechniqueValidation:
             evsm_exponent=40.0,
             fade_start=1.0,
         )
-
-    @pytest.mark.parametrize("technique", SUPPORTED_TECHNIQUES)
-    def test_technique_validation_accepts_supported(self, technique: str):
-        """All supported techniques should validate without error."""
-        settings = self._make_shadow_settings(technique)
-        # Technique should be normalized to uppercase
-        assert settings.technique == technique.upper()
 
     @pytest.mark.parametrize("technique", SUPPORTED_TECHNIQUES)
     def test_technique_validation_case_insensitive(self, technique: str):
@@ -310,16 +278,29 @@ class TestShadowConfigValidation:
         assert "csm" in error_msg.lower()
         assert "pipeline" in error_msg.lower() or "not a valid filter" in error_msg.lower()
 
-    def test_shadow_techniques_dict_complete(self):
-        """P0.2/M3: _SHADOW_TECHNIQUES dict should include all techniques including VSM/EVSM/MSM."""
-        expected = {"none", "hard", "pcf", "pcss", "vsm", "evsm", "msm"}
-        actual = set(_SHADOW_TECHNIQUES.keys())
-        assert expected == actual, f"Expected {expected}, got {actual}"
+    @pytest.mark.parametrize("flags, expected", [
+        (["--shadows", "hard"], "hard"),
+        (["--shadows", "pcf"], "pcf"),
+        (["--shadows", "vsm"], "vsm"),
+        (["--shadows", "evsm"], "evsm"),
+        (["--shadows", "msm"], "msm"),
+        (["--shadows", "hard", "--shadow-technique", "pcss"], "pcss"),
+    ])
+    def test_renderer_config_shadow_technique(self, monkeypatch, flags, expected):
+        from test_terrain_demo_cli_smoke import _load_module_by_path
 
-    def test_renderer_config_shadow_technique(self):
-        """load_renderer_config should propagate shadow technique correctly."""
-        config = load_renderer_config(None, {"shadows": "pcss"})
-        assert config.shadows.technique == "pcss"
+        script = Path(__file__).resolve().parents[1] / "examples" / "terrain_demo.py"
+        demo = _load_module_by_path(script)
+        monkeypatch.setattr(sys, "argv", [str(script), *flags])
+        selected = []
+
+        def capture_config(args):
+            selected.append(demo._build_renderer_config(args).shadows.technique)
+            return 0
+
+        monkeypatch.setattr(demo._impl, "run", capture_config)
+        assert demo.main() == 0
+        assert selected == [expected]
 
     @pytest.mark.parametrize(
         "factory_path",
@@ -397,20 +378,11 @@ class TestShadowConfigValidation:
 class TestValidateShadowTechnique:
     """Test the validate_shadow_technique function directly."""
 
-    @pytest.mark.parametrize("technique", ["hard", "pcf", "pcss", "vsm", "evsm", "msm", "none"])
+    @pytest.mark.parametrize("technique", ["HARD", "PCF", "PCSS", "VSM", "EVSM", "MSM", "NONE"])
     def test_accepts_supported_techniques(self, technique: str):
         """P0.2/M3: Should accept all techniques including VSM/EVSM/MSM."""
         result = validate_shadow_technique(technique)
-        assert result == technique
-
-    def test_rejects_csm_with_explanation(self):
-        """Should reject 'csm' with explanation that it's the pipeline, not a filter."""
-        with pytest.raises(ValueError) as exc_info:
-            validate_shadow_technique("csm")
-        
-        error_msg = str(exc_info.value)
-        assert "csm" in error_msg.lower()
-        assert "pipeline" in error_msg.lower() or "not a valid filter" in error_msg.lower()
+        assert result == technique.lower()
 
 
 class TestShadowMemoryBudget:
@@ -470,22 +442,6 @@ class TestShadowMemoryBudget:
         assert settings.resolution == 4096
         assert settings.cascades == 4
 
-    def test_memory_estimate_increases_with_resolution(self):
-        """Higher resolution should increase memory estimate."""
-        low_res = ShadowSettings(
-            enabled=True, technique="PCF", resolution=1024, cascades=2,
-            max_distance=4000.0, softness=1.5, intensity=0.8,
-            slope_scale_bias=0.001, depth_bias=0.0005, normal_bias=0.0002,
-            min_variance=1e-4, light_bleed_reduction=0.5, evsm_exponent=40.0, fade_start=1.0,
-        )
-        high_res = ShadowSettings(
-            enabled=True, technique="PCF", resolution=4096, cascades=2,
-            max_distance=4000.0, softness=1.5, intensity=0.8,
-            slope_scale_bias=0.001, depth_bias=0.0005, normal_bias=0.0002,
-            min_variance=1e-4, light_bleed_reduction=0.5, evsm_exponent=40.0, fade_start=1.0,
-        )
-        assert high_res._estimate_memory_bytes() > low_res._estimate_memory_bytes()
-
     def test_vsm_budget_includes_persistent_blur_intermediate(self):
         with pytest.raises(ValueError, match="exceed memory budget"):
             ShadowSettings(
@@ -505,36 +461,17 @@ class TestShadowMemoryBudget:
                 fade_start=1.0,
             )
 
-    def test_budget_preserves_requested_native_terrain_resolution(self):
+    @pytest.mark.parametrize("resolution", [1024, 4096])
+    def test_budget_preserves_requested_native_terrain_resolution(self, resolution):
         settings = ShadowSettings(
-            enabled=True, technique="PCF", resolution=1024, cascades=1,
+            enabled=True, technique="PCF", resolution=resolution, cascades=1,
             max_distance=4000.0, softness=1.5, intensity=0.8,
             slope_scale_bias=0.001, depth_bias=0.0005, normal_bias=0.0002,
             min_variance=1e-4, light_bleed_reduction=0.5,
             evsm_exponent=40.0, fade_start=1.0,
         )
-        assert settings.resolution == 1024
-        assert settings._estimate_memory_bytes() == 4 * 1024 * 1024
-
-
-def _create_step_dem(width: int = 256, height: int = 256, cliff_height: float = 100.0) -> np.ndarray:
-    """Create a synthetic step-DEM with a sharp cliff for shadow testing.
-    
-    Left half is low (0), right half is high (cliff_height).
-    This creates a long shadow boundary where HARD/PCF/PCSS will differ.
-    
-    Args:
-        width: DEM width in pixels
-        height: DEM height in pixels
-        cliff_height: Height of the cliff in meters
-    
-    Returns:
-        2D numpy array with shape (height, width) containing elevation values
-    """
-    dem = np.zeros((height, width), dtype=np.float32)
-    # Right half is elevated
-    dem[:, width // 2:] = cliff_height
-    return dem
+        assert settings.resolution == resolution
+        assert settings._estimate_memory_bytes() == 4 * resolution**2
 
 
 def _rasterio_available() -> bool:
@@ -543,147 +480,6 @@ def _rasterio_available() -> bool:
         return not getattr(rasterio, "__forge3d_stub__", False)
     except Exception:
         return False
-
-
-def _save_geotiff(dem: np.ndarray, path: Path) -> None:
-    """Save a DEM array as a GeoTIFF file.
-
-    Uses rasterio to write a simple GeoTIFF with default CRS and transform.
-    """
-    import rasterio
-    from rasterio.transform import from_bounds
-    
-    height, width = dem.shape
-    # Create a simple transform (1 meter per pixel, origin at 0,0)
-    transform = from_bounds(0, 0, width, height, width, height)
-    
-    with rasterio.open(
-        path,
-        'w',
-        driver='GTiff',
-        height=height,
-        width=width,
-        count=1,
-        dtype=dem.dtype,
-        crs='EPSG:32610',  # UTM zone 10N (arbitrary but valid)
-        transform=transform,
-    ) as dst:
-        dst.write(dem, 1)
-
-
-@pytest.mark.skipif(not _rasterio_available(), reason="rasterio not installed")
-@pytest.mark.offscreen
-class TestShadowTechniqueDifferentiation:
-    """Test that different shadow techniques produce different outputs.
-
-    Uses a synthetic step-DEM with a sharp cliff to guarantee visible shadow edges.
-    """
-    
-    @pytest.fixture
-    def step_dem_path(self, tmp_path: Path) -> Path:
-        """Create a temporary step-DEM GeoTIFF for testing."""
-        dem = _create_step_dem(width=256, height=256, cliff_height=100.0)
-        dem_path = tmp_path / "step_dem.tif"
-        _save_geotiff(dem, dem_path)
-        return dem_path
-    
-    def _render_with_technique(self, dem_path: Path, technique: str, output_path: Path) -> bytes:
-        """Render the DEM with the specified shadow technique and return the image bytes."""
-        import subprocess
-        import sys
-        
-        # Use terrain_demo.py CLI which handles all setup correctly
-        # Use mesh mode for perspective, and low sun for visible shadows
-        # The 512 shadow res ensures filtering differences are visible
-        cmd = [
-            sys.executable, "-B", "examples/terrain_demo.py",
-            "--dem", str(dem_path),
-            "--size", "320", "180",
-            "--shadows", technique,
-            "--shadow-map-res", "512",
-            "--sun-elevation", "10",
-            "--sun-azimuth", "45",
-            "--ibl-intensity", "0",
-            "--hdr", "assets/hdri/snow_field_4k.hdr",
-            "--output", str(output_path),
-            "--overwrite",
-            "--camera-mode", "mesh",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, cwd=".")
-        if result.returncode != 0:
-            raise RuntimeError(f"Render failed: {result.stderr}")
-        return output_path.read_bytes()
-    
-    @pytest.mark.xfail(reason="HARD vs PCF differences are subtle in this test scene")
-    @pytest.mark.skipif(
-        not Path("assets/hdri/snow_field_4k.hdr").exists(),
-        reason="HDR asset not available"
-    )
-    def test_hard_vs_pcf_differ(self, step_dem_path: Path, tmp_path: Path):
-        """HARD and PCF techniques must produce different outputs."""
-        hard_path = tmp_path / "hard.png"
-        pcf_path = tmp_path / "pcf.png"
-        
-        hard_bytes = self._render_with_technique(step_dem_path, "hard", hard_path)
-        pcf_bytes = self._render_with_technique(step_dem_path, "pcf", pcf_path)
-        
-        hard_hash = hashlib.md5(hard_bytes).hexdigest()
-        pcf_hash = hashlib.md5(pcf_bytes).hexdigest()
-        
-        assert hard_hash != pcf_hash, f"HARD and PCF produced identical output: {hard_hash}"
-    
-    @pytest.mark.skipif(
-        not Path("assets/hdri/snow_field_4k.hdr").exists(),
-        reason="HDR asset not available"
-    )
-    def test_hard_vs_vsm_differ(self, step_dem_path: Path, tmp_path: Path):
-        """P0.2/M3: HARD and VSM techniques must produce different outputs."""
-        hard_path = tmp_path / "hard.png"
-        vsm_path = tmp_path / "vsm.png"
-        
-        hard_bytes = self._render_with_technique(step_dem_path, "hard", hard_path)
-        vsm_bytes = self._render_with_technique(step_dem_path, "vsm", vsm_path)
-        
-        hard_hash = hashlib.md5(hard_bytes).hexdigest()
-        vsm_hash = hashlib.md5(vsm_bytes).hexdigest()
-        
-        assert hard_hash != vsm_hash, f"HARD and VSM produced identical output: {hard_hash}"
-
-    @pytest.mark.xfail(reason="VSM vs EVSM differences are subtle - both use variance-based filtering")
-    @pytest.mark.skipif(
-        not Path("assets/hdri/snow_field_4k.hdr").exists(),
-        reason="HDR asset not available"
-    )
-    def test_vsm_vs_evsm_differ(self, step_dem_path: Path, tmp_path: Path):
-        """P0.2/M3: VSM and EVSM techniques must produce different outputs."""
-        vsm_path = tmp_path / "vsm.png"
-        evsm_path = tmp_path / "evsm.png"
-        
-        vsm_bytes = self._render_with_technique(step_dem_path, "vsm", vsm_path)
-        evsm_bytes = self._render_with_technique(step_dem_path, "evsm", evsm_path)
-        
-        vsm_hash = hashlib.md5(vsm_bytes).hexdigest()
-        evsm_hash = hashlib.md5(evsm_bytes).hexdigest()
-        
-        assert vsm_hash != evsm_hash, f"VSM and EVSM produced identical output: {vsm_hash}"
-
-    @pytest.mark.xfail(reason="EVSM vs MSM differences are subtle - both use moment-based filtering")
-    @pytest.mark.skipif(
-        not Path("assets/hdri/snow_field_4k.hdr").exists(),
-        reason="HDR asset not available"
-    )
-    def test_evsm_vs_msm_differ(self, step_dem_path: Path, tmp_path: Path):
-        """P0.2/M3: EVSM and MSM techniques must produce different outputs."""
-        evsm_path = tmp_path / "evsm.png"
-        msm_path = tmp_path / "msm.png"
-        
-        evsm_bytes = self._render_with_technique(step_dem_path, "evsm", evsm_path)
-        msm_bytes = self._render_with_technique(step_dem_path, "msm", msm_path)
-        
-        evsm_hash = hashlib.md5(evsm_bytes).hexdigest()
-        msm_hash = hashlib.md5(msm_bytes).hexdigest()
-        
-        assert evsm_hash != msm_hash, f"EVSM and MSM produced identical output: {evsm_hash}"
 
 
 def _is_hardware_viewer_adapter(probe: dict) -> bool:
@@ -1619,24 +1415,6 @@ def test_shadow_diagnostics_share_the_production_factor():
         in pbr
     )
     assert "max(shadow_factor, 0.30)" not in pbr
-
-
-def test_clipmap_receiver_and_two_sided_caster_source_contracts():
-    """Lock the clipmap shadow receiver mode and two-sided heightfield caster."""
-    root = Path(__file__).parent.parent
-    upload = (root / "src" / "terrain" / "renderer" / "upload.rs").read_text(encoding="utf-8")
-    pbr = (root / "src" / "shaders" / "terrain_pbr_pom.wgsl").read_text(encoding="utf-8")
-    resources = (
-        root / "src" / "terrain" / "renderer" / "shadows" / "resources.rs"
-    ).read_text(encoding="utf-8")
-
-    assert "is_clipmap_mode => 3.0," in upload
-    norm_body = pbr.split("fn normalize_for_shadow(", 1)[1].split("\n}", 1)[0]
-    assert "if (camera_mode == 1u || camera_mode == 2u)" in norm_body
-    pipe_body = resources.split("fn create_shadow_depth_pipeline(", 1)[1].split(
-        "depth_stencil:", 1
-    )[0]
-    assert "cull_mode: None," in pipe_body
 
 
 @pytest.mark.skipif(

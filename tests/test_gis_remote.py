@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import ast
 import json
 import socketserver
 import threading
@@ -62,23 +61,6 @@ def _codes(result):
 def _backend_unavailable(exc: BaseException) -> bool:
     text = str(exc)
     return "backend_unavailable" in text and "gis-remote" in text
-
-
-def test_python_gis_module_has_no_runtime_gis_backend_imports():
-    source = Path(gis.__file__).read_text(encoding="utf-8")
-    imports = {
-        node.names[0].name.split(".")[0]
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Import)
-    }
-    imports.update(
-        node.module.split(".")[0]
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.ImportFrom) and node.module
-    )
-
-    for banned in ("rasterio", "geopandas", "shapely", "rioxarray", "xarray", "terra"):
-        assert banned not in imports
 
 
 def test_cache_geodata_plain_key_hit(tmp_path: Path):

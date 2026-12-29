@@ -457,8 +457,9 @@ mod tests {
         assert!(slope_aspect_compute(&heights, 2, 2, 1.0, 1.0).is_err());
 
         // Invalid spacing
-        assert!(slope_aspect_compute(&heights, 2, 2, 0.0, 1.0).is_err());
-        assert!(slope_aspect_compute(&heights, 2, 2, 1.0, -1.0).is_err());
+        let valid_grid = [1.0; 9];
+        assert!(slope_aspect_compute(&valid_grid, 3, 3, 0.0, 1.0).is_err());
+        assert!(slope_aspect_compute(&valid_grid, 3, 3, 1.0, -1.0).is_err());
     }
 
     #[test]

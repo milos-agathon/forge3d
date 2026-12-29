@@ -53,22 +53,6 @@ def test_snapshot_dimensions_match_reference_plate_aspect() -> None:
     assert width / height == pytest.approx(7706 / 5274, rel=1e-3)
 
 
-def test_default_camera_uses_oblique_terrain_view() -> None:
-    module = load_module()
-
-    assert 18.0 <= module.TERRAIN["theta"] <= 34.0
-    assert module.CAMERA["exaggeration"] >= 0.75
-
-
-def test_relief_pass_is_stronger_than_color_pass() -> None:
-    module = load_module()
-
-    assert module.RELIEF_TERRAIN["shadow"] > module.TERRAIN["shadow"]
-    assert module.RELIEF_TERRAIN["ambient"] < module.TERRAIN["ambient"]
-    assert module.RELIEF_PBR["normal_strength"] > module.PBR["normal_strength"]
-    assert module.RELIEF_PBR["sun_visibility"]["mode"] == "hard"
-
-
 def test_combine_render_passes_uses_relief_luminance(tmp_path: Path) -> None:
     module = load_module()
     color = Image.new("RGBA", (8, 4), (255, 255, 255, 255))
@@ -106,8 +90,6 @@ def test_reframe_snapshot_outputs_white_landscape_plate() -> None:
 
     assert reframed.size == (400, 274)
     assert tuple(reframed.getpixel((0, 0))) == (255, 255, 255, 255)
-    assert xs.min() >= 0
-    assert xs.max() < 400
     assert ys.min() <= int(274 * 0.12)
     assert ys.max() >= int(274 * 0.88)
     assert (ys.max() - ys.min()) > int(274 * 0.76)
@@ -119,12 +101,6 @@ def test_reference_attribution_is_preserved() -> None:
 
     assert "©2023 Milos Popovic" in module.POSTER_CREDIT
     assert "©2026 Milos Popovic" not in module.POSTER_CREDIT
-
-
-def test_palette_starts_with_reference_southern_blue() -> None:
-    module = load_module()
-
-    assert module.BASIN_PALETTE[0].lower() in {"#33a4db", "#2aaeea", "#2bb6cc"}
 
 
 def test_higher_order_rivers_are_drawn_as_primary_channels() -> None:

@@ -134,17 +134,14 @@ def test_complete_store_footprint_is_hard_bounded(tmp_path):
 
 
 def test_tiny_budget_rejects_unrepresentable_self_describing_entry(tmp_path):
-    try:
+    with pytest.raises(ValueError, match="complete on-disk footprint exceeds max_bytes"):
         render_sequence(
             {"terrain": {"dem": [0, 1]}},
             frames=[0],
-            cache=tmp_path,
-            max_bytes=1024,
-         reference_only=True)
-    except ValueError as error:
-        assert "max_bytes" in str(error) or "footprint" in str(error)
-    else:
-        assert _complete_footprint(tmp_path) <= 1024
+            cache=tmp_path / "store",
+            max_bytes=1,
+            reference_only=True,
+        )
 
 
 def test_semantic_input_role_swap_changes_key():

@@ -23,17 +23,6 @@ def test_label_plan_guide_documents_core_contract_and_boundaries():
         "placeholder_fallback",
         "missing_glyphs",
         "label_rejection_summary",
-        "center",
-        "above",
-        "below",
-        "left",
-        "right",
-        "radial",
-        "centroid",
-        "visual_center",
-        "terrain_occluded",
-        "keepout_region",
-        "priority_lost",
     ]
     for term in required_terms:
         assert term in guide

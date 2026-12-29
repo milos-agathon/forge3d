@@ -18,11 +18,7 @@ def test_vt_support_matrix_states_exact_family_runtime_status():
     assert "| Mask terrain VT family | `supported` | Runtime pages BC7 mask" in text
     assert "exactly `albedo`, `normal`, and `mask`" in text
     assert "Height streaming is a separate" in text
-
-
-def test_vt_docs_disallow_silent_skip_or_support_overclaim():
-    text = _doc("docs/guides/virtual_texturing_support_matrix.md").lower()
-
+    text = text.lower()
     assert "must not silently skip" in text
     assert "normal terrain vt family | `unsupported`" not in text
     assert "mask terrain vt family | `unsupported`" not in text

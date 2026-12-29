@@ -574,13 +574,17 @@ mod tests {
         let span = |g: &Geometry| -> (f64, f64) {
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
-            if let Geometry::MultiPolygon(ps) = g {
-                for rs in ps {
-                    for r in rs {
-                        for p in r {
-                            lo = lo.min(p.x);
-                            hi = hi.max(p.x);
-                        }
+            let Geometry::MultiPolygon(polygons) = g else {
+                panic!("expected two polygon pieces, got {g:?}");
+            };
+            assert_eq!(polygons.len(), 2);
+            for rings in polygons {
+                assert!(!rings.is_empty());
+                for ring in rings {
+                    assert!(ring.len() >= 4);
+                    for p in ring {
+                        lo = lo.min(p.x);
+                        hi = hi.max(p.x);
                     }
                 }
             }

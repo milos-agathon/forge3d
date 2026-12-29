@@ -363,20 +363,9 @@ mod tests {
         // Verify TBN validity
         for tbn in &tbn_data {
             assert!(tbn.is_valid(), "TBN data should be valid: {:?}", tbn);
-        }
-    }
-
-    #[test]
-    fn test_tbn_orthogonality() {
-        let (_, _, tbn_data) = generate_cube_tbn();
-
-        for tbn in &tbn_data {
-            // Check unit length
-            assert!((tbn.tangent.length() - 1.0).abs() < 1e-3);
-            assert!((tbn.bitangent.length() - 1.0).abs() < 1e-3);
-            assert!((tbn.normal.length() - 1.0).abs() < 1e-3);
-
-            // Check orthogonality
+            for vector in [tbn.tangent, tbn.bitangent, tbn.normal] {
+                assert!((vector.length() - 1.0).abs() < 1e-3);
+            }
             assert!(tbn.tangent.dot(tbn.normal).abs() < 1e-3);
             assert!(tbn.bitangent.dot(tbn.normal).abs() < 1e-3);
         }

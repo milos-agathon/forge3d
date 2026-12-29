@@ -188,25 +188,21 @@ def test_mapscene_render_composites_map_furniture(tmp_path):
     assert report.supported_features["mapscene.furniture_composite"] == "supported"
 
 
-def test_map_furniture_roundtrip_preserves_graticule():
-    furniture = f3d.MapFurnitureLayer(graticule={"bounds": [0.0, 0.0, 1.0, 1.0], "interval_deg": 0.5})
-
-    payload = furniture.to_dict()
-
-    assert payload["graticule"]["interval_deg"] == 0.5
+@pytest.mark.parametrize("typed", [False, True])
+def test_map_furniture_accepts_graticule_spec_roundtrip(typed):
+    bounds = (0.0, 0.0, 1.0, 1.0)
+    if typed:
+        graticule = GraticuleSpec(bounds=bounds, interval_deg=0.25, target_crs="EPSG:3857")
+        expected_interval = 0.25
+    else:
+        graticule = {"bounds": list(bounds), "interval_deg": 0.5}
+        expected_interval = 0.5
+    payload = f3d.MapFurnitureLayer(graticule=graticule).to_dict()
+    assert payload["graticule"]["bounds"] == list(bounds)
+    assert payload["graticule"]["interval_deg"] == expected_interval
+    if typed:
+        assert payload["graticule"]["target_crs"] == "EPSG:3857"
     assert payload["scale_bar"] is None
-
-
-def test_map_furniture_accepts_graticule_spec_roundtrip():
-    furniture = f3d.MapFurnitureLayer(
-        graticule=GraticuleSpec(bounds=(0.0, 0.0, 1.0, 1.0), interval_deg=0.25, target_crs="EPSG:3857")
-    )
-
-    payload = furniture.to_dict()
-
-    assert payload["graticule"]["bounds"] == [0.0, 0.0, 1.0, 1.0]
-    assert payload["graticule"]["interval_deg"] == 0.25
-    assert payload["graticule"]["target_crs"] == "EPSG:3857"
 
 
 def test_mapscene_graticule_render_uses_scene_target_crs(monkeypatch, tmp_path):

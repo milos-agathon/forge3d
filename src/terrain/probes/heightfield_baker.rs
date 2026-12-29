@@ -184,6 +184,8 @@ mod tests {
 
         let result1 = baker.bake(&placement).unwrap();
         let result2 = baker.bake(&placement).unwrap();
+        assert_eq!(result1.probes.len(), placement.positions_ws.len());
+        assert_eq!(result2.probes.len(), placement.positions_ws.len());
 
         for (probe_idx, (left, right)) in
             result1.probes.iter().zip(result2.probes.iter()).enumerate()
@@ -206,6 +208,7 @@ mod tests {
         let placement = corner_placement();
         let result = baker.bake(&placement).unwrap();
 
+        assert_eq!(result.probes.len(), placement.positions_ws.len());
         for (probe_idx, probe) in result.probes.iter().enumerate() {
             assert!(
                 probe.coeffs[0][0] > 0.0,
@@ -226,16 +229,13 @@ mod tests {
         let placement = corner_placement();
         let result = baker.bake(&placement).unwrap();
 
+        assert_eq!(result.probes.len(), placement.positions_ws.len());
         for (probe_idx, probe) in result.probes.iter().enumerate() {
             for coeff_idx in 0..9 {
                 for channel in 0..3 {
                     assert!(
-                        !probe.coeffs[coeff_idx][channel].is_nan(),
-                        "NaN at probe {probe_idx}, coeff [{coeff_idx}][{channel}]"
-                    );
-                    assert!(
                         probe.coeffs[coeff_idx][channel].is_finite(),
-                        "Infinite at probe {probe_idx}, coeff [{coeff_idx}][{channel}]"
+                        "Non-finite value at probe {probe_idx}, coeff [{coeff_idx}][{channel}]"
                     );
                 }
             }

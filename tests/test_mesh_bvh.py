@@ -110,8 +110,12 @@ def test_build_bvh_cpu_reports_a_real_tree():
     assert bvh["world_aabb_max"] == [1.0, 1.0, 1.0]
 
 
-def test_build_bvh_cpu_counts_leaves_that_cover_every_triangle_once():
-    bvh = M.build_bvh_cpu(_cube_mesh())
+@pytest.mark.parametrize("mesh_factory", [_cube_mesh, _clustered_mesh])
+def test_build_bvh_cpu_counts_leaves_that_cover_every_triangle_once(mesh_factory):
+    bvh = M.build_bvh_cpu(mesh_factory())
+    assert bvh["node_count"] == 2 * bvh["leaf_count"] - 1
+    if mesh_factory is _clustered_mesh:
+        assert bvh["max_depth"] > 1
     coverage = [0] * bvh["triangle_count"]
     leaf_count = 0
     for node in _node_records(bvh):
@@ -123,17 +127,6 @@ def test_build_bvh_cpu_counts_leaves_that_cover_every_triangle_once():
                 coverage[node["left"] + offset] += 1
     assert leaf_count == bvh["leaf_count"]
     assert all(seen == 1 for seen in coverage), coverage
-
-
-def test_build_bvh_cpu_is_not_the_retired_formula():
-    bvh = M.build_bvh_cpu(_clustered_mesh(12))
-    triangle_count = bvh["triangle_count"]
-    retired_leaves = (triangle_count + 3) // 4
-    retired_nodes = retired_leaves * 2 - 1
-
-    assert bvh["node_count"] != retired_nodes
-    assert bvh["node_count"] == 2 * bvh["leaf_count"] - 1
-    assert bvh["max_depth"] > 1
 
 
 def test_build_bvh_cpu_rejects_invalid_requests():
@@ -175,12 +168,6 @@ def test_python_fallback_matches_native_build(mesh_factory):
 # ---------------------------------------------------------------------------
 # upload_mesh: real tracked buffers, or a loud failure
 # ---------------------------------------------------------------------------
-
-
-def test_mesh_handle_reports_upload_state_without_uploading():
-    handle = M.MeshHandle(_cube_mesh(), M.build_bvh_cpu(_cube_mesh()))
-    assert handle.uploaded is False
-    assert handle.gpu_memory_bytes == 0
 
 
 def test_upload_mesh_requires_native_extension(monkeypatch):
@@ -268,6 +255,8 @@ def test_upload_mesh_allocates_real_tracked_buffers():
 
 def test_mesh_info_reports_unuploaded_handles():
     handle = M.MeshHandle(_cube_mesh(), M.build_bvh_cpu(_cube_mesh()))
+    assert handle.uploaded is False
+    assert handle.gpu_memory_bytes == 0
     info = M.mesh_info(handle)
     assert info["uploaded"] is False
     assert info["gpu_memory_bytes"] == 0

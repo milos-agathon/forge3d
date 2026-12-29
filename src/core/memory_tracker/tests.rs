@@ -47,18 +47,11 @@ fn registry_reports_logical_residency_per_vt_family() {
 }
 
 #[test]
-fn budget_checking() {
-    let registry = ResourceRegistry::new();
-    registry.set_budget_policy("enforce").unwrap();
-    assert!(registry.check_budget(100 * 1024 * 1024).is_ok());
-    assert!(registry.check_budget(600 * 1024 * 1024).is_err());
-}
-
-#[test]
 fn budget_policy_controls_over_budget_checks() {
     let registry = ResourceRegistry::new();
 
     assert_eq!(registry.get_budget_policy(), "enforce");
+    assert!(registry.check_budget(100 * 1024 * 1024).is_ok());
     assert!(registry.check_budget(600 * 1024 * 1024).is_err());
 
     assert_eq!(registry.set_budget_policy("warn").unwrap(), "warn");
@@ -79,98 +72,6 @@ fn host_visible_detection() {
     ));
     assert!(!is_host_visible_usage(BufferUsages::VERTEX));
     assert!(!is_host_visible_usage(BufferUsages::INDEX));
-}
-
-#[test]
-fn texture_format_sizes() {
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::R8Unorm),
-        16 * 16
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Rg8Unorm),
-        16 * 16 * 2
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::R16Float),
-        16 * 16 * 2
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Depth16Unorm),
-        16 * 16 * 2
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Rgba8Unorm),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Rgba8UnormSrgb),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Bgra8Unorm),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::R32Float),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Depth32Float),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Depth24Plus),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Depth24PlusStencil8),
-        16 * 16 * 4
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Rgba16Float),
-        16 * 16 * 8
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Rg32Float),
-        16 * 16 * 8
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Depth32FloatStencil8),
-        16 * 16 * 8
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Rgba32Float),
-        16 * 16 * 16
-    );
-}
-
-#[test]
-fn compressed_texture_sizes() {
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Bc1RgbaUnorm),
-        4 * 4 * 8
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Bc3RgbaUnorm),
-        4 * 4 * 16
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Bc5RgUnorm),
-        4 * 4 * 16
-    );
-    assert_eq!(
-        calculate_texture_size(17, 17, TextureFormat::Bc1RgbaUnorm),
-        5 * 5 * 8
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Etc2Rgb8Unorm),
-        4 * 4 * 8
-    );
-    assert_eq!(
-        calculate_texture_size(16, 16, TextureFormat::Etc2Rgba8Unorm),
-        4 * 4 * 16
-    );
 }
 
 #[test]

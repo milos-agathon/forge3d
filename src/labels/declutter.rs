@@ -375,6 +375,11 @@ mod tests {
 
         let c = [20.0, 20.0, 30.0, 30.0];
         assert!(!boxes_overlap(&a, &c, 0.0));
+
+        assert!(boxes_overlap(&a, &[10.0, 5.0, 15.0, 10.0], 0.0));
+        let near = [11.0, 5.0, 15.0, 10.0];
+        assert!(!boxes_overlap(&a, &near, 0.0));
+        assert!(boxes_overlap(&a, &near, 1.0));
     }
 
     #[test]
@@ -420,12 +425,7 @@ mod tests {
             ..DeclutterConfig::default()
         };
         let result = declutter_annealing(candidates, &config);
-        let label_one_count = result
-            .visible_labels
-            .iter()
-            .filter(|&&label_id| label_id == 1)
-            .count();
-        assert!(label_one_count <= 1);
-        assert_eq!(result.visible_labels.len(), result.positions.len());
+        assert_eq!(result.visible_labels, vec![1, 2]);
+        assert_eq!(result.positions, vec![(1, [0.0, 0.0]), (2, [400.0, 0.0])]);
     }
 }

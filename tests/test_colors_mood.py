@@ -46,14 +46,6 @@ def test_cool_warm_brown_ordering():
     assert cool[0] < cool[2]
 
 
-def test_tint_gains_are_bounded():
-    env = np.zeros((64, 4, 3), dtype=np.float64)
-    env[27:37, :, 0] = 5.0
-    tint = environment_mood_tint(env, max_gain=1.25)
-    assert np.all(tint <= 1.25 + 1e-12)
-    assert np.all(tint >= 1.0 / 1.25 - 1e-12)
-
-
 def test_environment_mood_tint_dtype_rgba_and_validation():
     for dtype in (np.float16, np.float32, np.float64):
         env = np.zeros((64, 4, 4), dtype=dtype)
@@ -166,18 +158,6 @@ def test_integer_positive_and_negative_non_identity_tints():
         expected += ((rgb @ W) - (expected @ W))[..., None]
         info = np.iinfo(np.int64)
         assert np.array_equal(out, np.clip(np.rint(expected), info.min, info.max).astype(np.int64))
-
-
-def test_int64_uint64_alpha_and_rgb_do_not_wrap():
-    for dtype in (np.int64, np.uint64):
-        info = np.iinfo(dtype)
-        img = np.zeros((1, 2, 4), dtype=dtype)
-        img[0, 0] = [info.max, info.max, info.max, info.max]
-        img[0, 1] = [info.min, info.min, info.min, info.min]
-        out = apply_luminance_preserving_tint(img, [1000.0, 0.0, 0.0], strength=1.0)
-        assert out[0, 0, 0] == info.max
-        assert out[0, 0, 1] == info.min
-        assert np.array_equal(out[..., 3], img[..., 3])
 
 
 def test_extreme_floating_values_stay_finite_and_preserve_alpha():

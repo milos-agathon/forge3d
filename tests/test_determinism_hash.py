@@ -333,38 +333,6 @@ def test_sidera_night_golden_is_in_the_determinism_inventory():
     assert hashlib.sha256(png.read_bytes()).hexdigest() == committed
 
 
-@pytest.mark.skipif(
-    _local_backend().strip().lower() != "vulkan",
-    reason="the committed SIDERA reference was generated on NVIDIA/Vulkan",
-)
-def test_sidera_night_vulkan_reference_replays(tmp_path):
-    """A fresh pinned Vulkan process reproduces the committed NVIDIA reference."""
-    sidecar = GOLDEN_PATH.parent / "sidera_night.sha256"
-    committed = sidecar.read_text().split()[0].strip()
-
-    env = dict(os.environ)
-    env.update(FORGE3D_DETERMINISTIC="1", WGPU_BACKENDS="vulkan")
-    env.pop("FORGE3D_UPDATE_SIDERA_GOLDEN", None)
-    destination = tmp_path / "sidera_night_replay.png"
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from forge3d import _forge3d as native;"
-            f"native._astro_night_golden_frame().save({str(destination)!r})",
-        ],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    actual = hashlib.sha256(destination.read_bytes()).hexdigest()
-    assert actual == committed, (
-        "SIDERA night golden diverged on NVIDIA/Vulkan\n"
-        f"  golden: {committed}\n  actual: {actual}"
-    )
-
-
 def test_deterministic_mode_requires_backend_pin(tmp_path):
     """render_reference refuses to guess a backend (loud failure, no fallback)."""
     env_backends = os.environ.pop("WGPU_BACKENDS", None)

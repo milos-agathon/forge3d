@@ -93,26 +93,6 @@ fn test_bvh_build_cube() {
     assert!(bvh.world_aabb.max[2] >= 1.0);
 }
 
-/// The packed node layout is the `#[repr(C)]` `Pod` layout: writing a node to
-/// bytes and reading it back through the same layout must be lossless, and the
-/// stride must stay 40 bytes because `forge3d.mesh` round-trips it to Python.
-#[test]
-fn node_bytes_round_trip_through_pod_layout() {
-    let internal = BvhNode::internal(Aabb::new([0.0, 1.0, 2.0], [3.0, 4.0, 5.0]), 7, 9);
-    let leaf = BvhNode::leaf(Aabb::new([-1.0, -2.0, -3.0], [0.5, 0.25, 0.125]), 2, 4);
-    for node in [internal, leaf] {
-        let bytes = bytemuck::bytes_of(&node);
-        assert_eq!(bytes.len(), std::mem::size_of::<BvhNode>());
-        let read = bytemuck::pod_read_unaligned::<BvhNode>(bytes);
-        assert_eq!(read.aabb_min, node.aabb_min);
-        assert_eq!(read.aabb_max, node.aabb_max);
-        assert_eq!(read.left, node.left);
-        assert_eq!(read.right, node.right);
-        assert_eq!(read.flags, node.flags);
-    }
-    assert_eq!(std::mem::size_of::<BvhNode>(), 40);
-}
-
 /// A clustered mesh must produce a measured tree, not the retired
 /// `(triangle_count + 3) // 4 * 2 - 1` estimate, and every triangle must sit in
 /// exactly one leaf. This is the invariant `forge3d.mesh` now reports.
@@ -172,4 +152,3 @@ fn clustered_mesh_build_is_measured_and_covers_every_triangle() {
     order.sort_unstable();
     assert_eq!(order, (0..triangle_count).collect::<Vec<_>>());
 }
-

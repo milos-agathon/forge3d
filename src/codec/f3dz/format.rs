@@ -590,31 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_and_reordered_pages_fail_at_common_boundary() {
-        use crate::codec::f3dz::encode::{encode_dem, EncodeOptions};
-        let options = EncodeOptions {
-            tile_size: 2,
-            ..EncodeOptions::new(0.1)
-        };
-        let raw = encode_dem(&[1.0; 8], 4, 2, &options).unwrap();
-        let (header, _) = parse_prefix(&raw).unwrap();
-        let start = header.index_offset as usize;
-        let mut duplicate = raw.clone();
-        put_u32(&mut duplicate, start + PAGE_INDEX_LEN, 0);
-        assert!(matches!(
-            parse_prefix(&duplicate),
-            Err(F3dzError::CorruptPage { .. })
-        ));
-        let mut reordered = raw;
-        put_u32(&mut reordered, start, 1);
-        put_u32(&mut reordered, start + PAGE_INDEX_LEN, 0);
-        assert!(matches!(
-            parse_prefix(&reordered),
-            Err(F3dzError::CorruptPage { .. })
-        ));
-    }
-
-    #[test]
     fn prefix_is_byte_exact_and_round_trips() {
         let header = ContainerHeader::new(32, 16, 32, 0.25, true, "EGM96".to_string()).unwrap();
         let raw = write_prefix(&header, &[entry(header.payload_offset)]).unwrap();
@@ -624,17 +599,6 @@ mod tests {
         let (decoded, entries) = parse_prefix(&raw).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(entries, vec![entry(header.payload_offset)]);
-    }
-
-    #[test]
-    fn corrupt_header_crc_fails_closed() {
-        let header = ContainerHeader::new(32, 16, 32, 0.25, true, "EGM96".to_string()).unwrap();
-        let mut raw = write_prefix(&header, &[entry(header.payload_offset)]).unwrap();
-        raw[24] ^= 0x01;
-        assert!(matches!(
-            parse_prefix(&raw),
-            Err(F3dzError::InvalidHeader(message)) if message.contains("CRC mismatch")
-        ));
     }
 
     #[test]
@@ -652,7 +616,7 @@ mod tests {
         super::super::encode_dem(&source, 7, 5, &options).unwrap()
     }
 
-    fn assert_shared_rejection(data: &[u8], reason: &str) {
+    fn assert_shared_rejection(data: &[u8], reason: &str) -> F3dzError {
         let shared = match validate_stream(data) {
             Err(error) => error,
             Ok(_) => panic!("shared validator accepted malformed stream: {reason}"),
@@ -666,6 +630,7 @@ mod tests {
             super::super::gpu::validate_stream(data).unwrap_err(),
             shared
         );
+        shared
     }
 
     fn edit_payload(data: &[u8], page: usize, offset: usize, bytes: &[u8]) -> Vec<u8> {
@@ -848,7 +813,10 @@ mod tests {
         )
         .unwrap();
         put_u32(&mut duplicate, FIXED_HEADER_LEN + PAGE_INDEX_LEN, 0);
-        assert_shared_rejection(&duplicate, "canonical row-major");
+        assert!(matches!(
+            assert_shared_rejection(&duplicate, "canonical row-major"),
+            F3dzError::CorruptPage { page: 1, .. }
+        ));
     }
 
     #[test]

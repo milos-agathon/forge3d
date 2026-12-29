@@ -295,6 +295,7 @@ mod tests {
     fn flat_grid_becomes_horizontal_surfels() {
         let points = jittered_grid(1);
         let packed = estimate_point_surfels(&points, 0.8);
+        assert_eq!(packed.len(), points.len());
         let (mut total, mut good) = (0, 0);
         for (_, &p) in packed.iter().enumerate().filter(|(i, _)| interior(*i)) {
             total += 1;
@@ -310,6 +311,7 @@ mod tests {
     fn vertical_wall_becomes_vertical_surfels() {
         let points = jittered_grid(0);
         let packed = estimate_point_surfels(&points, 0.8);
+        assert_eq!(packed.len(), points.len());
         let (mut total, mut good) = (0, 0);
         for (_, &p) in packed.iter().enumerate().filter(|(i, _)| interior(*i)) {
             total += 1;
@@ -337,6 +339,7 @@ mod tests {
             }
         }
         let packed = estimate_point_surfels(&points, 0.8);
+        assert_eq!(packed.len(), points.len());
         let surfels = packed.iter().filter(|&&p| p != SURFEL_SPHERE).count();
         println!("isotropic ball: {surfels} of {} points are surfels", points.len());
         assert!(surfels * 100 <= points.len() * 5, "{surfels}");

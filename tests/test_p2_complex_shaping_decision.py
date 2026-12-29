@@ -163,3 +163,9 @@ def test_label_support_docs_record_shaping_scope():
 
     assert "Arabic joining" in text
     assert "Indic shaping" in text
+    workflow = (ROOT / "docs/guides/data_and_scene_workflows.md").read_text(encoding="utf-8")
+    reference = (ROOT / "docs/api/api_reference.rst").read_text(encoding="utf-8")
+    assert "Complex-script shaping uses the native LITTERA" in workflow
+    assert "positioned-outline" in workflow
+    assert "FontAtlas.default_latin" in reference
+    assert "TypographySettings" in reference

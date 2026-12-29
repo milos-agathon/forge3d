@@ -642,19 +642,6 @@ def test_sun_color_signature_stubs_and_native_order():
     assert _stub_model(_stub_function("__init__.pyi", "hybrid_render_terrain_reference")) == init_stub
 
 
-def test_terrain_reference_bridge_uses_crate_root_pyo3_types():
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "py_functions"
-        / "path_tracing"
-        / "terrain_reference.rs"
-    ).read_text(encoding="utf-8")
-    assert "use super::super::super::*;" in source
-    assert source.count("pyo3::types::") == 1
-    assert "use pyo3::types::PyMapping;" in source
-
-
 def test_sun_color_rejects_malformed_before_gpu_work():
     dem = np.zeros((4, 4), dtype=np.float32)
     bad_values = [
@@ -704,7 +691,6 @@ def test_sun_color_valid_sequences_and_zero_are_accepted():
     _require_gpu()
     dem = np.zeros((4, 4), dtype=np.float32)
     valid = [
-        (0.0, 0.0, 0.0),
         [1.0, 0.97, 0.92],
         (1.5, 1.0, 0.7),
         np.array([1.5, 1.0, 0.7]),

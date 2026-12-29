@@ -154,16 +154,14 @@ mod tests {
 
     #[test]
     fn epsg_g7_2_worked_example_forward_within_1mm() {
-        // Forward direction with the full-precision geodetic result of the
-        // inverse must reproduce the published XYZ to well under 1 mm.
-        let xyz = DVec3::new(3_771_793.968, 140_253.342, 5_124_304.349);
-        let (lon, lat, h) = wgs84_ecef_to_geodetic(xyz).unwrap();
-        let back = wgs84_geodetic_to_ecef(lon, lat, h).unwrap();
-        assert!(
-            (back - xyz).length() < 1e-6,
-            "ECEF roundtrip residual {} m",
-            (back - xyz).length()
-        );
+        let expected = DVec3::new(3_771_793.968, 140_253.342, 5_124_304.349);
+        let xyz = wgs84_geodetic_to_ecef(
+            dms(2.0, 7.0, 46.380),
+            dms(53.0, 48.0, 33.820),
+            Height::new(73.0),
+        )
+        .unwrap();
+        assert!((xyz - expected).length() < 1e-3, "ECEF result {xyz:?}");
     }
 
     #[test]

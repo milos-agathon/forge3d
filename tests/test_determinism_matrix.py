@@ -190,19 +190,6 @@ def test_matrix_rejects_virtualized_adapter_metadata(tmp_path):
     assert "not physical hardware" in result.stderr
 
 
-def test_matrix_rejects_software_adapter_metadata(tmp_path):
-    _artifact(tmp_path / "hashes", "amd", sha=SHA, adapter=True)
-    meta = json.loads(
-        (tmp_path / "hashes" / "determinism-hash-amd" / f"{SCENE}.json").read_text()
-    )
-    meta["adapter"]["software_fallback"] = True
-    (tmp_path / "hashes" / "determinism-hash-amd" / f"{SCENE}.json").write_text(
-        json.dumps(meta)
-    )
-    result = _run(tmp_path)
-    assert result.returncode == 1
-
-
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -213,6 +200,7 @@ def test_matrix_rejects_software_adapter_metadata(tmp_path):
         ("device_type", "Cpu"),
         ("device_type", "VirtualGpu"),
         ("device_type", "Other"),
+        ("software_fallback", True),
         ("software_fallback", 0),
         ("software_fallback", "false"),
     ],
@@ -247,39 +235,34 @@ def test_matrix_rejects_conflicting_native_result_artifacts(tmp_path):
     assert "conflicting result artifacts" in result.stderr
 
 
-@pytest.mark.parametrize("actual", ["e" * 64, "f" * 64])
-def test_matrix_rejects_golden_or_pairwise_mismatch(tmp_path, actual):
-    _artifact(tmp_path / "hashes", "nvidia", sha=SHA)
-    _artifact(tmp_path / "hashes", "amd", sha=actual)
+@pytest.mark.parametrize("pairwise", [False, True], ids=["golden-only", "cross-leg"])
+def test_matrix_rejects_golden_or_pairwise_mismatch(tmp_path, pairwise):
+    _artifact(tmp_path / "hashes", "nvidia", sha="e" * 64)
+    if pairwise:
+        _artifact(tmp_path / "hashes", "amd", sha=SHA)
+
     result = _run(tmp_path)
     assert result.returncode == 1
-    assert "mismatch" in result.stderr
+    assert "mismatch against committed golden" in result.stderr
+    assert ("pairwise mismatch across legs" in result.stderr) is pairwise
 
 
 # --- required-leg enforcement -------------------------------------------------
 
 
-def test_required_leg_absent_fails(tmp_path):
+@pytest.mark.parametrize(("leg", "marker", "reason"), [
+    ("intel", None, "no artifact at all"),
+    ("apple", "ABSENT", "apple absent"),
+    ("amd", "FAILED", "amd failed"),
+])
+def test_required_leg_missing_artifact_fails(tmp_path, leg, marker, reason):
     _artifact(tmp_path / "hashes", "nvidia", sha=SHA)
-    _artifact(tmp_path / "hashes", "apple", marker="ABSENT")
-    result = _run(tmp_path, require=["apple"])
+    if marker:
+        _artifact(tmp_path / "hashes", leg, marker=marker)
+    result = _run(tmp_path, require=[leg])
     assert result.returncode == 1
-    assert "required leg 'apple'" in result.stderr
-
-
-def test_required_leg_failed_fails(tmp_path):
-    _artifact(tmp_path / "hashes", "nvidia", sha=SHA)
-    _artifact(tmp_path / "hashes", "amd", marker="FAILED")
-    result = _run(tmp_path, require=["amd"])
-    assert result.returncode == 1
-    assert "required leg 'amd'" in result.stderr
-
-
-def test_required_leg_missing_artifact_fails(tmp_path):
-    _artifact(tmp_path / "hashes", "nvidia", sha=SHA)
-    result = _run(tmp_path, require=["intel"])
-    assert result.returncode == 1
-    assert "required leg 'intel'" in result.stderr
+    assert f"required leg '{leg}'" in result.stderr
+    assert reason in result.stderr.lower()
 
 
 def test_required_leg_paravirtual_failure_is_documented_absence(tmp_path):

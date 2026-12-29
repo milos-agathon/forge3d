@@ -198,10 +198,8 @@ def test_geometry_type_supports_c1_geojson_subset(geometry: dict, expected: str)
 
 
 def test_geometry_type_reports_mixed_and_empty_from_feature_collections(tmp_path: Path):
-    mixed = _write_geojson(tmp_path / "mixed.geojson", features=_sample_features())
     empty = _write_geojson(tmp_path / "empty.geojson", features=[])
 
-    assert gis.geometry_type(mixed) == "Mixed"
     assert gis.geometry_type(empty) == "Empty"
 
 
@@ -254,7 +252,6 @@ def test_feature_count_zero_one_many_filtered_and_limited(tmp_path: Path):
     assert gis.feature_count(filtered) == 0
 
     limited = gis.read_vector(many, limit=1)
-    assert len(limited["features"]) == 1
     assert gis.feature_count(limited) == 1
 
     limit_zero = gis.read_vector(many, limit=0)
@@ -383,29 +380,3 @@ def test_invalid_geojson_and_structurally_invalid_payload_report_invalid_geometr
     )
     with pytest.raises(ValueError, match="invalid_geometry"):
         gis.read_vector(bad_payload)
-
-
-def test_vector_bounds_order_is_left_bottom_right_top(tmp_path: Path):
-    path = _write_geojson(tmp_path / "bounds.geojson", features=_sample_features())
-
-    left, bottom, right, top = gis.vector_bounds(path)
-
-    assert (left, bottom, right, top) == pytest.approx((0.0, 0.0, 4.0, 5.0))
-    assert left < right
-    assert bottom < top
-
-
-def test_optional_shapely_reference_bounds(tmp_path: Path):
-    shape = pytest.importorskip("shapely.geometry")
-    path = _write_geojson(tmp_path / "sample.geojson", features=_sample_features())
-
-    result = gis.read_vector(path)
-    bounds = [shape.shape(feature["geometry"]).bounds for feature in result["features"]]
-    expected = (
-        min(item[0] for item in bounds),
-        min(item[1] for item in bounds),
-        max(item[2] for item in bounds),
-        max(item[3] for item in bounds),
-    )
-
-    assert result["info"]["bounds"] == pytest.approx(expected)

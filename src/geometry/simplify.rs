@@ -458,10 +458,14 @@ mod tests {
 
     #[test]
     fn ratio_one_returns_clone() {
-        let mesh = generate_unit_box();
+        let mut mesh = generate_unit_box();
+        mesh.tangents = vec![[1.0, 0.0, 0.0, 1.0]; mesh.positions.len()];
         let result = simplify_mesh(&mesh, 1.0).unwrap();
-        assert_eq!(result.triangle_count(), mesh.triangle_count());
-        assert_eq!(result.vertex_count(), mesh.vertex_count());
+        assert_eq!(result.positions, mesh.positions);
+        assert_eq!(result.normals, mesh.normals);
+        assert_eq!(result.uvs, mesh.uvs);
+        assert_eq!(result.tangents, mesh.tangents);
+        assert_eq!(result.indices, mesh.indices);
     }
 
     #[test]

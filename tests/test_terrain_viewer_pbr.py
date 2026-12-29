@@ -318,70 +318,28 @@ class TestTerrainViewerPbr:
                 snapshot.verify()
             print(f"[test] Legacy snapshot: {snap_path.stat().st_size} bytes")
 
-    def test_pbr_mode_enables(self, viewer_context):
-        """Test that PBR mode can be enabled via IPC."""
+    def test_pbr_produces_different_output(self, viewer_context, tmp_path):
         sock = viewer_context["sock"]
-        
-        # Enable PBR mode
-        resp = send_ipc(sock, {
-            "cmd": "set_terrain_pbr",
-            "enabled": True,
-            "exposure": 1.5,
-            "normal_strength": 1.2,
-        })
-        
-        assert resp.get("ok"), f"PBR enable failed: {resp.get('error')}"
-        print("[test] PBR mode enabled successfully")
 
-    def test_pbr_produces_different_output(self, viewer_context):
-        """Test that PBR mode produces visually different output than legacy."""
-        sock = viewer_context["sock"]
-        
-        with tempfile.TemporaryDirectory() as tmpdir:
-            legacy_path = Path(tmpdir) / "legacy.png"
-            pbr_path = Path(tmpdir) / "pbr.png"
-            
-            # Capture legacy mode
-            time.sleep(0.3)
-            send_ipc(sock, {
-                "cmd": "snapshot",
-                "path": str(legacy_path),
-                "width": 640,
-                "height": 480,
+        def capture(path):
+            response = send_ipc(sock, {
+                "cmd": "snapshot", "path": str(path), "width": 640, "height": 480,
             })
-            assert wait_for_snapshot(legacy_path), "Legacy snapshot not created"
-            
-            # Enable PBR and capture
-            send_ipc(sock, {
-                "cmd": "set_terrain_pbr",
-                "enabled": True,
-                "exposure": 1.0,
-            })
-            time.sleep(0.3)
-            
-            send_ipc(sock, {
-                "cmd": "snapshot",
-                "path": str(pbr_path),
-                "width": 640,
-                "height": 480,
-            })
-            assert wait_for_snapshot(pbr_path), "PBR snapshot not created"
+            assert response.get("ok"), response
+            assert wait_for_snapshot(path), f"Snapshot not created: {path.name}"
+            with Image.open(path) as image:
+                assert image.size == (640, 480)
+                return image.convert("RGB").tobytes()
 
-            # Both should exist
-            assert legacy_path.exists(), "Legacy snapshot not created"
-            assert pbr_path.exists(), "PBR snapshot not created"
-            
-            # Compute hashes
-            legacy_hash = image_hash(legacy_path)
-            pbr_hash = image_hash(pbr_path)
-            
-            print(f"[test] Legacy hash: {legacy_hash}")
-            print(f"[test] PBR hash:    {pbr_hash}")
-            
-            assert legacy_hash != pbr_hash, (
-                "PBR output is identical to legacy output; the PBR pipeline "
-                "did not produce an observable result"
-            )
+        time.sleep(0.3)
+        legacy = capture(tmp_path / "legacy.png")
+        enabled = send_ipc(sock, {"cmd": "set_terrain_pbr", "enabled": True, "exposure": 1.0})
+        assert enabled.get("ok"), enabled
+        time.sleep(0.3)
+        assert capture(tmp_path / "pbr.png") != legacy, "PBR and legacy pixels match"
+
+        disabled = send_ipc(sock, {"cmd": "set_terrain_pbr", "enabled": False})
+        assert disabled.get("ok"), disabled
 
     def test_pbr_exposure_affects_output(self, viewer_context, tmp_path):
         """Test that changing exposure produces different output."""
@@ -599,25 +557,6 @@ class TestTerrainViewerPbr:
             assert snap_path.exists(), "DoF snapshot not created (viewer crash?)"
             assert snap_path.stat().st_size > 1000, "DoF snapshot too small"
             print(f"[test] DoF snapshot: {snap_path.stat().st_size} bytes")
-
-    def test_pbr_can_be_disabled(self, viewer_context):
-        """Test that PBR mode can be disabled to return to legacy."""
-        sock = viewer_context["sock"]
-        
-        # Enable PBR
-        resp = send_ipc(sock, {
-            "cmd": "set_terrain_pbr",
-            "enabled": True,
-        })
-        assert resp.get("ok")
-        
-        # Disable PBR
-        resp = send_ipc(sock, {
-            "cmd": "set_terrain_pbr",
-            "enabled": False,
-        })
-        assert resp.get("ok"), f"PBR disable failed: {resp.get('error')}"
-        print("[test] PBR mode disabled successfully")
 
     def test_height_ao_compute_pipeline_metal_compat(self, viewer_context):
         """Regression test: height_ao compute pipeline with R32Float texture.

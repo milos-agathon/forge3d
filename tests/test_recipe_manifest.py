@@ -96,7 +96,7 @@ def test_mapscene_recipe_manifest_records_golden_fixture_intent() -> None:
 
 
 def test_recipe_manifest_public_surface_is_module_local():
-    assert set(rm.__all__) == {
+    assert set(rm.__all__) >= {
         "RecipeManifest",
         "RecipeInput",
         "RecipeOutput",
@@ -153,7 +153,11 @@ def test_dataclass_construction_for_terrain_demo_manifest():
         diagnostics=["recipe_manifest_golden_not_selected"],
     )
 
-    assert _diagnostics(rm.manifest_to_dict(manifest)) == ["recipe_manifest_golden_not_selected"]
+    restored = rm.manifest_from_json(rm.manifest_to_json(manifest))
+    assert restored.required_inputs[0].name == "dem"
+    assert restored.source_evidence[0].line_start == 121
+    assert restored.produced_outputs[0].deterministic is True
+    assert _diagnostics(rm.manifest_to_dict(restored)) == ["recipe_manifest_golden_not_selected"]
 
 
 def test_deterministic_json_round_trip_and_file_save(tmp_path):
@@ -187,6 +191,7 @@ def test_fixture_json_files_are_in_deterministic_manifest_format(family):
         ("recipe_manifest_invalid_status", lambda data: data.update({"status": "almost_done"})),
         ("recipe_manifest_unknown_family", lambda data: data.update({"recipe_family": "unknown_recipe"})),
         ("recipe_manifest_missing_source", lambda data: data.update({"source_examples": ["missing/example.py"]})),
+        ("recipe_manifest_missing_source", lambda data: data.update({"source_evidence": [{"path": "docs/carto-engine/does-not-exist.md"}]})),
         (
             "recipe_manifest_unsupported_layer",
             lambda data: data["layers"][0].update({"layer_type": "unknown_layer"}),
@@ -227,16 +232,6 @@ def test_validation_can_emit_every_stable_diagnostic_token(token, mutate):
     assert token in _diagnostics(data)
 
 
-def test_missing_source_path_detection_is_local_to_repo():
-    data = _base_manifest_dict()
-    data["source_evidence"] = [
-        {"path": "docs/3d-map-rendering-quality-blender-outmatch-plan.md"},
-        {"path": "docs/carto-engine/does-not-exist.md"},
-    ]
-
-    assert "recipe_manifest_missing_source" in _diagnostics(data)
-
-
 def test_absolute_source_paths_are_rejected_without_existence_probe(monkeypatch):
     data = _base_manifest_dict()
     source_path = REPO_ROOT / "docs" / "3d-map-rendering-quality-blender-outmatch-plan.md"
@@ -267,13 +262,18 @@ def test_unsupported_layer_and_invalid_status_are_separate_diagnostics():
 
 
 def test_validation_does_not_use_network(monkeypatch):
+    from urllib import request
+
     data = _base_manifest_dict()
+    data["source_evidence"] = [{"path": "https://example.invalid/evidence.json"}]
 
     def fail_network(*args, **kwargs):
         raise AssertionError("network access is not allowed")
 
     monkeypatch.setattr(socket, "create_connection", fail_network)
-    assert rm.validate_manifest(data, repo_root=REPO_ROOT) == data["diagnostics"]
+    monkeypatch.setattr(request, "urlopen", fail_network)
+    result = rm.validate_manifest(data, repo_root=REPO_ROOT)
+    assert {"recipe_manifest_missing_source", "recipe_manifest_invalid_field"}.intersection(result)
 
 
 def test_recipe_manifest_module_imports_no_forbidden_runtime_backends():

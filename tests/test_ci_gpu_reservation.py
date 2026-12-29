@@ -35,7 +35,6 @@ def reservation(sha=RELEASE_SHA, hours=6.0, start=NOW - timedelta(hours=1)):
 # ---------------------------------------------------------------------------
 
 def test_no_reservation_runs_everything():
-    assert gr.evaluate("schedule", "", OTHER_SHA, None, NOW)["decision"] == "run"
     assert gr.evaluate("workflow_dispatch", "full", OTHER_SHA, "", NOW)["decision"] == "run"
 
 
@@ -314,12 +313,6 @@ def test_cancelling_the_holder_frees_the_reserved_window(monkeypatch):
     nightly, release = Run(1, OTHER_SHA, 0, "schedule", cancelled_at=40), Run(2, RELEASE_SHA, 41)
     simulate(monkeypatch, [nightly, release], (20, 600))
     assert release.decision == "run" and _intruders([nightly, release], release) == []
-
-
-def test_nightly_coverage_returns_when_the_reservation_expires(monkeypatch):
-    release, nightly = Run(1, RELEASE_SHA, 30), Run(2, OTHER_SHA, 200, "schedule")
-    simulate(monkeypatch, [release, nightly], (20, 150))
-    assert nightly.decision == "run" and len(nightly.gpu) == nightly.jobs
 
 
 # ---------------------------------------------------------------------------

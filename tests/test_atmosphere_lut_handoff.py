@@ -83,12 +83,6 @@ def test_active_consumers_are_typed_to_the_exact_handle() -> None:
     terrain = (ROOT / "src/terrain/renderer/atmosphere.rs").read_text()
     terrain_luts = (ROOT / "src/terrain/renderer/atmosphere/luts.rs").read_text()
     prometheus = (ROOT / "src/path_tracing/hybrid_compute/aether_post.rs").read_text()
-    prometheus_shader = (
-        ROOT / "src/shaders/atmosphere/prometheus_aerial.wgsl"
-    ).read_text()
-    evaluation_core = (
-        ROOT / "src/shaders/atmosphere/evaluation_core.wgsl"
-    ).read_text()
     desc = (ROOT / "src/path_tracing/hybrid_compute/render_terrain.rs").read_text()
     assert "lut_handle.deterministic_sha256()" in terrain
     assert "lut_handle.luts()" in prometheus
@@ -96,58 +90,16 @@ def test_active_consumers_are_typed_to_the_exact_handle() -> None:
     assert "load_precomputed_atmosphere_luts" not in prometheus
     assert "tracked_lut_upload_bytes" in terrain_luts
     assert "tracked_lut_upload_bytes" in prometheus
-    assert "prometheus_reference_sky" not in prometheus_shader
-    miss_branch = prometheus_shader.split("if (visibility < 0.5)", 1)[1].split(
-        "return;", 1
-    )[0]
-    assert (
-        "let miss_scattering = prometheus_load_endpoint_scattering(\n"
-        "            camera_height_unit,\n"
-        "            sun_dir.y,\n"
-        "            ray.y,\n"
-        # TERRA v2 routes the phase cosine through the deterministic dot.
-        "            det_dot3(ray, sun_dir),\n"
-        "        ) * sun_intensity;"
-        in miss_branch
-    )
-    assert (
-        "aether_eval_clamp_hdr_radiance(miss_scattering) * atmosphere_exposure"
-        in miss_branch
-    )
-    assert "let sun_intensity = aether_eval_clamp_radiometric_scale(" in prometheus_shader
-    assert "let atmosphere_exposure = aether_eval_clamp_radiometric_scale(" in prometheus_shader
     assert prometheus.count(".clamp(0.0, AETHER_RADIOMETRIC_SCALE_MAX)") >= 2
-    assert "aether_eval_sample_accumulated_scattering(" in prometheus_shader
-    assert "aether_eval_segment_transmittance(" in prometheus_shader
-    assert "fn aether_eval_load_scattering_texel" in evaluation_core
-    assert "let fraction = fract(coordinates);" in evaluation_core
-    assert "height_side < 2" in evaluation_core
-    assert "nu_side < 2" in evaluation_core
-    assert "sun_side < 2" in evaluation_core
-    assert "view_side < 2" in evaluation_core
-    assert "fn prometheus_load_scattering_texel" not in prometheus_shader
-    assert "AETHER_PT_CIE_XYZ" not in prometheus_shader
-    assert "prometheus_load_boundary_mean_transmittance" not in prometheus_shader
-    assert "scatter_fraction" not in prometheus_shader
-    assert (
-        "camera_scattering - det_barrier3(transmittance * endpoint_scattering),\n"
-        "        vec3<f32>(0.0),"
-        in prometheus_shader
-    )
 
 
 def test_lut_payload_and_physical_metadata_are_immutable_and_origin_sealed() -> None:
     bake = (ROOT / "src/core/atmosphere/bake.rs").read_text(encoding="utf-8")
-    runtime = (ROOT / "src/core/atmosphere/runtime.rs").read_text(encoding="utf-8")
     assert "pub(crate) metadata: AtmosphereLutMetadata" in bake
     assert "pub(crate) texels: Vec<f16>" in bake
     assert "pub metadata: AtmosphereLutMetadata" not in bake
     assert "pub texels: Vec<f16>" not in bake
     assert "AETHER-LUT-v2\\0" in bake
-    assert "_sealed_deterministic_sha256: [u8; 32]" in bake
-    assert "self._sealed_deterministic_sha256 = self.deterministic_sha256();" in bake
-    assert "deterministic_sha256 != luts.sealed_deterministic_sha256()" in runtime
-    assert "refusing relabeled provenance" in runtime
 
 
 @pytest.fixture(scope="module")

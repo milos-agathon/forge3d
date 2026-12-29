@@ -246,14 +246,5 @@ mod tests {
         assert_eq!(config.thread_count, 0); // Auto-detect
         assert_eq!(config.timeout_ms, 5000);
         assert!(!config.enable_profiling);
-
-        let custom_config = MultiThreadConfig {
-            thread_count: 8,
-            timeout_ms: 10000,
-            enable_profiling: true,
-            label_prefix: "custom".to_string(),
-        };
-        assert_eq!(custom_config.thread_count, 8);
-        assert!(custom_config.enable_profiling);
     }
 }

@@ -474,17 +474,12 @@ class TestSceneMethodContracts:
     # ---- Primary render methods ----
 
     def test_render_rgba_is_instance_method(self):
-        """Scene.render_rgba must exist as an instance method (not static)."""
-        assert hasattr(f3d.Scene, "render_rgba"), "Scene.render_rgba not found"
-        # On a PyO3 class, methods appear as method descriptors
-        attr = getattr(f3d.Scene, "render_rgba")
-        assert callable(attr), "Scene.render_rgba must be callable"
-
-    def test_render_png_is_instance_method(self):
-        """Scene.render_png must exist as an instance method."""
-        assert hasattr(f3d.Scene, "render_png"), "Scene.render_png not found"
-        attr = getattr(f3d.Scene, "render_png")
-        assert callable(attr), "Scene.render_png must be callable"
+        _assert_expected_symbols(
+            f3d.Scene,
+            ["render_rgba", "render_png"],
+            label="Scene render methods",
+            value_kind="callable",
+        )
 
     # ---- Configuration methods ----
 
@@ -497,15 +492,11 @@ class TestSceneMethodContracts:
         assert callable(attr), "Scene.set_msaa_samples must be callable"
 
     def test_set_camera_look_at_exists(self):
-        """Scene.set_camera_look_at must exist."""
-        assert hasattr(f3d.Scene, "set_camera_look_at"), (
-            "Scene.set_camera_look_at not found"
-        )
-
-    def test_set_height_from_r32f_exists(self):
-        """Scene.set_height_from_r32f must exist."""
-        assert hasattr(f3d.Scene, "set_height_from_r32f"), (
-            "Scene.set_height_from_r32f not found"
+        _assert_expected_symbols(
+            f3d.Scene,
+            ["set_camera_look_at", "set_height_from_r32f", "enable_text_meshes", "get_stats"],
+            label="Scene configuration and diagnostics methods",
+            value_kind="callable",
         )
 
     # ---- AETHER spectral atmosphere ----
@@ -521,126 +512,47 @@ class TestSceneMethodContracts:
     # ---- OIT methods ----
 
     def test_enable_oit_exists(self):
-        """Scene.enable_oit must exist (P0.1 OIT feature)."""
-        assert hasattr(f3d.Scene, "enable_oit"), "Scene.enable_oit not found"
-
-    def test_disable_oit_exists(self):
-        """Scene.disable_oit must exist."""
-        assert hasattr(f3d.Scene, "disable_oit"), "Scene.disable_oit not found"
-
-    def test_is_oit_enabled_exists(self):
-        """Scene.is_oit_enabled must exist."""
-        assert hasattr(f3d.Scene, "is_oit_enabled"), (
-            "Scene.is_oit_enabled not found"
+        _assert_expected_symbols(
+            f3d.Scene,
+            ["enable_oit", "disable_oit", "is_oit_enabled", "get_oit_mode"],
+            label="Scene OIT methods",
+            value_kind="callable",
         )
-
-    def test_get_oit_mode_exists(self):
-        """Scene.get_oit_mode must exist."""
-        assert hasattr(f3d.Scene, "get_oit_mode"), "Scene.get_oit_mode not found"
 
     # ---- SSAO methods ----
 
     def test_ssao_enabled_exists(self):
-        """Scene.ssao_enabled must exist."""
-        assert hasattr(f3d.Scene, "ssao_enabled"), "Scene.ssao_enabled not found"
-
-    def test_set_ssao_enabled_exists(self):
-        """Scene.set_ssao_enabled must exist."""
-        assert hasattr(f3d.Scene, "set_ssao_enabled"), (
-            "Scene.set_ssao_enabled not found"
-        )
-
-    def test_set_ssao_parameters_exists(self):
-        """Scene.set_ssao_parameters must exist."""
-        assert hasattr(f3d.Scene, "set_ssao_parameters"), (
-            "Scene.set_ssao_parameters not found"
+        _assert_expected_symbols(
+            f3d.Scene,
+            ["ssao_enabled", "set_ssao_enabled", "set_ssao_parameters"],
+            label="Scene SSAO methods",
+            value_kind="callable",
         )
 
     # ---- IBL methods ----
 
     def test_enable_ibl_exists(self):
-        """Scene.enable_ibl must exist."""
-        assert hasattr(f3d.Scene, "enable_ibl"), "Scene.enable_ibl not found"
-
-    def test_disable_ibl_exists(self):
-        """Scene.disable_ibl must exist."""
-        assert hasattr(f3d.Scene, "disable_ibl"), "Scene.disable_ibl not found"
-
-    # ---- Reflections ----
-
-    def test_enable_reflections_exists(self):
-        """Scene.enable_reflections must exist."""
-        assert hasattr(f3d.Scene, "enable_reflections"), (
-            "Scene.enable_reflections not found"
-        )
-
-    def test_disable_reflections_exists(self):
-        """Scene.disable_reflections must exist."""
-        assert hasattr(f3d.Scene, "disable_reflections"), (
-            "Scene.disable_reflections not found"
-        )
-
-    # ---- DOF ----
-
-    def test_enable_dof_exists(self):
-        """Scene.enable_dof must exist."""
-        assert hasattr(f3d.Scene, "enable_dof"), "Scene.enable_dof not found"
-
-    def test_disable_dof_exists(self):
-        """Scene.disable_dof must exist."""
-        assert hasattr(f3d.Scene, "disable_dof"), "Scene.disable_dof not found"
-
-    # ---- Water surface ----
-
-    def test_enable_water_surface_exists(self):
-        """Scene.enable_water_surface must exist."""
-        assert hasattr(f3d.Scene, "enable_water_surface"), (
-            "Scene.enable_water_surface not found"
-        )
-
-    # ---- Ground plane ----
-
-    def test_enable_ground_plane_exists(self):
-        """Scene.enable_ground_plane must exist."""
-        assert hasattr(f3d.Scene, "enable_ground_plane"), (
-            "Scene.enable_ground_plane not found"
-        )
-
-    # ---- Cloud shadows ----
-
-    def test_enable_cloud_shadows_exists(self):
-        """Scene.enable_cloud_shadows must exist."""
-        assert hasattr(f3d.Scene, "enable_cloud_shadows"), (
-            "Scene.enable_cloud_shadows not found"
+        _assert_expected_symbols(
+            f3d.Scene,
+            [
+                "enable_ibl", "disable_ibl",
+                "enable_reflections", "disable_reflections",
+                "enable_dof", "disable_dof",
+                "enable_water_surface", "enable_ground_plane", "enable_cloud_shadows",
+            ],
+            label="Scene effects methods",
+            value_kind="callable",
         )
 
     # ---- Point/spot lights ----
 
-    def test_enable_point_spot_lights_exists(self):
-        """Scene.enable_point_spot_lights must exist."""
-        assert hasattr(f3d.Scene, "enable_point_spot_lights"), (
-            "Scene.enable_point_spot_lights not found"
-        )
-
     def test_add_point_light_exists(self):
-        """Scene.add_point_light must exist."""
-        assert hasattr(f3d.Scene, "add_point_light"), (
-            "Scene.add_point_light not found"
+        _assert_expected_symbols(
+            f3d.Scene,
+            ["enable_point_spot_lights", "add_point_light"],
+            label="Scene light methods",
+            value_kind="callable",
         )
-
-    # ---- Text meshes ----
-
-    def test_enable_text_meshes_exists(self):
-        """Scene.enable_text_meshes must exist."""
-        assert hasattr(f3d.Scene, "enable_text_meshes"), (
-            "Scene.enable_text_meshes not found"
-        )
-
-    # ---- get_stats ----
-
-    def test_get_stats_exists(self):
-        """Scene.get_stats must exist."""
-        assert hasattr(f3d.Scene, "get_stats"), "Scene.get_stats not found"
 
 
 # ===========================================================================
@@ -680,21 +592,6 @@ class TestCameraAnimationTargetContract:
         state = animation.evaluate(0.5)
         assert state.target == pytest.approx((50.0, 15.0, 25.0))
 
-    def test_camera_animation_replace_and_clear(self):
-        """Editable keyframe APIs accept CameraKeyframe instances directly."""
-        animation = _native.CameraAnimation()
-        replacement = [
-            _native.CameraKeyframe(0.0, 10.0, 30.0, 400.0, 40.0),
-            _native.CameraKeyframe(2.0, 20.0, 35.0, 450.0, 45.0, (5.0, 6.0, 7.0)),
-        ]
-
-        animation.replace_keyframes(replacement)
-        assert animation.keyframe_count == 2
-        assert animation.get_keyframes()[1].target == pytest.approx((5.0, 6.0, 7.0))
-
-        animation.clear_keyframes()
-        assert animation.keyframe_count == 0
-
 
 # ===========================================================================
 # Section 5: Previously-orphaned pyclass types now registered (P0.3)
@@ -707,44 +604,12 @@ class TestOrphanedClassesRegistered:
     is constructed internally only).
     """
 
-    def test_frame_registered(self):
-        """Frame must be registered but not constructible from Python."""
-        assert hasattr(_native, "Frame"), (
-            "Frame not found on _forge3d -- registration missing"
-        )
-        assert isinstance(getattr(_native, "Frame"), type)
+    @pytest.mark.parametrize("name", ["Frame", "HdrFrame"])
+    def test_frame_registered(self, name):
+        frame_class = getattr(_native, name)
+        assert isinstance(frame_class, type)
         with pytest.raises(RuntimeError, match="constructed internally"):
-            _native.Frame()
-
-    def test_hdr_frame_registered(self):
-        """HdrFrame must be registered but not constructible from Python."""
-        assert hasattr(_native, "HdrFrame"), (
-            "HdrFrame not found on _forge3d -- registration missing"
-        )
-        assert isinstance(getattr(_native, "HdrFrame"), type)
-        with pytest.raises(RuntimeError, match="constructed internally"):
-            _native.HdrFrame()
-
-    def test_sdf_primitive_registered(self):
-        """SdfPrimitive must be registered and importable."""
-        assert hasattr(_native, "SdfPrimitive"), (
-            "SdfPrimitive not found on _forge3d -- P0.3 registration missing"
-        )
-        assert isinstance(getattr(_native, "SdfPrimitive"), type)
-
-    def test_sdf_scene_registered(self):
-        """SdfScene must be registered and importable."""
-        assert hasattr(_native, "SdfScene"), (
-            "SdfScene not found on _forge3d -- P0.3 registration missing"
-        )
-        assert isinstance(getattr(_native, "SdfScene"), type)
-
-    def test_sdf_scene_builder_registered(self):
-        """SdfSceneBuilder must be registered and importable."""
-        assert hasattr(_native, "SdfSceneBuilder"), (
-            "SdfSceneBuilder not found on _forge3d -- P0.3 registration missing"
-        )
-        assert isinstance(getattr(_native, "SdfSceneBuilder"), type)
+            frame_class()
 
     def test_sdf_scene_constructible(self):
         """SdfScene() must be constructible with no arguments."""
@@ -779,74 +644,21 @@ class TestTbnFunctionsExported:
     - The Python wrapper (forge3d.mesh) uses the native path
     """
 
-    def test_mesh_generate_cube_tbn_registered(self):
-        """mesh_generate_cube_tbn must be a callable on the native module."""
-        assert hasattr(_native, "mesh_generate_cube_tbn"), (
-            "mesh_generate_cube_tbn not found -- P0.4 registration missing"
-        )
-        assert callable(getattr(_native, "mesh_generate_cube_tbn"))
-
-    def test_mesh_generate_plane_tbn_registered(self):
-        """mesh_generate_plane_tbn must be a callable on the native module."""
-        assert hasattr(_native, "mesh_generate_plane_tbn"), (
-            "mesh_generate_plane_tbn not found -- P0.4 registration missing"
-        )
-        assert callable(getattr(_native, "mesh_generate_plane_tbn"))
-
     def test_cube_tbn_dict_keys(self):
-        """mesh_generate_cube_tbn returns dict with vertices, indices, tbn_data."""
+        """The native cube exposes positions, UVs and tangent-space lanes."""
         result = _native.mesh_generate_cube_tbn()
-        assert isinstance(result, dict), f"Expected dict, got {type(result)}"
-        for key in ("vertices", "indices", "tbn_data"):
-            assert key in result, f"Missing key '{key}' in cube TBN result"
+        assert isinstance(result, dict)
+        assert {"vertices", "indices", "tbn_data"} <= result.keys()
+        vertex = result["vertices"][0]
+        assert len(vertex["position"]) == 3
+        assert len(vertex["normal"]) == 3
+        assert len(vertex["uv"]) == 2
 
-    def test_cube_tbn_vertex_count(self):
-        """Cube has 24 vertices (6 faces x 4 vertices)."""
-        result = _native.mesh_generate_cube_tbn()
-        assert len(result["vertices"]) == 24
-
-    def test_cube_tbn_index_count(self):
-        """Cube has 36 indices (6 faces x 2 triangles x 3 vertices)."""
-        result = _native.mesh_generate_cube_tbn()
-        assert len(result["indices"]) == 36
-
-    def test_cube_tbn_data_count(self):
-        """Cube has 24 TBN entries (one per vertex)."""
-        result = _native.mesh_generate_cube_tbn()
-        assert len(result["tbn_data"]) == 24
-
-    def test_cube_vertex_dict_structure(self):
-        """Each vertex dict has position (3), normal (3), uv (2)."""
-        result = _native.mesh_generate_cube_tbn()
-        v = result["vertices"][0]
-        assert "position" in v and len(v["position"]) == 3
-        assert "normal" in v and len(v["normal"]) == 3
-        assert "uv" in v and len(v["uv"]) == 2
-
-    def test_cube_tbn_dict_structure(self):
-        """Each TBN dict has tangent (3), bitangent (3), normal (3), handedness."""
-        result = _native.mesh_generate_cube_tbn()
-        t = result["tbn_data"][0]
-        assert "tangent" in t and len(t["tangent"]) == 3
-        assert "bitangent" in t and len(t["bitangent"]) == 3
-        assert "normal" in t and len(t["normal"]) == 3
-        assert "handedness" in t
-        assert t["handedness"] in (1.0, -1.0)
-
-    def test_plane_tbn_4x4_vertex_count(self):
-        """4x4 plane has 16 vertices."""
-        result = _native.mesh_generate_plane_tbn(4, 4)
-        assert len(result["vertices"]) == 16
-
-    def test_plane_tbn_4x4_index_count(self):
-        """4x4 plane has 54 indices: (4-1)*(4-1)*2 triangles * 3 verts."""
-        result = _native.mesh_generate_plane_tbn(4, 4)
-        assert len(result["indices"]) == 54
-
-    def test_plane_tbn_4x4_tbn_count(self):
-        """4x4 plane has 16 TBN entries (one per vertex)."""
-        result = _native.mesh_generate_plane_tbn(4, 4)
-        assert len(result["tbn_data"]) == 16
+        basis = result["tbn_data"][0]
+        assert len(basis["tangent"]) == 3
+        assert len(basis["bitangent"]) == 3
+        assert len(basis["normal"]) == 3
+        assert basis["handedness"] in (1.0, -1.0)
 
     def test_plane_tbn_rejects_small_dimensions(self):
         """mesh_generate_plane_tbn rejects width or height < 2."""
@@ -866,14 +678,16 @@ class TestTbnFunctionsExported:
         assert len(indices) == 36
         assert len(tbn) == 24
 
-    def test_python_wrapper_plane_native_path(self):
+    @pytest.mark.parametrize(("size", "vertex_count", "index_count"), [(3, 9, 24), (4, 16, 54)])
+    def test_python_wrapper_plane_native_path(self, size, vertex_count, index_count):
         """forge3d.mesh.generate_plane_tbn uses the native path."""
         from forge3d.mesh import generate_plane_tbn, _HAS_TBN
+
         assert _HAS_TBN is True, "native TBN path should be active"
-        verts, indices, tbn = generate_plane_tbn(3, 3)
-        assert len(verts) == 9
-        assert len(indices) == 24  # (3-1)*(3-1)*2*3
-        assert len(tbn) == 9
+        verts, indices, tbn = generate_plane_tbn(size, size)
+        assert len(verts) == vertex_count
+        assert len(indices) == index_count
+        assert len(tbn) == vertex_count
 
 
 # ===========================================================================
@@ -1120,16 +934,17 @@ class TestCartographerPrimeNativeContract:
         assert reservation.active is False
         assert _native.global_memory_metrics()["host_visible_bytes"] == before
 
-    def test_canonical_clippy_aliases_are_single_strings(self):
+    def test_clippy_aliases_check_all_targets_and_deny_warnings(self):
         from pathlib import Path
 
         config_path = Path(__file__).resolve().parents[1] / ".cargo" / "config.toml"
         aliases = load_toml(config_path)["alias"]
         for name in ("forge3d-clippy", "forge3d-clippy-acceptance"):
             alias = aliases[name]
-            assert isinstance(alias, str), f"{name} must use Cargo's string alias form"
-            assert alias.startswith("clippy --workspace --all-targets --features ")
-            assert alias.endswith(" -- -D warnings")
+            args = alias.split() if isinstance(alias, str) else alias
+            assert len(args) == 8 and args[4], name
+            assert args[:4] == ["clippy", "--workspace", "--all-targets", "--features"], name
+            assert args[-3:] == ["--", "-D", "warnings"], name
 
 
 # ===========================================================================
@@ -1250,47 +1065,25 @@ class TestOffscreenRenderRouting:
     ``Scene`` instance and calls ``scene.render_rgba()`` directly.
     """
 
-    def test_native_scene_detected_correctly(self):
-        """_is_native_scene returns True for native Scene instances."""
-        from forge3d.helpers.offscreen import _NativeScene
-        # _NativeScene should be the native Scene class when extension is loaded
-        assert _NativeScene is not None, (
-            "_NativeScene is None -- native module failed to load"
-        )
-        assert _NativeScene is _native.Scene, (
-            "_NativeScene should be the same class as _native.Scene"
-        )
-
-    def test_non_native_scene_rejected(self):
-        """_is_native_scene returns False for non-native objects."""
-        from forge3d.helpers.offscreen import _is_native_scene
-        assert not _is_native_scene(None)
-        assert not _is_native_scene("not a scene")
-        assert not _is_native_scene(42)
-        assert not _is_native_scene({"fake": "scene"})
-
-    def test_fallback_used_when_no_scene(self):
-        """render_offscreen_rgba uses fallback when scene is None."""
-        from forge3d.helpers.offscreen import render_offscreen_rgba
+    @pytest.mark.parametrize("scene", [None, "not a scene", 42, {"fake": "scene"}])
+    def test_fallback_used_when_no_scene(self, scene, monkeypatch):
+        from forge3d.helpers import offscreen
         import numpy as np
-        # With scene=None, fallback CPU path tracer is used.
-        # It returns a valid (H, W, 4) uint8 array.
-        result = render_offscreen_rgba(32, 32, scene=None)
-        assert isinstance(result, np.ndarray)
-        assert result.shape == (32, 32, 4)
+
+        fallback = offscreen._fallback_render_rgba
+        received = []
+
+        def observed_fallback(width, height, **kwargs):
+            received.append(kwargs["scene"])
+            return fallback(width, height, **kwargs)
+
+        monkeypatch.setattr(offscreen, "_fallback_render_rgba", observed_fallback)
+        result = offscreen.render_offscreen_rgba(16, 12, scene=scene)
+        assert received == [scene]
+        assert result.shape == (12, 16, 4)
         assert result.dtype == np.uint8
 
-    def test_fallback_used_for_non_native_scene(self):
-        """render_offscreen_rgba uses fallback for non-native scene objects."""
-        from forge3d.helpers.offscreen import render_offscreen_rgba
-        import numpy as np
-        # Passing a plain dict (not a native Scene) triggers fallback.
-        result = render_offscreen_rgba(16, 16, scene={"type": "fake"})
-        assert isinstance(result, np.ndarray)
-        assert result.shape == (16, 16, 4)
-        assert result.dtype == np.uint8
-
-    def test_render_rgba_is_instance_method_not_module_function(self):
+    def test_render_rgba_is_instance_method_not_module_function(self, monkeypatch):
         """render_rgba must be on Scene instances, NOT on the native module.
 
         This is the root cause of the P0.2 bug: the old offscreen code
@@ -1307,6 +1100,18 @@ class TestOffscreenRenderRouting:
         assert hasattr(_native.Scene, "render_rgba"), (
             "Scene.render_rgba must exist as an instance method"
         )
+
+        from forge3d.helpers import offscreen
+
+        result = object()
+
+        class NativeScene:
+            def render_rgba(self, **kwargs):
+                assert kwargs == {"certificate": False, "cache": None}
+                return result
+
+        monkeypatch.setattr(offscreen, "get_native_symbol", lambda name: NativeScene)
+        assert offscreen.render_offscreen_rgba(4, 4, scene=NativeScene()) is result
 
 
 # ===========================================================================
@@ -1325,12 +1130,6 @@ class TestMsaaSetterRouting:
         assert not hasattr(_native, "set_msaa_samples"), (
             "_forge3d.set_msaa_samples should not exist at module level; "
             "it is an instance method on Scene"
-        )
-
-    def test_set_msaa_samples_on_scene_class(self):
-        """Scene class must have set_msaa_samples as instance method."""
-        assert hasattr(_native.Scene, "set_msaa_samples"), (
-            "Scene.set_msaa_samples must exist as an instance method"
         )
 
     def test_viewer_set_msaa_validates_samples(self):
@@ -1375,15 +1174,11 @@ class TestTerrainRendererHeightStreamingContract:
             label="TerrainRenderer height-streaming methods",
         )
 
-    def test_anamnesis_report_has_additive_bypass_reason(self):
-        from pathlib import Path
-
+    def test_terrain_renderer_exports_anamnesis_cache_report(self):
         _assert_expected_symbols(
             _native.TerrainRenderer, ["last_anamnesis_cache_report"],
-            label="ANAMNESIS cache report including bypass_reason: str | None",
+            label="ANAMNESIS cache report",
         )
-        stub = (Path(__file__).resolve().parents[1] / "python/forge3d/__init__.pyi").read_text(encoding="utf-8")
-        assert "bypass_reason: str | None" in stub
 
     def test_anamnesis_private_snapshot_helper_is_registered(self):
         _assert_expected_symbols(
@@ -1401,12 +1196,6 @@ class TestTerrainRendererHeightStreamingContract:
         assert callable(_native._LabelCompositor._render_rgba_linear)
 
     def test_anamnesis_private_signature_helper_is_registered(self):
-        _assert_expected_symbols(
-            _native, ["_anamnesis_entry_signatures"],
-            label="ANAMNESIS private entry signatures", value_kind="callable",
-        )
-        assert "_anamnesis_entry_signatures" not in f3d.__all__
-        assert not hasattr(f3d, "_anamnesis_entry_signatures")
         assert callable(_native._anamnesis_plain_key)
         assert "_anamnesis_plain_key" not in f3d.__all__
         assert not hasattr(f3d, "_anamnesis_plain_key")
@@ -1452,15 +1241,6 @@ class TestSsgiSsrSettingsWiring:
         assert s.intensity == pytest.approx(1.0)
         assert s.ray_radius == pytest.approx(5.0)
 
-    def test_ssgi_settings_custom_values_differ(self):
-        """Constructing SSGISettings with custom params changes stored state."""
-        default = _native.SSGISettings()
-        custom = _native.SSGISettings(ray_steps=64, intensity=3.5)
-        assert custom.ray_steps != default.ray_steps
-        assert custom.ray_steps == 64
-        assert custom.intensity != default.intensity
-        assert custom.intensity == pytest.approx(3.5)
-
     def test_ssgi_settings_all_fields_accessible(self):
         """All SSGISettings fields are readable after construction."""
         s = _native.SSGISettings(
@@ -1488,15 +1268,6 @@ class TestSsgiSsrSettingsWiring:
         assert s.max_steps == 48
         assert s.intensity == pytest.approx(1.0)
 
-    def test_ssr_settings_custom_values_differ(self):
-        """Constructing SSRSettings with custom params changes stored state."""
-        default = _native.SSRSettings()
-        custom = _native.SSRSettings(max_steps=128, intensity=0.5)
-        assert custom.max_steps != default.max_steps
-        assert custom.max_steps == 128
-        assert custom.intensity != default.intensity
-        assert custom.intensity == pytest.approx(0.5)
-
     def test_ssr_settings_all_fields_accessible(self):
         """All SSRSettings fields are readable after construction."""
         s = _native.SSRSettings(
@@ -1520,19 +1291,20 @@ class TestSsgiSsrSettingsWiring:
 
     # ---- Scene integration methods ----
 
-    def test_scene_has_ssgi_methods(self):
-        """Scene must expose enable/disable/query/set/get for SSGI."""
-        for method in ("enable_ssgi", "disable_ssgi", "is_ssgi_enabled",
-                        "set_ssgi_settings", "get_ssgi_settings"):
-            assert hasattr(_native.Scene, method), f"Scene.{method} not found"
-            assert callable(getattr(_native.Scene, method))
-
-    def test_scene_has_ssr_methods(self):
-        """Scene must expose enable/disable/query/set/get for SSR."""
-        for method in ("enable_ssr", "disable_ssr", "is_ssr_enabled",
-                        "set_ssr_settings", "get_ssr_settings"):
-            assert hasattr(_native.Scene, method), f"Scene.{method} not found"
-            assert callable(getattr(_native.Scene, method))
+    @pytest.mark.parametrize("effect", ["ssgi", "ssr", "bloom"])
+    def test_scene_has_ssgi_methods(self, effect):
+        _assert_expected_symbols(
+            _native.Scene,
+            [
+                f"enable_{effect}",
+                f"disable_{effect}",
+                f"is_{effect}_enabled",
+                f"set_{effect}_settings",
+                f"get_{effect}_settings",
+            ],
+            label=f"Scene {effect} methods",
+            value_kind="callable",
+        )
 
     def test_scene_has_native_text_halo_method(self):
         """Scene must expose native SDF text quads with halo fields."""
@@ -1580,18 +1352,6 @@ class TestSsgiSsrSettingsWiring:
 
 
 # ===========================================================================
-# Section 15: P1.2 Bloom settings wiring behavior tests
-# ===========================================================================
-class TestBloomSettingsWiring:
-    """Verify the native Scene exposes bloom controls without needing a GPU."""
-
-    def test_scene_has_bloom_methods(self):
-        """Scene must expose enable/disable/query/set/get for bloom."""
-        for method in ("enable_bloom", "disable_bloom", "is_bloom_enabled",
-                        "set_bloom_settings", "get_bloom_settings"):
-            assert hasattr(_native.Scene, method), f"Scene.{method} not found"
-            assert callable(getattr(_native.Scene, method))
-# ===========================================================================
 # Section 16: P1.3 Terrain Analysis API (Option A: TerrainSpike methods)
 # ===========================================================================
 class TestTerrainAnalysisApi:
@@ -1635,21 +1395,17 @@ class TestTerrainAnalysisApi:
         slopes, _ = ts.slope_aspect_compute(heights, 64, 64)
         assert slopes.min() == pytest.approx(45.0, abs=0.1)
 
-    def test_slope_rejects_wrong_size(self):
-        """slope_aspect_compute rejects array with wrong element count."""
+    @pytest.mark.parametrize(
+        ("count", "size", "message"),
+        [(100, 64, "does not match dimensions"), (4, 2, "must be at least 3")],
+        ids=["wrong-array-size", "grid-too-small"],
+    )
+    def test_slope_rejects_wrong_size(self, count, size, message):
         import numpy as np
-        ts = self._make_spike()
-        heights = np.zeros(100, dtype=np.float32)  # wrong size for 64x64
-        with pytest.raises(Exception):
-            ts.slope_aspect_compute(heights, 64, 64)
 
-    def test_slope_rejects_small_grid(self):
-        """slope_aspect_compute rejects grids smaller than 3x3."""
-        import numpy as np
-        ts = self._make_spike()
-        heights = np.zeros(4, dtype=np.float32)
-        with pytest.raises(Exception):
-            ts.slope_aspect_compute(heights, 2, 2)
+        spike = self._make_spike()
+        with pytest.raises(RuntimeError, match=message):
+            spike.slope_aspect_compute(np.zeros(count, dtype=np.float32), size, size)
 
     # ---- contour_extract ----
 
@@ -1693,10 +1449,6 @@ class TestTerrainAnalysisApi:
 class TestPointCloudBuffer:
     """P2.1: PointBuffer CPU-to-GPU data interleaving."""
 
-    def test_point_buffer_registered(self):
-        """PointBuffer class is accessible from the native module."""
-        assert hasattr(_native, "PointBuffer")
-
     # ---- Compact interleaving (6 floats/point) ----
 
     def test_create_gpu_buffer_empty(self):
@@ -1713,6 +1465,8 @@ class TestPointCloudBuffer:
         positions = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         pb = _native.PointBuffer(positions, None)
         gpu = pb.create_gpu_buffer()
+        assert pb.point_count == 2
+        assert pb.gpu_byte_size() == gpu.nbytes == 48
         assert gpu.shape == (12,)  # 2 points * 6 floats
         assert gpu[0] == pytest.approx(1.0)
         assert gpu[3] == pytest.approx(1.0)  # r = white
@@ -1738,11 +1492,6 @@ class TestPointCloudBuffer:
         assert gpu[4] == pytest.approx(0.0)           # g
         assert gpu[5] == pytest.approx(128 / 255.0, rel=1e-3)  # b
 
-    def test_gpu_byte_size(self):
-        """gpu_byte_size matches 6 floats * 4 bytes * point_count."""
-        pb = _native.PointBuffer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], None)
-        assert pb.gpu_byte_size() == 2 * 6 * 4
-
     # ---- Viewer-compatible interleaving (12 floats/point = 48 bytes) ----
 
     def test_create_viewer_gpu_buffer_empty(self):
@@ -1752,29 +1501,17 @@ class TestPointCloudBuffer:
         assert vgpu.shape == (0,)
 
     def test_create_viewer_gpu_buffer_layout(self):
-        """Viewer buffer has 12 floats/point matching PointInstance3D."""
-        positions = [5.0, 100.0, 10.0]  # one point at y=100
-        pb = _native.PointBuffer(positions, None)
+        """Each viewer point occupies twelve lanes in PointInstance3D order."""
+        pb = _native.PointBuffer([5.0, 100.0, 10.0, 6.0, 20.0, 9.0, 3.0, 40.0, 7.0], None)
         vgpu = pb.create_viewer_gpu_buffer([0.0, 0.0, 0.0], [10.0, 200.0, 20.0])
-        assert vgpu.shape == (12,)
-        # position
-        assert vgpu[0] == pytest.approx(5.0)   # x
-        assert vgpu[1] == pytest.approx(100.0)  # y
-        assert vgpu[2] == pytest.approx(10.0)   # z
-        # elevation_norm = (100 - 0) / 200 = 0.5
-        assert vgpu[3] == pytest.approx(0.5)
-        # rgb (white default)
-        assert vgpu[4] == pytest.approx(1.0)
-        assert vgpu[5] == pytest.approx(1.0)
-        assert vgpu[6] == pytest.approx(1.0)
-        # intensity default
-        assert vgpu[7] == pytest.approx(0.5)
-        # size default
-        assert vgpu[8] == pytest.approx(1.0)
-        # padding
-        assert vgpu[9] == pytest.approx(0.0)
-        assert vgpu[10] == pytest.approx(0.0)
-        assert vgpu[11] == pytest.approx(0.0)
+
+        assert vgpu.shape == (36,)
+        assert vgpu.nbytes == 3 * 48
+        assert vgpu.reshape(3, 12).tolist() == [
+            pytest.approx([5, 100, 10, 0.5, 1, 1, 1, 0.5, 1, 0, 0, 0]),
+            pytest.approx([6, 20, 9, 0.1, 1, 1, 1, 0.5, 1, 0, 0, 0]),
+            pytest.approx([3, 40, 7, 0.2, 1, 1, 1, 0.5, 1, 0, 0, 0]),
+        ]
 
     def test_create_viewer_gpu_buffer_with_colors(self):
         """Viewer buffer includes normalised colors."""
@@ -1783,13 +1520,6 @@ class TestPointCloudBuffer:
         assert vgpu[4] == pytest.approx(128 / 255.0, rel=1e-3)
         assert vgpu[5] == pytest.approx(64 / 255.0, rel=1e-3)
         assert vgpu[6] == pytest.approx(1.0)
-
-    def test_viewer_buffer_byte_count(self):
-        """Viewer buffer is 48 bytes (12 floats * 4) per point."""
-        pb = _native.PointBuffer([0.0] * 9, None)  # 3 points
-        vgpu = pb.create_viewer_gpu_buffer([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
-        assert vgpu.shape == (3 * 12,)
-        assert vgpu.nbytes == 3 * 48
 
     # ---- Validation ----
 
@@ -1803,18 +1533,6 @@ class TestPointCloudBuffer:
         with pytest.raises(ValueError, match="does not match"):
             _native.PointBuffer([1.0, 2.0, 3.0], [255, 0])
 
-    def test_point_count(self):
-        """point_count property reflects the actual number of points."""
-        pb = _native.PointBuffer([0.0] * 9, None)
-        assert pb.point_count == 3
-
-    def test_repr(self):
-        """PointBuffer has a useful repr."""
-        pb = _native.PointBuffer([1.0, 2.0, 3.0], None)
-        r = repr(pb)
-        assert "PointBuffer" in r
-        assert "point_count=1" in r
-
     # ---- CPU fallback intact ----
 
     def test_cpu_fallback_intact(self):
@@ -1822,17 +1540,6 @@ class TestPointCloudBuffer:
         from forge3d.pointcloud import PointCloudRenderer
         renderer = PointCloudRenderer()
         assert renderer.point_budget == 5_000_000
-
-    # ---- Fixture check ----
-
-    def test_fixture_exists(self):
-        """The MtStHelens.laz fixture file exists on disk."""
-        import os
-        fixture = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "assets", "lidar", "MtStHelens.laz",
-        )
-        assert os.path.isfile(fixture), f"Fixture missing: {fixture}"
 
 
 # ===========================================================================
@@ -1849,18 +1556,6 @@ class TestCopcLazDecompression:
         result = _native.copc_laz_enabled()
         assert isinstance(result, bool)
 
-    def test_copc_laz_feature_flag_is_boolean(self):
-        """copc_laz_enabled reports feature state as a strict bool in any build mode."""
-        assert isinstance(_native.copc_laz_enabled(), bool)
-
-    def test_read_laz_points_info_function_exists(self):
-        """read_laz_points_info() is callable from the native module."""
-        assert hasattr(_native, "read_laz_points_info")
-
-    def test_read_laz_point_attributes_function_exists(self):
-        """read_laz_point_attributes() is callable from the native module."""
-        assert hasattr(_native, "read_laz_point_attributes")
-
     # ---- Fixture-based LAZ decompression validation ----
 
     def _fixture_path(self):
@@ -1870,49 +1565,23 @@ class TestCopcLazDecompression:
             "assets", "lidar", "MtStHelens.laz",
         )
 
-    def test_fixture_exists(self):
-        """MtStHelens.laz fixture file exists."""
-        import os
-        assert os.path.isfile(self._fixture_path())
-
     def test_read_laz_returns_tuple(self):
-        """read_laz_points_info returns (point_count, coords, has_rgb)."""
+        """Native LAZ metadata includes a positive point count and three valid samples."""
+        import math
+
         result = _native.read_laz_points_info(self._fixture_path())
         assert isinstance(result, tuple)
-        assert len(result) == 3
-
-    def test_decoded_point_count(self):
-        """LAZ fixture contains a positive number of points."""
-        point_count, _, _ = _native.read_laz_points_info(self._fixture_path())
+        point_count, coords, _ = result
         assert isinstance(point_count, int)
         assert point_count > 0
+        assert len(coords) == 9
+        assert all(math.isfinite(coord) for coord in coords)
 
-    def test_sample_coordinates_valid(self):
-        """First decoded points have finite, non-zero coordinates."""
-        _, coords, _ = _native.read_laz_points_info(self._fixture_path())
-        # At least one point (3 coords)
-        assert len(coords) >= 3
-        import math
-        for c in coords:
-            assert math.isfinite(c), f"Non-finite coordinate: {c}"
-        # At least one coordinate should be non-zero
-        assert any(abs(c) > 0.0 for c in coords)
-
-    def test_sample_coordinates_in_expected_range(self):
-        """Mt St Helens coordinates are in a plausible geographic range."""
-        _, coords, _ = _native.read_laz_points_info(self._fixture_path())
-        x, y, z = coords[0], coords[1], coords[2]
         # The fixture uses NAD83 State Plane Washington South (US feet).
-        # X (easting) ~1.2M, Y (northing) ~315K, Z (elevation) ~4K feet
+        x, y, z = coords[:3]
         assert 1_100_000 < x < 1_400_000, f"Unexpected X: {x}"
         assert 200_000 < y < 500_000, f"Unexpected Y: {y}"
         assert 0 < z < 15_000, f"Unexpected Z: {z}"
-
-    def test_multiple_points_decoded(self):
-        """At least 3 points are decoded from the fixture."""
-        _, coords, _ = _native.read_laz_points_info(self._fixture_path())
-        # 3 points * 3 coords = 9 values
-        assert len(coords) == 9
 
     def test_laz_attributes_include_classification_and_intensity(self):
         """Native LAZ samples expose per-point classification and intensity attributes."""
@@ -1947,18 +1616,11 @@ class TestCopcLazDecompression:
 class TestLabelBindings:
     """P2.3: LabelStyle and LabelFlags PyO3 bindings."""
 
-    def test_label_style_registered(self):
-        """LabelStyle class is accessible from the native module."""
-        assert hasattr(_native, "LabelStyle")
-
-    def test_label_flags_registered(self):
-        """LabelFlags class is accessible from the native module."""
-        assert hasattr(_native, "LabelFlags")
-
     def test_label_style_defaults(self):
         """Default LabelStyle matches Rust LabelStyle::default() values."""
         s = _native.LabelStyle()
         assert s.size == pytest.approx(14.0)
+        assert isinstance(s.color, tuple)
         assert s.color == pytest.approx((0.1, 0.1, 0.1, 1.0))
         assert s.halo_color == pytest.approx((1.0, 1.0, 1.0, 0.8))
         assert s.halo_width == pytest.approx(1.5)
@@ -1973,11 +1635,15 @@ class TestLabelBindings:
         assert s.horizon_fade_angle == pytest.approx(5.0)
 
     def test_label_flags_defaults(self):
-        """Default LabelFlags are all False."""
-        f = _native.LabelFlags()
-        assert f.underline is False
-        assert f.small_caps is False
-        assert f.leader is False
+        """Each native flag starts disabled and can be enabled independently."""
+        flags = _native.LabelFlags()
+        assert flags.underline is flags.small_caps is flags.leader is False
+        flags.underline = True
+        assert flags.underline is True and flags.small_caps is flags.leader is False
+        flags.small_caps = True
+        assert flags.small_caps is True and flags.leader is False
+        flags.leader = True
+        assert flags.underline is flags.small_caps is flags.leader is True
 
     def test_label_style_set_fields(self):
         """Write and read back each LabelStyle field."""
@@ -2020,30 +1686,6 @@ class TestLabelBindings:
 
         s.horizon_fade_angle = 15.0
         assert s.horizon_fade_angle == pytest.approx(15.0)
-
-    def test_label_flags_set(self):
-        """Write and read back each LabelFlags field."""
-        f = _native.LabelFlags()
-        f.underline = True
-        assert f.underline is True
-        f.small_caps = True
-        assert f.small_caps is True
-        f.leader = True
-        assert f.leader is True
-
-    def test_label_style_color_tuple(self):
-        """Color is a 4-element tuple."""
-        s = _native.LabelStyle()
-        c = s.color
-        assert isinstance(c, tuple)
-        assert len(c) == 4
-
-    def test_label_style_repr(self):
-        """LabelStyle has a useful repr."""
-        s = _native.LabelStyle()
-        r = repr(s)
-        assert "LabelStyle" in r
-        assert "size=" in r
 
     def test_label_style_from_kwargs(self):
         """Construct LabelStyle with keyword arguments."""

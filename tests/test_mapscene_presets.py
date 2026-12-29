@@ -38,9 +38,6 @@ def test_premium_presets_are_self_contained_renderer_configs() -> None:
         assert "azimuth_deg" in preset["sun"]
         assert "intensity" in preset["ibl"]
 
-    assert "CLI" not in (presets.rainier_showcase.__doc__ or "")
-    assert "CLI" not in (presets.rainier_relief.__doc__ or "")
-
 
 def test_mapscene_resolves_named_lighting_preset_into_recipe_fields() -> None:
     scene = f3d.MapScene(

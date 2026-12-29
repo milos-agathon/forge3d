@@ -87,46 +87,17 @@ class TestCameraSunAlignment:
         # The reported dot was 0.503, which is below warning threshold
         assert 0.4 < dot < 0.6, f"Expected dot ~0.5 for this config, got {dot}"
 
-    def test_dot_product_range(self):
-        """Verify dot product is always in valid range [-1, 1]."""
-        test_cases = [
-            (0, 0, 0, 0),
-            (90, 45, 90, 45),
-            (180, 60, 0, 30),
-            (270, 15, 45, 75),
-            (45, 45, 225, 45),
-        ]
-        for cam_phi, cam_theta, sun_az, sun_el in test_cases:
-            dot = check_camera_sun_alignment(cam_phi, cam_theta, sun_az, sun_el)
-            assert -1.0 <= dot <= 1.0, f"Dot product {dot} out of range for angles {(cam_phi, cam_theta, sun_az, sun_el)}"
-
 
 class TestRainierShowcasePreset:
     """Test the rainier_showcase preset."""
 
-    def test_preset_exists(self):
-        """Verify rainier_showcase is in available presets."""
-        available = presets.available()
-        assert "rainiershowcase" in available, f"rainier_showcase not in presets: {available}"
-
     def test_preset_loads(self):
-        """Verify rainier_showcase loads without error."""
+        assert "rainiershowcase" in presets.available()
         cfg = presets.get("rainier_showcase")
-        assert isinstance(cfg, dict)
         assert "lighting" in cfg
-        assert "shadows" in cfg
-        assert "gi" in cfg
-
-    def test_preset_has_pcss_shadows(self):
-        """Verify preset uses PCSS with 4 cascades."""
-        cfg = presets.get("rainier_showcase")
         assert cfg["shadows"]["technique"] == "pcss"
         assert cfg["shadows"]["cascades"] == 4
         assert cfg["shadows"]["map_size"] == 4096
-
-    def test_preset_enables_ibl(self):
-        """Verify preset enables IBL for fill lighting."""
-        cfg = presets.get("rainier_showcase")
         assert "ibl" in cfg["gi"]["modes"]
 
     def test_preset_aliases(self):

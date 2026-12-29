@@ -35,7 +35,6 @@ def test_conservation_law_round_trip():
     lon, lat, h = _random_points()
 
     to_utm = {}
-    from_utm = {}
     to_merc_from_utm = {}
     merc_to_wgs = gis.create_crs_transformer(3857, 4326)
 
@@ -46,7 +45,6 @@ def test_conservation_law_round_trip():
         if epsg not in to_utm:
             to_utm[epsg] = gis.create_crs_transformer(4326, epsg)
             to_merc_from_utm[epsg] = gis.create_crs_transformer(epsg, 3857)
-            from_utm[epsg] = gis.create_crs_transformer(epsg, 4326)
 
         # 4326 -> UTM
         e, n = to_utm[epsg].transform_point(lon[i], lat[i])

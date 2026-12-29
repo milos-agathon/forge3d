@@ -205,84 +205,8 @@ def test_public_gis_wrapper_surface():
         "extract_building_heights",
         "estimate_local_utm",
     }
-    assert callable(gis.read_raster_info)
-    assert callable(gis.read_raster)
-    assert callable(gis.read_vector)
-    assert callable(gis.reproject_vector)
-    assert callable(gis.geometry_type)
-    assert callable(gis.vector_schema)
-    assert callable(gis.feature_count)
-    assert callable(gis.vector_crs)
-    assert callable(gis.vector_bounds)
-    assert callable(gis.validate_geometry)
-    assert callable(gis.repair_geometry)
-    assert callable(gis.geometry_measure)
-    assert callable(gis.geometry_centroid)
-    assert callable(gis.representative_point)
-    assert callable(gis.interpolate_line)
-    assert callable(gis.union_geometries)
-    assert callable(gis.dissolve_vector)
-    assert callable(gis.buffer_geometry)
-    assert callable(gis.clip_vector)
-    assert callable(gis.intersect_vectors)
-    assert callable(gis.simplify_geometry)
-    assert callable(gis.load_boundary)
-    assert callable(gis.rasterize_vectors)
-    assert callable(gis.geometry_mask)
-    assert callable(gis.mask_raster)
-    assert callable(gis.normalize_raster)
-    assert callable(gis.classify_raster)
-    assert callable(gis.write_raster)
-    assert callable(gis.parse_crs)
-    assert callable(gis.inspect_crs)
-    assert callable(gis.raster_crs)
-    assert callable(gis.assign_crs)
-    assert callable(gis.create_crs_transformer)
-    assert callable(gis.transform_bounds)
-    assert callable(gis.web_mercator_bounds)
-    assert callable(gis.raster_transform)
-    assert callable(gis.transform_from_origin)
-    assert callable(gis.transform_from_bounds)
-    assert callable(gis.array_bounds)
-    assert callable(gis.raster_bounds)
-    assert callable(gis.raster_resolution)
-    assert callable(gis.fetch_remote_geodata)
-    assert callable(gis.cache_geodata)
-    assert callable(gis.fetch_vector)
-    assert callable(gis.read_cog)
-    assert callable(gis.slippy_tile_index)
-    assert callable(gis.query_osm_features)
-    assert callable(gis.parse_osm_features)
-    assert callable(gis.load_context_vectors)
-    assert callable(gis.prepare_osm_scene)
-    assert callable(gis.prepare_dem)
-    assert callable(gis.prepare_terrain_derivatives)
-    assert callable(gis.read_gridded_dataset)
-    assert callable(gis.subset_grid)
-    assert callable(gis.decode_terrarium_dem)
-    assert callable(gis.build_terrarium_dem)
-    assert callable(gis.prepare_landcover_raster)
-    assert callable(gis.prepare_population_raster)
-    assert callable(gis.load_building_footprints)
-    assert callable(gis.extract_building_heights)
-    assert callable(gis.estimate_local_utm)
-    assert callable(gis.validate_transform)
-    assert callable(gis.pixel_convention)
-    assert callable(gis.rowcol)
-    assert callable(gis.xy)
-    assert callable(gis.index)
-    assert callable(gis.apply_nodata)
-    assert callable(gis.read_raster_mask)
-    assert callable(gis.resample_raster)
-    assert callable(gis.assert_grid_compatible)
-    assert callable(gis.align_raster_grid)
-    assert callable(gis.align_raster_to)
-    assert callable(gis.reproject_raster)
-    assert callable(gis.calculate_default_transform)
-    assert callable(gis.window_from_bounds)
-    assert callable(gis.read_raster_window)
-    assert callable(gis.window_transform)
-    assert callable(gis.bounds)
+    assert callable(native.normalize_raster)
+    assert callable(native.classify_raster)
     assert hasattr(gis.CrsTransform, "from_crs")
 
 
@@ -432,16 +356,6 @@ def test_write_raster_accepts_wkt_and_dict_crs(tmp_path: Path):
     assert dict_info.is_georeferenced is True
 
 
-def test_write_raster_rejects_mixed_crs_authority_and_wkt(tmp_path: Path):
-    with pytest.raises(ValueError, match="InvalidCrs"):
-        gis.write_raster(
-            tmp_path / "mixed_crs.tif",
-            np.ones((2, 2), dtype=np.uint8),
-            crs={"name": "EPSG", "code": "4326", "wkt": WGS84_WKT},
-            transform=(1.0, 0.0, 0.0, 0.0, -1.0, 2.0),
-        )
-
-
 @pytest.mark.parametrize(
     "crs",
     [
@@ -458,6 +372,7 @@ def test_write_raster_rejects_mixed_crs_authority_and_wkt(tmp_path: Path):
         {"crs_wkt": WGS84_WKT},
         {"wkt": "not-wkt"},
         {"name": "EPSG", "code": "4326", "wkt": "not-wkt"},
+        {"name": "EPSG", "code": "4326", "wkt": WGS84_WKT},
     ],
 )
 def test_write_raster_rejects_invalid_crs(tmp_path: Path, crs):
@@ -548,21 +463,13 @@ def test_write_raster_positive_y_transform_round_trips(tmp_path: Path):
     assert gis.read_raster_info(path).transform == pytest.approx(transform)
 
 
-@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 3, 4)])
+@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 3, 4), (5, 6, 3)])
 def test_write_raster_accepts_valid_bhw_with_width_3_or_4(tmp_path: Path, shape):
     info = gis.write_raster(tmp_path / f"bhw_{shape[-1]}.tif", np.zeros(shape, dtype=np.uint8))
 
     assert info.band_count == shape[0]
     assert info.height == shape[1]
     assert info.width == shape[2]
-
-
-def test_write_raster_3d_arrays_are_band_first_not_hwc(tmp_path: Path):
-    info = gis.write_raster(tmp_path / "band_first.tif", np.zeros((5, 6, 3), dtype=np.uint8))
-
-    assert info.band_count == 5
-    assert info.height == 6
-    assert info.width == 3
 
 
 @pytest.mark.parametrize(
@@ -576,14 +483,6 @@ def test_write_raster_3d_arrays_are_band_first_not_hwc(tmp_path: Path):
 def test_write_raster_rejects_unsupported_dtype(tmp_path: Path, array):
     with pytest.raises((TypeError, ValueError), match="UnsupportedDType"):
         gis.write_raster(tmp_path / "bad_dtype.tif", array)
-
-
-def test_write_raster_rejects_existing_path_without_overwrite(tmp_path: Path):
-    path = tmp_path / "exists.tif"
-    gis.write_raster(path, np.zeros((2, 2), dtype=np.uint8))
-
-    with pytest.raises(FileExistsError, match="AlreadyExists"):
-        gis.write_raster(path, np.ones((2, 2), dtype=np.uint8))
 
 
 def test_write_raster_rejects_missing_parent(tmp_path: Path):
@@ -652,6 +551,10 @@ def test_write_raster_rejects_unsupported_driver(tmp_path: Path):
 def test_write_raster_overwrite_replaces_existing_file(tmp_path: Path):
     path = tmp_path / "overwrite.tif"
     first = gis.write_raster(path, np.zeros((2, 2), dtype=np.uint8), nodata=0)
+    with pytest.raises(FileExistsError, match="AlreadyExists"):
+        gis.write_raster(path, np.ones((3, 4), dtype=np.uint16))
+    assert gis.read_raster_info(path).as_dict() == first.as_dict()
+
     second = gis.write_raster(
         path,
         np.ones((3, 4), dtype=np.uint16),

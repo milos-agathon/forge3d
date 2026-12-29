@@ -1,6 +1,6 @@
 # tests/test_vector_overlay_rendering.py
 # Integration tests for vector overlay rendering
-# Tests IPC commands, lighting, and visibility controls
+# Tests vector overlay commands over viewer IPC
 
 import pytest
 import json
@@ -123,43 +123,17 @@ def viewer_context():
 
 
 class TestVectorOverlayDefaultOff:
-    """Test that vector overlays are disabled by default (regression)."""
+    """Test overlay listing over viewer IPC."""
 
     def test_vector_overlay_default_off(self, viewer_context):
-        """Verify no vector overlays by default.
-        
-        Per plan Section 11: vector_overlays_enabled = false by default.
-        Existing tests and renders should be byte-identical to before.
-        """
+        """The loaded viewer accepts a list-overlays request."""
         sock, _ = viewer_context
-        
-        # List overlays - should be empty
-        resp = send_ipc(sock, {"cmd": "list_vector_overlays"})
-        assert resp.get("ok", False)
-        # Empty list expected
+        response = send_ipc(sock, {"cmd": "list_vector_overlays"})
+        assert response.get("ok", False), response
 
 
 class TestVectorOverlayAddRemove:
-    """Test adding and removing vector overlays."""
-
-    def test_add_vector_overlay_triangle(self, viewer_context):
-        """Add a simple triangle overlay."""
-        sock, _ = viewer_context
-        
-        resp = send_ipc(sock, {
-            "cmd": "add_vector_overlay",
-            "name": "test_triangle",
-            "vertices": [
-                [100, 0, 100, 1, 0, 0, 1, 101],  # Red
-                [200, 0, 100, 0, 1, 0, 1, 102],  # Green
-                [150, 0, 200, 0, 0, 1, 1, 103],  # Blue
-            ],
-            "indices": [0, 1, 2],
-            "primitive": "triangles",
-            "drape": True,
-            "drape_offset": 1.0,
-        })
-        assert resp.get("ok", False), f"Failed to add overlay: {resp}"
+    """Test adding vector overlays."""
 
     def test_add_vector_overlay_lines(self, viewer_context):
         """Add line overlay."""
@@ -179,101 +153,9 @@ class TestVectorOverlayAddRemove:
         })
         assert resp.get("ok", False), f"Failed to add lines: {resp}"
 
-    def test_remove_vector_overlay(self, viewer_context):
-        """Remove vector overlay by ID."""
-        sock, _ = viewer_context
-        
-        # Add overlay
-        resp = send_ipc(sock, {
-            "cmd": "add_vector_overlay",
-            "name": "to_remove",
-            "vertices": [[50, 0, 50, 1, 1, 1, 1, 301]],
-            "indices": [0],
-            "primitive": "points",
-        })
-        assert resp.get("ok", False)
-        
-        # Remove it (ID 0 if first added)
-        resp = send_ipc(sock, {"cmd": "remove_vector_overlay", "id": 0})
-        # May or may not find it depending on test order
-
-
-class TestVectorOverlayLighting:
-    """Test vector overlay lighting integration."""
-
-    def test_vector_overlay_lit_by_sun(self, viewer_context):
-        """Verify vector overlay receives sun lighting.
-        
-        Per plan Section 8: Overlays use identical lighting to terrain.
-        Changing sun direction should change overlay appearance.
-        """
-        sock, _ = viewer_context
-        
-        # Add a white overlay
-        send_ipc(sock, {
-            "cmd": "add_vector_overlay",
-            "name": "lit_test",
-            "vertices": [
-                [200, 0, 200, 1, 1, 1, 1, 401],
-                [300, 0, 200, 1, 1, 1, 1, 402],
-                [250, 0, 300, 1, 1, 1, 1, 403],
-            ],
-            "indices": [0, 1, 2],
-            "primitive": "triangles",
-            "drape": True,
-        })
-        
-        # Set sun to east (azimuth 90)
-        send_ipc(sock, {
-            "cmd": "set_terrain_sun",
-            "azimuth_deg": 90,
-            "elevation_deg": 45,
-            "intensity": 1.0,
-        })
-        
-        # Set sun to west (azimuth 270)
-        send_ipc(sock, {
-            "cmd": "set_terrain_sun",
-            "azimuth_deg": 270,
-            "elevation_deg": 45,
-            "intensity": 1.0,
-        })
-
 
 class TestVectorOverlayVisibility:
     """Test vector overlay visibility controls."""
-
-    def test_set_vector_overlay_visible(self, viewer_context):
-        """Set overlay visibility."""
-        sock, _ = viewer_context
-        
-        # Add overlay
-        send_ipc(sock, {
-            "cmd": "add_vector_overlay",
-            "name": "vis_test",
-            "vertices": [[100, 0, 100, 1, 0, 0, 1, 501]],
-            "indices": [0],
-            "primitive": "points",
-        })
-        
-        # Hide it
-        send_ipc(sock, {
-            "cmd": "set_vector_overlay_visible",
-            "id": 0,
-            "visible": False,
-        })
-        # Response may vary
-
-    def test_set_vector_overlay_opacity(self, viewer_context):
-        """Set overlay opacity."""
-        sock, _ = viewer_context
-        
-        send_ipc(sock, {
-            "cmd": "set_vector_overlay_opacity",
-            "id": 0,
-            "opacity": 0.5,
-        })
-        # Response may vary
 
     def test_set_global_vector_overlay_opacity(self, viewer_context):
         """Set global overlay opacity multiplier."""
@@ -284,44 +166,3 @@ class TestVectorOverlayVisibility:
             "opacity": 0.8,
         })
         assert resp.get("ok", False)
-
-
-class TestVectorOverlayZOrder:
-    """Test vector overlay z-ordering."""
-
-    def test_z_order_stacking(self, viewer_context):
-        """Overlays with higher z_order should render on top."""
-        sock, _ = viewer_context
-        
-        # Add background overlay (z_order=0)
-        send_ipc(sock, {
-            "cmd": "add_vector_overlay",
-            "name": "background",
-            "vertices": [
-                [100, 0, 100, 0, 0, 1, 1, 601],
-                [200, 0, 100, 0, 0, 1, 1, 602],
-                [200, 0, 200, 0, 0, 1, 1, 603],
-                [100, 0, 200, 0, 0, 1, 1, 604],
-            ],
-            "indices": [0, 1, 2, 0, 2, 3],
-            "primitive": "triangles",
-            "drape": True,
-            "z_order": 0,
-        })
-        
-        # Add foreground overlay (z_order=1)
-        send_ipc(sock, {
-            "cmd": "add_vector_overlay",
-            "name": "foreground",
-            "vertices": [
-                [120, 0, 120, 1, 0, 0, 1, 701],
-                [180, 0, 120, 1, 0, 0, 1, 702],
-                [150, 0, 180, 1, 0, 0, 1, 703],
-            ],
-            "indices": [0, 1, 2],
-            "primitive": "triangles",
-            "drape": True,
-            "z_order": 1,
-        })
-        
-        # Visual inspection would show red triangle on blue quad

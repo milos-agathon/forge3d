@@ -1,7 +1,4 @@
 # tests/test_terrain_demo_preset_integration.py
-# Acceptance one-liner: simulate `examples/terrain_demo.py --preset outdoor_sun` + overrides
-# by constructing a RendererConfig via load_renderer_config(preset_map, overrides).
-# This mirrors the merge order in examples/terrain_demo.py::_build_renderer_config.
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,8 +7,6 @@ from types import SimpleNamespace
 import numpy as np
 
 import forge3d as f3d
-from forge3d import presets
-from forge3d.config import load_renderer_config
 from forge3d.terrain_demo import (
     DEFAULT_CAMERA_MODE,
     DEFAULT_CAM_FOV,
@@ -22,29 +17,6 @@ from forge3d.terrain_demo import (
     _apply_preset_cli_defaults,
     _terrain_light_azimuth,
 )
-
-
-def test_acceptance_one_liner_outdoor_sun_presets_merge() -> None:
-    # Equivalent of:
-    #   python examples/terrain_demo.py --preset outdoor_sun \
-    #       --brdf cooktorrance-ggx --shadows pcf --cascades 4 --hdr assets/sky.hdr
-    preset_map = presets.get("outdoor_sun")
-    cfg = load_renderer_config(
-        preset_map,
-        overrides={
-            "brdf": "cooktorrance-ggx",
-            "shadows": "pcf",
-            "cascades": 4,
-            "hdr": "assets/sky.hdr",
-        },
-    )
-
-    # Expectations: overrides win; preset-provided atmosphere sky is preserved
-    assert cfg.shading.brdf == "cooktorrance-ggx"
-    assert cfg.shadows.technique == "pcf"
-    assert cfg.shadows.cascades == 4
-    assert cfg.atmosphere.sky == "hosek-wilkie"
-    assert cfg.atmosphere.hdr_path == "assets/sky.hdr"
 
 
 def _demo_args(preset: str, *, explicit: set[str] | None = None) -> SimpleNamespace:
@@ -144,4 +116,3 @@ def test_mapscene_and_terrain_demo_premium_preset_fields_match() -> None:
         assert scene.recipe.lighting.intensity == args.sun_intensity
         assert scene.recipe.lighting.settings["ibl"]["intensity"] == args.ibl_intensity
         assert scene.recipe.lighting.settings["exaggeration"] == args.z_scale
-

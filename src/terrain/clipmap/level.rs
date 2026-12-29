@@ -808,14 +808,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clipmap_level_creation() {
-        let config = ClipmapConfig::new(4, 64);
-        let level = ClipmapLevel::new(config, Vec2::ZERO, 1000.0);
-        assert_eq!(level.config.ring_count, 4);
-        assert_eq!(level.center, DVec3::ZERO);
-    }
-
-    #[test]
     fn test_clipmap_mesh_generation() {
         let config = ClipmapConfig::new(4, 32);
         let mut level = ClipmapLevel::new(config, Vec2::ZERO, 1000.0);
@@ -891,16 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn test_center_update_triggers_tile_requests() {
-        let config = ClipmapConfig::new(4, 64);
-        let mut level = ClipmapLevel::new(config, Vec2::ZERO, 1000.0);
-
-        // Large movement should trigger tile requests
-        let tiles = level.update_center(Vec2::new(100.0, 100.0));
-        assert!(!tiles.is_empty());
-    }
-
-    #[test]
     fn test_small_center_update_no_regeneration() {
         let config = ClipmapConfig::new(4, 64);
         let mut level = ClipmapLevel::new(config, Vec2::ZERO, 1000.0);
@@ -943,15 +925,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clipmap_generate_function() {
-        let config = ClipmapConfig::new(4, 32);
-        let mesh = clipmap_generate(&config, Vec2::ZERO, 1000.0).unwrap();
-
-        assert!(mesh.vertex_count() > 0);
-        assert!(mesh.triangle_count > 0);
-    }
-
-    #[test]
     fn flat_mesh_projects_to_the_immutable_pre_orbis_fixture() {
         let config = ClipmapConfig {
             ring_count: 2,
@@ -968,6 +941,7 @@ mod tests {
             .collect();
         assert_eq!(std::mem::size_of::<LegacyFlatVertex>(), 24);
         assert_eq!(std::mem::size_of::<ClipmapVertex>(), 36);
+        assert!(mesh.triangle_count > 0);
         assert!(mesh.vertices.iter().any(ClipmapVertex::is_skirt));
         for (extended, legacy) in mesh.vertices.iter().zip(&legacy_vertices) {
             assert_eq!(extended.position[2].to_bits(), 0.0f32.to_bits());

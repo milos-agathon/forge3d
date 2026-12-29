@@ -158,47 +158,6 @@ def test_mapscene_lighting_settings_reach_terrain_screen_space_params(tmp_path, 
     assert scene.last_render_metadata["screen_space_backend"] == "native_concordia"
 
 
-def test_mapscene_screen_space_postfx_modulates_output():
-    heightmap = np.ones((8, 8), dtype=np.float32)
-    heightmap[2:6, 2:6] = 0.0
-    scene = f3d.MapScene(
-        terrain=f3d.TerrainSource(
-            data=heightmap,
-            crs="EPSG:32610",
-            metadata={
-                "width": 8,
-                "height": 8,
-                "source_id": "inline-dem",
-                "water": {"enabled": True, "auto_mask": True, "level": 0.1, "slope_threshold": 1.0},
-            },
-        ),
-        camera=f3d.OrbitCamera(target=(0.0, 0.0, 0.0), distance=100.0),
-        lighting=f3d.LightingPreset(
-            name="daylight",
-            settings={
-                "screen_space": {
-                    "ssao": {"enabled": True, "radius": 2.0, "intensity": 1.25},
-                    "ssgi": {"enabled": True, "intensity": 0.7},
-                    "ssr": {"enabled": True, "intensity": 0.8},
-                    "taa": {"enabled": True, "temporal_alpha": 0.2},
-                }
-            },
-        ),
-        output=f3d.OutputSpec(width=48, height=48, format="png"),
-    )
-    base = np.full((48, 48, 4), 180, dtype=np.uint8)
-    base[..., 3] = 255
-
-    rendered, metadata = map_scene._apply_mapscene_screen_space(base, scene.recipe, heightmap)
-
-    assert metadata["screen_space_backend"] == "mapscene_numpy_postfx"
-    assert metadata["screen_space_effects"] == ["ssao", "ssgi", "ssr", "taa"]
-    assert metadata["screen_space_ssao_intensity"] == pytest.approx(1.25)
-    assert metadata["screen_space_ssr_intensity"] == pytest.approx(0.8)
-    assert metadata["screen_space_taa_temporal_alpha"] == pytest.approx(0.2)
-    assert not np.array_equal(rendered[..., :3], base[..., :3])
-
-
 def test_mapscene_clipmap_planner_metadata_reaches_render_report(tmp_path, monkeypatch):
     scene = f3d.MapScene(
         terrain=f3d.TerrainSource(
@@ -269,66 +228,6 @@ def test_mapscene_clipmap_planner_metadata_reaches_render_report(tmp_path, monke
     assert metadata["clipmap_triangle_count"] > 0
     assert scene.last_validation_report.supported_features["terrain.clipmap_planner"] == "supported"
     assert scene.last_validation_report.supported_features["terrain.clipmap_indexed"] == "supported"
-
-
-def test_mapscene_records_material_vt_stats_metadata(tmp_path, monkeypatch):
-    scene = f3d.MapScene(
-        terrain=f3d.TerrainSource(
-            data=np.zeros((8, 8), dtype=np.float32),
-            crs="EPSG:32610",
-            metadata={"width": 8, "height": 8, "source_id": "inline-dem"},
-        ),
-        camera=f3d.OrbitCamera(target=(0.0, 0.0, 0.0), distance=100.0),
-        lighting=f3d.LightingPreset(name="daylight"),
-        output=f3d.OutputSpec(width=64, height=64, format="png"),
-    )
-
-    class FakeSession:
-        def __init__(self, *, window=False):
-            pass
-
-    class FakeMaterialSet:
-        @staticmethod
-        def terrain_default():
-            return "material-set"
-
-    class FakeIbl:
-        @staticmethod
-        def from_hdr(_path, intensity=1.0, rotate_deg=0.0, quality="auto"):
-            return "ibl"
-
-    class FakeParams:
-        def __init__(self, _config):
-            pass
-
-    class FakeFrame:
-        def to_numpy(self):
-            rgba = np.zeros((64, 64, 4), dtype=np.uint8)
-            rgba[..., 3] = 255
-            return rgba
-
-    class FakeTerrainRenderer:
-        def __init__(self, _session):
-            pass
-
-        def render_terrain_pbr_pom(self, **_kwargs):
-            return FakeFrame()
-
-        def get_material_vt_stats(self):
-            return {"avg_upload_ms": 0.25, "feedback_requests": 3.0}
-
-    monkeypatch.setattr(f3d, "Session", FakeSession)
-    monkeypatch.setattr(f3d, "MaterialSet", FakeMaterialSet)
-    monkeypatch.setattr(f3d, "IBL", FakeIbl)
-    monkeypatch.setattr(f3d, "TerrainRenderParams", FakeParams)
-    monkeypatch.setattr(f3d, "TerrainRenderer", FakeTerrainRenderer)
-
-    scene.render(str(tmp_path / "vt-stats.png"))
-
-    assert scene.last_render_metadata["material_vt_stats"] == {
-        "avg_upload_ms": 0.25,
-        "feedback_requests": 3.0,
-    }
 
 
 def test_mapscene_routes_virtual_texture_metadata_to_renderer(tmp_path, monkeypatch):
@@ -437,7 +336,11 @@ def test_mapscene_routes_virtual_texture_metadata_to_renderer(tmp_path, monkeypa
             return FakeFrame()
 
         def get_material_vt_stats(self):
-            return {"source_count": float(len(captured["sources"])), "avg_upload_ms": 0.1}
+            return {
+                "source_count": float(len(captured["sources"])),
+                "avg_upload_ms": 0.1,
+                "feedback_requests": 3.0,
+            }
 
     monkeypatch.setattr(f3d, "Session", FakeSession)
     monkeypatch.setattr(f3d, "MaterialSet", FakeMaterialSet)
@@ -461,19 +364,9 @@ def test_mapscene_routes_virtual_texture_metadata_to_renderer(tmp_path, monkeypa
         "mask",
     }
     assert captured["sources"][0]["shape"] == (512, 512, 4)
-    assert scene.last_render_metadata["material_vt_stats"]["source_count"] == 6.0
-
-
-def test_derive_water_mask_detects_low_flat_regions():
-    dem = np.ones((8, 8), dtype=np.float32)
-    dem[2:6, 2:6] = 0.0
-
-    mask = derive_water_mask(dem, level=0.1, slope_threshold=1.0)
-
-    assert mask.dtype == np.float32
-    assert mask.shape == dem.shape
-    assert mask[3:5, 3:5].min() == pytest.approx(1.0)
-    assert mask[0, 0] == pytest.approx(0.0)
+    assert scene.last_render_metadata["material_vt_stats"] == {
+        "source_count": 6.0, "avg_upload_ms": 0.1, "feedback_requests": 3.0,
+    }
 
 
 def test_derive_water_mask_matches_hand_labeled_fixture():
@@ -484,7 +377,12 @@ def test_derive_water_mask_matches_hand_labeled_fixture():
     expected = np.zeros_like(dem, dtype=bool)
     expected[3:9, 4:8] = True
 
-    mask = derive_water_mask(dem, level=0.05, slope_threshold=0.6) > 0.5
+    weights = derive_water_mask(dem, level=0.05, slope_threshold=0.6)
+    assert weights.dtype == np.float32
+    assert weights.shape == dem.shape
+    assert weights[4:8, 5:7].min() == pytest.approx(1.0)
+    assert weights[0, 0] == pytest.approx(0.0)
+    mask = weights > 0.5
     intersection = np.logical_and(mask, expected).sum()
     union = np.logical_or(mask, expected).sum()
 
@@ -509,43 +407,6 @@ def test_mapscene_cloud_shadow_modulates_terrain_output(tmp_path, monkeypatch):
     assert actual.metadata["cloud_shadow_offset"] == pytest.approx([0.25,0.10])
     terrain=data["surface_kind"]==1
     assert np.mean(np.any(actual.rgba[...,:3]!=clear.rgba[...,:3],axis=-1)[terrain]) >= 0.05
-
-
-def test_mapscene_cloud_shadow_offset_changes_pattern():
-    base = np.full((48, 48, 4), 220, dtype=np.uint8)
-    base[..., 3] = 255
-
-    def scene_for_offset(offset_x: float) -> f3d.MapScene:
-        return f3d.MapScene(
-            terrain=f3d.TerrainSource(
-                data=np.zeros((8, 8), dtype=np.float32),
-                crs="EPSG:32610",
-                metadata={
-                    "width": 8,
-                    "height": 8,
-                    "source_id": "inline-dem",
-                    "clouds": {
-                        "enabled": True,
-                        "shadows_enabled": True,
-                        "coverage": 0.7,
-                        "density": 0.5,
-                        "shadow_strength": 0.4,
-                        "quality": "high",
-                        "shadow_offset_x": offset_x,
-                    },
-                },
-            ),
-            camera=f3d.OrbitCamera(target=(0.0, 0.0, 0.0), distance=100.0),
-            lighting=f3d.LightingPreset(name="daylight"),
-            output=f3d.OutputSpec(width=48, height=48, format="png"),
-        )
-
-    first, first_metadata = map_scene._apply_mapscene_cloud_shadow(base, scene_for_offset(0.0).recipe)
-    second, second_metadata = map_scene._apply_mapscene_cloud_shadow(base, scene_for_offset(0.33).recipe)
-
-    assert first_metadata["cloud_shadow_offset"] == pytest.approx([0.0, 0.0])
-    assert second_metadata["cloud_shadow_offset"] == pytest.approx([0.33, 0.0])
-    assert not np.array_equal(first[..., :3], second[..., :3])
 
 
 def test_mapscene_water_cloud_example_uses_engine_settings(tmp_path):

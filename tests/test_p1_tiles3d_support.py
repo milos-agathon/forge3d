@@ -58,6 +58,7 @@ def test_tiles3d_cache_statistics_are_exposed_in_layer_summary(tmp_path):
     layer = Tiles3DLayer.from_tileset_json(
         tileset,
         layer_id="tiles.cache",
+        lod={"maximum_screen_space_error": 8.0, "maximum_depth": 3},
         cache_budget=4096,
         cache_stats={"resident_tiles": 2, "bytes_used": 1024},
     )
@@ -66,25 +67,7 @@ def test_tiles3d_cache_statistics_are_exposed_in_layer_summary(tmp_path):
     summary = _summary(report, "tiles.cache")
     assert summary.details["cache_budget"] == 4096
     assert summary.details["cache_stats"] == {"bytes_used": 1024, "resident_tiles": 2}
-
-
-def test_tiles3d_lod_and_screen_space_error_config_is_public_metadata(tmp_path):
-    from forge3d.map_scene import Tiles3DLayer
-
-    tileset = tmp_path / "tileset.json"
-    tileset.write_text('{"asset":{"version":"1.1"}}', encoding="utf-8")
-
-    layer = Tiles3DLayer.from_tileset_json(
-        tileset,
-        layer_id="tiles.lod",
-        lod={"maximum_screen_space_error": 8.0, "maximum_depth": 3},
-    )
-    report = _scene_with_layer(layer).validate()
-
-    assert _summary(report, "tiles.lod").details["lod"] == {
-        "maximum_depth": 3,
-        "maximum_screen_space_error": 8.0,
-    }
+    assert summary.details["lod"] == {"maximum_depth": 3, "maximum_screen_space_error": 8.0}
 
 
 def test_tiles3d_unsupported_b3dm_or_glb_features_produce_typed_diagnostics(tmp_path):
@@ -104,13 +87,3 @@ def test_tiles3d_unsupported_b3dm_or_glb_features_produce_typed_diagnostics(tmp_
     assert ("unsupported_tile_feature", "draco_mesh_compression") in diagnostics
     assert ("unsupported_tile_feature", "external_glb_extension") in diagnostics
     assert report.unsupported_features["tiles3d.feature"] == "unsupported"
-
-
-def test_tiles3d_docs_state_no_full_cesium_runtime_parity():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    workflow = (root / "docs/guides/data_and_scene_workflows.md").read_text(encoding="utf-8")
-
-    assert "not full Cesium runtime parity" in workflow
-    assert "python_public_3dtiles_incomplete" in workflow

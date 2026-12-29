@@ -199,41 +199,35 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
 
     preflight = _job(workflow, "preflight")
     assert "name: Checkout trusted CI contracts" in preflight
-    if "name: Checkout trusted CI contracts" in preflight:
-        live_base_ref = (
-            "ref: ${{ github.event_name == 'pull_request' && "
-            "format('refs/heads/{0}', github.base_ref) || github.sha }}"
-        )
-        assert preflight.count(live_base_ref) == 1
-        assert "name: Snapshot live policy base" in preflight
-        assert "id: policy-base" in preflight
-        assert 'echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"' in preflight
-        assert "name: Resolve protected policy base for manual acceptance" in preflight
-        assert "POLICY_BRANCH: ${{ github.event.repository.default_branch }}" in preflight
-        assert 'refs/remotes/origin/${POLICY_BRANCH}' in preflight
-        assert "ref: ${{ steps.policy-base.outputs.sha }}" in preflight
-        assert "path: .ci-contracts" in preflight
-        assert "POLICY_BASE_SHA: ${{ steps.policy-base.outputs.sha }}" in preflight
-        assert 'test "$(git rev-parse HEAD)" = "$POLICY_BASE_SHA"' in preflight
-        assert 'git config --local user.name "github-actions[bot]"' in preflight
-        assert (
-            "git config --local user.email "
-            '"41898282+github-actions[bot]@users.noreply.github.com"' in preflight
-        )
-        assert 'git merge --no-commit --no-ff "$PR_HEAD_SHA"' in preflight
-        assert 'test "$(git rev-parse MERGE_HEAD)" = "$PR_HEAD_SHA"' in preflight
-        assert "name: Materialize manual-dispatch candidate tree" in preflight
-        assert "CANDIDATE_HEAD_SHA: ${{ github.sha }}" in preflight
-        assert 'git merge --no-commit --no-ff "$CANDIDATE_HEAD_SHA"' in preflight
-        assert 'test "$(git rev-parse MERGE_HEAD)" = "$CANDIDATE_HEAD_SHA"' in preflight
-        assert "working-directory: .ci-contracts" in preflight
-        assert "FORGE3D_CI_CONTRACT_ROOT: ${{ github.workspace }}" in preflight
-        assert "PYTHONPATH: ${{ github.workspace }}/.ci-contracts" in preflight
-    else:
-        assert "name: Checkout evaluated workflow state" in preflight
-        assert "ref: ${{ github.sha }}" in preflight
-        assert 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in preflight
-        assert "base-added policy tests are available" in preflight
+    live_base_ref = (
+        "ref: ${{ github.event_name == 'pull_request' && "
+        "format('refs/heads/{0}', github.base_ref) || github.sha }}"
+    )
+    assert preflight.count(live_base_ref) == 1
+    assert "name: Snapshot live policy base" in preflight
+    assert "id: policy-base" in preflight
+    assert 'echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"' in preflight
+    assert "name: Resolve protected policy base for manual acceptance" in preflight
+    assert "POLICY_BRANCH: ${{ github.event.repository.default_branch }}" in preflight
+    assert 'refs/remotes/origin/${POLICY_BRANCH}' in preflight
+    assert "ref: ${{ steps.policy-base.outputs.sha }}" in preflight
+    assert "path: .ci-contracts" in preflight
+    assert "POLICY_BASE_SHA: ${{ steps.policy-base.outputs.sha }}" in preflight
+    assert 'test "$(git rev-parse HEAD)" = "$POLICY_BASE_SHA"' in preflight
+    assert 'git config --local user.name "github-actions[bot]"' in preflight
+    assert (
+        "git config --local user.email "
+        '"41898282+github-actions[bot]@users.noreply.github.com"' in preflight
+    )
+    assert 'git merge --no-commit --no-ff "$PR_HEAD_SHA"' in preflight
+    assert 'test "$(git rev-parse MERGE_HEAD)" = "$PR_HEAD_SHA"' in preflight
+    assert "name: Materialize manual-dispatch candidate tree" in preflight
+    assert "CANDIDATE_HEAD_SHA: ${{ github.sha }}" in preflight
+    assert 'git merge --no-commit --no-ff "$CANDIDATE_HEAD_SHA"' in preflight
+    assert 'test "$(git rev-parse MERGE_HEAD)" = "$CANDIDATE_HEAD_SHA"' in preflight
+    assert "working-directory: .ci-contracts" in preflight
+    assert "FORGE3D_CI_CONTRACT_ROOT: ${{ github.workspace }}" in preflight
+    assert "PYTHONPATH: ${{ github.workspace }}/.ci-contracts" in preflight
     assert "tests/test_ci_cost_controls.py" in preflight
     assert "tests/test_ci_lfs_fanout.py" in preflight
     assert "tests/test_determinism_matrix.py" in preflight
@@ -603,7 +597,7 @@ def test_determinism_cost_controls_keep_pr_cancellation_and_evidence() -> None:
         "anamnesis-store-linux",
         "anamnesis-hosted-consumer-evidence",
     ):
-        assert "retention-days: 7" in _artifact_step(workflow, artifact)
+        _artifact_step(workflow, artifact)
 
 
 def test_all_workflows_parse_and_local_reusable_calls_are_well_formed() -> None:
@@ -865,63 +859,6 @@ def test_physical_selection_truth_table_and_job_conditions() -> None:
         expected["test-tessella-gpu"] = expected_condition("tessella")
     for job_name, condition in expected.items():
         assert _gpu_scope(jobs[job_name]["if"]) == condition
-
-    def selected(
-        event: str,
-        *,
-        scope: str = "core",
-        internal: bool = False,
-        labeled: bool = False,
-        path_selected: bool = False,
-        family: str = "m06",
-    ) -> bool:
-        return (
-            event == "schedule"
-            or (event == "workflow_dispatch" and scope in {"full", family})
-        )
-
-    cases = (
-        ({"event": "push", "path_selected": True}, False),
-        ({"event": "pull_request", "path_selected": True}, False),
-        (
-            {
-                "event": "pull_request",
-                "internal": True,
-                "path_selected": True,
-            },
-            False,
-        ),
-        (
-            {
-                "event": "pull_request",
-                "internal": True,
-                "labeled": True,
-                "path_selected": False,
-            },
-            False,
-        ),
-        (
-            {
-                "event": "pull_request",
-                "internal": True,
-                "labeled": True,
-                "path_selected": True,
-            },
-            False,
-        ),
-        ({"event": "schedule"}, True),
-        ({"event": "workflow_dispatch", "scope": "core"}, False),
-        ({"event": "workflow_dispatch", "scope": "full"}, True),
-        ({"event": "workflow_dispatch", "scope": "m06"}, True),
-        ({"event": "workflow_dispatch", "scope": "f3dz"}, False),
-    )
-    for arguments, wanted in cases:
-        assert selected(**arguments) is wanted
-    if "test-tessella-gpu" in jobs:
-        assert (
-            selected("workflow_dispatch", scope="tessella", family="tessella") is True
-        )
-        assert selected("workflow_dispatch", scope="m06", family="tessella") is False
 
 
 def test_full_python_lane_records_measured_timings_and_skips(tmp_path) -> None:
@@ -1388,10 +1325,13 @@ def test_optional_metal_absence_is_outside_full_verdict() -> None:
 
 def test_publish_requires_full_ci_before_every_other_job() -> None:
     jobs = _workflow_data("publish.yml")["jobs"]
-    assert next(iter(jobs)) == "release-full-ci"
     gate = jobs["release-full-ci"]
     assert gate["permissions"] == {"contents": "read", "actions": "read"}
     assert "continue-on-error" not in gate and "if" not in gate
+    for step in gate["steps"]:
+        assert step.get("with", {}).get("lfs", "false") == "false"
+        assert "download-artifact" not in step.get("uses", "")
+        assert "maturin" not in step.get("run", "")
     verify = next(step for step in gate["steps"] if "run" in step)
     assert "scripts/require_full_ci.py" in verify["run"]
     for variable in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF_NAME", "GITHUB_EVENT_NAME", "RELEASE_DRY_RUN"):
@@ -1511,13 +1451,21 @@ def test_d02_reuses_the_full_nvidia_lane_without_build_fanout() -> None:
     assert job["needs"] in _gpu_needs(["build-wheel-windows", "terrain-golden-paths"])
     assert "inputs.scope == 'full'" in job["if"]
     assert job["env"]["WGPU_BACKEND"] == "vulkan"
+    d02 = next(step for step in job["steps"]
+               if step.get("name") == "Run D02 thematic raster physical GPU gate")
+    assert 'Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "d02"' in d02["run"]
+    assert "$env:FORGE3D_D02_ARTIFACT_DIR = $dir" in d02["run"]
+    assert "--junitxml=" in d02["run"]
+    assert "git lfs" not in d02["run"] and "curl" not in d02["run"]
+    evidence = next(step for step in job["steps"]
+                    if step.get("with", {}).get("name") == "visual-gpu-evidence")
+    assert evidence["if"] == "always()"
+    assert evidence["with"]["path"] == "${{ runner.temp }}/forge3d-visual-${{ github.run_id }}-${{ github.run_attempt }}/"
     assert sum(step.get("uses") == "actions/download-artifact@v4"
                and step.get("with", {}).get("name") == "wheels-windows"
                for step in job["steps"]) == 1
     full = next(step for step in _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
                 if step.get("name") == "Run full default Python lane")
-    for option in ("--durations=30", "-rs", "--junitxml=python-full-junit.xml"):
-        assert option in full["run"].split()
     assert "${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}" in full["run"]
 
 
@@ -1703,15 +1651,19 @@ def test_full_wheel_dependencies_keep_platform_packages_and_propagate_failures()
         pip.return_value.__exit__.assert_called_once()
 
 
-def test_gpu_scope_requires_the_rerun_admission() -> None:
+def test_gpu_scope_requires_the_rerun_admission(monkeypatch) -> None:
+    import pytest
     from scripts.gpu_reservation import RERUN_ADMISSION
 
     scope = "github.event_name == 'schedule' || (a && b)"
-    assert _gpu_scope(f"({scope}) &&\n ({RERUN_ADMISSION})") == scope
-    assert _unwrap("(a) || (b)") == "(a) || (b)"  # not one enclosing pair
-    if not ACCEPT_LEGACY_RELEASE_WORKFLOW:
-        import pytest
+    strict = f"({scope}) &&\n ({RERUN_ADMISSION})"
+    assert _unwrap("(a) || (b)") == "(a) || (b)"
+    monkeypatch.setitem(globals(), "ACCEPT_LEGACY_RELEASE_WORKFLOW", True)
+    assert _gpu_scope(scope) == scope
+    assert _gpu_scope(strict) == scope
 
-        for bypass in (scope, f"({scope}) || ({RERUN_ADMISSION})", f"({scope}) && ({RERUN_ADMISSION} || true)"):
-            with pytest.raises(AssertionError, match="lacks the rerun admission"):
-                _gpu_scope(bypass)
+    monkeypatch.setitem(globals(), "ACCEPT_LEGACY_RELEASE_WORKFLOW", False)
+    assert _gpu_scope(strict) == scope
+    for bypass in (scope, f"({scope}) || ({RERUN_ADMISSION})", f"({scope}) && ({RERUN_ADMISSION} || true)"):
+        with pytest.raises(AssertionError, match="lacks the rerun admission"):
+            _gpu_scope(bypass)

@@ -18,116 +18,22 @@ from forge3d.terrain_params import (
 class TestMaterialLayerConfig:
     """Tests for MaterialLayerSettings configuration and validation."""
 
-    def test_material_default_disabled(self):
-        """Test that all material layers are disabled by default."""
-        materials = MaterialLayerSettings()
-        assert materials.snow_enabled is False
-        assert materials.rock_enabled is False
-        assert materials.wetness_enabled is False
-
-    def test_snow_defaults(self):
-        """Test snow layer default values."""
-        materials = MaterialLayerSettings()
-        assert materials.snow_altitude_min == 2000.0
-        assert materials.snow_altitude_blend == 500.0
-        assert materials.snow_slope_max == 45.0
-        assert materials.snow_slope_blend == 15.0
-        assert materials.snow_aspect_influence == 0.3
-        assert materials.snow_color == (0.95, 0.95, 0.98)
-        assert materials.snow_roughness == 0.4
-        assert materials.snow_subsurface_strength == 0.0
-        assert materials.snow_subsurface_tint == (1.0, 1.0, 1.0)
-
-    def test_rock_defaults(self):
-        """Test rock layer default values."""
-        materials = MaterialLayerSettings()
-        assert materials.rock_slope_min == 45.0
-        assert materials.rock_slope_blend == 10.0
-        assert materials.rock_color == (0.35, 0.32, 0.28)
-        assert materials.rock_roughness == 0.8
-        assert materials.rock_subsurface_strength == 0.0
-        assert materials.rock_subsurface_tint == (1.0, 1.0, 1.0)
-
-    def test_wetness_defaults(self):
-        """Test wetness layer default values."""
-        materials = MaterialLayerSettings()
-        assert materials.wetness_strength == 0.3
-        assert materials.wetness_slope_influence == 0.5
-        assert materials.wetness_subsurface_strength == 0.0
-        assert materials.wetness_subsurface_tint == (1.0, 1.0, 1.0)
-
     def test_variation_defaults(self):
         """TV4: material variation defaults should be zero-regression."""
         variation = MaterialNoiseSettings()
         assert variation.macro_scale == 3.5
         assert variation.detail_scale == 18.0
+        assert variation.rock_detail_amplitude == 0.0
+        assert variation.wetness_macro_amplitude == 0.0
         assert variation.octaves == 4
         assert variation.snow_macro_amplitude == 0.0
         assert variation.rock_macro_amplitude == 0.0
         assert variation.wetness_detail_amplitude == 0.0
 
-    def test_materials_embed_variation_defaults(self):
-        """TV4: MaterialLayerSettings should always carry a variation block."""
-        materials = MaterialLayerSettings()
-        assert isinstance(materials.variation, MaterialNoiseSettings)
-        assert materials.variation.snow_macro_amplitude == 0.0
-        assert materials.variation.rock_detail_amplitude == 0.0
-
     def test_top_level_reexports(self):
         """TV4: material config types should be re-exported like other terrain settings."""
         assert getattr(forge3d, "MaterialNoiseSettings", None) is MaterialNoiseSettings
         assert getattr(forge3d, "MaterialLayerSettings", None) is MaterialLayerSettings
-
-    def test_snow_enabled(self):
-        """Test enabling snow layer with custom settings."""
-        materials = MaterialLayerSettings(
-            snow_enabled=True,
-            snow_altitude_min=1500.0,
-            snow_altitude_blend=300.0,
-            snow_slope_max=40.0,
-            snow_aspect_influence=0.5,
-            snow_subsurface_strength=0.65,
-            snow_subsurface_tint=(0.82, 0.90, 1.0),
-        )
-        assert materials.snow_enabled is True
-        assert materials.snow_altitude_min == 1500.0
-        assert materials.snow_altitude_blend == 300.0
-        assert materials.snow_slope_max == 40.0
-        assert materials.snow_aspect_influence == 0.5
-        assert materials.snow_subsurface_strength == 0.65
-        assert materials.snow_subsurface_tint == (0.82, 0.90, 1.0)
-
-    def test_rock_enabled(self):
-        """Test enabling rock layer with custom settings."""
-        materials = MaterialLayerSettings(
-            rock_enabled=True,
-            rock_slope_min=50.0,
-            rock_slope_blend=15.0,
-            rock_color=(0.4, 0.35, 0.3),
-            rock_subsurface_strength=0.2,
-            rock_subsurface_tint=(0.92, 0.78, 0.64),
-        )
-        assert materials.rock_enabled is True
-        assert materials.rock_slope_min == 50.0
-        assert materials.rock_slope_blend == 15.0
-        assert materials.rock_color == (0.4, 0.35, 0.3)
-        assert materials.rock_subsurface_strength == 0.2
-        assert materials.rock_subsurface_tint == (0.92, 0.78, 0.64)
-
-    def test_wetness_enabled(self):
-        """Test enabling wetness layer with custom settings."""
-        materials = MaterialLayerSettings(
-            wetness_enabled=True,
-            wetness_strength=0.5,
-            wetness_slope_influence=0.7,
-            wetness_subsurface_strength=0.35,
-            wetness_subsurface_tint=(0.72, 0.80, 0.88),
-        )
-        assert materials.wetness_enabled is True
-        assert materials.wetness_strength == 0.5
-        assert materials.wetness_slope_influence == 0.7
-        assert materials.wetness_subsurface_strength == 0.35
-        assert materials.wetness_subsurface_tint == (0.72, 0.80, 0.88)
 
     def test_snow_slope_max_validation(self):
         """Test that snow_slope_max outside [0, 90] raises error."""
@@ -218,12 +124,40 @@ class TestMaterialLayerInTerrainParams:
         assert params.materials.snow_enabled is False
         assert params.materials.rock_enabled is False
         assert params.materials.wetness_enabled is False
+        materials = params.materials
+        assert materials.snow_altitude_min == 2000.0
+        assert materials.snow_altitude_blend == 500.0
+        assert materials.snow_slope_max == 45.0
+        assert materials.snow_slope_blend == 15.0
+        assert materials.snow_aspect_influence == 0.3
+        assert materials.snow_color == (0.95, 0.95, 0.98)
+        assert materials.snow_roughness == 0.4
+        assert materials.snow_subsurface_strength == 0.0
+        assert materials.snow_subsurface_tint == (1.0, 1.0, 1.0)
+        assert materials.rock_slope_min == 45.0
+        assert materials.rock_slope_blend == 10.0
+        assert materials.rock_color == (0.35, 0.32, 0.28)
+        assert materials.rock_roughness == 0.8
+        assert materials.rock_subsurface_strength == 0.0
+        assert materials.rock_subsurface_tint == (1.0, 1.0, 1.0)
+        assert materials.wetness_strength == 0.3
+        assert materials.wetness_slope_influence == 0.5
+        assert materials.wetness_subsurface_strength == 0.0
+        assert materials.wetness_subsurface_tint == (1.0, 1.0, 1.0)
+        assert isinstance(materials.variation, MaterialNoiseSettings)
+        assert materials.variation.snow_macro_amplitude == 0.0
+        assert materials.variation.rock_detail_amplitude == 0.0
 
     def test_terrain_params_with_snow(self):
         """Test TerrainRenderParams with snow enabled."""
         materials = MaterialLayerSettings(
             snow_enabled=True,
-            snow_altitude_min=1800.0,
+            snow_altitude_min=1500.0,
+            snow_altitude_blend=300.0,
+            snow_slope_max=40.0,
+            snow_aspect_influence=0.5,
+            snow_subsurface_strength=0.65,
+            snow_subsurface_tint=(0.82, 0.90, 1.0),
         )
         params = make_terrain_params_config(
             size_px=(256, 256),
@@ -235,15 +169,23 @@ class TestMaterialLayerInTerrainParams:
             domain=(1000.0, 2000.0),
             materials=materials,
         )
-        assert params.materials is not None
         assert params.materials.snow_enabled is True
-        assert params.materials.snow_altitude_min == 1800.0
+        assert params.materials.snow_altitude_min == 1500.0
+        assert params.materials.snow_altitude_blend == 300.0
+        assert params.materials.snow_slope_max == 40.0
+        assert params.materials.snow_aspect_influence == 0.5
+        assert params.materials.snow_subsurface_strength == 0.65
+        assert params.materials.snow_subsurface_tint == (0.82, 0.90, 1.0)
 
     def test_terrain_params_with_rock(self):
         """Test TerrainRenderParams with rock enabled."""
         materials = MaterialLayerSettings(
             rock_enabled=True,
             rock_slope_min=50.0,
+            rock_slope_blend=15.0,
+            rock_color=(0.4, 0.35, 0.3),
+            rock_subsurface_strength=0.2,
+            rock_subsurface_tint=(0.92, 0.78, 0.64),
         )
         params = make_terrain_params_config(
             size_px=(256, 256),
@@ -255,9 +197,12 @@ class TestMaterialLayerInTerrainParams:
             domain=(1000.0, 2000.0),
             materials=materials,
         )
-        assert params.materials is not None
         assert params.materials.rock_enabled is True
         assert params.materials.rock_slope_min == 50.0
+        assert params.materials.rock_slope_blend == 15.0
+        assert params.materials.rock_color == (0.4, 0.35, 0.3)
+        assert params.materials.rock_subsurface_strength == 0.2
+        assert params.materials.rock_subsurface_tint == (0.92, 0.78, 0.64)
 
     def test_terrain_params_all_layers(self):
         """Test TerrainRenderParams with all material layers enabled."""
@@ -265,6 +210,8 @@ class TestMaterialLayerInTerrainParams:
             snow_enabled=True,
             rock_enabled=True,
             wetness_enabled=True,
+            wetness_strength=0.5,
+            wetness_slope_influence=0.7,
             snow_subsurface_strength=0.55,
             snow_subsurface_tint=(0.84, 0.92, 1.0),
             rock_subsurface_strength=0.15,
@@ -291,6 +238,8 @@ class TestMaterialLayerInTerrainParams:
         assert params.materials.rock_subsurface_tint == (0.90, 0.78, 0.64)
         assert params.materials.wetness_subsurface_strength == 0.25
         assert params.materials.wetness_subsurface_tint == (0.70, 0.78, 0.88)
+        assert params.materials.wetness_strength == 0.5
+        assert params.materials.wetness_slope_influence == 0.7
 
     def test_terrain_params_with_variation_controls(self):
         """TV4: Terrain params should preserve nested variation settings."""

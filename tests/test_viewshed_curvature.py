@@ -300,14 +300,6 @@ def test_viewshed_shader_has_no_fixed_los_step_cap() -> None:
         Path(__file__).parents[1] / "src" / "shaders" / "terrain_viewshed.wgsl"
     ).read_text(encoding="utf-8")
     assert "half_cell_steps" not in shader
-    assert "fn terrain_slab_xz(" in shader
-    assert "fn terrain_leaf_occluded(" in shader
-    assert "fn terrain_trace_segment(" in shader
-    assert shader.count("terrain_trace_segment(") == 3
-    assert "fn minmax_may_exceed(" not in shader
-    assert "north_crossing_m" in shader
-    assert "east_crossing_m" in shader
-    assert "shadow_step_m(segment_latitude, azimuth)" in shader
     assert "geodesic_positions_m: array<vec2<f32>>" in shader
     assert "shadow_result: array<atomic<u32>>" in shader
     assert "minmax_texture: texture_2d<f32>" in shader

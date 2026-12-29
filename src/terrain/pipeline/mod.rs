@@ -139,13 +139,4 @@ impl TerrainPipeline {
     }
 }
 
-// ---- Tests (no GPU device creation; descriptor sanity only where possible) ----
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn vertex_stride_is_16_bytes() {
-        // Keep this in sync with two vec2<f32> attributes
-        assert_eq!(16, 4 * 4);
-    }
-}
 // T33-END:terrain-pipeline

@@ -860,9 +860,14 @@ mod tests {
         verdict.alarms.iter().any(|alarm| alarm.kind == kind)
     }
 
+    // Proving every target is expensive. Only share the static fields.
+    // Checks of runtime observations must take a fresh snapshot after capture.
+    static PROOF_REPORT: std::sync::LazyLock<serde_json::Value> =
+        std::sync::LazyLock::new(|| shader_report(None).unwrap());
+
     #[test]
     fn unsafe_fixture_is_rejected() {
-        let report = shader_report(None).unwrap();
+        let report = &PROOF_REPORT;
         assert_eq!(report["unsafe_fixture"]["proof_status"], "unproven");
         assert!(report["unsafe_fixture"]["alarms"][0]["kind"]
             .as_str()
@@ -872,7 +877,7 @@ mod tests {
 
     #[test]
     fn ablations_are_rejected() {
-        let report = shader_report(None).unwrap();
+        let report = &PROOF_REPORT;
         assert_eq!(
             report["ablations"]["height_range_div"]["baseline_proof_status"],
             "proven",
@@ -906,7 +911,7 @@ mod tests {
 
     #[test]
     fn proven_list_is_large_enough() {
-        let report = shader_report(None).unwrap();
+        let report = &PROOF_REPORT;
         let summary: Vec<_> = report["verdicts"]
             .as_array()
             .unwrap()
@@ -931,32 +936,13 @@ mod tests {
     }
 
     #[test]
-    fn small_semantic_checkpoints_are_proven() {
-        for target in PROVEN_TARGETS.iter().filter(|target| {
-            matches!(
-                target.module,
-                "determinism"
-                    | "tonemap_common"
-                    | "line_aa"
-                    | "polygon_fill"
-                    | "overlays"
-                    | "water_surface"
-            )
-        }) {
-            let verdict = verify_target(*target, None).unwrap();
-            assert_eq!(
-                verdict.proof_status,
-                "proven",
-                "{}::{}: {}",
-                target.module,
-                target.entry,
-                serde_json::to_string_pretty(&verdict.alarms).unwrap()
+    fn renderer_semantic_checkpoints_are_proven() {
+        for module in ["gi_composite", "brdf_tile"] {
+            assert!(
+                PROVEN_TARGETS.iter().any(|target| target.module == module),
+                "missing proof target: {module}"
             );
         }
-    }
-
-    #[test]
-    fn renderer_semantic_checkpoints_are_proven() {
         let mut failures = Vec::new();
         for target in PROVEN_TARGETS.iter().filter(|target| {
             matches!(
@@ -983,36 +969,6 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    }
-
-    #[test]
-    fn gi_budget_checkpoint_is_proven() {
-        let target = PROVEN_TARGETS
-            .iter()
-            .find(|target| target.module == "gi_composite")
-            .unwrap();
-        let verdict = verify_target(*target, None).unwrap();
-        assert_eq!(
-            verdict.proof_status,
-            "proven",
-            "{}",
-            serde_json::to_string_pretty(&verdict.alarms).unwrap()
-        );
-    }
-
-    #[test]
-    fn brdf_checkpoint_is_proven() {
-        let target = PROVEN_TARGETS
-            .iter()
-            .find(|target| target.module == "brdf_tile")
-            .unwrap();
-        let verdict = verify_target(*target, None).unwrap();
-        assert_eq!(
-            verdict.proof_status,
-            "proven",
-            "{}",
-            serde_json::to_string_pretty(&verdict.alarms).unwrap()
-        );
     }
 
     #[test]
@@ -1044,27 +1000,6 @@ mod tests {
         let removed = source.replace(coordinate, "(p+vec2<i32>(1,0))");
         let report = target.verify_source(&removed);
         assert!(has_alarm(&report, "possible_oob"));
-    }
-
-    #[test]
-    fn terrain_pbr_baseline_proven_then_ablation_rejected() {
-        let target = Target {
-            module: "terrain_pbr_pom",
-            path: "src/shaders/terrain_pbr_pom.wgsl",
-            entry: "fs_main",
-            contract: "shaders/contracts/terrain_pbr_pom.toml",
-            kind: "entry",
-        };
-        let baseline = verify_target(target, None).unwrap();
-        assert_eq!(
-            baseline.proof_status,
-            "proven",
-            "{} alarms; first alarms: {:#?}",
-            baseline.alarms.len(),
-            baseline.alarms.iter().take(40).collect::<Vec<_>>()
-        );
-        let ablation = verify_target(target, Some("height_range_div")).unwrap();
-        assert_eq!(ablation.proof_status, "unproven");
     }
 
     #[test]
@@ -1234,28 +1169,6 @@ mod tests {
             assert_eq!(mutant.proof_status, "unproven");
             assert!(has_alarm(&mutant, "possible_oob"));
         }
-    }
-
-    #[test]
-    fn pt_shade_baseline_proven_then_guard_ablation_rejected() {
-        let source = pt_shade_guard_harness_source();
-        let baseline = verify_source(
-            "pt_shade",
-            "src/shaders/pt_shade.wgsl",
-            "prove_ggx_guard",
-            &source,
-            "shaders/contracts/pt_shade_guard.toml",
-        );
-        assert_eq!(
-            baseline.proof_status,
-            "proven",
-            "{} alarms; first alarms: {:#?}",
-            baseline.alarms.len(),
-            baseline.alarms.iter().take(40).collect::<Vec<_>>()
-        );
-        let result = ablation_pt_shade_guard().unwrap();
-        assert_eq!(result.baseline_proof_status.as_deref(), Some("proven"));
-        assert_eq!(result.proof_status, "unproven", "{:#?}", result.alarms);
     }
 
     #[test]

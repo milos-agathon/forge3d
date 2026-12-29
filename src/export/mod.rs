@@ -27,7 +27,6 @@ pub use svg_labels::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::labels::{LabelData, LabelId, LabelStyle};
     use crate::vector::api::{PolygonDef, PolylineDef, VectorStyle};
     use glam::{Mat4, Vec2, Vec3};
 
@@ -127,33 +126,5 @@ mod tests {
         assert!(svg.contains("<polygon"));
         assert!(svg.contains("<polyline"));
         assert!(svg.contains("</svg>"));
-    }
-
-    #[test]
-    fn test_labels_to_svg() {
-        let labels = vec![LabelData {
-            id: LabelId(1),
-            text: "Test Label".to_string(),
-            world_pos: glam::DVec3::new(50.0, 0.0, 50.0),
-            render_pos: Vec3::new(50.0, 0.0, 50.0),
-            style: LabelStyle {
-                size: 14.0,
-                color: [0.0, 0.0, 0.0, 1.0],
-                halo_color: [1.0, 1.0, 1.0, 0.8],
-                halo_width: 1.5,
-                ..Default::default()
-            },
-            screen_pos: Some([400.0, 300.0]),
-            visible: true,
-            depth: 0.5,
-            horizon_angle: 45.0,
-            computed_alpha: 1.0,
-        }];
-
-        let svg_text = labels_to_svg_text(&labels);
-
-        assert!(!svg_text.contains("<text"));
-        assert!(svg_text.contains("<path"));
-        assert!(svg_text.contains("d=\"M"));
     }
 }

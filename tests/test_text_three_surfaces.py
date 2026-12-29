@@ -95,18 +95,6 @@ def test_python_svg_honors_explicit_font_path_and_rejects_noop_styles(monkeypatc
     assert weight_error.value.diagnostics[0]["reason"] == "unsupported_font_weight"
 
 
-def test_cpu_text_source_has_no_bitmap_or_exception_fallback():
-    source = (ROOT / "python" / "forge3d" / "_map_scene_render.py").read_text(
-        encoding="utf-8"
-    )
-
-    assert "_draw_text_fallback" not in source
-    assert "ImageFont" not in source
-    assert "ImageDraw" not in source
-    assert ".text(" not in source
-    assert "ord(char)" not in source
-
-
 def test_cpu_text_rasterizes_only_the_local_outline_roi(monkeypatch):
     from forge3d import _map_scene_render, text
 
@@ -137,19 +125,6 @@ def test_cpu_text_rasterizes_only_the_local_outline_roi(monkeypatch):
 
     assert len(calls) == 1
     assert calls[0][0] < 32 and calls[0][1] < 32
-
-
-def test_furniture_text_has_no_pillow_or_system_font_route():
-    for name in ("scale_bar.py", "north_arrow.py", "legend.py", "map_plate.py"):
-        source = (ROOT / "python" / "forge3d" / name).read_text(encoding="utf-8")
-        assert "ImageFont" not in source
-        assert "DejaVuSans" not in source
-        assert "Arial" not in source
-        assert "load_default" not in source
-        assert ".text(" not in source
-    for name in ("scale_bar.py", "north_arrow.py", "legend.py"):
-        source = (ROOT / "python" / "forge3d" / name).read_text(encoding="utf-8")
-        assert "PIL" not in source
 
 
 def test_text_layout_has_no_character_count_anchor_or_size_estimates():

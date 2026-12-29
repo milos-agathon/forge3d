@@ -123,14 +123,3 @@ def test_zero_geometry_building_fallback_cannot_be_mistaken_for_success(tmp_path
 
     assert "placeholder_fallback" in codes
     assert _summary(report, "b.empty").support_level == "placeholder/fallback"
-
-
-def test_building_docs_record_scalar_pbr_and_textured_pbr_status():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    workflow = (root / "docs/guides/data_and_scene_workflows.md").read_text(encoding="utf-8")
-
-    assert "scalar PBR" in workflow
-    assert "textured PBR" in workflow
-    assert "unsupported_feature" in workflow

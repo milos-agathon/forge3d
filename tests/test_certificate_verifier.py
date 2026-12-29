@@ -49,12 +49,9 @@ def test_sign_then_verify_roundtrip(tmp_path):
     cert = certificate.sign_certificate(copy.deepcopy(FIXTURE))
     p = tmp_path / "cert.json"
     certificate.write_certificate(cert, p)
-    assert certificate.verify(p, cert["signature"]["pubkey"]) is True
-
-
-def test_verify_accepts_in_memory_certificate_mapping():
-    cert = certificate.sign_certificate(copy.deepcopy(FIXTURE))
-    assert certificate.verify(cert, cert["signature"]["pubkey"]) is True
+    public_key = cert["signature"]["pubkey"]
+    assert certificate.verify(p, public_key) is True
+    assert certificate.verify(cert, public_key) is True
 
 
 def test_committed_certificates_use_pinned_production_key_not_dev_key():
@@ -96,9 +93,11 @@ def test_model_assumption_tamper_fails_verification():
 
 
 def test_payload_bytes_are_deterministic():
-    a = certificate.canonical_payload_bytes(copy.deepcopy(FIXTURE))
-    b = certificate.canonical_payload_bytes(json.loads(json.dumps(FIXTURE)))
-    assert a == b
+    payload = {"z": {"b": 2, "a": 1}, "passes": [{"label": "main", "gpu_ms": 5.0}], "a": 1}
+    reordered = {"a": 1, "passes": payload["passes"], "z": {"a": 1, "b": 2}}
+    expected = b'{"a":1,"passes":[{"label":"main"}],"z":{"a":1,"b":2}}'
+    assert certificate.canonical_payload_bytes(payload) == expected
+    assert certificate.canonical_payload_bytes(reordered) == expected
 
 
 def test_payload_normalizes_negative_zero():

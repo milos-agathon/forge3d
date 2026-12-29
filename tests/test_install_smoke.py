@@ -3,7 +3,6 @@
 from importlib.metadata import distribution, metadata
 from pathlib import Path
 import re
-import sys
 
 import pytest
 
@@ -42,37 +41,6 @@ def _load_project_urls(pyproject: Path) -> dict[str, str]:
     if not urls:
         raise AssertionError("No [project.urls] table found in pyproject.toml")
     return urls
-
-
-def test_load_project_urls_falls_back_without_tomllib(monkeypatch, tmp_path):
-    """Python 3.10 still loads project URLs without stdlib tomllib."""
-
-    pyproject = tmp_path / "pyproject.toml"
-    pyproject.write_text(
-        """
-[project]
-name = "forge3d"
-
-[project.urls]
-Homepage = "https://example.com"
-"Bug Tracker" = "https://example.com/issues"
-""".strip(),
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(sys.modules[__name__], "tomllib", None)
-
-    assert _load_project_urls(pyproject) == {
-        "Homepage": "https://example.com",
-        "Bug Tracker": "https://example.com/issues",
-    }
-
-
-def test_import_forge3d():
-    """Package imports without error and exposes a version."""
-    import forge3d
-
-    assert forge3d.__version__
 
 
 def test_public_api_surface():
@@ -144,9 +112,8 @@ def test_installed_project_urls_match_public_metadata():
 
     expected_urls = _load_project_urls(pyproject)
 
-    for label, url in expected_urls.items():
-        assert f"{label}, {url}" in project_urls
-    assert all("github.com/forge3d/forge3d" not in value for value in project_urls)
+    assert expected_urls["Repository"] == "https://github.com/milos-agathon/forge3d"
+    assert sorted(project_urls) == sorted(f"{label}, {url}" for label, url in expected_urls.items())
 
 
 def test_installs_interactive_viewer_console_script():

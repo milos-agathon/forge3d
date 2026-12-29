@@ -19,6 +19,7 @@ def test_p1_docs_state_local_style_scope_and_no_runtime_parity_claims():
     assert "unsupported_style_field" in workflow
     assert "unsupported_style_layer_type" in workflow
     assert "not full Cesium runtime parity" in workflow
+    assert "python_public_3dtiles_incomplete" in workflow
     assert "not full Mapbox GL parity" in workflow
     assert "underdeveloped" in workflow
 

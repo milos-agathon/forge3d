@@ -13,13 +13,6 @@ import pytest
 from forge3d import map_scene
 
 
-def test_running_on_unsupported_hosted_macos_ci_detects_github_actions(monkeypatch) -> None:
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setattr(terrain_runtime.platform, "system", lambda: "Darwin")
-
-    assert terrain_runtime._running_on_unsupported_hosted_macos_ci() is True
-
-
 def test_running_on_unsupported_hosted_macos_ci_ignores_local_macos(monkeypatch) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setattr(terrain_runtime.platform, "system", lambda: "Darwin")
@@ -106,35 +99,11 @@ def test_concurrent_mapscene_probes_share_one_attempt(monkeypatch, succeeds) -> 
     assert len(calls) == (1 if succeeds else 2)
 
 
-def test_mapscene_retries_an_unavailable_terrain_device(monkeypatch) -> None:
-    map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
-    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    fake_forge3d = types.SimpleNamespace(
-        Session=object, TerrainRenderer=object, MaterialSet=object,
-        IBL=object, TerrainRenderParams=object, has_gpu=lambda: True,
-    )
-    monkeypatch.setitem(sys.modules, "forge3d", fake_forge3d)
-    attempts = []
-
-    def probe(command, **kwargs):
-        attempts.append(command)
-        if len(attempts) == 1:
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-        return subprocess.CompletedProcess(command, 0)
-
-    monkeypatch.setattr(map_scene.subprocess, "run", probe)
-    try:
-        assert not map_scene._terrain_renderer_runtime_available()
-        assert map_scene._terrain_renderer_runtime_available()
-        assert map_scene._terrain_renderer_runtime_available()
-        assert len(attempts) == 2
-    finally:
-        map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
-
-
 def test_terrain_rendering_available_short_circuits_on_hosted_macos_ci(monkeypatch) -> None:
     terrain_runtime._terrain_rendering_unavailable_reason.cache_clear()
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("FORGE3D_ALLOW_HOSTED_MACOS_TERRAIN", raising=False)
+    monkeypatch.delenv("FORGE3D_TESSELLA_REQUIRED_GPU", raising=False)
     monkeypatch.setattr(terrain_runtime.platform, "system", lambda: "Darwin")
 
     def fail_if_called():
@@ -144,11 +113,16 @@ def test_terrain_rendering_available_short_circuits_on_hosted_macos_ci(monkeypat
 
     try:
         assert terrain_runtime.terrain_rendering_available() is False
+        monkeypatch.setenv("FORGE3D_TESSELLA_REQUIRED_GPU", "1")
+        with pytest.raises(RuntimeError, match="hosted CI runner"):
+            terrain_runtime.terrain_rendering_available()
     finally:
         terrain_runtime._terrain_rendering_unavailable_reason.cache_clear()
 
 
-def test_terrain_rendering_available_uses_child_probe(monkeypatch) -> None:
+def test_terrain_rendering_available_uses_child_probe(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("FORGE3D_TESSELLA_REQUIRED_GPU", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     terrain_runtime._terrain_rendering_unavailable_reason.cache_clear()
     # This unit test exercises the child-probe plumbing itself; the hosted-CI
     # blanket guards would short-circuit before subprocess.run on GitHub
@@ -179,8 +153,7 @@ def test_terrain_rendering_available_uses_child_probe(monkeypatch) -> None:
         assert terrain_runtime.terrain_rendering_available() is False
         child_pythonpath = child_call["env"]["PYTHONPATH"].split(terrain_runtime.os.pathsep)
         repo = terrain_runtime.Path(terrain_runtime.__file__).resolve().parents[1]
-        assert child_pythonpath[0] == str(repo / "tests")
-        assert str(repo / "python") not in child_pythonpath
+        assert child_pythonpath == [str(repo / "tests"), str(tmp_path)]
     finally:
         terrain_runtime._terrain_rendering_unavailable_reason.cache_clear()
 

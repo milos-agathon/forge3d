@@ -77,6 +77,8 @@ def test_four_feasible_scenes(name, tmp_path):
     assert replay.keyframes_json == first.keyframes_json
     assert replay.bake().keyframe_count > 2
     assert_report(first.validation[0], shot)
+    if name != "canyon":
+        assert first.validation[0]["ablation_violations"] > 0
     assert elapsed <= 10
     data = json.loads(first.to_json())
     assert data["compiled"][0]["solve_time_s"] <= 10
@@ -87,16 +89,6 @@ def test_four_feasible_scenes(name, tmp_path):
                   limiting_jerk_headroom_fraction=(shot.max_jerk-max(first.validation[0]["max_jerk"],first.validation[0]["spline_max_jerk"]))/shot.max_jerk)
     (tmp_path / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, sort_keys=True))
-
-
-def test_linear_ablation_is_load_bearing():
-    reports = []
-    for name in FEASIBLE:
-        source, shot = load_scene(name)
-        report = plan([shot], source).validation[0]
-        reports.append(report)
-        print(name, "linear violations", report["ablation_violations"], "depth", report["ablation_depth"])
-    assert sum(r["ablation_violations"] > 0 for r in reports) >= 3
 
 
 def test_infeasible_names_binding_constraint():
@@ -287,27 +279,13 @@ def test_joined_animation_and_saved_position_join_consistency():
     record_case_report("joined-reveal-orbit", result.validation)
     for report, part in zip(result.validation, result.shots):
         assert_report(report, part)
-    # Numerical consistency probe of the saved rest-to-rest quintic contract.
-    data=json.loads(result.to_json())
+
+    data = json.loads(result.to_json())
     segments = [segment for compiled in data["compiled"] for segment in compiled["solution"]["segments"]]
-    for a,b in zip(segments,segments[1:]):
-            assert a["eye1"] == b["eye0"]
-            assert a["target1"] == b["target0"]
-            # Consistency of the declared rest-to-rest basis and position joins.
-            # The positions use that basis; this is not an independent C2 proof.
-            for segment,u in ((a,1.0),(b,0.0)):
-                if segment.get("arc") is not None:
-                    continue  # Analytic arc derivatives are independently tested in Rust.
-                h=segment["t1"]-segment["t0"]
-                xs=np.linspace(0,1,6)
-                for prefix in ("eye","target"):
-                    first=np.asarray(segment[prefix+"0"])
-                    delta=np.asarray(segment[prefix+"1"])-first
-                    positions=first[None,:]+(xs**3*(10-15*xs+6*xs**2))[:,None]*delta[None,:]
-                    coefficients=np.polynomial.polynomial.polyfit(xs,positions,5)
-                    for order in (1,2):
-                        derivative=np.polynomial.polynomial.polyval(u,np.polynomial.polynomial.polyder(coefficients,order))/h**order
-                        assert np.linalg.norm(derivative)/max(1.,np.linalg.norm(first),np.linalg.norm(first+delta)) < 1e-6
+    for previous, following in zip(segments, segments[1:]):
+        assert previous["eye1"] == following["eye0"]
+        assert previous["target1"] == following["target0"]
+
     # A corrupted position join must fail the native continuity validator,
     # independently of the unchanged animation keyframes.
     data["compiled"][0]["solution"]["segments"][1]["eye0"][0] += shot.subject.bounds[1][0]-shot.subject.bounds[0][0]

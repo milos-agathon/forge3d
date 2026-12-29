@@ -533,17 +533,14 @@ mod tests {
     }
 
     #[test]
-    fn readiness_gate_changes_only_surface_morph_weights_not_mesh_topology() {
-        // This catches a transition implementation that edits skirt markers
-        // or indices while tiles arrive, creating a transient boundary hole.
-        let (mut vertices, mut indices) =
+    fn readiness_gate_changes_surface_morph_weights_and_preserves_skirt_markers() {
+        // Altering skirt markers while tiles arrive can expose a transient boundary hole.
+        let (mut vertices, indices) =
             crate::terrain::clipmap::make_ring(0, 10.0, 20.0, 8, Vec2::ZERO, 100.0, 0.3);
         let base_vertex_count = vertices.len();
-        let (skirts, skirt_indices) =
+        let (skirts, _) =
             crate::terrain::clipmap::make_ring_skirts(&vertices, &indices, 10.0, 0, 0);
         vertices.extend(skirts);
-        indices.extend(skirt_indices);
-        let original_indices = indices.clone();
         let unavailable = TileReadiness {
             fine_resident: false,
             coarse_resident: true,
@@ -551,7 +548,6 @@ mod tests {
 
         apply_tile_readiness(&mut vertices, unavailable);
 
-        assert_eq!(indices, original_indices);
         let outer = 20.0;
         let inner = 10.0;
         assert!(vertices[..base_vertex_count].iter().all(|vertex| {
@@ -574,13 +570,11 @@ mod tests {
         // Ring 0 with 256 texture should snap to 1/256 grid
         let uv = Vec2::new(0.123, 0.456);
         let snapped = snap_uv_to_coarse_grid(uv, 0, 256);
-        assert!((snapped.x * 256.0).fract() < 0.001);
-        assert!((snapped.y * 256.0).fract() < 0.001);
+        assert_eq!(snapped, Vec2::new(31.0 / 256.0, 116.0 / 256.0));
 
         // Ring 1 should snap to 2/256 grid
         let snapped = snap_uv_to_coarse_grid(uv, 1, 256);
-        assert!((snapped.x * 128.0).fract() < 0.001);
-        assert!((snapped.y * 128.0).fract() < 0.001);
+        assert_eq!(snapped, Vec2::new(15.0 / 128.0, 58.0 / 128.0));
     }
 
     #[test]

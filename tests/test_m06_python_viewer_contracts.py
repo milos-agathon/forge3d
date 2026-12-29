@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import math
 import os
 from pathlib import Path
@@ -15,7 +14,6 @@ from forge3d.viewer import ViewerHandle
 from tests import test_m06_full_geospatial_viewer as m06_viewer
 from tests import test_terrain_viewer_pbr as terrain_viewer
 from tests import test_vector_overlay_rendering as vector_viewer
-from tests.test_terrain_viewer_pbr import _drain_viewer_stdout
 
 
 VIEWER_BINARY_HELPERS = (
@@ -85,17 +83,12 @@ def test_required_viewer_binary_falls_back_only_when_override_is_unset(
     assert helper() == binary
 
 
-def test_post_ready_viewer_output_is_drained_with_stable_prefix(capsys):
-    _drain_viewer_stdout(io.StringIO("first line\nsecond line\n"))
-    assert capsys.readouterr().out == (
-        "[forge3d-viewer] first line\n[forge3d-viewer] second line\n"
-    )
-
-
 def test_authoritative_aliases_are_exported_from_package_and_viewer_module():
-    assert forge3d.WorldPosition is not None
-    assert forge3d.VectorOverlayVertex is not None
-    assert forge3d.NormalizedExtent is not None
+    from forge3d import viewer
+
+    assert forge3d.WorldPosition is viewer.WorldPosition
+    assert forge3d.VectorOverlayVertex is viewer.VectorOverlayVertex
+    assert forge3d.NormalizedExtent is viewer.NormalizedExtent
 
 
 def test_vector_helper_preserves_earth_scale_submillimetre_xyz_and_large_u32_id():

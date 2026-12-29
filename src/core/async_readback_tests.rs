@@ -18,19 +18,12 @@ fn upload_fixture(
     )
 }
 
-#[tokio::test]
-async fn test_async_readback_config() {
+#[test]
+fn test_async_readback_config() {
     let config = AsyncReadbackConfig::default();
     assert!(config.double_buffered);
     assert!(config.pre_allocate);
     assert_eq!(config.max_pending_ops, 4);
-}
-
-#[test]
-fn test_copy_alignment() {
-    assert_eq!(align_copy_bpr(100), 256);
-    assert_eq!(align_copy_bpr(256), 256);
-    assert_eq!(align_copy_bpr(300), 512);
 }
 
 #[test]

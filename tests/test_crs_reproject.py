@@ -4,7 +4,6 @@
 Tests for the forge3d.crs module which provides coordinate reprojection.
 
 Covers:
-- proj_available() detection
 - transform_coords() for coordinate arrays
 - crs_to_epsg() parsing
 - Edge cases (empty arrays, same CRS, invalid CRS)
@@ -20,34 +19,26 @@ from forge3d.crs import (
 )
 
 
-class TestProjAvailable:
-    """Tests for proj_available() function."""
-
-    def test_returns_bool(self):
-        """proj_available returns a boolean."""
-        result = proj_available()
-        assert isinstance(result, bool)
-
-
 class TestCrsToEpsg:
     """Tests for crs_to_epsg() function."""
 
-    def test_epsg_4326(self):
-        """Parse EPSG:4326 (WGS84)."""
-        assert crs_to_epsg("EPSG:4326") == 4326
+    @pytest.mark.parametrize(("crs", "code"), [
+        ("EPSG:4326", 4326),
+        ("EPSG:32654", 32654),
+        ("epsg:4326", 4326),
+    ])
+    def test_epsg_4326(self, crs, code):
+        assert crs_to_epsg(crs) == code
 
-    def test_epsg_32654(self):
-        """Parse EPSG:32654 (UTM zone 54N)."""
-        assert crs_to_epsg("EPSG:32654") == 32654
+    def test_invalid_format(self, monkeypatch):
+        from forge3d import crs
 
-    def test_lowercase_epsg(self):
-        """Parse lowercase epsg prefix."""
-        assert crs_to_epsg("epsg:4326") == 4326
+        with monkeypatch.context() as absent:
+            absent.setattr(crs, "HAS_PYPROJ", False)
+            assert crs_to_epsg("WGS84") is None
 
-    def test_invalid_format(self):
-        """Non-EPSG aliases are backend-dependent: either unresolved or canonical EPSG."""
-        epsg = crs_to_epsg("WGS84")
-        assert epsg in (None, 4326)
+        if crs.HAS_PYPROJ:
+            assert crs_to_epsg("WGS84") == 4326
 
     def test_invalid_number(self):
         """EPSG with non-numeric code returns None."""
@@ -63,13 +54,14 @@ class TestTransformCoords:
         result = transform_coords(coords, "EPSG:4326", "EPSG:32654")
         assert result.shape == (0, 2)
 
-    def test_same_crs_returns_copy(self):
-        """Same source and target CRS returns a copy."""
-        coords = np.array([[138.73, 35.36], [138.74, 35.37]])
+    @pytest.mark.parametrize("convert", [np.asarray, np.float32, list], ids=["float64", "float32", "list"])
+    def test_same_crs_returns_copy(self, convert):
+        coords = convert([[138.73, 35.36], [138.74, 35.37]])
         result = transform_coords(coords, "EPSG:4326", "EPSG:4326")
-        np.testing.assert_array_equal(result, coords)
-        # Must be a copy, not the same object
-        assert result is not coords
+        np.testing.assert_array_equal(result, np.asarray(coords, dtype=np.float64))
+        assert result.dtype == np.float64
+        if isinstance(coords, np.ndarray):
+            assert not np.shares_memory(result, coords)
 
     def test_invalid_shape_raises(self):
         """Invalid coordinate shape raises ValueError."""
@@ -92,57 +84,25 @@ class TestTransformCoords:
     @pytest.mark.skipif(not proj_available(), reason="proj/pyproj not available")
     def test_roundtrip(self):
         """WGS84 -> UTM -> WGS84 roundtrip preserves coordinates."""
-        original = np.array([[138.7274, 35.3606], [138.73, 35.37]])
+        original = np.array([[138.70, 35.35], [138.72, 35.36], [138.74, 35.37], [138.76, 35.38]])
         utm = transform_coords(original, "EPSG:4326", "EPSG:32654")
+        assert utm.shape == original.shape
+        assert np.std(utm[:, 0]) < 10_000
+        assert np.all(np.diff(utm[:, 1]) > 0)
         back = transform_coords(utm, "EPSG:32654", "EPSG:4326")
 
         np.testing.assert_allclose(back, original, rtol=1e-5, atol=1e-6)
 
-    @pytest.mark.skipif(not proj_available(), reason="proj/pyproj not available")
-    def test_multiple_points(self):
-        """Transform multiple points at once."""
-        coords = np.array([
-            [138.70, 35.35],
-            [138.72, 35.36],
-            [138.74, 35.37],
-            [138.76, 35.38],
-        ])
-        result = transform_coords(coords, "EPSG:4326", "EPSG:32654")
-        assert result.shape == (4, 2)
-        # All X values should be similar (same longitude range)
-        assert np.std(result[:, 0]) < 10_000  # Within 10km
-        # Y values should increase with latitude
-        assert all(result[i, 1] < result[i + 1, 1] for i in range(3))
+    def test_no_backend_raises(self, monkeypatch):
+        from forge3d import crs
 
-    def test_no_backend_raises(self):
-        """If no backend available and different CRS, should raise or return original."""
-        # This test documents behavior when neither pyproj nor native proj is available
-        # The actual behavior depends on the environment
-        coords = np.array([[138.73, 35.36]])
-        try:
-            result = transform_coords(coords, "EPSG:4326", "EPSG:32654")
-            # If it succeeds, a backend was available
-            assert result.shape == coords.shape
-        except RuntimeError as e:
-            # Expected if no backend is available
-            assert "backend" in str(e).lower()
+        monkeypatch.setattr(crs, "get_native_module", lambda: None)
+        with pytest.raises(ImportError, match="_forge3d"):
+            transform_coords([[138.73, 35.36]], "EPSG:4326", "EPSG:32654")
 
 
 class TestEdgeCases:
     """Edge case tests for CRS module."""
-
-    def test_float32_input(self):
-        """Float32 input is handled correctly."""
-        coords = np.array([[138.73, 35.36]], dtype=np.float32)
-        result = transform_coords(coords, "EPSG:4326", "EPSG:4326")
-        assert result.dtype == np.float64  # Output is always float64
-
-    def test_list_input(self):
-        """List input is converted to array."""
-        coords = [[138.73, 35.36], [138.74, 35.37]]
-        result = transform_coords(coords, "EPSG:4326", "EPSG:4326")
-        assert isinstance(result, np.ndarray)
-        assert result.shape == (2, 2)
 
     @pytest.mark.skipif(not proj_available(), reason="proj/pyproj not available")
     def test_large_batch(self):

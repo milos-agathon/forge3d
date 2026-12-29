@@ -100,16 +100,3 @@ def test_typography_multiline_and_callout_layout_metadata_is_explicit():
         "label_anchor": [108.0, 46.0, 12.0],
         "offset": [8.0, -4.0],
     }
-
-
-def test_docs_record_live_complex_script_shaping_contract():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    workflow = (root / "docs/guides/data_and_scene_workflows.md").read_text(encoding="utf-8")
-    api_reference = (root / "docs/api/api_reference.rst").read_text(encoding="utf-8")
-
-    assert "Complex-script shaping uses the native LITTERA" in workflow
-    assert "positioned-outline" in workflow
-    assert "FontAtlas.default_latin" in api_reference
-    assert "TypographySettings" in api_reference

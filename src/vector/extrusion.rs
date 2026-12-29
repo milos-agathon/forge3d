@@ -269,17 +269,19 @@ mod tests {
             Vec2::new(1.0, 1.0),
             Vec2::new(-1.0, 1.0),
         ];
-        let (_, _, normals, _) = extrude_polygon(&polygon, 2.0);
+        let (positions, _, normals, _) = extrude_polygon(&polygon, 2.0);
+        let wall_vertex_count = polygon.len() * 4;
+        assert_eq!(positions.len(), normals.len());
+        assert!(normals.len() > wall_vertex_count);
 
-        // Bottom face normals first half, side normals at the end
-        let side_normals = &normals[polygon.len() * 2..];
-        for chunk in side_normals.chunks_exact(4) {
-            let n = chunk[0];
-            assert!(n.y.abs() < 1e-4);
-            let len = n.length();
-            if len > 0.0 {
-                assert!((len - 1.0).abs() < 1e-4);
-            }
+        let wall_start = normals.len() - wall_vertex_count;
+        for (wall, wall_normals) in positions[wall_start..]
+            .chunks_exact(4)
+            .zip(normals[wall_start..].chunks_exact(4))
+        {
+            let midpoint = (wall[0] + wall[1]) * 0.5;
+            let expected = Vec3::new(midpoint.x, 0.0, midpoint.z);
+            assert!(wall_normals.iter().all(|normal| (*normal - expected).length() < 1e-4));
         }
     }
 

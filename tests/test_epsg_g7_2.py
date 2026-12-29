@@ -86,8 +86,9 @@ def test_explicit_projection_definitions_reach_shipped_dispatcher(definition, po
 def test_web_mercator_method_code_reaches_shipped_dispatcher_without_ellipsoid():
     forward = gis.create_crs_transformer(4326, {"method": 1024})
     inverse = gis.create_crs_transformer({"method": "1024"}, 4326)
-    projected = forward.transform_point(12.0, 45.0)
-    assert inverse.transform_point(1335833.8895192828, 5621521.486192066) == pytest.approx((12.0, 45.0), abs=9e-9)
+    expected = (1_335_833.8895192828, 5_621_521.486192066)
+    assert forward.transform_point(12.0, 45.0) == pytest.approx(expected, abs=1e-3, rel=0)
+    assert inverse.transform_point(*expected) == pytest.approx((12.0, 45.0), abs=9e-9, rel=0)
 
 
 def test_geocentric_method_reaches_shipped_three_dimensional_dispatcher():
@@ -98,15 +99,11 @@ def test_geocentric_method_reaches_shipped_three_dimensional_dispatcher():
     assert inverse.transform_point3(*ecef) == pytest.approx(geographic, abs=1e-9)
 
 
-@pytest.mark.skipif(
-    pytest.importorskip("pyproj", reason="pyproj differential oracle unavailable") is None,
-    reason="pyproj unavailable",
-)
 def test_differential_oracle_against_pyproj_to_1mm():
     # Local differential oracle (not required in CI): forge3d's pure-Rust UTM
     # and Web Mercator vs PROJ, 1 mm over a spread of points.
     import numpy as np
-    import pyproj
+    pyproj = pytest.importorskip("pyproj", reason="pyproj differential oracle unavailable")
 
     rng = np.random.default_rng(42)
     lon = rng.uniform(0.05, 5.95, 500)  # UTM zone 31 span

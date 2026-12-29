@@ -269,12 +269,14 @@ mod tests {
     fn mode6_anchor_uses_fixup_bit() {
         let mut pixels = [[0, 0, 0, 255]; 16];
         pixels[0] = [255, 255, 255, 255];
-        let block = encode_block(&pixels);
-        let mut reader = BitReader {
-            bits: u128::from_le_bytes(block),
-            position: 65,
-        };
-        assert!(reader.read(3) < 8);
-        decode_block(&block).unwrap();
+        let decoded = decode_block(&encode_block(&pixels)).unwrap();
+        for (index, (actual, expected)) in decoded.iter().zip(pixels.iter()).enumerate() {
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!(
+                    actual.abs_diff(*expected) <= 1,
+                    "texel {index}: {actual} differs from {expected}"
+                );
+            }
+        }
     }
 }

@@ -48,13 +48,14 @@ fn donut() -> MultiPolygon {
 fn overlapping_square_operations_are_valid_and_deterministic() {
     let left = square(0.0, 0.0, 2.0, 2.0);
     let right = square(1.0, 1.0, 3.0, 3.0);
-    for operation in [
-        BooleanOp::Union,
-        BooleanOp::Intersection,
-        BooleanOp::Difference,
-        BooleanOp::SymmetricDifference,
+    for (operation, expected_area) in [
+        (BooleanOp::Union, 7.0),
+        (BooleanOp::Intersection, 1.0),
+        (BooleanOp::Difference, 3.0),
+        (BooleanOp::SymmetricDifference, 6.0),
     ] {
         let first = overlay(&left, &right, operation).unwrap();
+        assert_eq!(polygonal_area(&first.geometry), expected_area, "{operation:?}");
         let second = overlay(&left, &right, operation).unwrap();
         assert_eq!(first, second);
         assert!(is_valid_polygonal(&first.geometry).valid);

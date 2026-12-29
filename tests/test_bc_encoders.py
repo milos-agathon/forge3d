@@ -80,15 +80,10 @@ def test_bc7_mode6_clears_the_fidelity_gate_on_a_demanding_albedo():
         },
     )
 
-
-def test_bc7_smooth_baseline_is_easier_than_the_gate_fixture():
-    """Locks the claim that the gate fixture is the harder of the two, so a
-    future edit cannot quietly swap the gate back to best-case content."""
     smooth_encoded, smooth_ssim, smooth_delta = _bc7_roundtrip(smooth_albedo())
-    _, hard_ssim, hard_delta = _bc7_roundtrip(hard_albedo())
 
-    assert smooth_ssim > hard_ssim
-    assert float(smooth_delta.mean()) < float(hard_delta.mean())
+    assert smooth_ssim > measured_ssim
+    assert float(smooth_delta.mean()) < float(delta.mean())
     assert smooth_ssim >= BC7_SSIM_GATE
     record_tessella_result(
         "bc7_fidelity_smooth_baseline",
@@ -128,16 +123,11 @@ def test_bc5_normal_angular_error_clears_gate_on_steep_normals():
         },
     )
 
+    flat = flat_normals()
+    _, flat_encoded, flat_angular = _bc5_roundtrip(flat)
 
-def test_bc5_flat_baseline_is_easier_than_the_gate_fixture():
-    _, _, steep_angular = _bc5_roundtrip(steep_normals())
-    _, flat_encoded, flat_angular = _bc5_roundtrip(flat_normals())
-
-    assert float(flat_angular.mean()) < float(steep_angular.mean())
-    assert (
-        normal_tilt_degrees(flat_normals()).max()
-        < normal_tilt_degrees(steep_normals()).max()
-    )
+    assert float(flat_angular.mean()) < float(angular.mean())
+    assert normal_tilt_degrees(flat).max() < tilt.max()
     record_tessella_result(
         "bc5_fidelity_flat_baseline",
         {

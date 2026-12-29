@@ -1296,17 +1296,21 @@ mod tests {
         )
         .unwrap();
         let region = mesh.center_bounds;
-        let mut expected = mesh.indices
-            [region.index_start as usize..(region.index_start + region.index_count) as usize]
-            .to_vec();
+        let triangles = |indices: &[u32]| {
+            assert_eq!(indices.len() % 3, 0);
+            indices
+                .chunks_exact(3)
+                .map(|triangle| [triangle[0], triangle[1], triangle[2]])
+                .collect::<Vec<_>>()
+        };
+        let mut expected = triangles(&mesh.indices
+            [region.index_start as usize..(region.index_start + region.index_count) as usize]);
         let chunks = partition_region_indices(&mut mesh, region);
         let mut actual = chunks
             .iter()
             .flat_map(|chunk| {
-                mesh.indices
-                    [chunk.index_start as usize..(chunk.index_start + chunk.index_count) as usize]
-                    .iter()
-                    .copied()
+                triangles(&mesh.indices
+                    [chunk.index_start as usize..(chunk.index_start + chunk.index_count) as usize])
             })
             .collect::<Vec<_>>();
         expected.sort_unstable();

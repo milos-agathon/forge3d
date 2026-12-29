@@ -226,6 +226,7 @@ mod tests {
             .filter_map(|line| line.split("d=\"").nth(1)?.split('"').next())
             .collect();
         assert_eq!(paths.len(), 2);
+        assert!(paths[0].starts_with('M'));
         assert_eq!(paths[0], paths[1]);
     }
 

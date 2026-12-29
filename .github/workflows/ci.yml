@@ -163,6 +163,7 @@ jobs:
     env:
       # Keep debug assertions and overflow checks. Neither lane consumes symbols.
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -170,23 +171,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.lane }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install system and lane dependencies
         shell: bash
         env:
           LANE: ${{ matrix.lane }}
+          TOOLCHAIN: '1.97.1'
         run: |
-          # apt and the virtual environment write to separate locations.
-          # The foreground commands and the final wait must both succeed.
+          # Install into separate locations in parallel. Select Rust before
+          # restoring its cache so the key reflects the compiler in use.
           (sudo apt-get update && sudo apt-get install -y libvulkan-dev pkg-config) &
           apt_pid=$!
+          components=()
+          if [[ "$LANE" == "rust" ]]; then
+            components=(--component clippy --component rustfmt)
+          fi
+          (
+            rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update "${components[@]}" || {
+              sleep 5
+              rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update "${components[@]}"
+            }
+          ) &
+          rust_pid=$!
           if [[ "$LANE" == "python" ]]; then
             # Install pip and the test dependencies in one pass. Python
             # compiles modules to bytecode as the tests import them.
@@ -195,6 +200,13 @@ jobs:
             echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           fi
           wait "$apt_pid"
+          wait "$rust_pid"
+          rustup default "$TOOLCHAIN"
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.lane }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Check formatting and routine Rust contracts
         if: matrix.lane == 'rust'
         run: |

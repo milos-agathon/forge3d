@@ -14,6 +14,7 @@ from _cog_http_fixtures import (
     _codes,
     _serve_range,
     _tiled_uint16_fixture,
+    _warning_message,
     _write_tiled_tiff,
 )
 
@@ -53,7 +54,10 @@ def test_read_cog_remote_tiled_window_inside_one_tile_streams_less_than_half(tmp
     assert served["bytes"] < total // 10, (
         f"tiled windowed read transferred {served['bytes']} of {total} bytes"
     )
-    assert "range_read" in _codes(remote)
+    codes = _codes(remote)
+    assert "range_read" in codes
+    assert codes.isdisjoint({"cache_hit", "cache_miss"})
+    assert "HTTP range" in _warning_message(remote, "range_read")
 
 
 def test_read_cog_remote_tiled_window_spans_tile_boundaries(tmp_path: Path):

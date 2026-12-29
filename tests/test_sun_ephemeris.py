@@ -16,58 +16,20 @@ pytest.importorskip("forge3d._forge3d")
 from forge3d import sun_position, sun_position_utc, SunPosition
 
 
-class TestSunPositionBasic:
-    """Basic functionality tests for sun_position."""
-
-    def test_returns_sun_position_type(self):
-        """sun_position should return a SunPosition object."""
-        pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        assert isinstance(pos, SunPosition)
-
-    def test_has_azimuth_and_elevation(self):
-        """SunPosition should have azimuth and elevation attributes."""
-        pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        assert hasattr(pos, "azimuth")
-        assert hasattr(pos, "elevation")
-        assert isinstance(pos.azimuth, float)
-        assert isinstance(pos.elevation, float)
-
-    def test_to_direction_method(self):
-        """SunPosition should have to_direction() method returning 3-tuple."""
-        pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        direction = pos.to_direction()
-        assert isinstance(direction, tuple)
-        assert len(direction) == 3
-
-    def test_is_daytime_method(self):
-        """SunPosition should have is_daytime() method."""
-        pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        assert isinstance(pos.is_daytime(), bool)
-
-    def test_repr(self):
-        """SunPosition should have readable __repr__."""
-        pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        repr_str = repr(pos)
-        assert "SunPosition" in repr_str
-        assert "azimuth" in repr_str
-        assert "elevation" in repr_str
-
-
 class TestSunPositionUtc:
     """Tests for sun_position_utc with component datetime."""
 
     def test_matches_iso_version(self):
-        """sun_position_utc should match sun_position with ISO string."""
         pos_iso = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        pos_utc = sun_position_utc(45.0, -122.0, 2024, 6, 21, 12, 0, 0)
-        
-        assert abs(pos_iso.azimuth - pos_utc.azimuth) < 0.001
-        assert abs(pos_iso.elevation - pos_utc.elevation) < 0.001
+        assert isinstance(pos_iso, SunPosition)
+        assert isinstance(pos_iso.azimuth, float)
+        assert isinstance(pos_iso.elevation, float)
 
-    def test_default_second(self):
-        """sun_position_utc should default second to 0."""
-        pos = sun_position_utc(45.0, -122.0, 2024, 6, 21, 12, 0)
-        assert isinstance(pos, SunPosition)
+        for seconds in ((), (0,)):
+            pos_utc = sun_position_utc(45.0, -122.0, 2024, 6, 21, 12, 0, *seconds)
+            assert isinstance(pos_utc, SunPosition)
+            assert pos_utc.azimuth == pytest.approx(pos_iso.azimuth, abs=0.001)
+            assert pos_utc.elevation == pytest.approx(pos_iso.elevation, abs=0.001)
 
 
 class TestNOAAReferenceValues:
@@ -214,24 +176,17 @@ class TestDirectionVector:
     def test_direction_normalized(self):
         """Direction vector should be approximately normalized."""
         pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        x, y, z = pos.to_direction()
+        direction = pos.to_direction()
+        assert isinstance(direction, tuple)
+        x, y, z = direction
         length = math.sqrt(x*x + y*y + z*z)
         assert abs(length - 1.0) < 0.001, f"Direction vector length should be 1.0, got {length}"
 
-    def test_high_sun_y_positive(self):
-        """High sun (positive elevation) should have positive Y component."""
-        pos = sun_position(45.0, -122.0, "2024-06-21T20:00:00")
-        assert pos.elevation > 0.0
-        x, y, z = pos.to_direction()
-        assert y > 0.0, "High sun should have positive Y (up)"
-
-    def test_below_horizon_y_negative(self):
-        """Sun below horizon should have negative Y component."""
-        # Night time in Portland
-        pos = sun_position(45.0, -122.0, "2024-06-21T06:00:00")  # 11PM PDT
-        if pos.elevation < 0.0:
-            x, y, z = pos.to_direction()
-            assert y < 0.0, "Below-horizon sun should have negative Y"
+    @pytest.mark.parametrize(("hour", "direction_sign"), [(6, -1), (20, 1)])
+    def test_below_horizon_y_negative(self, hour, direction_sign):
+        pos = sun_position(45.0, -122.0, f"2024-06-21T{hour:02}:00:00")
+        assert pos.elevation * direction_sign > 0.0
+        assert pos.to_direction()[1] * direction_sign > 0.0
 
 
 class TestSceneDirectionConvention:
@@ -266,12 +221,6 @@ class TestSceneDirectionConvention:
             assert az % 360.0 == pytest.approx(pos.azimuth % 360.0, abs=1e-3)
             assert el == pytest.approx(pos.elevation, abs=1e-3)
 
-    def test_normalized(self):
-        pos = sun_position(45.0, -122.0, "2024-06-21T12:00:00")
-        x, y, z = pos.to_scene_direction()
-        length = math.sqrt(x * x + y * y + z * z)
-        assert abs(length - 1.0) < 0.001
-
 
 class TestInputValidation:
     """Tests for input validation and error handling."""
@@ -286,16 +235,18 @@ class TestInputValidation:
         with pytest.raises(ValueError):
             sun_position(45.0, -122.0, "2024-06-21")
 
-    def test_latitude_clamped(self):
-        """Extreme latitude should be clamped, not error."""
-        # Should not raise, but clamp to valid range
-        pos = sun_position(100.0, 0.0, "2024-06-21T12:00:00")
-        assert pos is not None
-
-    def test_longitude_clamped(self):
-        """Extreme longitude should be clamped, not error."""
-        pos = sun_position(45.0, 200.0, "2024-06-21T12:00:00")
-        assert pos is not None
+    @pytest.mark.parametrize(("latitude", "longitude", "clamped_latitude", "clamped_longitude"), [
+        (100.0, 0.0, 90.0, 0.0),
+        (-100.0, 0.0, -90.0, 0.0),
+        (45.0, 200.0, 45.0, 180.0),
+        (45.0, -200.0, 45.0, -180.0),
+    ])
+    def test_latitude_clamped(self, latitude, longitude, clamped_latitude, clamped_longitude):
+        timestamp = "2024-06-21T12:00:00"
+        actual = sun_position(latitude, longitude, timestamp)
+        expected = sun_position(clamped_latitude, clamped_longitude, timestamp)
+        assert actual.azimuth == expected.azimuth
+        assert actual.elevation == expected.elevation
 
 
 class TestShadowDirectionChange:
@@ -340,11 +291,7 @@ class TestShadowDirectionChange:
 
 
 class TestSunEphemerisPresetWiring:
-    """P0.3/M2: Test that sun ephemeris preset keys are properly wired.
-    
-    Verifies that sun_lat, sun_lon, sun_datetime preset keys are recognized
-    by the CLI and produce different sun directions than manual azimuth/elevation.
-    """
+    """Check that the demo exposes and loads solar-time settings."""
 
     def test_preset_keys_documented_in_terrain_demo(self):
         """P0.3/M2: Verify sun ephemeris CLI flags exist."""
@@ -362,40 +309,23 @@ class TestSunEphemerisPresetWiring:
         assert "--sun-lon" in help_text, "CLI should document --sun-lon flag"
         assert "--sun-datetime" in help_text, "CLI should document --sun-datetime flag"
 
-    def test_ephemeris_keys_in_preset_param_map(self):
-        """P0.3/M2: Verify sun ephemeris keys are in preset param_map."""
-        # Import the terrain_demo module to check param_map
-        import importlib.util
+    def test_ephemeris_keys_in_preset_param_map(self, tmp_path):
+        import json
+        from argparse import Namespace
         from pathlib import Path
-        
-        spec = importlib.util.spec_from_file_location(
-            "terrain_demo", 
-            Path("examples/terrain_demo.py")
-        )
-        if spec is None or spec.loader is None:
-            pytest.skip("Could not load terrain_demo module")
-        
-        # Read the file content directly to check for param_map keys
-        content = Path("examples/terrain_demo.py").read_text()
-        
-        assert '"sun_lat"' in content or "'sun_lat'" in content, \
-            "sun_lat should be in preset param_map"
-        assert '"sun_lon"' in content or "'sun_lon'" in content, \
-            "sun_lon should be in preset param_map"
-        assert '"sun_datetime"' in content or "'sun_datetime'" in content, \
-            "sun_datetime should be in preset param_map"
 
-    def test_ephemeris_changes_sun_direction(self):
-        """P0.3/M2: Ephemeris calculation should produce different sun positions."""
-        # Portland morning vs afternoon should give very different azimuths
-        morning = sun_position(45.52, -122.68, "2024-06-21T14:00:00")  # 7AM PDT
-        afternoon = sun_position(45.52, -122.68, "2024-06-21T22:00:00")  # 3PM PDT
-        
-        # Direction vectors should be substantially different
-        d1 = morning.to_direction()
-        d2 = afternoon.to_direction()
-        
-        diff = math.sqrt(sum((a - b) ** 2 for a, b in zip(d1, d2)))
-        assert diff > 0.5, (
-            f"Morning and afternoon sun directions should differ by >0.5, got {diff:.3f}"
-        )
+        from test_terrain_demo_cli_smoke import _load_module_by_path
+
+        example = Path(__file__).resolve().parents[1] / "examples" / "terrain_demo.py"
+        demo = _load_module_by_path(example)
+        values = {"sun_lat": 45.0, "sun_lon": -122.0, "sun_datetime": "2024-06-21T20:00:00"}
+        preset = tmp_path / "solar.json"
+        preset.write_text(json.dumps({"cli_params": values}), encoding="utf-8")
+
+        args = Namespace()
+        demo._apply_json_preset(args, preset)
+        assert vars(args) == values
+
+        args.sun_lat = 60.0
+        demo._apply_json_preset(args, preset, cli_explicit={"sun_lat"})
+        assert vars(args) == {**values, "sun_lat": 60.0}

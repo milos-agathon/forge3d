@@ -298,9 +298,9 @@ mod tests {
             100,
             &SvgExportConfig::default(),
         );
-        assert!(svg.contains("<?xml version"));
-        assert!(svg.contains("<svg"));
-        assert!(svg.contains("</svg>"));
+        assert!(svg.contains("viewBox=\"0 0 100 100\""));
+        assert!(!svg.contains("<polygon"));
+        assert!(!svg.contains("<polyline"));
     }
 
     #[test]

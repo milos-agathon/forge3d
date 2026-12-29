@@ -235,37 +235,19 @@ mod tests {
 
     #[test]
     fn test_build_mip_chain_small() {
-        // Create a simple 2x2 RGBA image (red, green, blue, white)
-        let data = vec![
-            1.0, 0.0, 0.0, 1.0, // red
-            0.0, 1.0, 0.0, 1.0, // green
-            0.0, 0.0, 1.0, 1.0, // blue
-            1.0, 1.0, 1.0, 1.0, // white
+        let data = [
+            1.0, 0.0, 0.0, 0.25,
+            0.0, 0.5, 0.0, 0.50,
+            0.0, 0.0, 0.25, 0.75,
+            1.0, 0.0, 0.0, 1.0,
         ];
-
         let levels = build_mip_chain_rgba32f_default(&data, 2, 2).unwrap();
-        assert_eq!(levels.len(), 2); // 2x2 -> 1x1
 
-        // Check base level
-        assert_eq!(levels[0].width, 2);
-        assert_eq!(levels[0].height, 2);
-        assert_eq!(levels[0].data.len(), 16); // 2*2*4
-
-        // Check 1x1 level
-        assert_eq!(levels[1].width, 1);
-        assert_eq!(levels[1].height, 1);
-        assert_eq!(levels[1].data.len(), 4); // 1*1*4
-
-        // The 1x1 level should be the average of all pixels
-        let avg_r = (1.0 + 0.0 + 0.0 + 1.0) / 4.0;
-        let avg_g = (0.0 + 1.0 + 0.0 + 1.0) / 4.0;
-        let avg_b = (0.0 + 0.0 + 1.0 + 1.0) / 4.0;
-        let avg_a = 1.0; // All alpha values are 1.0
-
-        assert!((levels[1].data[0] - avg_r).abs() < 1e-6);
-        assert!((levels[1].data[1] - avg_g).abs() < 1e-6);
-        assert!((levels[1].data[2] - avg_b).abs() < 1e-6);
-        assert!((levels[1].data[3] - avg_a).abs() < 1e-6);
+        assert_eq!(levels.len(), 2);
+        assert_eq!((levels[0].width, levels[0].height), (2, 2));
+        assert_eq!(levels[0].data, data);
+        assert_eq!((levels[1].width, levels[1].height), (1, 1));
+        assert_eq!(levels[1].data, [0.5, 0.125, 0.0625, 0.625]);
     }
 
     #[test]

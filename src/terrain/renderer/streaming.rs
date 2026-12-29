@@ -1651,7 +1651,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reserved, layout.required_bytes);
-        assert!(layout.required_bytes <= reserved);
     }
 
     #[test]

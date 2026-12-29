@@ -73,61 +73,6 @@ class TestBounds:
 class TestVectorScene:
     """Test VectorScene class."""
 
-    def test_empty_scene(self):
-        """Test empty scene."""
-        scene = VectorScene()
-        assert len(scene.polygons) == 0
-        assert len(scene.polylines) == 0
-        assert len(scene.labels) == 0
-
-    def test_add_polygon(self):
-        """Test adding a polygon."""
-        scene = VectorScene()
-        scene.add_polygon(
-            exterior=[(0, 0), (100, 0), (50, 100)],
-            fill_color=(1, 0, 0, 1),
-            stroke_color=(0, 0, 0, 1),
-            stroke_width=2.0,
-        )
-        assert len(scene.polygons) == 1
-        assert scene.polygons[0].style.fill_color == (1, 0, 0, 1)
-        assert scene.polygons[0].style.stroke_width == 2.0
-
-    def test_add_polygon_with_holes(self):
-        """Test adding a polygon with holes."""
-        scene = VectorScene()
-        scene.add_polygon(
-            exterior=[(0, 0), (100, 0), (100, 100), (0, 100)],
-            holes=[[(25, 25), (75, 25), (75, 75), (25, 75)]],
-        )
-        assert len(scene.polygons) == 1
-        assert len(scene.polygons[0].holes) == 1
-
-    def test_add_polyline(self):
-        """Test adding a polyline."""
-        scene = VectorScene()
-        scene.add_polyline(
-            path=[(0, 0), (50, 50), (100, 0)],
-            stroke_color=(0, 0, 1, 1),
-            stroke_width=1.5,
-        )
-        assert len(scene.polylines) == 1
-        assert scene.polylines[0].style.stroke_color == (0, 0, 1, 1)
-
-    def test_add_label(self):
-        """Test adding a label."""
-        scene = VectorScene()
-        scene.add_label(
-            text="Test Label",
-            position=(50, 50),
-            font_size=14,
-            color=(0, 0, 0, 1),
-            halo_width=2.0,
-        )
-        assert len(scene.labels) == 1
-        assert scene.labels[0].text == "Test Label"
-        assert scene.labels[0].style.halo_width == 2.0
-
     def test_compute_bounds(self):
         """Test bounds computation."""
         scene = VectorScene()
@@ -143,10 +88,12 @@ class TestVectorScene:
     def test_clear(self):
         """Test clearing scene."""
         scene = VectorScene()
+        assert not scene.polygons and not scene.polylines and not scene.labels
         scene.add_polygon(exterior=[(0, 0), (1, 0), (0, 1)])
         scene.add_polyline(path=[(0, 0), (1, 1)])
         scene.add_label(text="Test", position=(0.5, 0.5))
 
+        assert len(scene.polygons) == len(scene.polylines) == len(scene.labels) == 1
         scene.clear()
         assert len(scene.polygons) == 0
         assert len(scene.polylines) == 0
@@ -159,7 +106,9 @@ class TestSvgGeneration:
     def test_empty_svg(self):
         """Test SVG from empty scene."""
         scene = VectorScene()
-        svg = generate_svg(scene)
+        assert scene.compute_bounds() == Bounds(0, 0, 100, 100)
+        svg = generate_svg(scene, width=640, height=480)
+        assert ET.fromstring(svg).attrib["viewBox"] == "0 0 640 480"
 
         assert '<?xml version="1.0"' in svg
         assert '<svg' in svg
@@ -172,11 +121,19 @@ class TestSvgGeneration:
         scene.add_polygon(
             exterior=[(10, 10), (90, 10), (50, 90)],
             fill_color=(1, 0, 0, 1),
+            stroke_color=(0, 0, 0, 1),
+            stroke_width=2.0,
         )
 
+        assert len(scene.polygons) == 1
+        assert scene.polygons[0].style.fill_color == (1, 0, 0, 1)
+        assert scene.polygons[0].style.stroke_width == 2.0
         svg = generate_svg(scene, width=100, height=100)
-        assert '<polygon' in svg
-        assert 'fill="#ff0000"' in svg
+        polygon = ET.fromstring(svg).find("{http://www.w3.org/2000/svg}polygon")
+        assert polygon is not None
+        assert polygon.attrib["fill"] == "#ff0000"
+        assert polygon.attrib["stroke"] == "#000000"
+        assert float(polygon.attrib["stroke-width"]) == 2.0
         assert validate_svg(svg)
 
     def test_polygon_with_holes_svg(self):
@@ -221,6 +178,10 @@ class TestSvgGeneration:
         assert '<path' in svg
         assert '<text' not in svg
         assert validate_svg(svg)
+        disabled = generate_svg(scene, include_labels=False)
+        assert '<path' not in disabled
+        assert '<text' not in disabled
+        assert 'Mountain Peak' not in disabled
 
     def test_label_halo_svg(self):
         """Test SVG label with halo."""
@@ -228,23 +189,18 @@ class TestSvgGeneration:
         scene.add_label(
             text="Label",
             position=(50, 50),
+            font_size=14,
             halo_width=2.0,
             halo_color=(1, 1, 1, 0.8),
         )
 
+        assert len(scene.labels) == 1
+        assert scene.labels[0].text == "Label"
+        assert scene.labels[0].style.halo_width == 2.0
         svg = generate_svg(scene)
         # Halo and fill are two copies of the same native outline path.
         assert svg.count('<path') == 2
         assert 'stroke=' in svg  # Halo uses stroke
-
-    def test_labels_disabled(self):
-        """Test SVG without labels."""
-        scene = VectorScene()
-        scene.add_label(text="Hidden", position=(50, 50))
-
-        svg = generate_svg(scene, include_labels=False)
-        assert '<text' not in svg
-        assert 'Hidden' not in svg
 
     def test_background_color(self):
         """Test SVG with background color."""
@@ -253,20 +209,15 @@ class TestSvgGeneration:
         assert '<rect' in svg
         assert validate_svg(svg)
 
-    def test_viewbox(self):
-        """Test SVG viewBox attribute."""
+    @pytest.mark.parametrize(("precision", "first_pair"), [(1, "0.1,0.9"), (6, "0.123457,0.876543")])
+    def test_coordinate_precision(self, precision, first_pair):
         scene = VectorScene()
-        svg = generate_svg(scene, width=800, height=600)
-        assert 'viewBox="0 0 800 600"' in svg
+        scene.add_polygon(exterior=[(0.123456789, 0.123456789), (1, 0), (0.5, 1)])
 
-    def test_coordinate_precision(self):
-        """Test coordinate precision."""
-        scene = VectorScene()
-        scene.add_polygon(exterior=[(0.12345, 0.12345), (1, 0), (0.5, 1)])
-
-        svg = generate_svg(scene, precision=2)
-        # Should not have more than 2 decimal places
-        assert '.12345' not in svg
+        root = ET.fromstring(generate_svg(scene, precision=precision, width=1, height=1, bounds=Bounds(0, 0, 1, 1)))
+        polygon = root.find("{http://www.w3.org/2000/svg}polygon")
+        assert polygon is not None
+        assert polygon.attrib["points"].split()[0] == first_pair
 
     def test_xml_escape(self):
         """Label source text is replaced entirely by safe outline geometry."""
@@ -308,44 +259,42 @@ class TestSvgExport:
         finally:
             path.unlink(missing_ok=True)
 
-    def test_export_with_custom_bounds(self):
-        """Test export with explicit bounds."""
+    def test_export_with_custom_bounds(self, tmp_path):
         scene = VectorScene()
         scene.add_polygon(exterior=[(0, 0), (10, 0), (5, 10)])
+        path = tmp_path / "bounds.svg"
+        bounds = Bounds(min_x=-10, min_y=-20, max_x=30, max_y=20)
 
-        bounds = Bounds(min_x=-100, min_y=-100, max_x=200, max_y=200)
+        export_svg(scene, path, width=400, height=200, bounds=bounds)
 
-        with tempfile.NamedTemporaryFile(suffix='.svg', delete=False) as f:
-            path = Path(f.name)
-
-        try:
-            export_svg(scene, path, bounds=bounds)
-            content = path.read_text(encoding='utf-8')
-            assert validate_svg(content)
-        finally:
-            path.unlink(missing_ok=True)
+        polygon = ET.parse(path).find("{*}polygon")
+        assert polygon is not None
+        points = [tuple(map(float, xy.split(","))) for xy in polygon.attrib["points"].split()]
+        assert points == [(100.0, 100.0), (200.0, 100.0), (150.0, 50.0)]
 
 
 class TestPdfExport:
     """Test PDF export (requires cairosvg)."""
 
-    def test_pdf_export_import_error(self):
-        """Test PDF export raises ImportError if cairosvg not installed."""
+    def test_pdf_export_import_error(self, tmp_path, monkeypatch):
+        import sys
+
         scene = VectorScene()
         scene.add_polygon(exterior=[(0, 0), (100, 0), (50, 100)])
+        path = tmp_path / "export.pdf"
 
-        with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as f:
-            path = Path(f.name)
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "cairosvg", None)
+            with pytest.raises(ImportError, match="cairosvg is required for PDF export"):
+                export_pdf(scene, path)
+        assert not path.exists()
 
         try:
-            try:
-                export_pdf(scene, path)
-                assert path.exists()
-                assert path.stat().st_size > 0
-            except ImportError as exc:
-                assert "cairosvg" in str(exc)
-        finally:
-            path.unlink(missing_ok=True)
+            __import__("cairosvg")
+        except (ImportError, OSError):
+            return
+        export_pdf(scene, path)
+        assert path.read_bytes().startswith(b"%PDF-")
 
 
 class TestSvgValidation:
@@ -375,16 +324,6 @@ class TestSvgValidation:
 
 class TestColorConversion:
     """Test color conversion utilities."""
-
-    def test_opaque_color(self):
-        """Test opaque color conversion."""
-        scene = VectorScene()
-        scene.add_polygon(
-            exterior=[(0, 0), (1, 0), (0.5, 1)],
-            fill_color=(1.0, 0.0, 0.0, 1.0),  # Pure red, fully opaque
-        )
-        svg = generate_svg(scene)
-        assert '#ff0000' in svg
 
     def test_transparent_color(self):
         """Test semi-transparent color conversion."""
@@ -470,7 +409,9 @@ class TestIntegration:
         )
 
         svg = generate_svg(scene, bounds=bounds, precision=4)
-        assert validate_svg(svg)
+        polygon = ET.fromstring(svg).find("{*}polygon")
+        assert polygon is not None
+        assert polygon.attrib["points"] == "322.4000,375.3000 400.0000,375.3000 360.0000,330.0000"
 
 
 if __name__ == "__main__":

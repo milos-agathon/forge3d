@@ -156,7 +156,7 @@ impl StoreMetadata {
     /// renderer's `pages_for_mip_counts(ceil_div(w, tile), ..., mip)`
     /// (`terrain/renderer/virtual_texture.rs`); a store completeness claim and
     /// the renderer's request grid must agree or the zero-fallback gate is
-    /// meaningless. `pages_at_mip_matches_the_renderer_page_grid` locks it.
+    /// meaningless.
     pub fn pages_at_mip(&self, mip: u32) -> (u32, u32) {
         let tile_size = u64::from(self.tile_size.max(1));
         let pages_x = self.virtual_width.div_ceil(tile_size).max(1);
@@ -1572,27 +1572,14 @@ mod tests {
     }
 
     #[test]
-    fn pages_at_mip_matches_the_renderer_page_grid() {
-        // Mirror of `ceil_div` + `pages_for_mip_counts` in
-        // `terrain/renderer/virtual_texture.rs`; that copy sits behind the
-        // `extension-module` feature and cannot be called from here.
-        fn renderer_pages(pages0: u32, mip: u32) -> u32 {
-            let div = 1u32.checked_shl(mip).unwrap_or(u32::MAX).max(1);
-            pages0.max(1).div_ceil(div).max(1)
-        }
+    fn store_page_grid_covers_square_and_odd_sizes() {
         let metadata = procedural_metadata();
-        assert_eq!(metadata.mip_count(), 12);
-        assert_eq!(metadata.pages_at_mip(0), (2048, 2048));
-        for mip in 0..12 {
-            let expected = renderer_pages(2048, mip);
-            assert_eq!(
-                metadata.pages_at_mip(mip),
-                (expected, expected),
-                "mip {mip}"
-            );
+        let square = [2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+        assert_eq!(metadata.mip_count() as usize, square.len());
+        for (mip, size) in square.into_iter().enumerate() {
+            assert_eq!(metadata.pages_at_mip(mip as u32), (size, size), "mip {mip}");
         }
-        // Non-square, non-power-of-two: the identity
-        // ceil(ceil(a/b)/c) == ceil(a/(b*c)) has to hold there too.
+
         let odd = StoreMetadata {
             virtual_width: 300,
             virtual_height: 1025,
@@ -1602,12 +1589,10 @@ mod tests {
             procedural: false,
             procedural_seed: 0,
         };
-        for mip in 0..odd.mip_count() {
-            assert_eq!(
-                odd.pages_at_mip(mip),
-                (renderer_pages(3, mip), renderer_pages(9, mip)),
-                "mip {mip}"
-            );
+        let expected = [(3, 9), (2, 5), (1, 3), (1, 2)];
+        assert_eq!(odd.mip_count() as usize, expected.len());
+        for (mip, pages) in expected.into_iter().enumerate() {
+            assert_eq!(odd.pages_at_mip(mip as u32), pages, "mip {mip}");
         }
     }
 

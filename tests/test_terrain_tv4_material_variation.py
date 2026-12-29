@@ -22,41 +22,6 @@ from forge3d.terrain_params import (
 )
 
 
-TERRAIN_SHADER = Path(__file__).resolve().parents[1] / "src" / "shaders" / "terrain_pbr_pom.wgsl"
-TERRAIN_NOISE_SHADER = Path(__file__).resolve().parents[1] / "src" / "shaders" / "terrain_noise.wgsl"
-
-
-def test_shared_terrain_noise_module_exists() -> None:
-    assert TERRAIN_NOISE_SHADER.exists(), f"Missing shared terrain noise module: {TERRAIN_NOISE_SHADER}"
-    source = TERRAIN_NOISE_SHADER.read_text(encoding="utf-8")
-    for fn_name in (
-        "fn terrain_value_noise",
-        "fn terrain_fbm",
-        "fn terrain_ridged_fbm",
-        "fn terrain_cellular_distance",
-    ):
-        assert fn_name in source, f"{fn_name} missing from shared terrain noise module"
-
-
-def test_terrain_shader_uses_shared_noise_module() -> None:
-    source = TERRAIN_SHADER.read_text(encoding="utf-8")
-    assert '#include "terrain_noise.wgsl"' in source
-    assert "fn hash31(" not in source
-    assert "fn value_noise(" not in source
-    assert "terrain_value_noise(" in source
-
-
-def test_material_noise_settings_round_trip_defaults() -> None:
-    variation = MaterialNoiseSettings()
-    materials = MaterialLayerSettings(variation=variation)
-    assert materials.variation.macro_scale == pytest.approx(3.5)
-    assert materials.variation.detail_scale == pytest.approx(18.0)
-    assert materials.variation.octaves == 4
-    assert materials.variation.snow_macro_amplitude == pytest.approx(0.0)
-    assert materials.variation.rock_detail_amplitude == pytest.approx(0.0)
-    assert materials.variation.wetness_macro_amplitude == pytest.approx(0.0)
-
-
 GPU_AVAILABLE = terrain_rendering_available()
 
 

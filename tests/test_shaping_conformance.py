@@ -281,13 +281,6 @@ def test_wrapper_preserves_native_diagnostics_without_message_parsing():
     assert caught.value.diagnostics[0]["codepoint"] == "U+2603"
 
 
-def test_three_native_text_symbols_are_registered_together():
-    native = get_native_module()
-    assert all(hasattr(native, name) for name in (
-        "text_shape", "rasterize_shaped_run", "bake_msdf_atlas"
-    ))
-
-
 def test_native_rasterization_seam_is_functional():
     shaped = forge3d.text.shape(
         "A", [str(ROOT / "assets/fonts/NotoSans-subset.ttf")], 12.0

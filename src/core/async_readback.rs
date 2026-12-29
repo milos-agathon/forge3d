@@ -201,11 +201,6 @@ pub struct AsyncReadbackStats {
     pub double_buffered: bool,
 }
 
-#[cfg(test)]
-fn align_copy_bpr(unpadded: u32) -> u32 {
-    super::texture_layout::align_copy_row(unpadded).expect("Texture row exceeds u32")
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "async_readback_tests.rs"]
 mod tests;
