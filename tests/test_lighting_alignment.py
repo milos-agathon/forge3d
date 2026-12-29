@@ -1,91 +1,27 @@
-"""Tests for camera-sun alignment warning and rainier_showcase preset.
+"""Camera and sun angles and the Rainier lighting preset."""
 
-These tests verify that:
-1. Near-aligned camera and sun directions exceed the warning threshold (dot > 0.7)
-2. Sufficiently offset directions stay below it
-3. The rainier_showcase preset loads correctly
-"""
+import pytest
 
-from forge3d.terrain_demo import check_camera_sun_alignment
 from forge3d import presets
+from forge3d.terrain_demo import check_camera_sun_alignment
 
 
-class TestCameraSunAlignment:
-    """Test the camera-sun alignment detection function."""
-
-    def test_aligned_high_dot(self):
-        """When camera and sun point in same direction, dot should be high."""
-        # Camera phi and sun azimuth use different conventions
-        # cam_phi=0 looks along +X, sun_azimuth=90 comes from +X direction
-        # So cam_phi=0 + sun_azimuth=90 are aligned (both reference +X)
-        dot = check_camera_sun_alignment(
-            cam_phi_deg=0.0,
-            cam_theta_deg=35.0,
-            sun_azimuth_deg=90.0,
-            sun_elevation_deg=35.0,
-        )
-        # Should be very high (close to 1.0)
-        assert dot > 0.9, f"Expected dot > 0.9 for aligned angles, got {dot}"
-
-    def test_offset_90_low_dot(self):
-        """Sun offset by 90° azimuth should produce low/negative dot."""
-        # Camera at phi=0°, sun at azimuth=180° (cross-lighting)
-        dot = check_camera_sun_alignment(
-            cam_phi_deg=0.0,
-            cam_theta_deg=35.0,
-            sun_azimuth_deg=180.0,
-            sun_elevation_deg=35.0,
-        )
-        # Cross-lighting should produce moderate dot
-        assert dot < 0.7, f"Expected dot < 0.7 for cross-lighting, got {dot}"
-
-    def test_opposite_negative_dot(self):
-        """Sun opposite to camera should produce negative dot."""
-        # Camera at phi=0°, sun at azimuth=270° (opposite direction)
-        dot = check_camera_sun_alignment(
-            cam_phi_deg=0.0,
-            cam_theta_deg=30.0,
-            sun_azimuth_deg=270.0,
-            sun_elevation_deg=30.0,
-        )
-        # Opposite direction should be negative
-        assert dot < 0.0, f"Expected dot < 0 for opposite angles, got {dot}"
-
-    def test_warning_threshold_aligned(self):
-        """Verify that the warning threshold (0.7) is exceeded for near-aligned configs."""
-        # This is the "flat Rainier" scenario: cam_phi similar to sun_azimuth
-        dot = check_camera_sun_alignment(
-            cam_phi_deg=30.0,
-            cam_theta_deg=35.0,
-            sun_azimuth_deg=30.0,  # Same as camera phi
-            sun_elevation_deg=35.0,
-        )
-        # Same azimuth should trigger warning
-        assert dot > 0.7, f"Expected dot > 0.7 for same azimuth, got {dot}"
-
-    def test_warning_threshold_offset(self):
-        """Verify that 90° offset does NOT trigger warning."""
-        dot = check_camera_sun_alignment(
-            cam_phi_deg=30.0,
-            cam_theta_deg=35.0,
-            sun_azimuth_deg=120.0,  # 90° offset from camera
-            sun_elevation_deg=35.0,
-        )
-        # 90° offset should NOT trigger warning
-        assert dot < 0.7, f"Expected dot < 0.7 for 90° offset, got {dot}"
-
-    def test_user_reported_case(self):
-        """Test the actual user-reported flat Rainier configuration."""
-        # User config: cam_phi=30, sun_azimuth=135
-        dot = check_camera_sun_alignment(
-            cam_phi_deg=30.0,
-            cam_theta_deg=35.0,
-            sun_azimuth_deg=135.0,
-            sun_elevation_deg=35.0,
-        )
-        # This is 105° offset in azimuth, but elevation is same
-        # The reported dot was 0.503, which is below warning threshold
-        assert 0.4 < dot < 0.6, f"Expected dot ~0.5 for this config, got {dot}"
+@pytest.mark.parametrize(
+    "phi, elevation, azimuth, expected_dot",
+    [
+        pytest.param(0, 35, 90, 1.0, id="aligned"),
+        pytest.param(0, 35, 180, 0.3289899283, id="cross-lighting"),
+        pytest.param(0, 30, 270, -0.5, id="opposed-azimuths"),
+        pytest.param(30, 35, 30, 0.9101016966, id="30-degrees-apart"),
+        pytest.param(30, 35, 120, 0.6644949642, id="60-degrees-apart"),
+        pytest.param(30, 35, 135, 0.5026601143, id="reported-rainier-case"),
+    ],
+)
+def test_camera_sun_alignment(phi, elevation, azimuth, expected_dot):
+    # Camera phi starts at +X and sun azimuth at +Z. At the same elevation
+    # the horizontal separation is abs(90 - phi - azimuth) for these cases.
+    dot = check_camera_sun_alignment(phi, elevation, azimuth, elevation)
+    assert dot == pytest.approx(expected_dot, abs=1e-6)
 
 
 class TestRainierShowcasePreset:

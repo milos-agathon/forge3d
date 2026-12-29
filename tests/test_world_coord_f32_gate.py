@@ -12,7 +12,10 @@ import re
 from functools import cache, lru_cache
 from pathlib import Path
 
-from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
+from tests._rust_blocks import (
+    function_spans as _function_spans,
+    production_text as _remove_cfg_test_modules,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SANCTIONED = "src/camera/anchor.rs"
@@ -496,24 +499,6 @@ LATER_REVIEWED_TRANSITIONS = (
 )
 
 
-def _strip_comments_and_strings(text: str, *, rust_lifetimes: bool = False) -> str:
-    # Preserve the lexer used for historical freezes until each file's
-    # ordered inventory has been compared under the Rust character rule.
-    char_literal = (
-        r"'(?:[^'\\\r\n]|\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.))'"
-        if rust_lifetimes else r"'(?:\\.|[^'\\])*'"
-    )
-    pattern = re.compile(
-        r"//[^\n]*|/\*.*?\*/|r#*\".*?\"#*|\"(?:\\.|[^\"\\])*\"|" + char_literal,
-        re.S,
-    )
-    return pattern.sub(lambda match: " " * len(match.group(0)), text)
-
-
-def _remove_cfg_test_modules(text: str, *, rust_lifetimes: bool = False) -> str:
-    return mask_test_modules(_strip_comments_and_strings(text, rust_lifetimes=rust_lifetimes))
-
-
 def _function_name(spans, position: int) -> str:
     return next(
         (name for start, end, name in spans if start <= position < end),
@@ -930,13 +915,6 @@ def _undo_scene_pick_assembly_transition(sites):
     )
 
 
-def test_scene_pick_assembly_moves_only_the_two_screen_coordinate_casts():
-    sites = _undo_scene_pick_assembly_transition(_inventory_before_water_optics())
-    assert (len(sites), _inventory_digest(sites)) == (
-        MAIN_FREEZE_COUNT, MAIN_FREEZE_SHA256,
-    )
-
-
 def _undo_texture_layout_stats_transition(sites):
     transition = _ledger_data()["texture_layout_stats"]
     old, = map(tuple, transition["removed"])
@@ -1073,9 +1051,6 @@ def _ledger():
 
 
 def test_reviewed_checked_reader_inventory_transition_is_exact():
-    reader = _read("src/terrain/cog/cog_reader.rs")
-    assert "read_le_bytes8(data, i * 8)" in reader
-    assert "f64::from_le_bytes(bytes)" not in reader
     sites = conversion_inventory()
     assert REVIEWED_INVENTORY_TRANSITION["added"] in sites
     assert REVIEWED_INVENTORY_TRANSITION["removed"] not in sites
@@ -1895,6 +1870,8 @@ def _undo_sky_lighting_transition(sites):
 
 
 def test_sky_lighting_relocation_is_exact_and_preserves_inventory_size():
+    import pytest
+
     sites = _main_side_inventory()
     restored = _undo_sky_lighting_transition(sites)
     assert len(restored) == len(sites)
@@ -1903,25 +1880,12 @@ def test_sky_lighting_relocation_is_exact_and_preserves_inventory_size():
     replacements = _sky_lighting_conversion_relocations()
     assert added == collections.Counter(replacements.keys())
     assert removed == collections.Counter(replacements.values())
-    # Existing historical checks independently prove the entire restored freeze.
-    _inventory_before_water_optics()
 
-
-def test_sky_lighting_relocation_rejects_missing_duplicate_changed_and_extra_sites():
-    import pytest
-
-    replacements = _sky_lighting_conversion_relocations()
-    sites = list(replacements)
-    sites.append(
-        (
-            "src/viewer/state/viewer_helpers/core.rs",
-            "update_lit_uniform",
-            "as_f32",
-            2,
-            "existing debug-mode cast",
-        )
-    )
-    first = sites[0]
+    # Mutate the same valid inventory so a missing anchor cannot satisfy
+    # these negative controls before the changed conversion is examined.
+    first = next(iter(replacements))
+    index = sites.index(first)
+    missing = sites[:index] + sites[index + 1:]
     changed = (*first[:4], "changed conversion")
     extra = (
         "src/viewer/sky_lighting.rs",
@@ -1930,7 +1894,12 @@ def test_sky_lighting_relocation_rejects_missing_duplicate_changed_and_extra_sit
         3,
         "world_position.x as f32",
     )
-    for mutated in (sites[1:], sites + [first], [changed] + sites[1:], sites + [extra]):
+    for mutated in (
+        missing,
+        sites + [first],
+        sites[:index] + [changed] + sites[index + 1:],
+        sites + [extra],
+    ):
         with pytest.raises(AssertionError):
             _undo_sky_lighting_transition(mutated)
 

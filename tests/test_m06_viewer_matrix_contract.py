@@ -3,7 +3,10 @@
 import re
 from pathlib import Path
 
-from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
+from tests._rust_blocks import (
+    function_spans as _function_spans,
+    production_text as _remove_cfg_test_modules,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_ROOTS = (ROOT / "src/viewer", ROOT / "src/shadows")
@@ -74,18 +77,6 @@ EXPECTED = {
     ("src/viewer/viewer_types.rs", "view", "anchor_view", 1),
     ("src/viewer/viewer_types.rs", "view_projection", "matrix_compose", 1),
 }
-
-
-def _strip(text: str) -> str:
-    pattern = re.compile(
-        r"//[^\n]*|/\*.*?\*/|r#*\".*?\"#*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
-        re.S,
-    )
-    return pattern.sub(lambda match: " " * len(match.group(0)), text)
-
-
-def _remove_cfg_test_modules(text: str) -> str:
-    return mask_test_modules(_strip(text))
 
 
 def _matrix_variables(function_text: str) -> set[str]:

@@ -189,17 +189,19 @@ def test_reflection_probe_water_path_uses_shared_specular_mix() -> None:
     start = source.rindex("if (is_water) {", 0, blend)
     end = source.index("} else if (lambert_physical)", blend)
     water = source[start:end]
-    writes = re.findall(r"\bcombined_reflection\s*([+*/-]?=[^;]+);", water)
-    assert ["".join(rhs.split()) for rhs in writes] == [
+    writes = re.findall(r"\bcombined_reflection\s*((?:\.\w+\s*)?[+*/-]?=[^;]+);", water)
+    assert ["".join(rhs.split()).replace(",)", ")") for rhs in writes] == [
         "=ibl_contrib",
         "=blend_water_reflection(ibl_contrib,planar_refl.rgb,true,water_fresnel,water_depth_value)",
     ]
     compact = "".join(water.split())
     assert "if(planar_refl_valid){combined_reflection=" in compact
     assert "det_barrier3(combined_reflection*WATER_COMBINED_REFLECTION_SCALE)" in compact
+    # The fallback and the first planar argument are the only two uses.
+    assert len(re.findall(r"\bibl_contrib\b", water)) == 2
     assert not re.search(
         r"\b(?:sample_reflection_probe\w*|reflection_probe\w*|local_specular|"
-        r"blended_specular|ibl_specular_scaled)\b", water,
+        r"blended_specular|ibl_specular_scaled|ibl_with_shadow|ibl_contrib_pre_ao)\b", water,
     )
 
 

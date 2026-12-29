@@ -1,25 +1,21 @@
 """Temporal rebase resets and scatter routine frames must be allocation-free."""
 
-import re
 from pathlib import Path
+
+from tests._rust_blocks import function_spans, production_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _read(rel: str) -> str:
-    return (ROOT / rel).read_text(encoding="utf-8")
+    return production_text((ROOT / rel).read_text(encoding="utf-8"), rust_lifetimes=True)
 
 
 def _function(text: str, name: str) -> str:
-    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.DOTALL)
-    match = re.search(rf"\bfn\s+{name}\b[^{{]*\{{", text)
-    assert match, name
-    depth = 1
-    cursor = match.end()
-    while depth:
-        depth += (text[cursor] == "{") - (text[cursor] == "}")
-        cursor += 1
-    return text[match.start():cursor]
+    for start, end, function in function_spans(text):
+        if function == name:
+            return text[start:end]
+    raise AssertionError(f"Missing Rust function {name}")
 
 
 def test_rebase_callback_invalidates_every_named_temporal_consumer():
