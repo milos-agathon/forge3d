@@ -1553,23 +1553,26 @@ def _label_payload(recipe: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return labels
 
 
-def _labels_visible(labels: Sequence[Mapping[str, Any]], frame: int) -> bool:
-    if not labels:
-        return False
+def _frames_without_labels(labels: Sequence[Mapping[str, Any]], frames: Sequence[int]) -> set[int]:
+    """Resolve each visibility list once and retain only requested frames."""
+    hidden = set(frames)
     for label in labels:
+        # A later rule was never consulted if every frame already had a label.
+        if not hidden:
+            break
         visibility = label.get("visible_frames")
         if visibility is None and isinstance(label.get("metadata"), Mapping):
             visibility = label["metadata"].get("visible_frames")
         if visibility is None:
-            return True
+            return set()
         if isinstance(visibility, Mapping):
-            start = int(visibility.get("start", frame))
-            stop = int(visibility.get("stop", frame + 1))
-            if start <= frame < stop:
-                return True
-        elif frame in {int(item) for item in visibility}:
-            return True
-    return False
+            start = int(visibility["start"]) if "start" in visibility else None
+            stop = int(visibility["stop"]) if "stop" in visibility else None
+            hidden = {frame for frame in hidden
+                      if (start is not None and frame < start) or (stop is not None and frame >= stop)}
+        else:
+            hidden.difference_update(int(item) for item in visibility)
+    return hidden
 
 
 def _pass_descriptor(label: str, frame: int | None, state: Mapping[str, Any]) -> bytes:
@@ -1980,8 +1983,10 @@ def render_sequence(
     terrain_instance = declare("terrain.geometry", -1, terrain, ()) if scene_adapter is None else None
     atmosphere_instance = declare("atmosphere.lut", -1, atmosphere, ()) if scene_adapter is None else None
     label_instance: str | None = None
+    frames_without_labels: set[int] = set()
     if labels and scene_adapter is None:
         label_instance = declare("label.compile", -1, labels, ())
+        frames_without_labels = _frames_without_labels(labels, frame_numbers)
 
     for frame in frame_numbers if scene_adapter is None else ():
         frame_camera = {"camera": camera, "frame": frame}
@@ -2008,7 +2013,7 @@ def render_sequence(
             (("terrain.shade@0", shade_instance),),
         )
         final_instance = accumulation_instance
-        if label_instance is not None and _labels_visible(labels, frame):
+        if label_instance is not None and frame not in frames_without_labels:
             final_instance = declare(
                 "label.composite",
                 frame,
