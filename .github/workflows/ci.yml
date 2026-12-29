@@ -886,7 +886,9 @@ jobs:
   build-wheel-windows:
     name: Build Wheel (Windows)
     needs: preflight
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.scope != 'metal')
     uses: ./.github/workflows/build-wheel.yml
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -920,7 +922,8 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' &&
        (inputs.scope == 'core' || inputs.scope == 'full' || inputs.scope == 'determinism' ||
-        inputs.scope == 'metal'))
+        (inputs.scope == 'metal' &&
+         contains(fromJSON('["1", "true"]'), vars.FORGE3D_RUN_METAL_DIAGNOSTIC))))
     uses: ./.github/workflows/build-wheel.yml
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
