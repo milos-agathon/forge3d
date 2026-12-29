@@ -524,7 +524,14 @@ def test_rust_optimization_keeps_workspace_coverage_and_serial_execution() -> No
     for cmd in (portable, bake):
         assert "--config profile.test.package.forge3d.opt-level=1" in cmd
         assert "-- --test-threads=1" in cmd
-    assert "cargo test --doc --workspace" in steps["Run doctests (proves the MENSURA compile_fail contracts)"]["run"]
+    docs = steps["Run doctests (proves the MENSURA compile_fail contracts)"]["run"]
+    assert "cargo test --doc --workspace" in docs
+    # Default cargo test includes doctests. Select test targets explicitly,
+    # then reuse their library build for the separate compile-fail checks.
+    assert "--tests" in portable.split(" -- ", 1)[0].split()
+    assert "--config profile.test.package.forge3d.opt-level=1" in docs
+    assert docs.split("--features ")[1].split()[0] == portable.split("--features ")[1].split()[0]
+    assert docs.endswith("-- --test-threads=2")
 
 
 def test_aether_offline_bake_feature_is_explicit_in_acceptance_and_wheel() -> None:
