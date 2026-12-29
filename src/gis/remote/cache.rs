@@ -11,9 +11,13 @@ use std::{
 
 use super::{cache_key, extension_for};
 
+#[cfg(test)]
+mod tests;
+
 const INTERNAL: &str = ".forge3d-geodata";
 const SUFFIXES: [&str; 4] = ["geojson", "json", "tif", "png"];
 
+#[derive(PartialEq, Eq)]
 struct Generation {
     suffix: &'static str,
     sequence: u64,
@@ -23,7 +27,7 @@ struct Generation {
 // Only needed when a URL has more than one representation. The sequence
 // lives in the filename so other writers need neither read nor write access
 // to the file. Only empty files in this reserved namespace are ours.
-fn generations(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
+fn scan(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
     let prefix = format!(".{key}.");
     let mut records = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -53,11 +57,32 @@ fn generations(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
                 path: entry.path(),
             }),
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
+    records.sort_unstable_by_key(|r| (r.suffix, r.sequence));
     Ok(records)
+}
+
+// Directory enumeration is not a snapshot. Retirement can race metadata()
+// or fall between two directory buffers without producing a NotFound.
+// Never silently turn a failed or unstable selection into an HTTP miss.
+fn generations(
+    mut read: impl FnMut() -> io::Result<Vec<Generation>>,
+) -> io::Result<Vec<Generation>> {
+    let mut previous = None;
+    for _ in 0..32 {
+        previous = match read() {
+            Ok(records) if previous.as_ref() == Some(&records) => return Ok(records),
+            Ok(records) => Some(records),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "cache formats keep changing",
+    ))
 }
 
 fn activate(
@@ -82,12 +107,14 @@ fn activate(
     // A delayed writer can never replace a newer record. Concurrent writers
     // choosing the same format and number need just one empty file.
     if let Err(error) = File::create_new(&marker) {
-        if error.kind() != io::ErrorKind::AlreadyExists
-            || !marker
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == 0)
-        {
+        if error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
+        }
+        match marker.symlink_metadata() {
+            Ok(m) if m.is_file() && m.len() == 0 => {}
+            // Another writer may already have retired the shared record.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(error),
         }
     }
     // Only retire earlier records we observed for this format. A record
@@ -103,13 +130,13 @@ fn activate(
     Ok(())
 }
 
-pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
+pub(super) fn lookup(dir: &Path, url: &str) -> io::Result<Option<PathBuf>> {
     let key = cache_key(url);
     let stem = dir.join(&key);
     if let Some(suffix) = extension_for(url, None) {
         let preferred = stem.with_extension(suffix);
         if preferred.exists() {
-            return Some(preferred);
+            return Ok(Some(preferred));
         }
     }
 
@@ -123,13 +150,13 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
     });
     if let Some(first) = candidates.next() {
         let Some(second) = candidates.next() else {
-            return Some(first.2);
+            return Ok(Some(first.2));
         };
         // Only legacy data needs a time-based fallback. A copy, touch or
         // clock change must not reorder completed publications. Concurrent
         // writers can choose the same number. Break ties in suffix order.
-        let records = generations(dir, &key).ok()?;
-        return [first, second]
+        let records = generations(|| scan(dir, &key))?;
+        return Ok([first, second]
             .into_iter()
             .chain(candidates)
             .max_by_key(|(ext, time, _)| {
@@ -140,16 +167,18 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
                     .max();
                 (version, if version.is_some() { None } else { *time })
             })
-            .map(|(_, _, path)| path);
+            .map(|(_, _, path)| path));
     }
     // Preserve legacy names, including mixed-case extensions on Unix. Reject
     // unrelated stems before making any more filesystem metadata requests.
-    fs::read_dir(dir)
-        .ok()?
+    Ok(fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
         .filter_map(Result::ok)
         .filter(|entry| Path::new(&entry.file_name()).file_stem() == Some(key.as_ref()))
         .map(|entry| entry.path())
-        .find(|path| path.is_file())
+        .find(|path| path.is_file()))
 }
 
 pub(super) fn publish(
@@ -170,7 +199,7 @@ pub(super) fn publish(
     // Take the snapshot before replacing the body. A suspended writer must
     // not pick a number higher than later refreshes of that very body.
     let previous = has_other_format()
-        .then(|| generations(dir, &key))
+        .then(|| generations(|| scan(dir, &key)))
         .transpose()?;
     replace(&path, bytes)?;
     if previous.is_some() || has_other_format() {

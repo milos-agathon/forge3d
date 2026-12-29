@@ -75,8 +75,12 @@ fn fetch_remote_geodata_inner(
     allow_cache_hit: bool,
 ) -> GisResult<(Vec<u8>, RemoteDatasetInfo)> {
     ensure_remote_url(url)?;
+    let lookup = || match cache_dir {
+        Some(dir) => cache::lookup(dir, url),
+        None => Ok(None),
+    };
     if allow_cache_hit {
-        if let Some(path) = cache_dir.and_then(|dir| cache::lookup(dir, url)) {
+        if let Some(path) = lookup()? {
             return cached_payload(url, &path, "hit", Vec::new(), checksum);
         }
     }
@@ -86,7 +90,7 @@ fn fetch_remote_geodata_inner(
         Err(err) if !allow_cache_hit => {
             // A concurrent refresh may have changed the active format while
             // this request was in flight. Resolve it at the point of use.
-            let Some(path) = cache_dir.and_then(|dir| cache::lookup(dir, url)) else {
+            let Some(path) = lookup()? else {
                 return Err(err);
             };
             let warning = RasterWarning::new(

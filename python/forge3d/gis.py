@@ -890,9 +890,11 @@ def cache_geodata(
     A failed HTTP refresh can return an intact entry marked ``stale``.
     For URLs without a file extension, the cache records completed format
     switches with empty ``.<key>.<extension>.<number>.generation`` files.
-    Keep those files when copying the cache. Only URLs with multiple formats
-    need a directory scan to compare these numbers. Avoid sharing the cache
-    with older versions that do not record format switches.
+    Keep those files when copying the cache. For multiple formats the cache
+    needs permission to list the directory. It compares consecutive listings
+    to detect concurrent updates. If they keep changing for 32 scans, the
+    operation raises an I/O error and the caller can retry. Avoid sharing
+    the cache with older versions that do not record format switches.
     A switch publishes the body before its generation.
     If interrupted, the previous recorded format stays active. When no
     records exist, the newest modification time wins. Concurrent writers
