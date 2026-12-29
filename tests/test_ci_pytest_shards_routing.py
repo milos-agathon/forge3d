@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,29 @@ def _run(tmp_path, allowlist, route, count=2, skip=(), trial=False):
     return reports
 
 
+@pytest.fixture(scope="module")
+def route_reports(tmp_path_factory):
+    """Run each real plugin configuration once, then give each case its own files."""
+
+    @cache
+    def generate(allowlist_bytes, route, count, skip, trial):
+        root = tmp_path_factory.mktemp("route")
+        allowlist = root / "allowlist.json"
+        allowlist.write_bytes(allowlist_bytes)
+        reports = _run(root, allowlist, route, count, skip, trial)
+        assert reports == root / "reports"
+        return reports
+
+    def copy_to(tmp_path, allowlist, route, count=2, skip=(), trial=False):
+        source = generate(allowlist.read_bytes(), route, count, frozenset(skip), trial)
+        reports = tmp_path / "reports"
+        for directory in source.iterdir():
+            shutil.copytree(directory, reports / directory.name)
+        return reports
+
+    return copy_to
+
+
 def test_split_refuses_to_run_without_enablement_and_evidence(tmp_path):
     for enabled, runs, reason in ((False, 2, "not enabled"), (True, 1, "1 of 2 equivalent runs")):
         path, _ = _allowlist(tmp_path, enabled=enabled, runs=runs)
@@ -118,12 +142,12 @@ def test_committed_allowlist_names_no_physical_gpu_test():
             queue += used
 
 
-def test_routes_are_disjoint_and_union_equals_reference(tmp_path):
+def test_routes_are_disjoint_and_union_equals_reference(tmp_path, route_reports):
     path, data = _allowlist(tmp_path)
-    _run(tmp_path, path, cps.HOSTED, count=1)
-    _run(tmp_path, path, cps.PHYSICAL)
-    cps.verify_coverage(tmp_path / "reports", [PY], allowlist=data)
-    receipts = [json.loads(p.read_text()) for p in (tmp_path / "reports").rglob(cps.RECEIPT)]
+    route_reports(tmp_path, path, cps.HOSTED, count=1)
+    reports = route_reports(tmp_path, path, cps.PHYSICAL)
+    cps.verify_coverage(reports, [PY], allowlist=data)
+    receipts = [json.loads(p.read_text()) for p in reports.rglob(cps.RECEIPT)]
     hosted = {n for r in receipts if r["route"] == cps.HOSTED for n in r["selected"]}
     physical = {n for r in receipts if r["route"] == cps.PHYSICAL for n in r["selected"]}
     assert hosted == set(CPU_ONLY) and physical == set(NODES) - set(CPU_ONLY)
@@ -141,16 +165,10 @@ def _mutate(reports, route, change):
 
 @pytest.mark.parametrize("case", ["missing_route", "different_allowlist", "misrouted", "skipped_required",
                                   "no_physical", "reference_mismatch"])
-def test_verifier_rejects_broken_splits(tmp_path, case):
-    path, data = _allowlist(tmp_path)
-    if case == "skipped_required":
-        _run(tmp_path, path, cps.HOSTED, count=1, skip={CPU_ONLY[0]})
-    elif case == "no_physical":
-        path, data = _allowlist(tmp_path, nodes=NODES)
-        _run(tmp_path, path, cps.HOSTED, count=1)
-    else:
-        _run(tmp_path, path, cps.HOSTED, count=1)
-    reports = tmp_path / "reports"
+def test_verifier_rejects_broken_splits(tmp_path, case, route_reports):
+    path, data = _allowlist(tmp_path, nodes=NODES if case == "no_physical" else CPU_ONLY)
+    skip = {CPU_ONLY[0]} if case == "skipped_required" else ()
+    reports = route_reports(tmp_path, path, cps.HOSTED, count=1, skip=skip)
     if case != "missing_route":
         if case == "no_physical":
             # A physical leg with nothing to run cannot even produce a receipt;
@@ -164,7 +182,7 @@ def test_verifier_rejects_broken_splits(tmp_path, case):
             (reports / f"python-full-Windows-{PY}-physical-1-of-1-collection").mkdir()
             (reports / f"python-full-Windows-{PY}-physical-1-of-1-collection" / cps.RECEIPT).write_text(json.dumps(empty))
         else:
-            _run(tmp_path, path, cps.PHYSICAL)
+            route_reports(tmp_path, path, cps.PHYSICAL)
     if case == "different_allowlist":
         data = dict(data, nodes=CPU_ONLY[:2])
     if case == "misrouted":
@@ -209,18 +227,18 @@ def _set_times(reports, **changes):
         tree.write(path)
 
 
-def _trial(tmp_path, nodes=CPU_ONLY, **hosted):
-    path, data = _allowlist(tmp_path, nodes=nodes, enabled=False, runs=0)
-    assert _run(tmp_path, path, None) == _run(tmp_path, path, cps.HOSTED, count=1, trial=True, **hosted)
-    reports = tmp_path / "reports"
+def _trial(tmp_path, route_reports, *, skip=()):
+    path, data = _allowlist(tmp_path, enabled=False, runs=0)
+    route_reports(tmp_path, path, None)
+    reports = route_reports(tmp_path, path, cps.HOSTED, count=1, trial=True, skip=skip)
     _set_times(reports, hosted=30.0)
     return reports, data
 
 
-def test_trial_produces_the_evidence_the_split_requires(tmp_path, monkeypatch):
+def test_trial_produces_the_evidence_the_split_requires(tmp_path, monkeypatch, route_reports):
     # This interpreter stands in for all four; _proves_split still requires every version.
     monkeypatch.setattr(cps, "SPLIT_VERSIONS", (PY,))
-    reports, data = _trial(tmp_path)
+    reports, data = _trial(tmp_path, route_reports)
     record = cps.compare_trial(reports, [PY], 4711, allowlist=data)
     assert record["run"] == 4711 and record["allowlist_sha256"] == cps.allowlist_digest(CPU_ONLY)
     assert record["versions"][PY] == {
@@ -237,17 +255,18 @@ def test_trial_produces_the_evidence_the_split_requires(tmp_path, monkeypatch):
     cps.verify_coverage(reports, [PY], allowlist=data)
 
 
-def test_trial_evidence_needs_every_python_version(tmp_path):
-    reports, data = _trial(tmp_path)
+def test_trial_evidence_needs_every_python_version(tmp_path, route_reports):
+    reports, data = _trial(tmp_path, route_reports)
     with pytest.raises(ValueError, match="every required Python version"):
         cps.compare_trial(reports, [PY], 1, allowlist=data)
 
 
 @pytest.mark.parametrize("case", ["hosted_skip", "physical_failure", "other_inventory", "other_allowlist",
                                   "no_reference", "not_a_trial", "nothing_saved"])
-def test_trial_rejects_incomparable_runs(tmp_path, monkeypatch, case):
+def test_trial_rejects_incomparable_runs(tmp_path, monkeypatch, case, route_reports):
     monkeypatch.setattr(cps, "SPLIT_VERSIONS", (PY,))
-    reports, data = _trial(tmp_path, **({"skip": {CPU_ONLY[0]}} if case == "hosted_skip" else {}))
+    skip = {CPU_ONLY[0]} if case == "hosted_skip" else ()
+    reports, data = _trial(tmp_path, route_reports, skip=skip)
     if case == "physical_failure":
         for path in reports.glob(f"*-reference-*/{cps.JUNIT}"):
             tree = cps.ElementTree.parse(path)
@@ -283,12 +302,12 @@ def test_trial_never_reduces_the_physical_route(tmp_path):
         shutil.rmtree(tmp_path / "reports", ignore_errors=True)
 
 
-def test_lone_physical_route_passes_per_shard_checks_but_not_the_split_verifier(tmp_path):
+def test_lone_physical_route_passes_per_shard_checks_but_not_the_split_verifier(tmp_path, route_reports):
     path, data = _allowlist(tmp_path)
-    _run(tmp_path, path, cps.PHYSICAL)
-    cps.verify_coverage(tmp_path / "reports", [PY], allowlist=data)  # base-pinned verifier
+    reports = route_reports(tmp_path, path, cps.PHYSICAL)
+    cps.verify_coverage(reports, [PY], allowlist=data)  # base-pinned verifier
     with pytest.raises(ValueError, match="needs both hosted and physical"):
-        cps.verify_coverage(tmp_path / "reports", [PY], allowlist=data, require_split=True)
+        cps.verify_coverage(reports, [PY], allowlist=data, require_split=True)
 
 
 def test_workflow_trial_keeps_the_physical_suite_and_identical_fixtures():
