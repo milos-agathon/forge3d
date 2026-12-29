@@ -14,6 +14,24 @@ use super::{cache_key, extension_for};
 const INTERNAL: &str = ".forge3d-geodata";
 const SUFFIXES: [&str; 4] = ["geojson", "json", "tif", "png"];
 
+// A user who can replace one representation in a sticky shared directory
+// may not be able to replace a different user's record. Keep the sequence
+// number beside the representation that the same writer owns.
+fn record(dir: &Path, key: &str, suffix: &str) -> PathBuf {
+    dir.join(format!(".{key}.{suffix}.generation"))
+}
+
+fn generation(dir: &Path, key: &str, suffix: &str) -> Option<u64> {
+    let path = record(dir, key, suffix);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() != 8 {
+        return None;
+    }
+    let mut bytes = [0; 8];
+    File::open(path).ok()?.read_exact(&mut bytes).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
 pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
     let key = cache_key(url);
     let stem = dir.join(&key);
@@ -29,34 +47,24 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
     let mut candidates = SUFFIXES.iter().filter_map(|suffix| {
         let path = stem.with_extension(suffix);
         let meta = fs::metadata(&path).ok()?;
-        meta.is_file().then_some((meta.modified().ok(), path))
+        meta.is_file()
+            .then_some((*suffix, meta.modified().ok(), path))
     });
     if let Some(first) = candidates.next() {
         let Some(second) = candidates.next() else {
-            return Some(first.1);
+            return Some(first.2);
         };
-        // A record breaks ties, but a body written after it overrides it.
-        // The writer may have stopped between the two renames, or may not
-        // own the previous record in a shared sticky directory.
-        let record = dir.join(format!(".{key}.format"));
-        let mut selected = String::new();
-        let mut recorded = None;
-        if let Ok(file) = File::open(record) {
-            recorded = file.metadata().and_then(|meta| meta.modified()).ok();
-            // The longest supported suffix is seven bytes.
-            if file.take(8).read_to_string(&mut selected).is_err() {
-                selected.clear();
-            }
-        }
+        // Only legacy data needs a time-based fallback. A copy, touch or
+        // clock change must not reorder completed publications. Concurrent
+        // writers can choose the same number. Break ties in suffix order.
         return [first, second]
             .into_iter()
             .chain(candidates)
-            .max_by_key(|(time, path)| {
-                let active = path.extension().is_some_and(|ext| ext == selected.as_str());
-                let published = if active { recorded.max(*time) } else { *time };
-                (published, active)
+            .max_by_key(|(ext, time, _)| {
+                let version = generation(dir, &key, ext);
+                (version, if version.is_some() { None } else { *time })
             })
-            .map(|(_, path)| path);
+            .map(|(_, _, path)| path);
     }
     // Preserve legacy names, including mixed-case extensions on Unix. Reject
     // unrelated stems before making any more filesystem metadata requests.
@@ -77,36 +85,33 @@ pub(super) fn publish(
     let key = cache_key(url);
     let suffix = extension_for(url, content_type).unwrap_or("bin");
     let path = dir.join(&key).with_extension(suffix);
-    replace(&path, bytes, None)?;
-    if extension_for(url, None).is_some() {
-        return Ok(path);
-    }
-    let other = SUFFIXES
-        .into_iter()
-        .filter(|ext| *ext != suffix)
-        .filter_map(|ext| fs::metadata(path.with_extension(ext)).ok())
-        .filter(fs::Metadata::is_file)
-        .map(|meta| meta.modified().ok())
-        .max();
-    if let Some(latest) = other {
-        let record = dir.join(format!(".{key}.format"));
-        if let Err(error) = replace(&record, suffix.as_bytes(), latest) {
-            // A record is optional if the new body already wins. Don't
-            // claim success if a subsequent lookup would serve another file.
-            if lookup(dir, url).as_ref() != Some(&path) {
-                return Err(error);
-            }
-        }
+    replace(&path, bytes)?;
+    if extension_for(url, None).is_none()
+        && SUFFIXES
+            .into_iter()
+            .any(|ext| ext != suffix && path.with_extension(ext).is_file())
+    {
+        // Publish the body first. An interruption before the format switch
+        // leaves the last committed generation usable. Single-format hits
+        // and writes need no record I/O.
+        let next = SUFFIXES
+            .into_iter()
+            .filter_map(|ext| generation(dir, &key, ext))
+            .max()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("cache generation exhausted"))?;
+        replace(&record(dir, &key, suffix), &next.to_le_bytes())?;
     }
     Ok(path)
 }
 
 #[cfg(feature = "extension-module")]
 pub(in crate::gis) fn publish_tile(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace(path, bytes, None)
+    replace(path, bytes)
 }
 
-fn replace(path: &Path, bytes: &[u8], earliest: Option<SystemTime>) -> io::Result<()> {
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("expected a cache directory"))?;
@@ -115,14 +120,7 @@ fn replace(path: &Path, bytes: &[u8], earliest: Option<SystemTime>) -> io::Resul
     // This optional lock only helps a future cleanup skip a suspended writer.
     // Publication needs exclusive creation and atomic rename, never flock.
     let _ = file.try_lock();
-    let result = file.write_all(bytes).and_then(|()| {
-        // A clock adjustment can leave an older representation dated in
-        // the future. Only the format record needs to catch up with it.
-        if let Some(time) = earliest.filter(|t| *t > SystemTime::now()) {
-            file.set_modified(time)?;
-        }
-        file.sync_all()
-    });
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     result
         .and_then(|()| fs::rename(&stage, path))

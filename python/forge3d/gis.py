@@ -888,16 +888,19 @@ def cache_geodata(
     """Look up a key, or fetch a URL on a miss or explicit refresh.
 
     A failed HTTP refresh can return an intact entry marked ``stale``.
-    When the server changes formats, the cache records the active file type.
-    A file modified after that record takes precedence, including when a
-    writer stopped before it could update the record. Older caches without
-    a record use modification times. All files remain available by name.
+    For URLs without a file extension, the cache records completed format
+    switches in ``.<key>.<extension>.generation`` files. Keep those files when
+    copying the cache. A switch publishes the body before its generation.
+    If interrupted, the previous recorded format stays active. When no
+    records exist, the newest modification time wins. Concurrent writers
+    can tie, in which case a fixed extension order selects the winner.
+    All representations remain available by name.
 
     Writers use separate temporary files and an atomic rename. The cache
-    reserves ``.<key>.format`` for format selection and ``.forge3d-geodata``
-    for staging. A later write can reclaim interrupted files there after
-    24 hours if file locking is supported. When that directory is unavailable,
-    writers stage beside the cache entries and leave interrupted files alone.
+    reserves ``.forge3d-geodata`` for staging. If file locking is supported,
+    a later write can reclaim interrupted files there after 24 hours. When
+    that directory is unavailable, writers stage beside the cache entries
+    and leave interrupted files alone.
     """
     return _require_native().cache_geodata(key_or_url, os.fspath(cache_dir), refresh)
 

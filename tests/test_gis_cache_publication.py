@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -63,24 +64,50 @@ def test_newest_legacy_representation_wins_without_a_format_record(tmp_path: Pat
         assert Path(gis.cache_geodata(url, tmp_path)["cache_path"]).suffix == "." + last
 
 
-def test_newer_body_survives_an_interrupted_format_update(tmp_path: Path):
+def test_interrupted_format_switch_keeps_last_generation_and_both_bodies(tmp_path: Path):
     url = "https://example.test/service"
     original = _publish(tmp_path, url, b'{"revision":1}', "application/json")
     other = _publish(tmp_path, url, b'{"revision":2}')
     path = Path(original["cache_path"])
-    marker = tmp_path / f".{path.stem}.format"
-    assert marker.read_bytes() == b"geojson"
-    for item in (Path(other["cache_path"]), marker):
-        os.utime(item, (1_600_000_000, 1_600_000_000))
 
-    # A writer stopped after the body rename and before recording its type.
+    # A writer stopped after the body rename and before committing its type.
     replacement = tmp_path / "replacement"
     replacement.write_bytes(b'{"revision":3}')
-    os.utime(replacement, (1_700_000_000, 1_700_000_000))
     replacement.replace(path)
     hit = gis.cache_geodata(url, tmp_path)
-    assert Path(hit["cache_path"]) == path
-    assert hit["checksum"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    assert hit["cache_path"] == other["cache_path"]
+    assert hit["checksum"] == other["checksum"]
+    direct = gis.cache_geodata(path.name, tmp_path)
+    assert direct["checksum"] == "sha256:" + hashlib.sha256(b'{"revision":3}').hexdigest()
+    retry = _publish(tmp_path, url, path.read_bytes(), "application/json")
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == retry["checksum"] == direct["checksum"]
+
+
+@pytest.mark.parametrize("operation", ["touch", "copy"])
+def test_copy_or_touch_does_not_revive_a_superseded_format(tmp_path: Path, operation):
+    url = "https://example.test/service"
+    source = tmp_path / "source"
+    old = Path(_publish(source, url, b'{"revision":1}')["cache_path"])
+    current = _publish(source, url, b'{"revision":2}', "application/json")
+    folder = source
+    if operation == "copy":
+        folder = tmp_path / "copy"
+        folder.mkdir()
+        for item in source.iterdir():
+            if item.is_file() and item != old:
+                shutil.copyfile(item, folder / item.name)
+        shutil.copyfile(old, folder / old.name)
+
+    # A backup tool can write the superseded file last, even if neither
+    # representation has changed. Force that ordering on coarse filesystems.
+    future = max(p.stat().st_mtime for p in folder.iterdir()) + 3600
+    os.utime(folder / old.name, (future, future))
+    hit = gis.cache_geodata(url, folder)
+    assert hit["status"] == "hit"
+    assert hit["checksum"] == current["checksum"]
+    assert hit["content_type"] == current["content_type"]
+    assert Path(hit["cache_path"]) == folder / Path(current["cache_path"]).name
+    assert (folder / old.name).read_bytes() == b'{"revision":1}'
 
 
 def test_format_change_survives_a_clock_rollback(tmp_path: Path):
@@ -94,27 +121,53 @@ def test_format_change_survives_a_clock_rollback(tmp_path: Path):
     assert previous.stat().st_mtime_ns == before
 
 
-def test_unwritable_format_record_only_fails_if_needed(tmp_path: Path):
+def test_record_ownership_is_local_to_each_format(tmp_path: Path):
     url = "https://example.test/service"
     first = Path(_publish(tmp_path, url, b"{}")["cache_path"])
-    # Deny replacement on all platforms, even when running as root.
-    blocked = tmp_path / f".{first.stem}.format"
+    # The other representation's record cannot be replaced by this writer.
+    blocked = tmp_path / f".{first.name}.generation"
     blocked.mkdir()
     sentinel = blocked / "keep"
     sentinel.write_bytes(b"untouched")
-    os.utime(first, (1_600_000_000, 1_600_000_000))
     update = _publish(tmp_path, url, b'{"revision":2}', "application/json")
     hit = gis.cache_geodata(url, tmp_path)
     assert hit["cache_path"] == update["cache_path"]
     assert hit["checksum"] == update["checksum"]
 
-    # A future-dated competing body defeats the timestamp fallback. A writer
-    # that cannot select its own response must propagate the error.
-    future = Path(update["cache_path"]).stat().st_mtime + 86_400
-    os.utime(first, (future, future))
+    # A writer that cannot commit its own switch must propagate the error.
     with pytest.raises(OSError):
-        _publish(tmp_path, url, b'{"revision":3}', "application/json")
+        _publish(tmp_path, url, b'{"revision":3}')
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == update["checksum"]
     assert sentinel.read_bytes() == b"untouched"
+
+
+def test_identical_replies_can_reactivate_either_format(tmp_path: Path):
+    url = "https://example.test/service"
+    for media in ("application/geo+json", "application/json") * 4:
+        expected = _publish(tmp_path, url, b"{}", media)
+        hit = gis.cache_geodata(url, tmp_path)
+        assert hit["cache_path"] == expected["cache_path"]
+        assert hit["content_type"] == media
+    assert len(list(tmp_path.glob(".*.generation"))) == 2
+
+
+def test_tied_format_generations_choose_consistently_then_accept_next_write(tmp_path: Path):
+    url = "https://example.test/service"
+    first = Path(_publish(tmp_path, url, b'{"a":1}')["cache_path"])
+    assert not list(tmp_path.glob(".*.generation"))
+    second = Path(_publish(tmp_path, url, b'{"b":2}', "application/json")["cache_path"])
+    # Concurrent publishers can read the same previous generation.
+    (tmp_path / f".{first.name}.generation").write_bytes(
+        (tmp_path / f".{second.name}.generation").read_bytes()
+    )
+    winner = gis.cache_geodata(url, tmp_path)["cache_path"]
+    assert Path(winner) in (first, second)
+    for path in (first, second):
+        os.utime(path, (1_500_000_000, 1_500_000_000))
+        assert gis.cache_geodata(url, tmp_path)["cache_path"] == winner
+    media = "application/json" if Path(winner) == first else "application/geo+json"
+    latest = _publish(tmp_path, url, b'{"revision":3}', media)
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == latest["checksum"]
 
 
 def test_writer_reclaims_interrupted_payload_without_sweeping_other_files(tmp_path: Path):
