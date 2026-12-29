@@ -248,15 +248,37 @@ class SequenceResult:
         return set(self.predicted_recompute) == set(self.observed_recompute)
 
 
+class _CallbackUniforms:
+    """Share the constant part of an opaque callback's output across frames."""
+
+    _prefix = b'{"frame":'
+
+    def __init__(self, state: dict[str, Any], context: str) -> None:
+        template = canonical_json_bytes({**state, "frame": None}, error_context=context)
+        start = self._prefix + b"null"
+        if not template.startswith(start + b","):
+            raise RuntimeError("ANAMNESIS callback uniforms lost their canonical frame field")
+        self._suffix = template[len(start):]
+
+    def encode(self, frame: int) -> bytes:
+        return self._prefix + str(frame).encode("ascii") + self._suffix
+
+
 class _PlannedPass(NamedTuple):
     instance: str
     label: str
     frame: int
     pipeline: bytes
-    uniforms: bytes
+    uniform_source: bytes | _CallbackUniforms
     inputs: tuple[tuple[str, str], ...]
     key: str
     state_value: Any
+
+    @property
+    def uniforms(self) -> bytes:
+        if isinstance(self.uniform_source, _CallbackUniforms):
+            return self.uniform_source.encode(self.frame)
+        return self.uniform_source
 
 
 _SIGNATURE_EXECUTOR = None
@@ -1895,6 +1917,7 @@ def render_sequence(
     plans: list[_PlannedPass] = []
     plans_by_instance: dict[str, _PlannedPass] = {}
     descriptor_templates: dict[str, bytes] = {}
+    callback_uniforms: _CallbackUniforms | None = None
     scene_adapter = getattr(recipe, "_anamnesis_scene_adapter", None)
     scene_encoder = (scene_adapter.encode_uniforms if scene_adapter is not None
                      and scene_adapter.cache_requested and scene_adapter.cache_eligible else None)
@@ -1918,6 +1941,7 @@ def render_sequence(
         leaf: Any,
         inputs: Sequence[tuple[str, str]],
     ) -> str:
+        nonlocal callback_uniforms
         template = descriptor_templates.get(label)
         if template is None:
             template = _pass_descriptor(label, None, state)
@@ -1941,8 +1965,19 @@ def render_sequence(
             for binding, input_instance in inputs
         ]
         context = f"ANAMNESIS {label} uniforms"
-        uniforms = (scene_encoder(label, uniform_state, error_context=context) if scene_encoder is not None else
-                    canonical_json_bytes(uniform_state, error_context=context))
+        shared = None
+        if scene_encoder is not None:
+            uniforms = scene_encoder(label, uniform_state, error_context=context)
+        elif scene_adapter is None and label == "frame.output" and render_frame is not None:
+            # The mapping scheduler declares the same output state and complete
+            # pixel recipe for every frame. Keep a single immutable snapshot,
+            # expanding it for the key and again only on a cache write.
+            if callback_uniforms is None:
+                callback_uniforms = _CallbackUniforms(uniform_state, context)
+            shared = callback_uniforms
+            uniforms = shared.encode(frame)
+        else:
+            uniforms = canonical_json_bytes(uniform_state, error_context=context)
         instance = _instance_name(frame, label)
         memo_inputs = ((key_context, label, pipeline, uniforms, tuple(input_keys))
                        if key_memo_enabled else None)
@@ -1964,7 +1999,7 @@ def render_sequence(
             label=label,
             frame=frame,
             pipeline=pipeline,
-            uniforms=uniforms,
+            uniform_source=shared if shared is not None else uniforms,
             inputs=tuple(inputs),
             key=key,
             state_value=leaf,
