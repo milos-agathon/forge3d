@@ -89,6 +89,24 @@ def test_raster_binding_roundtrip_and_missing_observations():
     assert not mask.evaluate({"value": (values, "kg")}, None, np.ones((2, 2), bool))[1, 0]
 
 
+def test_rectangular_texture_uses_north_up_sample_centres_in_row_order(tmp_path):
+    from PIL import Image
+
+    path = tmp_path / "texture.png"
+    pixels = np.random.default_rng(42).integers(0, 256, (8, 8, 3), dtype=np.uint8)
+    Image.fromarray(pixels).save(path)
+    texture = f3d.MaterialTexture(str(path), (10, 20), "srgb", "albedo")
+    authored = recipe().with_layer("base", texture=texture)
+    grid = f3d.MaterialGrid("EPSG:32632", (500000, 4600000), (1.25, 2.5), "m", "m")
+    values = np.array([[5, 6, 12], [7, 8, 9]], np.float32)
+    points = [[500000, 4600000], [500001.25, 4600000], [500002.5, 4600000],
+              [500000, 4599997.5], [500001.25, 4599997.5], [500002.5, 4599997.5]]
+    expected = authored.evaluate_samples(points, crs=grid.crs, units="m", footprint_m=grid.spacing,
+                                         fields={"value": (values.ravel(), "kg")})
+    result = authored.prepare_raster(values, grid, units="kg")
+    np.testing.assert_array_equal(result.rgba, expected.rgba.reshape(2, 3, 4))
+
+
 def test_unsupported_channels_and_modes_raise_without_fallback():
     vector = f3d.VectorOverlay("v", features=features(), crs="EPSG:32632")
     building = f3d.MapSceneBuildingLayer("b", features=features(), metadata={"crs": "EPSG:32632"})

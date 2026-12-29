@@ -111,14 +111,16 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
     def _evaluate_raster_samples(self, source: np.ndarray, grid: MaterialGrid, units: str,
                                  fields: Mapping[str, tuple[Any, str]] | None, classes: Any, *,
                                  reject_value_field: bool = False) -> MaterialEvaluation:
-        yy, xx = np.indices(source.shape)
-        coordinates = np.column_stack((grid.origin[0] + xx.ravel() * grid.spacing[0],
-                                      grid.origin[1] - yy.ravel() * grid.spacing[1]))
+        height, width = source.shape
+        # Broadcast the two sample axes directly into the row-major point buffer.
+        coordinates = np.empty((height, width, 2), dtype=np.float64)
+        coordinates[..., 0] = grid.origin[0] + np.arange(width) * grid.spacing[0]
+        coordinates[..., 1] = grid.origin[1] - np.arange(height)[:, None] * grid.spacing[1]
         supplied = {name: (np.asarray(data).ravel(), field_units) for name, (data, field_units) in (fields or {}).items()}
         if reject_value_field and "value" in supplied:
             raise ValueError("value field is owned by the raster input")
         supplied["value"] = source.ravel(), units
-        return self.evaluate_samples(coordinates, crs=grid.crs, units=grid.units, fields=supplied,
+        return self.evaluate_samples(coordinates.reshape(-1, 2), crs=grid.crs, units=grid.units, fields=supplied,
                                      classes=None if classes is None else np.asarray(classes).ravel(), footprint_m=grid.spacing)
 
     def prepare_raster(self, values: Any, grid: MaterialGrid, *, units: str,

@@ -234,20 +234,37 @@ def verify_landscape_import(
         if samples.dtype != np.uint16 or dataset.count != 1:
             _fail("landscape_height_encoding", "Height image is not single-band uint16.", "Restore the original exported heightmap.")
     grid = PreparationGrid(**manifest["geographic"]["grid"])
-    positions = np.asarray(imported_positions_cm, dtype=np.float64)
-    if positions.shape != (grid.height, grid.width, 3) or not np.all(np.isfinite(positions)):
-        _fail("invalid_editor_samples", "Expected finite height x width x XYZ vertex positions.", "Measure each vertex in source image row/column order in local-world centimetres.")
+    if samples.shape != (grid.height, grid.width):
+        _fail("landscape_height_encoding", "Height image dimensions differ from the grid.", "Restore the original exported heightmap.")
+    invalid_samples = (
+        "invalid_editor_samples", "Expected finite height x width x XYZ vertex positions.",
+        "Measure each vertex in source image row/column order in local-world centimetres.",
+    )
+    positions = np.asarray(imported_positions_cm)
+    if positions.shape != (grid.height, grid.width, 3):
+        _fail(*invalid_samples)
     geographic = manifest["geographic"]
     origin = geographic["origin"]
-    rows, cols = np.indices(samples.shape)
+    # North-up coordinates vary along one axis each. Compare the full set of
+    # measured vertices a strip at a time, keeping only the two largest errors.
+    rows, cols = np.indices(samples.shape, sparse=True)
     gt = grid.geotransform
     expected_x = (gt[0] + (cols + .5) * gt[1] - origin[0]) * geographic["horizontal_units_to_m"]
     expected_y = -(gt[3] + (rows + .5) * gt[5] - origin[1]) * geographic["horizontal_units_to_m"]
-    expected_z = manifest["encoding"]["intercept_m"] + samples.astype(np.float64) * manifest["encoding"]["step_m"] - origin[2]
-    error_xy = np.hypot(positions[..., 0] / 100 - expected_x, positions[..., 1] / 100 - expected_y)
-    error_z = np.abs(positions[..., 2] / 100 - expected_z)
-    maximum_xy, maximum_z = float(error_xy.max()), float(error_z.max())
-    if maximum_xy > measurement_tolerance_m or maximum_z > measurement_tolerance_m:
+    encoding = manifest["encoding"]
+    maximum_xy = maximum_z = 0.0
+    strip_rows = max(1, 65_536 // samples.shape[1])
+    for start in range(0, samples.shape[0], strip_rows):
+        strip = slice(start, start + strip_rows)
+        measured = positions[strip].astype(np.float64, copy=False)
+        if not np.all(np.isfinite(measured)):
+            _fail(*invalid_samples)
+        expected_z = encoding["intercept_m"] + samples[strip].astype(np.float64) * encoding["step_m"] - origin[2]
+        error_xy = np.hypot(measured[..., 0] / 100 - expected_x, measured[..., 1] / 100 - expected_y[strip])
+        error_z = np.abs(measured[..., 2] / 100 - expected_z)
+        maximum_xy = float(np.maximum(maximum_xy, error_xy.max()))
+        maximum_z = float(np.maximum(maximum_z, error_z.max()))
+    if not (maximum_xy <= measurement_tolerance_m and maximum_z <= measurement_tolerance_m):
         _fail("landscape_editor_mismatch", f"XY error {maximum_xy} m; Z error {maximum_z} m.", "Correct spacing, axis orientation, section-base placement and Z scale before accepting the import.")
     return {"editor_version": editor_version, "measurement_tolerance_m": measurement_tolerance_m,
             "measured_vertices": grid.height * grid.width, "max_xy_error_m": maximum_xy,
