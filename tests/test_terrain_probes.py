@@ -177,6 +177,7 @@ def _render_probe_scene(
 
 def test_reflection_probe_water_path_uses_shared_specular_mix() -> None:
     source = TERRAIN_SHADER.read_text(encoding="utf-8")
+    source = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.DOTALL)
     assert (
         "let blended_specular = det_mix3(ibl_split.specular, local_specular, reflection_probe_result.weight);"
         in source
@@ -184,15 +185,22 @@ def test_reflection_probe_water_path_uses_shared_specular_mix() -> None:
     # Inspect the water branch containing the planar composite. Earlier water
     # branches handle different stages. Probes already contributed through IBL
     # and must not be mixed in again over a valid planar reflection.
-    blend = source.index("combined_reflection = blend_water_reflection(")
+    blend = source.index("var combined_reflection")
     start = source.rindex("if (is_water) {", 0, blend)
     end = source.index("} else if (lambert_physical)", blend)
-    water = re.sub(r"//.*", "", source[start:end])
-    assert re.findall(r"\bcombined_reflection\s*([+*/-]?=)\s*(\w+)", water) == [
-        ("=", "ibl_contrib"),
-        ("=", "blend_water_reflection"),
+    water = source[start:end]
+    writes = re.findall(r"\bcombined_reflection\s*([+*/-]?=[^;]+);", water)
+    assert ["".join(rhs.split()) for rhs in writes] == [
+        "=ibl_contrib",
+        "=blend_water_reflection(ibl_contrib,planar_refl.rgb,true,water_fresnel,water_depth_value)",
     ]
-    assert not re.search(r"\b(?:sample_reflection_probe\w*|reflection_probe\w*|local_specular)\b", water)
+    compact = "".join(water.split())
+    assert "if(planar_refl_valid){combined_reflection=" in compact
+    assert "det_barrier3(combined_reflection*WATER_COMBINED_REFLECTION_SCALE)" in compact
+    assert not re.search(
+        r"\b(?:sample_reflection_probe\w*|reflection_probe\w*|local_specular|"
+        r"blended_specular|ibl_specular_scaled)\b", water,
+    )
 
 
 def test_probe_settings_defaults_disabled() -> None:

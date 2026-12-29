@@ -11,6 +11,7 @@ def _read(rel: str) -> str:
 
 
 def _function(text: str, name: str) -> str:
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.DOTALL)
     match = re.search(rf"\bfn\s+{name}\b[^{{]*\{{", text)
     assert match, name
     depth = 1
