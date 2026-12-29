@@ -489,16 +489,14 @@ class Renderer:
             "renderer.triangle",
             "fallback Renderer uses the deterministic CPU triangle implementation",
         )
-        img = np.zeros((self.height, self.width, 4), dtype=np.uint8)
+        img = np.empty((self.height, self.width, 4), dtype=np.uint8)
+        img[:] = (16, 16, 24, 255)
         cx, cy = self.width // 2, self.height // 2
         size = min(self.width, self.height) // 4
-        for y in range(self.height):
-            for x in range(self.width):
-                dx, dy = x - cx, y - cy
-                if abs(dx) + abs(dy) < size and y > cy - size // 2:
-                    img[y, x] = [128, 64, 32, 255]
-                else:
-                    img[y, x] = [16, 16, 24, 255]
+        # Both the top cut and the Manhattan-distance boundary are strict.
+        for y in range(cy - size // 2 + 1, cy + size):
+            radius = size - abs(y - cy)
+            img[y, cx - radius + 1:cx + radius] = (128, 64, 32, 255)
         return img
 
     def render_triangle_png(

@@ -742,16 +742,12 @@ def render_rgba(
         width = kwargs.get('width', 256)
         height = kwargs.get('height', 256)
 
-    img = np.zeros((height, width, 4), dtype=np.uint8)
-    # Create a simple gradient pattern
-    for y in range(height):
-        for x in range(width):
-            img[y, x] = [
-                int((x / width) * 255),
-                int((y / height) * 255),
-                128,
-                255
-            ]
+    img = np.empty((height, width, 4), dtype=np.uint8)
+    if img.size:
+        # Preserve division before multiplication and truncation to bytes.
+        img[..., 0] = np.arange(width, dtype=np.float64) / width * 255
+        img[..., 1] = (np.arange(height, dtype=np.float64) / height * 255)[:, None]
+        img[..., 2:] = (128, 255)
     return img
 
 # Note: render_aovs() full implementation is defined above. Avoid redefining it here
