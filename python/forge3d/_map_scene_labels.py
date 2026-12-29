@@ -50,10 +50,10 @@ def _terrain_heightmap_array(terrain: "TerrainSource") -> Any | None:
         if path.suffix.lower() == ".npy":
             array = np.asarray(np.load(path), dtype=np.float32)
         else:
-            from .io import load_dem
+            from .io import _read_dem_band
 
-            dem = load_dem(path)
-            array = np.asarray(dem.data, dtype=np.float32)
+            data, _, _ = _read_dem_band(path)
+            array = np.asarray(data, dtype=np.float32)
     except Exception:
         return None
     return array if array.ndim == 2 else None
