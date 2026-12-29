@@ -888,9 +888,10 @@ def cache_geodata(
     """Look up a key, or fetch a URL on a miss or explicit refresh.
 
     A failed HTTP refresh can return an intact entry marked ``stale``.
-    When the server changes formats, a URL lookup follows the latest
-    successfully published format. Older files remain available by name.
-    For older caches without a format record, modification time breaks ties.
+    When the server changes formats, the cache records the active file type.
+    A file modified after that record takes precedence, including when a
+    writer stopped before it could update the record. Older caches without
+    a record use modification times. All files remain available by name.
 
     Writers use separate temporary files and an atomic rename. The cache
     reserves ``.<key>.format`` for format selection and ``.forge3d-geodata``

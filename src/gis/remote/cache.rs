@@ -35,12 +35,14 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
         let Some(second) = candidates.next() else {
             return Some(first.1);
         };
-        // A successful refresh records the winner when more than one file
-        // exists. Compare only to known suffixes, never construct a path from
-        // the contents. Older caches only have modification times.
+        // A record breaks ties, but a body written after it overrides it.
+        // The writer may have stopped between the two renames, or may not
+        // own the previous record in a shared sticky directory.
         let record = dir.join(format!(".{key}.format"));
         let mut selected = String::new();
+        let mut recorded = None;
         if let Ok(file) = File::open(record) {
+            recorded = file.metadata().and_then(|meta| meta.modified()).ok();
             // The longest supported suffix is seven bytes.
             if file.take(8).read_to_string(&mut selected).is_err() {
                 selected.clear();
@@ -51,7 +53,8 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
             .chain(candidates)
             .max_by_key(|(time, path)| {
                 let active = path.extension().is_some_and(|ext| ext == selected.as_str());
-                (active, *time)
+                let published = if active { recorded.max(*time) } else { *time };
+                (published, active)
             })
             .map(|(_, path)| path);
     }
@@ -74,23 +77,36 @@ pub(super) fn publish(
     let key = cache_key(url);
     let suffix = extension_for(url, content_type).unwrap_or("bin");
     let path = dir.join(&key).with_extension(suffix);
-    replace(&path, bytes)?;
-    if extension_for(url, None).is_none()
-        && SUFFIXES
-            .iter()
-            .any(|ext| *ext != suffix && path.with_extension(ext).is_file())
-    {
-        replace(&dir.join(format!(".{key}.format")), suffix.as_bytes())?;
+    replace(&path, bytes, None)?;
+    if extension_for(url, None).is_some() {
+        return Ok(path);
+    }
+    let other = SUFFIXES
+        .into_iter()
+        .filter(|ext| *ext != suffix)
+        .filter_map(|ext| fs::metadata(path.with_extension(ext)).ok())
+        .filter(fs::Metadata::is_file)
+        .map(|meta| meta.modified().ok())
+        .max();
+    if let Some(latest) = other {
+        let record = dir.join(format!(".{key}.format"));
+        if let Err(error) = replace(&record, suffix.as_bytes(), latest) {
+            // A record is optional if the new body already wins. Don't
+            // claim success if a subsequent lookup would serve another file.
+            if lookup(dir, url).as_ref() != Some(&path) {
+                return Err(error);
+            }
+        }
     }
     Ok(path)
 }
 
 #[cfg(feature = "extension-module")]
 pub(in crate::gis) fn publish_tile(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace(path, bytes)
+    replace(path, bytes, None)
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn replace(path: &Path, bytes: &[u8], earliest: Option<SystemTime>) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("expected a cache directory"))?;
@@ -99,7 +115,14 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // This optional lock only helps a future cleanup skip a suspended writer.
     // Publication needs exclusive creation and atomic rename, never flock.
     let _ = file.try_lock();
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = file.write_all(bytes).and_then(|()| {
+        // A clock adjustment can leave an older representation dated in
+        // the future. Only the format record needs to catch up with it.
+        if let Some(time) = earliest.filter(|t| *t > SystemTime::now()) {
+            file.set_modified(time)?;
+        }
+        file.sync_all()
+    });
     drop(file);
     result
         .and_then(|()| fs::rename(&stage, path))

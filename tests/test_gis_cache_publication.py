@@ -63,6 +63,60 @@ def test_newest_legacy_representation_wins_without_a_format_record(tmp_path: Pat
         assert Path(gis.cache_geodata(url, tmp_path)["cache_path"]).suffix == "." + last
 
 
+def test_newer_body_survives_an_interrupted_format_update(tmp_path: Path):
+    url = "https://example.test/service"
+    original = _publish(tmp_path, url, b'{"revision":1}', "application/json")
+    other = _publish(tmp_path, url, b'{"revision":2}')
+    path = Path(original["cache_path"])
+    marker = tmp_path / f".{path.stem}.format"
+    assert marker.read_bytes() == b"geojson"
+    for item in (Path(other["cache_path"]), marker):
+        os.utime(item, (1_600_000_000, 1_600_000_000))
+
+    # A writer stopped after the body rename and before recording its type.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b'{"revision":3}')
+    os.utime(replacement, (1_700_000_000, 1_700_000_000))
+    replacement.replace(path)
+    hit = gis.cache_geodata(url, tmp_path)
+    assert Path(hit["cache_path"]) == path
+    assert hit["checksum"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_format_change_survives_a_clock_rollback(tmp_path: Path):
+    url = "https://example.test/service"
+    previous = Path(_publish(tmp_path, url, b"{}")["cache_path"])
+    future = previous.stat().st_mtime + 86_400
+    os.utime(previous, (future, future))
+    before = previous.stat().st_mtime_ns
+    current = _publish(tmp_path, url, b'{"revision":2}', "application/json")
+    assert gis.cache_geodata(url, tmp_path)["cache_path"] == current["cache_path"]
+    assert previous.stat().st_mtime_ns == before
+
+
+def test_unwritable_format_record_only_fails_if_needed(tmp_path: Path):
+    url = "https://example.test/service"
+    first = Path(_publish(tmp_path, url, b"{}")["cache_path"])
+    # Deny replacement on all platforms, even when running as root.
+    blocked = tmp_path / f".{first.stem}.format"
+    blocked.mkdir()
+    sentinel = blocked / "keep"
+    sentinel.write_bytes(b"untouched")
+    os.utime(first, (1_600_000_000, 1_600_000_000))
+    update = _publish(tmp_path, url, b'{"revision":2}', "application/json")
+    hit = gis.cache_geodata(url, tmp_path)
+    assert hit["cache_path"] == update["cache_path"]
+    assert hit["checksum"] == update["checksum"]
+
+    # A future-dated competing body defeats the timestamp fallback. A writer
+    # that cannot select its own response must propagate the error.
+    future = Path(update["cache_path"]).stat().st_mtime + 86_400
+    os.utime(first, (future, future))
+    with pytest.raises(OSError):
+        _publish(tmp_path, url, b'{"revision":3}', "application/json")
+    assert sentinel.read_bytes() == b"untouched"
+
+
 def test_writer_reclaims_interrupted_payload_without_sweeping_other_files(tmp_path: Path):
     internal = tmp_path / ".forge3d-geodata"
     internal.mkdir()
