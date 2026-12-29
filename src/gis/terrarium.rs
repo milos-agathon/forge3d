@@ -132,11 +132,7 @@ mod py {
                     Ok((bytes, _remote)) => {
                         let array = super::decode_terrarium_png_bytes(&bytes)?;
                         if let Some(path) = path.as_ref() {
-                            apply_if!(let Some(parent) = path.parent() =>
-                                std::fs::create_dir_all(parent)?);
-                            let temp = path.with_extension("png.tmp");
-                            std::fs::write(&temp, &bytes)?;
-                            std::fs::rename(&temp, path)?;
+                            py.allow_threads(|| crate::gis::remote::cache::publish_tile(path, &bytes))?;
                         }
                         manifest.push((
                             tile.z,

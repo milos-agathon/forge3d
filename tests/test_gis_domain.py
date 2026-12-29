@@ -192,6 +192,9 @@ def test_build_terrarium_dem_fetches_explicit_url_template_and_caches(tmp_path: 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     cache_dir = tmp_path / "cache"
+    pending = cache_dir / "0" / "0" / "0.png.tmp"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"other writer")
     template = f"http://127.0.0.1:{server.server_port}/{{z}}/{{x}}/{{y}}.png"
     try:
         fetched = gis.build_terrarium_dem(
@@ -214,6 +217,7 @@ def test_build_terrarium_dem_fetches_explicit_url_template_and_caches(tmp_path: 
     assert fetched["manifest"][0]["status"] == "fetched"
     assert cached["manifest"][0]["status"] == "hit"
     assert Handler.requests == 1
+    assert pending.read_bytes() == b"other writer"
 
 
 def test_read_gridded_dataset_and_subset_grid(tmp_path: Path):

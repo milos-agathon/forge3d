@@ -91,8 +91,28 @@ pub fn read_vector(
     reject_if!(!path.exists() => GisError::NotFound(path.to_path_buf()));
     validate_vector_path(path)?;
 
-    let text = fs::read_to_string(path)?;
-    let root: Value = serde_json::from_str(&text).map_err(|err| {
+    parse_geojson(path, &fs::read_to_string(path)?, options)
+}
+
+#[cfg(feature = "extension-module")]
+pub(super) fn read_vector_bytes(
+    path: &Path,
+    bytes: Vec<u8>,
+    options: VectorReadOptions,
+) -> GisResult<VectorReadResult> {
+    validate_vector_path(path)?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+    })?;
+    parse_geojson(path, &text, options)
+}
+
+fn parse_geojson(
+    path: &Path,
+    text: &str,
+    options: VectorReadOptions,
+) -> GisResult<VectorReadResult> {
+    let root: Value = serde_json::from_str(text).map_err(|err| {
         GisError::InvalidArgument(format!("invalid_geometry: invalid GeoJSON document: {err}"))
     })?;
     let layer_name = geojson_layer_name(path, &root);

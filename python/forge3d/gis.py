@@ -885,6 +885,17 @@ def cache_geodata(
     cache_dir: os.PathLike[str] | str,
     refresh: bool = False,
 ) -> dict[str, Any]:
+    """Look up a key, or fetch a URL on a miss or explicit refresh.
+
+    A failed HTTP refresh can return an intact entry marked ``stale``.
+    When the server changes formats, a URL lookup follows the latest
+    successfully published format. Older files remain available by name.
+    For older caches without a format record, modification time breaks ties.
+
+    The cache reserves ``.forge3d-geodata`` for its writer lock, a reusable
+    staging file and format records. Leave it in place while the cache is
+    in use. Sharing requires filesystem locks and atomic rename support.
+    """
     return _require_native().cache_geodata(key_or_url, os.fspath(cache_dir), refresh)
 
 
@@ -892,6 +903,10 @@ def fetch_vector(
     url: str,
     cache: os.PathLike[str] | str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Parse the same GeoJSON bytes used for the returned remote checksum.
+
+    The cache path can refer to a newer response after another refresh.
+    """
     return _require_native().fetch_vector(url, cache=_cache_or_none(cache))
 
 

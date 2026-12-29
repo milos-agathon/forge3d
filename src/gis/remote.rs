@@ -1,10 +1,11 @@
-use std::fs::{self, File};
-use std::{io::Write, path::{Component, Path, PathBuf}};
 #[cfg(feature = "gis-remote")]
 use std::time::Duration;
+use std::{fs, path::{Component, Path, PathBuf}};
 
 use crate::core::provenance::sha256_hex;
 use crate::gis::{error::{GisError, GisResult}, types::RasterWarning};
+
+pub(super) mod cache;
 
 #[derive(Debug, Clone)]
 pub struct RemoteDatasetInfo {
@@ -51,7 +52,7 @@ pub fn fetch_remote_geodata(
     timeout: Option<f64>,
     checksum: Option<&str>,
 ) -> GisResult<RemoteDatasetInfo> {
-    fetch_remote_geodata_inner(url, cache_dir, timeout, checksum, true)
+    fetch_remote_geodata_inner(url, cache_dir, timeout, checksum, true).map(|(_, info)| info)
 }
 
 /// Fetch an explicit remote payload while retaining the bytes for an in-process
@@ -63,18 +64,55 @@ pub(crate) fn fetch_remote_geodata_payload(
     cache_dir: Option<&Path>,
     timeout: Option<f64>,
 ) -> GisResult<(Vec<u8>, RemoteDatasetInfo)> {
+    fetch_remote_geodata_inner(url, cache_dir, timeout, None, true)
+}
+
+fn fetch_remote_geodata_inner(
+    url: &str,
+    cache_dir: Option<&Path>,
+    timeout: Option<f64>,
+    checksum: Option<&str>,
+    allow_cache_hit: bool,
+) -> GisResult<(Vec<u8>, RemoteDatasetInfo)> {
     ensure_remote_url(url)?;
-    if let Some(path) = cache_dir.and_then(|dir| existing_cache_path_for_url(dir, url)) {
-        let bytes = fs::read(&path)?;
-        let info = info_from_cache(url, &path, "hit", Vec::new(), None)?;
-        return Ok((bytes, info));
+    if allow_cache_hit {
+        if let Some(path) = cache_dir.and_then(|dir| cache::lookup(dir, url)) {
+            return cached_payload(url, &path, "hit", Vec::new(), checksum);
+        }
     }
-    let response = http_get(url, timeout)?;
+
+    let response = match http_get(url, timeout) {
+        Ok(response) => response,
+        Err(err) if !allow_cache_hit => {
+            // A concurrent refresh may have changed the active format while
+            // this request was in flight. Resolve it at the point of use.
+            let Some(path) = cache_dir.and_then(|dir| cache::lookup(dir, url)) else {
+                return Err(err);
+            };
+            let warning = RasterWarning::new(
+                "cache_stale",
+                format!("cache_stale: using stale cache after fetch failed: {err}"),
+                Some("cache"),
+            );
+            return cached_payload(url, &path, "stale", vec![warning], checksum);
+        }
+        Err(err) => return Err(err),
+    };
+    store_response(url, response, cache_dir, checksum)
+}
+
+fn store_response(
+    url: &str,
+    response: HttpResponse,
+    cache_dir: Option<&Path>,
+    checksum: Option<&str>,
+) -> GisResult<(Vec<u8>, RemoteDatasetInfo)> {
     validate_driver(url, response.content_type.as_deref())?;
     let digest = sha256_hex(&response.body);
-    let cache_path =
-        cache_dir.map(|dir| cache_path_for_url(dir, url, response.content_type.as_deref()));
-    apply_if!(let Some(path) = cache_path.as_ref() => atomic_write(path, &response.body)?);
+    validate_checksum(&digest, checksum)?;
+    let cache_path = cache_dir
+        .map(|dir| cache::publish(dir, url, response.content_type.as_deref(), &response.body))
+        .transpose()?;
     let info = RemoteDatasetInfo {
         url: url.to_string(),
         cache_path,
@@ -90,60 +128,6 @@ pub(crate) fn fetch_remote_geodata_payload(
     Ok((response.body, info))
 }
 
-fn fetch_remote_geodata_inner(
-    url: &str,
-    cache_dir: Option<&Path>,
-    timeout: Option<f64>,
-    checksum: Option<&str>,
-    allow_cache_hit: bool,
-) -> GisResult<RemoteDatasetInfo> {
-    ensure_remote_url(url)?;
-    let existing_cache_path = cache_dir.and_then(|dir| existing_cache_path_for_url(dir, url));
-    if allow_cache_hit {
-        apply_if!(let Some(path) = existing_cache_path.as_ref() =>
-            return info_from_cache(url, path, "hit", Vec::new(), checksum));
-    }
-
-    let response = value_or!(
-        http_get(url, timeout), response, err => {
-            if let Some(path) = existing_cache_path.as_ref().filter(|path| path.exists()) {
-                return info_from_cache(
-                    url,
-                    path,
-                    "stale",
-                    vec![RasterWarning::new(
-                        "cache_stale",
-                        format!("cache_stale: using stale cache after fetch failed: {err}"),
-                        Some("cache"),
-                    )],
-                    checksum,
-                );
-            }
-            return Err(err);
-        },
-    );
-    validate_driver(url, response.content_type.as_deref())?;
-    let digest = sha256_hex(&response.body);
-    validate_checksum(&digest, checksum)?;
-
-    let cache_path =
-        cache_dir.map(|dir| cache_path_for_url(dir, url, response.content_type.as_deref()));
-    apply_if!(let Some(path) = cache_path.as_ref() => atomic_write(path, &response.body)?);
-
-    Ok(RemoteDatasetInfo {
-        url: url.to_string(),
-        cache_path,
-        status: "fetched".to_string(),
-        content_type: response.content_type,
-        byte_size: response.body.len() as u64,
-        checksum: format!("sha256:{digest}"),
-        etag: response.etag,
-        last_modified: response.last_modified,
-        from_cache: false,
-        warnings: Vec::new(),
-    })
-}
-
 pub fn fetch_remote_geodata_bytes(
     url: &str,
     body: Vec<u8>,
@@ -152,23 +136,8 @@ pub fn fetch_remote_geodata_bytes(
     checksum: Option<&str>,
 ) -> GisResult<RemoteDatasetInfo> {
     ensure_remote_url(url)?;
-    validate_driver(url, content_type.as_deref())?;
-    let digest = sha256_hex(&body);
-    validate_checksum(&digest, checksum)?;
-    let cache_path = cache_dir.map(|dir| cache_path_for_url(dir, url, content_type.as_deref()));
-    apply_if!(let Some(path) = cache_path.as_ref() => atomic_write(path, &body)?);
-    Ok(RemoteDatasetInfo {
-        url: url.to_string(),
-        cache_path,
-        status: "fetched".to_string(),
-        content_type,
-        byte_size: body.len() as u64,
-        checksum: format!("sha256:{digest}"),
-        etag: None,
-        last_modified: None,
-        from_cache: false,
-        warnings: Vec::new(),
-    })
+    let response = HttpResponse { body, content_type, etag: None, last_modified: None };
+    store_response(url, response, cache_dir, checksum).map(|(_, info)| info)
 }
 
 pub fn cache_geodata(
@@ -177,29 +146,27 @@ pub fn cache_geodata(
     refresh: bool,
 ) -> GisResult<RemoteDatasetInfo> {
     if is_remote_url(key_or_url) {
-        if let Some(path) = existing_cache_path_for_url(cache_dir, key_or_url) {
-            return_if!(!refresh => info_from_cache(key_or_url, &path, "hit", Vec::new(), None));
-        }
-        return fetch_remote_geodata_inner(key_or_url, Some(cache_dir), None, None, !refresh);
+        return fetch_remote_geodata_inner(key_or_url, Some(cache_dir), None, None, !refresh)
+            .map(|(_, info)| info);
     }
     let path = safe_key_path(cache_dir, key_or_url)?;
     reject_if!(!path.exists() =>
         GisError::InvalidRaster(format!("cache_miss: cached geodata key {key_or_url:?} was not found")));
-    info_from_cache(key_or_url, &path, "hit", Vec::new(), None)
+    cached_payload(key_or_url, &path, "hit", Vec::new(), None).map(|(_, info)| info)
 }
 
-fn info_from_cache(
+fn cached_payload(
     url: &str,
     path: &Path,
     status: &str,
     warnings: Vec<RasterWarning>,
     checksum: Option<&str>,
-) -> GisResult<RemoteDatasetInfo> {
+) -> GisResult<(Vec<u8>, RemoteDatasetInfo)> {
     let bytes = fs::read(path)?;
     let digest = sha256_hex(&bytes);
     validate_checksum(&digest, checksum)?;
     validate_driver(path.to_string_lossy().as_ref(), None)?;
-    Ok(RemoteDatasetInfo {
+    let info = RemoteDatasetInfo {
         url: url.to_string(),
         cache_path: Some(path.to_path_buf()),
         status: status.to_string(),
@@ -210,7 +177,8 @@ fn info_from_cache(
         last_modified: None,
         from_cache: true,
         warnings,
-    })
+    };
+    Ok((bytes, info))
 }
 
 fn safe_key_path(cache_dir: &Path, key: &str) -> GisResult<PathBuf> {
@@ -225,25 +193,6 @@ fn safe_key_path(cache_dir: &Path, key: &str) -> GisResult<PathBuf> {
             GisError::invalid_argument("cache key must be relative and stay inside cache_dir"),
     );
     Ok(cache_dir.join(key_path))
-}
-
-fn cache_path_for_url(cache_dir: &Path, url: &str, content_type: Option<&str>) -> PathBuf {
-    let ext = extension_for(url, content_type).unwrap_or("bin");
-    cache_dir.join(format!("{}.{}", cache_key(url), ext))
-}
-
-fn existing_cache_path_for_url(cache_dir: &Path, url: &str) -> Option<PathBuf> {
-    let preferred = cache_path_for_url(cache_dir, url, None);
-    return_if!(preferred.exists() => Some(preferred));
-    let key = cache_key(url);
-    fs::read_dir(cache_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        // A server-selected extension may differ from the URL's. Check the
-        // name from the directory listing before querying file metadata.
-        .filter(|entry| Path::new(&entry.file_name()).file_stem() == Some(key.as_ref()))
-        .map(|entry| entry.path())
-        .find(|path| path.is_file())
 }
 
 fn extension_for(url_or_path: &str, content_type: Option<&str>) -> Option<&'static str> {
@@ -329,34 +278,6 @@ fn validate_checksum(actual_hex: &str, expected: Option<&str>) -> GisResult<()> 
     Ok(())
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> GisResult<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
-
-    apply_if!(let Some(parent) = path.parent() => fs::create_dir_all(parent)?);
-    // Concurrent downloads can target the same cache entry. Exclusive creation
-    // also protects a pending file left by a previous process with this PID.
-    let (tmp, mut file) = loop {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(".geodata-{}-{id}.tmp", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
-        }
-    };
-    let written = file.write_all(data).and_then(|()| file.sync_all());
-    drop(file);
-    // A failed replacement must leave any previously published data intact.
-    written.and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })?;
-    if let Some(parent) = path.parent() {
-        let _ = File::open(parent).and_then(|file| file.sync_all());
-    }
-    Ok(())
-}
-
 #[cfg(feature = "gis-remote")]
 fn http_get(url: &str, timeout: Option<f64>) -> GisResult<HttpResponse> {
     let timeout = Duration::from_secs_f64(timeout.unwrap_or(30.0).max(0.001));
@@ -427,10 +348,10 @@ mod py {
 
     use crate::gis::{error::GisError, py_json::{json_to_py, supplied_field, warnings_to_py}};
     use crate::gis::remote::{
-        cache_geodata, fetch_remote_geodata, fetch_remote_geodata_bytes, is_remote_url,
-        RemoteDatasetInfo,
+        cache_geodata, ensure_remote_url, fetch_remote_geodata_inner, is_remote_url, store_response,
+        HttpResponse, RemoteDatasetInfo,
     };
-    use crate::gis::vector::{read_vector, VectorReadOptions};
+    use crate::gis::vector::{read_vector_bytes, VectorReadOptions};
 
     #[pyfunction(name = "fetch_remote_geodata", signature = (url, cache = None, timeout = None, checksum = None))]
     pub fn fetch_remote_geodata_py(
@@ -441,7 +362,7 @@ mod py {
         checksum: Option<String>,
     ) -> PyResult<PyObject> {
         let cache_dir = cache_dir_from_py(cache)?;
-        let result = fetch_dataset(
+        let (_, result) = fetch_dataset(
             py, &url, cache, cache_dir.as_deref(), timeout, checksum.as_deref(),
         )?;
         remote_info_to_py(py, &result)
@@ -482,12 +403,15 @@ mod py {
         let cache_dir = cache_dir_from_py(cache)?.ok_or_else(|| {
             GisError::invalid_argument("fetch_vector requires an explicit cache directory")
         })?;
-        let remote = fetch_dataset(py, &url, cache, Some(&cache_dir), None, None)?;
+        let (bytes, remote) = fetch_dataset(py, &url, cache, Some(&cache_dir), None, None)?;
         let path = remote.cache_path.as_ref().ok_or_else(|| {
             GisError::raster_message("cache_miss: remote fetch did not produce a local cache path")
         })?;
-        let vector = read_vector(
+        // A second fetch can replace the cache path after our response was
+        // hashed. Parse that response, including on a cache hit.
+        let vector = read_vector_bytes(
             path,
+            bytes,
             record_fields!(VectorReadOptions; (value None; layer, columns, bbox, limit)),
         )?;
         let dict = PyDict::new_bound(py);
@@ -506,12 +430,17 @@ mod py {
         directory: Option<&Path>,
         timeout: Option<f64>,
         checksum: Option<&str>,
-    ) -> PyResult<RemoteDatasetInfo> {
-        Ok(if let Some((body, content_type)) = mock_response_from_py(cache)? {
-            fetch_remote_geodata_bytes(url, body, content_type, directory, checksum)?
-        } else {
-            py.allow_threads(|| fetch_remote_geodata(url, directory, timeout, checksum))?
-        })
+    ) -> PyResult<(Vec<u8>, RemoteDatasetInfo)> {
+        let mock = mock_response_from_py(cache)?;
+        Ok(py.allow_threads(move || {
+            if let Some((body, content_type)) = mock {
+                ensure_remote_url(url)?;
+                let response = HttpResponse { body, content_type, etag: None, last_modified: None };
+                store_response(url, response, directory, checksum)
+            } else {
+                fetch_remote_geodata_inner(url, directory, timeout, checksum, true)
+            }
+        })?)
     }
 
     fn cache_dir_from_py(cache: Option<&Bound<'_, PyAny>>) -> PyResult<Option<PathBuf>> {
