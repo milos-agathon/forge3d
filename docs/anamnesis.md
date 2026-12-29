@@ -529,5 +529,12 @@ either file opens for writing. It opens the file pair once, closes data before
 publishing index records, then records residency and the final manifest. The
 work remains inside `SequenceResult.elapsed_seconds`. Capacity pressure,
 existing keys and non-appendable indexes retain the ordinary per-pass path,
-including LRU and protected reads. New stores, reference execution and external
-callbacks retain their existing write order. No GPU profile or timer changes.
+including LRU and protected reads.
+
+Digest-only reference runs without callbacks or custom executors publish
+completed passes in order, in batches of up to 128. This applies to new stores
+and to incremental writes with an appendable index. If a calculation raises,
+the writer also attempts to publish the completed tail. An abrupt process exit
+can leave the last batch unpublished. The next run rebuilds any derived entries
+it needs. External callbacks and custom executors keep synchronous per-pass
+writes, so they can observe earlier results in the same sequence.
