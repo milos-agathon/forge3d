@@ -470,6 +470,15 @@ def test_only_the_small_core_jobs_can_run_on_pr_or_push_events() -> None:
         ), f"{name} is not routed through schedule or explicit dispatch"
 
 
+def test_slow_python_prefetches_locked_crates_only_for_the_runner() -> None:
+    steps = _workflow_data("ci.yml")["jobs"]["test-python-slow"]["steps"]
+    [fetch] = [step for step in steps if "cargo fetch" in step.get("run", "")]
+    slow = next(step for step in steps if "--slow-lane" in step.get("run", ""))
+    assert steps.index(fetch) < steps.index(slow)
+    assert fetch["run"].split() == ["cargo", "fetch", "--locked", "--target", "host-tuple"]
+    assert "continue-on-error" not in fetch
+
+
 def test_aether_closure_lane_is_explicit_and_optional_on_metal() -> None:
     workflow = _workflow("ci.yml")
     golden = _job(workflow, "test-golden-images")
