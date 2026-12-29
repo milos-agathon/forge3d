@@ -239,14 +239,11 @@ fn existing_cache_path_for_url(cache_dir: &Path, url: &str) -> Option<PathBuf> {
     fs::read_dir(cache_dir)
         .ok()?
         .filter_map(Result::ok)
+        // A server-selected extension may differ from the URL's. Check the
+        // name from the directory listing before querying file metadata.
+        .filter(|entry| Path::new(&entry.file_name()).file_stem() == Some(key.as_ref()))
         .map(|entry| entry.path())
-        .find(|path| {
-            path.is_file()
-                && path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| stem == key)
-        })
+        .find(|path| path.is_file())
 }
 
 fn extension_for(url_or_path: &str, content_type: Option<&str>) -> Option<&'static str> {

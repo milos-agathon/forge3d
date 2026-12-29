@@ -126,6 +126,28 @@ def test_fetch_remote_geodata_local_http_cache_and_checksum(tmp_path: Path):
     assert second["cache_path"] == first["cache_path"]
 
 
+def test_extensionless_url_finds_only_an_exact_cached_file(tmp_path: Path):
+    url = "https://example.test/service?layer=roads"
+    body = b'{"type":"FeatureCollection","features":[]}'
+    first = gis.fetch_remote_geodata(
+        url,
+        cache={"cache_dir": tmp_path, "mock_body": body, "content_type": "application/geo+json"},
+    )
+    cached = Path(first["cache_path"])
+    assert cached.suffix == ".geojson"
+    (tmp_path / f"{cached.stem}.dir").mkdir()
+    (tmp_path / f"{cached.stem}.part.geojson").write_bytes(b"partial")
+    (tmp_path / f"{cached.stem}0.geojson").write_bytes(b"other")
+
+    hit = gis.cache_geodata(url, tmp_path)
+    assert hit["from_cache"]
+    assert Path(hit["cache_path"]) == cached
+    assert hit["checksum"] == first["checksum"]
+    assert hit["byte_size"] == len(body)
+    with pytest.raises(RuntimeError, match="checksum_mismatch"):
+        gis.fetch_remote_geodata(url, cache=tmp_path, checksum="0" * 64)
+
+
 def test_fetch_remote_geodata_validates_checksum_on_cache_hit(tmp_path: Path):
     body = json.dumps({"type": "FeatureCollection", "features": []}).encode("utf-8")
     url = "http://example.test/data.geojson"
