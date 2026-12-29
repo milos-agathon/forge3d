@@ -69,6 +69,7 @@ def test_scene_heightmaps_skip_statistics_and_preserve_missing_cell_policy(tmp_p
 
 @pytest.mark.parametrize("method", ["linear", "cubic"])
 def test_fill_uses_matching_coordinates_on_a_strided_plane(method):
+    pytest.importorskip("scipy.interpolate")
     from forge3d.io import fill_nodata
 
     plane = np.arange(35, dtype=np.float64).reshape(5, 7)[:, ::-1]
@@ -78,4 +79,18 @@ def test_fill_uses_matching_coordinates_on_a_strided_plane(method):
 
     filled = fill_nodata(samples, np.nan, method)
     np.testing.assert_allclose(filled, plane, atol=1e-5)
+    assert not np.shares_memory(filled, samples)
+
+
+@pytest.mark.parametrize("method", ["nearest", "linear", "cubic"])
+def test_fill_uses_mean_without_scipy(monkeypatch, method):
+    import sys
+    from forge3d.io import fill_nodata
+
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    samples = np.array([[1.0, np.nan], [np.nan, 5.0]])
+    samples.setflags(write=False)
+
+    filled = fill_nodata(samples, np.nan, method)
+    np.testing.assert_array_equal(filled, [[1.0, 3.0], [3.0, 5.0]])
     assert not np.shares_memory(filled, samples)
