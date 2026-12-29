@@ -40,6 +40,46 @@ def _image(width, height, raw, color_type=6, depth=8, *, interlace=0):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+@pytest.mark.parametrize("depth", [8, 16])
+@pytest.mark.parametrize("color_type,channels", [(0, 1), (2, 3), (4, 2), (6, 4)])
+@pytest.mark.parametrize("interlace", [0, 1])
+def test_average_and_paeth_match_unfiltered_pixels(monkeypatch, depth, color_type, channels, interlace):
+    from forge3d import _native
+
+    w, h = 39, 23
+    stride = channels * (depth // 8)
+    pixels = np.random.default_rng(42).integers(256, size=(h, w, stride), dtype=np.uint8)
+    raw = bytearray()
+    passes = png._ADAM7_PASSES if interlace else ((0, 0, 1, 1),)
+    for x, y, dx, dy in passes:
+        rows = pixels[y::dy, x::dx]
+        above = bytes(rows.shape[1] * stride)
+        for i, row in enumerate(rows):
+            kind = (4, 3, 0, 4, 2, 3)[i % 6]
+            raw.append(kind)
+            row = row.tobytes()
+            for j, value in enumerate(row):
+                left = row[j - stride] if j >= stride else 0
+                up = above[j]
+                diag = above[j - stride] if j >= stride else 0
+                if kind == 4:
+                    estimate = left + up - diag
+                    predictor = min((left, up, diag), key=lambda v: abs(v - estimate))
+                elif kind == 3:
+                    predictor = (left + up) // 2
+                else:
+                    predictor = up if kind == 2 else 0
+                raw.append((value - predictor) % 256)
+            above = row
+
+    plain = b"".join(b"\0" + row.tobytes() for row in pixels)
+    expected = png.decode_png(_image(w, h, plain, color_type, depth), preserve_bit_depth=True)
+    encoded = _image(w, h, raw, color_type, depth, interlace=interlace)
+    np.testing.assert_array_equal(png.decode_png(encoded, preserve_bit_depth=True), expected)
+    monkeypatch.setattr(_native, "NATIVE_MODULE", None)
+    np.testing.assert_array_equal(png.decode_png(encoded, preserve_bit_depth=True), expected)
+
+
 @pytest.mark.parametrize("interlace", [0, 1])
 def test_unfiltered_rgba_passes_skip_only_filter_bytes(interlace):
     w, h = 17, 9

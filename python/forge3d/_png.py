@@ -123,19 +123,29 @@ def _unfilter_rows(
     bit_depth: int,
     color_type: int,
 ) -> Iterator[bytes]:
+    from ._native import get_native_symbol
+
+    unfilter = get_native_symbol("_png_unfilter_row")
     row_size = _row_byte_count(width, bit_depth, color_type)
     bpp = _filter_bpp(bit_depth, color_type)
     pos = 0
-    prev = bytearray(row_size)
+    prev = bytes(row_size)
 
     for _ in range(height):
         _reject_if(pos >= len(raw), "PNG scanline data is truncated")
         filter_type = raw[pos]
         pos += 1
-        row = bytearray(raw[pos : pos + row_size])
+        filtered = raw[pos : pos + row_size]
         pos += row_size
-        _reject_if(len(row) != row_size, "PNG scanline data is truncated")
+        _reject_if(len(filtered) != row_size, "PNG scanline data is truncated")
 
+        if filter_type in (3, 4) and unfilter is not None:
+            # Average and Paeth depend on already decoded bytes to the left.
+            prev = unfilter(bytes(filtered), prev, bpp, filter_type)
+            yield prev
+            continue
+
+        row = bytearray(filtered)
         if filter_type == 1:
             # Sub is a separate modulo-256 prefix sum for each byte in a
             # pixel (including the high and low bytes of 16-bit samples).
@@ -157,8 +167,8 @@ def _unfilter_rows(
         elif filter_type != 0:
             raise ValueError(f"Unsupported PNG filter type: {filter_type}")
 
-        yield bytes(row)
-        prev = row
+        prev = bytes(row)
+        yield prev
 
     _reject_if(pos != len(raw), "PNG scanline data has trailing bytes")
 

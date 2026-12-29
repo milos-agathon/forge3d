@@ -135,6 +135,33 @@ def _assert_expected_symbols(namespace, expected_names, *, label, value_kind=Non
     assert not failures, f"{label} contract failures; " + "; ".join(failures)
 
 
+def test_png_row_predictor_is_private_and_checks_its_inputs():
+    reconstruct = _native._png_unfilter_row
+    assert "_png_unfilter_row" not in f3d.__all__
+    assert not hasattr(f3d, "_png_unfilter_row")
+    assert reconstruct(b"\xff\x01", b"\x02\xff", 1, 3) == b"\x00\x80"
+    assert reconstruct(b"\xff\x01", b"\x02\xff", 1, 4) == b"\x01\x00"
+    for args in ((b"x", b"", 1, 3), (b"x", b"y", 0, 4), (b"x", b"y", 1, 5)):
+        with pytest.raises(ValueError, match="PNG predictor"):
+            reconstruct(*args)
+
+
+def test_png_decoder_dispatches_dependent_predictors_only(monkeypatch):
+    from forge3d import _png
+
+    reconstruct = _native._png_unfilter_row
+    calls = []
+
+    def observe(filtered, above, stride, kind):
+        calls.append((kind, above))
+        return reconstruct(filtered, above, stride, kind)
+
+    monkeypatch.setattr(_native, "_png_unfilter_row", observe)
+    raw = memoryview(b"\x04\xff\x01\x03\x01\xff\x02\x01\x01")
+    assert list(_png._unfilter_rows(raw, 2, 3, 8, 0)) == [b"\xff\x00", b"\x80\x3f", b"\x81\x40"]
+    assert calls == [(4, b"\x00\x00"), (3, b"\xff\x00")]
+
+
 def _try_create_terrain_spike():
     try:
         return _native.TerrainSpike(64, 64)
