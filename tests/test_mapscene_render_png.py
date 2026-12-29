@@ -2133,13 +2133,10 @@ def test_render_geotiff_terrain_reaches_native_offscreen_adapter(tmp_path, monke
         output=f3d.OutputSpec(width=8, height=6, format="png"),
     )
 
-    class FakeDem:
-        data = np.arange(4, dtype=np.float32).reshape(2, 2)
-        nodata_value = None
-
     import forge3d.io as io
 
-    monkeypatch.setattr(io, "load_dem", lambda *args, **kwargs: FakeDem())
+    heights = np.arange(4, dtype=np.float32).reshape(2, 2)
+    monkeypatch.setattr(io, "_read_dem_band", lambda *args, **kwargs: (heights, None, {}))
 
     class FakeSession:
         def __init__(self, *, window=False):
@@ -2189,3 +2186,4 @@ def test_render_geotiff_terrain_reaches_native_offscreen_adapter(tmp_path, monke
     assert scene.last_render_backend == "gpu_terrain"
     assert FakeTerrainRenderer.seen_heightmap is not None
     assert FakeTerrainRenderer.seen_heightmap.dtype == np.float32
+    np.testing.assert_array_equal(FakeTerrainRenderer.seen_heightmap, heights)
