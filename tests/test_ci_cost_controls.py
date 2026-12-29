@@ -3,11 +3,11 @@ from __future__ import annotations
 import os
 import re
 import textwrap
-from copy import deepcopy
-from functools import lru_cache
 from pathlib import Path
 
 import yaml
+
+from tests._workflow_yaml import _parse_workflow, load_workflow
 
 
 ROOT = Path(
@@ -87,15 +87,8 @@ def _workflow(name: str) -> str:
     return (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
 
 
-@lru_cache(maxsize=32)
-def _parse_workflow(text: str):
-    return yaml.load(text, Loader=yaml.BaseLoader)
-
-
 def _workflow_data(name: str) -> dict:
-    # Read the judged tree on every call. Only identical YAML can reuse a parse,
-    # and no caller gets to mutate another test's jobs or steps.
-    data = deepcopy(_parse_workflow(_workflow(name)))
+    data = load_workflow(_workflow(name))
     assert isinstance(data, dict), f"{name} is not a workflow mapping"
     assert isinstance(data.get("jobs"), dict), f"{name} has no jobs mapping"
     return data
