@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from ._raster_sampling import output_nodata, read_band_validity
 from .raster_registration import PixelRegistration, geotiff_registration
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, Iterator, List, Optional, Tuple, Any
 
 import numpy as np
 
@@ -63,6 +63,13 @@ def _encode_rgbe(image: np.ndarray) -> np.ndarray:
     return rgbe
 
 
+def _rgbe_strips(source: np.ndarray) -> Iterator[np.ndarray]:
+    # Keep the float64 encoder's scratch space to 64K pixels or one wide row.
+    rows = max(1, 65_536 // source.shape[1])
+    for start in range(0, source.shape[0], rows):
+        yield source[start:start + rows].astype(np.float64, copy=False)
+
+
 def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
     """Write linear RGB radiance as an uncompressed Radiance ``.hdr`` file.
 
@@ -108,19 +115,18 @@ def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
     height, width = int(source.shape[0]), int(source.shape[1])
     if height < 1 or width < 1:
         raise ValueError(f"rgb must be at least 1x1, got {height}x{width}")
-    image = source.astype(np.float64, copy=False)
-    if not np.isfinite(image).all():
-        raise ValueError("rgb must be finite (no NaN or infinity)")
-    if (image < 0.0).any():
+    # Validate before opening a file. A non-finite sample takes precedence
+    # over range errors even if it is in a later strip.
+    negative = too_large = False
+    for strip in _rgbe_strips(source):
+        if not np.isfinite(strip).all():
+            raise ValueError("rgb must be finite (no NaN or infinity)")
+        negative = negative or bool((strip < 0.0).any())
+        too_large = too_large or bool((strip >= _RGBE_MAX_PEAK).any())
+    if negative:
         raise ValueError("rgb must be non-negative radiance")
-    if (image >= _RGBE_MAX_PEAK).any():
+    if too_large:
         raise ValueError("rgb samples must be below 2**127 to fit the RGBE exponent")
-
-    payload = (
-        RADIANCE_HEADER
-        + f"-Y {height} +X {width}\n".encode("ascii")
-        + _encode_rgbe(image).tobytes()
-    )
 
     destination = _Path(os.fspath(path))
     temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
@@ -130,7 +136,9 @@ def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
     handle = os.open(temporary, flags, 0o666)
     try:
         with os.fdopen(handle, "wb") as stream:
-            stream.write(payload)
+            stream.write(RADIANCE_HEADER + f"-Y {height} +X {width}\n".encode("ascii"))
+            for strip in _rgbe_strips(source):
+                stream.write(_encode_rgbe(strip))
         os.replace(temporary, destination)
     except BaseException:
         try:
