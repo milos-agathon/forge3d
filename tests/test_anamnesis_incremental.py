@@ -111,6 +111,24 @@ def test_dry_run_predicts_without_writing(tmp_path):
     assert not any(path.name == "blob" for path in store.rglob("blob"))
 
 
+def test_explain_reconstructs_recursive_pass_derivation(tmp_path, capsys):
+    result = render_sequence(_recipe("Summit"), frames=[250], cache=tmp_path, reference_only=True)
+    key = result.pass_keys["250:frame.output"]
+
+    tree = explain(key, tmp_path)
+    capsys.readouterr()
+
+    assert tree["key"] == key
+    assert tree["reconstructed_key"] == key
+    assert tree["reconstructs"] is True
+    assert tree["pipeline_descriptor_hex"]
+    assert tree["uniform_hex"]
+    assert tree["capability_fingerprint_hex"]
+    assert tree["engine_fingerprint_hex"]
+    assert tree["inputs"]
+    assert all(item["binding"] and item["derivation"] for item in tree["inputs"])
+
+
 def test_label_schedule_preserves_order_metadata_and_open_intervals(tmp_path):
     recipe = _recipe("Summit")
     recipe["layers"] = [
@@ -158,24 +176,6 @@ def test_label_schedule_only_validates_reachable_rules(tmp_path):
         plan([250, 260])
     recipe["layers"][0].pop("visible_frames")
     assert "260:label.composite" in plan([260]).pass_keys
-
-
-def test_explain_reconstructs_recursive_pass_derivation(tmp_path, capsys):
-    result = render_sequence(_recipe("Summit"), frames=[250], cache=tmp_path, reference_only=True)
-    key = result.pass_keys["250:frame.output"]
-
-    tree = explain(key, tmp_path)
-    capsys.readouterr()
-
-    assert tree["key"] == key
-    assert tree["reconstructed_key"] == key
-    assert tree["reconstructs"] is True
-    assert tree["pipeline_descriptor_hex"]
-    assert tree["uniform_hex"]
-    assert tree["capability_fingerprint_hex"]
-    assert tree["engine_fingerprint_hex"]
-    assert tree["inputs"]
-    assert all(item["binding"] and item["derivation"] for item in tree["inputs"])
 
 
 def test_structured_scheduler_executes_only_changed_passes(tmp_path):
