@@ -964,6 +964,12 @@ class TestPackageLevelApiContracts:
             self.EXPECTED_PACKAGE_ATTRS,
             label="forge3d package exports",
         )
+        wrong_aliases = [
+            name
+            for name in _PICKING_CLASSES
+            if getattr(f3d, name) is not getattr(_native, name)
+        ]
+        assert not wrong_aliases, f"forge3d picking aliases differ from _forge3d for {wrong_aliases}"
 
     def test_version_is_string(self):
         """forge3d.__version__ must be a non-empty string."""

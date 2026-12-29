@@ -25,23 +25,37 @@ def job(name, conclusion, second, status="completed"):
     }
 
 
-def replay(monkeypatch, *snapshots):
+def cancelled(job_id=9001):
+    return {**job("macOS runner", "cancelled", 1), "steps": [], "databaseId": job_id}
+
+
+UNASSIGNED = {
+    "annotation_level": "failure",
+    "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+}
+
+
+def replay(monkeypatch, *snapshots, repository="owner/repo"):
     pending = iter(snapshots)
     calls, sleeps = [], []
 
     def invoke(command, **kwargs):
         calls.append(command)
-        assert command[:4] == ["gh", "run", "view", "42"]
-        assert "--repo" in command and command[command.index("--repo") + 1] == "owner/repo"
+        assert not kwargs.get("shell")
+        if command[:2] == ["gh", "api"]:
+            assert len(command) == 3 and kwargs["timeout"] <= 5
+        else:
+            assert command[:4] == ["gh", "run", "view", "42"]
+            assert "--repo" in command and command[command.index("--repo") + 1] == repository
         assert kwargs["timeout"] > 0
         result = next(pending)
         if isinstance(result, Exception):
             raise result
-        return json.dumps(result).encode()
+        return result if isinstance(result, bytes) else json.dumps(result).encode()
 
     monkeypatch.setattr(watch_ci.subprocess, "check_output", invoke)
     monkeypatch.setattr(watch_ci.time, "sleep", sleeps.append)
-    code = watch_ci.main(["42", "--repository", "owner/repo", "--interval", "60"])
+    code = watch_ci.main(["42", "--repository", repository, "--interval", "60"])
     return code, calls, sleeps
 
 
@@ -79,6 +93,66 @@ def test_already_successful_run_needs_no_job_download(monkeypatch):
     assert "jobs" not in calls[0][-1]
 
 
+def test_confirmed_runner_miss_preserves_first_failure_and_suggests_only_one_job(monkeypatch, capsys):
+    complete = run("completed", "failure", [job("compile", "failure", 3), cancelled()])
+    notes = [{"annotation_level": "notice"}, UNASSIGNED]
+    code, calls, sleeps = replay(monkeypatch, run(), complete, notes)
+    assert code == 1 and not sleeps and len(calls) == 3
+    assert calls[-1] == ["gh", "api", "repos/owner/repo/check-runs/9001/annotations"]
+    output = capsys.readouterr().out
+    assert "Job 'compile' ended with failure" in output and "Workflow finished with failure" in output
+    assert "No hosted runner was assigned to job 'macOS runner' (9001)" in output
+    assert "gh run rerun 42 --job 9001 --repo owner/repo" in output
+
+
+@pytest.mark.parametrize("response", [
+    [], [{**UNASSIGNED, "message": "The run was cancelled by a user."}],
+    [{**UNASSIGNED, "annotation_level": "notice"}], [None], {}, b"invalid JSON",
+    subprocess.CalledProcessError(1, ["gh"]), subprocess.TimeoutExpired(["gh"], 5),
+    FileNotFoundError("gh"),
+])
+def test_no_runner_hint_without_explicit_failure(monkeypatch, capsys, response):
+    complete = run("completed", "cancelled", [cancelled()])
+    code, calls, _ = replay(monkeypatch, run(), complete, response)
+    assert code == 1 and len(calls) == 3
+    output = capsys.readouterr()
+    assert "Workflow finished with cancelled" in output.out and not output.err
+    assert "hosted runner" not in output.out and "rerun" not in output.out
+
+
+def test_only_checks_cancelled_jobs_with_empty_step_lists_and_valid_ids(monkeypatch):
+    jobs = [
+        {**cancelled(), "conclusion": "failure"}, {**cancelled(), "status": "queued"},
+        {**cancelled(), "steps": [{}]}, {**cancelled(), "steps": None},
+        {**job("missing steps", "cancelled", 1), "databaseId": 10},
+        *(cancelled(job_id) for job_id in (None, True, 0, -4, 1.5, "12/annotations")),
+    ]
+    code, calls, _ = replay(monkeypatch, run(), run("completed", "failure", jobs))
+    assert code == 1 and len(calls) == 2
+
+
+def test_caps_annotation_reads_even_on_errors(monkeypatch, capsys):
+    complete = run("completed", "cancelled", [cancelled(i) for i in range(1, 21)])
+    code, calls, _ = replay(monkeypatch, run(), complete, OSError(), [], [UNASSIGNED])
+    assert code == 1 and len(calls) == 5
+    assert "gh run rerun 42 --job 3 --repo owner/repo" in capsys.readouterr().out
+
+
+def test_no_diagnostics_while_running_or_after_success(monkeypatch):
+    code, calls, sleeps = replay(
+        monkeypatch, run(), run(jobs=[cancelled()]), run("completed", "success", [cancelled()]),
+    )
+    assert code == 0 and len(calls) == 3 and sleeps == [60]
+
+
+@pytest.mark.parametrize("repository", ["owner/repo;echo", "host/owner/repo", "owner/.."])
+def test_never_interpolates_ambiguous_repositories(monkeypatch, capsys, repository):
+    complete = run("completed", "failure", [cancelled()])
+    code, calls, _ = replay(monkeypatch, run(), complete, repository=repository)
+    assert code == 1 and len(calls) == 2
+    assert "rerun" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("conclusion", "expected"), [
     ("success", 0), ("failure", 1), ("cancelled", 1), ("action_required", 1),
 ])
@@ -92,6 +166,7 @@ def test_completed_run_uses_workflow_conclusion(monkeypatch, conclusion, expecte
 @pytest.mark.parametrize("bad_read", [
     subprocess.CalledProcessError(1, ["gh"]), subprocess.TimeoutExpired(["gh"], 90),
     FileNotFoundError("gh"), {}, run(attempt=3),
+    run("completed", "failure", [cancelled()], attempt=3),
 ])
 def test_bad_read_or_changed_attempt_is_not_a_verdict(monkeypatch, bad_read, capsys):
     code, _, sleeps = replay(monkeypatch, run(), bad_read)

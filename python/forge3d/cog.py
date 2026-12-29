@@ -13,6 +13,7 @@ Example:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from os import PathLike
 from typing import Dict, Tuple, TYPE_CHECKING
@@ -276,10 +277,10 @@ class CogDatasetFallback:
         self._cache_dir = None if cache_dir is None else str(cache_dir)
         self._cache_budget_mb = cache_size_mb if cache_budget_mb is None else cache_budget_mb
         self._src = rasterio.open(url)
-        self._cache: Dict[Tuple[int, int, int], np.ndarray] = {}
-        self._cache_order: list = []
+        self._cache: OrderedDict[Tuple[int, int, int], np.ndarray] = OrderedDict()
         self._hits = 0
         self._misses = 0
+        self._evictions = 0
     
     @property
     def url(self) -> str:
@@ -304,6 +305,7 @@ class CogDatasetFallback:
         
         cache_key = (x, y, lod)
         if cache_key in self._cache:
+            self._cache.move_to_end(cache_key)
             self._hits += 1
             return self._cache[cache_key]
         
@@ -326,16 +328,15 @@ class CogDatasetFallback:
             fill_value=self._src.nodata if self._src.nodata is not None else np.nan,
             out_dtype="float32",
             out_shape=(tile_size, tile_size),
-        ).astype(np.float32)
-        
-        max_cached = (self._cache_size_mb * 1024 * 1024) // (tile_size * tile_size * 4)
-        if len(self._cache) >= max_cached and self._cache_order:
-            old_key = self._cache_order.pop(0)
-            self._cache.pop(old_key, None)
-        
+        )
+
+        max_cached = (self._cache_size_mb * 1024 * 1024) // data.nbytes
+        if max_cached < 1:
+            return data
+        if len(self._cache) >= max_cached:
+            self._cache.popitem(last=False)
+            self._evictions += 1
         self._cache[cache_key] = data
-        self._cache_order.append(cache_key)
-        
         return data
     
     def stats(self) -> CogStats:
@@ -348,7 +349,7 @@ class CogDatasetFallback:
         return CogStats(
             cache_hits=self._hits,
             cache_misses=self._misses,
-            cache_evictions=0,
+            cache_evictions=self._evictions,
             memory_used_bytes=memory_used,
             memory_budget_bytes=self._cache_size_mb * 1024 * 1024,
             hit_rate_percent=hit_rate,

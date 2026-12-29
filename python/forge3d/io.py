@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from ._raster_sampling import output_nodata, read_band_validity
 from .raster_registration import PixelRegistration, geotiff_registration
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, Iterator, List, Optional, Tuple, Any
 
 import numpy as np
 
@@ -63,6 +63,13 @@ def _encode_rgbe(image: np.ndarray) -> np.ndarray:
     return rgbe
 
 
+def _rgbe_strips(source: np.ndarray) -> Iterator[np.ndarray]:
+    # Keep the float64 encoder's scratch space to 64K pixels or one wide row.
+    rows = max(1, 65_536 // source.shape[1])
+    for start in range(0, source.shape[0], rows):
+        yield source[start:start + rows].astype(np.float64, copy=False)
+
+
 def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
     """Write linear RGB radiance as an uncompressed Radiance ``.hdr`` file.
 
@@ -108,19 +115,18 @@ def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
     height, width = int(source.shape[0]), int(source.shape[1])
     if height < 1 or width < 1:
         raise ValueError(f"rgb must be at least 1x1, got {height}x{width}")
-    image = source.astype(np.float64, copy=False)
-    if not np.isfinite(image).all():
-        raise ValueError("rgb must be finite (no NaN or infinity)")
-    if (image < 0.0).any():
+    # Validate before opening a file. A non-finite sample takes precedence
+    # over range errors even if it is in a later strip.
+    negative = too_large = False
+    for strip in _rgbe_strips(source):
+        if not np.isfinite(strip).all():
+            raise ValueError("rgb must be finite (no NaN or infinity)")
+        negative = negative or bool((strip < 0.0).any())
+        too_large = too_large or bool((strip >= _RGBE_MAX_PEAK).any())
+    if negative:
         raise ValueError("rgb must be non-negative radiance")
-    if (image >= _RGBE_MAX_PEAK).any():
+    if too_large:
         raise ValueError("rgb samples must be below 2**127 to fit the RGBE exponent")
-
-    payload = (
-        RADIANCE_HEADER
-        + f"-Y {height} +X {width}\n".encode("ascii")
-        + _encode_rgbe(image).tobytes()
-    )
 
     destination = _Path(os.fspath(path))
     temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
@@ -130,7 +136,9 @@ def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
     handle = os.open(temporary, flags, 0o666)
     try:
         with os.fdopen(handle, "wb") as stream:
-            stream.write(payload)
+            stream.write(RADIANCE_HEADER + f"-Y {height} +X {width}\n".encode("ascii"))
+            for strip in _rgbe_strips(source):
+                stream.write(_encode_rgbe(strip))
         os.replace(temporary, destination)
     except BaseException:
         try:
@@ -325,47 +333,35 @@ def fill_nodata(data: np.ndarray, nodata: float, method: str = "nearest") -> np.
     np.ndarray
         Filled elevation data
     """
-    return _fill_nodata_with_method(data, nodata, method)[0]
+    return _fill_nodata_with_method(data, ~_valid_dem_mask(data, nodata), method)[0]
 
 
-def _fill_nodata_with_method(data, nodata, method):
-    # Create mask of nodata pixels
-    nodata_mask = ~_valid_dem_mask(data, nodata)
-
+def _fill_nodata_with_method(data, nodata_mask, method):
     if not np.any(nodata_mask) or np.all(nodata_mask):
         return data.copy(), None
-    filled = data.copy()
 
     try:
         from scipy import interpolate
         from scipy.ndimage import distance_transform_edt
 
-        if method not in ("nearest", "linear", "cubic"):
-            method = "nearest"
-        # Get indices of valid and invalid pixels
-        valid_mask = ~nodata_mask
-        rows, cols = np.indices(data.shape)
-
-        if method == "nearest":
-            # Use distance transform for nearest neighbor
-            indices = distance_transform_edt(nodata_mask, return_distances=False, return_indices=True)
-            filled = data[tuple(indices)]
-        else:
-            # Use griddata for linear/cubic interpolation
-            valid_points = np.column_stack((rows[valid_mask], cols[valid_mask]))
-            valid_values = data[valid_mask]
-            invalid_points = np.column_stack((rows[nodata_mask], cols[nodata_mask]))
-
-            filled[nodata_mask] = interpolate.griddata(
-                valid_points, valid_values, invalid_points, method=method
+        if method not in ("linear", "cubic"):
+            # The distance transform already supplies the source of every cell.
+            rows, cols = distance_transform_edt(
+                nodata_mask, return_distances=False, return_indices=True
             )
+            return data[rows, cols], "nearest"
 
+        valid_mask = ~nodata_mask
+        values = interpolate.griddata(
+            np.argwhere(valid_mask), data[valid_mask], np.argwhere(nodata_mask), method=method
+        )
     except ImportError:
         # Fallback to simple mean filling if scipy not available
         method = "mean"
-        valid_mean = np.mean(data[~nodata_mask])
-        filled[nodata_mask] = valid_mean
+        values = np.mean(data[~nodata_mask])
 
+    filled = data.copy()
+    filled[nodata_mask] = values
     return filled, method
 
 
@@ -410,6 +406,43 @@ def load_dem(
     -----
     Requires rasterio package for GeoTIFF loading.
     """
+    data, nodata, metadata = _read_dem_band(
+        path, fill_nodata_values=fill_nodata_values, fill_method=fill_method, dtype=dtype
+    )
+    domain = None
+    if normalize or target_domain is not None:
+        valid_mask = _valid_dem_mask(data, nodata)
+        valid_data = data[valid_mask]
+        domain = (float(valid_data.min()), float(valid_data.max())) if valid_data.size else (0.0, 1.0)
+        del valid_data
+        data = data.astype(np.float64, copy=True)
+        if normalize:
+            data[valid_mask] = (data[valid_mask] - domain[0]) / max(domain[1] - domain[0], 1e-8)
+            domain = (0.0, 1.0)
+
+        if target_domain is not None:
+            normalized = (data[valid_mask] - domain[0]) / max(domain[1] - domain[0], 1e-8)
+            data[valid_mask] = normalized * (target_domain[1] - target_domain[0]) + target_domain[0]
+            domain = target_domain
+
+        if nodata is not None and np.any(data[valid_mask] == nodata):
+            nodata = np.nan
+            data[~valid_mask] = nodata
+
+    stats = calculate_dem_stats(data, nodata)
+    if domain is None:
+        domain = (stats["min"], stats["max"]) if stats["count"] else (0.0, 1.0)
+    return DEMData(data=data, domain=domain, nodata_value=nodata, stats=stats, **metadata)
+
+
+def _read_dem_band(
+    path: str | os.PathLike[str],
+    *,
+    fill_nodata_values: bool = True,
+    fill_method: str = "nearest",
+    dtype: np.dtype = np.float32,
+) -> tuple[np.ndarray, Optional[float], dict[str, Any]]:
+    """Read elevations, the output marker and metadata without computing a summary."""
     try:
         import rasterio
     except ImportError:
@@ -434,8 +467,8 @@ def load_dem(
     # Open GeoTIFF
     with rasterio.open(path) as src:
         # Read first band (elevation)
-        band, valid_mask = read_band_validity(src, 1)
-        data = band.astype(dtype)
+        data, valid_mask = read_band_validity(src, 1)
+        data = data.astype(dtype, copy=False)
         nodata = output_nodata(data, valid_mask, src.nodata)
         if not valid_mask.all():
             if nodata is None:
@@ -454,42 +487,20 @@ def load_dem(
                    "method": None, "cells_filled": 0}
     if fill_nodata_values and nodata is not None and valid_mask.any():
         invalid = ~_valid_dem_mask(data, nodata)
-        data, method = _fill_nodata_with_method(data, float(nodata), method=fill_method)
-        nodata = None  # No more nodata after filling
-        filled_count = int(np.count_nonzero(invalid & _valid_dem_mask(data, nodata)))
-        fill_record.update(method=method if filled_count else None, cells_filled=filled_count)
+        if invalid.any():
+            data, method = _fill_nodata_with_method(data, invalid, fill_method)
+            filled_count = int(np.count_nonzero(invalid & np.isfinite(data)))
+            fill_record.update(method=method if filled_count else None, cells_filled=filled_count)
+        nodata = None
 
-    valid_mask = _valid_dem_mask(data, nodata)
-    valid_data = data[valid_mask]
-    domain = (float(valid_data.min()), float(valid_data.max())) if valid_data.size else (0.0, 1.0)
-
-    if normalize or target_domain is not None:
-        data = data.astype(np.float64, copy=True)
-    if normalize:
-        data[valid_mask] = (data[valid_mask] - domain[0]) / max(domain[1] - domain[0], 1e-8)
-        domain = (0.0, 1.0)
-
-    if target_domain is not None:
-        normalized = (data[valid_mask] - domain[0]) / max(domain[1] - domain[0], 1e-8)
-        data[valid_mask] = normalized * (target_domain[1] - target_domain[0]) + target_domain[0]
-        domain = target_domain
-
-    if (normalize or target_domain is not None) and nodata is not None and np.any(data[valid_mask] == nodata):
-        nodata = np.nan
-        data[~valid_mask] = nodata
-
-    return DEMData(
-        data=data,
-        domain=domain,
-        nodata_value=nodata,
-        crs=crs,
-        transform=transform,
-        registration=registration,
-        resolution=resolution,
-        bounds=(bounds.left, bounds.bottom, bounds.right, bounds.top) if bounds else None,
-        stats=calculate_dem_stats(data, nodata),
-        fill_record=fill_record,
-    )
+    return data, nodata, {
+        "crs": crs,
+        "transform": transform,
+        "registration": registration,
+        "resolution": resolution,
+        "bounds": (bounds.left, bounds.bottom, bounds.right, bounds.top) if bounds else None,
+        "fill_record": fill_record,
+    }
 
 
 def load_dem_from_array(

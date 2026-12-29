@@ -22,6 +22,15 @@ def canonical_json_value(value: Any, *, error_context: str) -> Any:
     if kind is dict:
         return {str(key): canonical_json_value(item, error_context=error_context)
                 for key, item in value.items()}
+    # Terrain declarations contain dense float grids. Use the first sample
+    # only to choose the loop. Each element still has its own check in order.
+    if (kind is list or kind is tuple) and value and type(value[0]) is float:
+        return [
+            (0.0 if item == 0.0 else item)
+            if type(item) is float and math.isfinite(item)
+            else canonical_json_value(item, error_context=error_context)
+            for item in value
+        ]
     if kind in (list, tuple):
         return [canonical_json_value(item, error_context=error_context) for item in value]
     if isinstance(value, Mapping):

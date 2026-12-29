@@ -6,7 +6,6 @@ from pathlib import Path
 import sys
 
 import pytest
-import yaml
 
 from scripts.assert_junit_zero_skips import JUnitValidationError, verify_junit
 from scripts.summarize_m06_evidence import (
@@ -16,6 +15,7 @@ from scripts.summarize_m06_evidence import (
     markdown_summary,
     write_summary,
 )
+from tests._workflow_yaml import load_workflow
 
 
 def _contract_root() -> Path:
@@ -269,16 +269,21 @@ def test_m06_evidence_summary_fails_closed_on_synthetic_merge_checkout(
     assert summarize_m06_main() == 1
 
 
+def _job_checkout_refs(job: dict) -> list[str | None]:
+    return [
+        step.get("with", {}).get("ref")
+        for step in job.get("steps", [])
+        if step.get("uses") == "actions/checkout@v4"
+    ]
+
+
 def _checkout_refs(workflow_text: str) -> list[str | None]:
-    workflow = yaml.load(workflow_text, Loader=yaml.BaseLoader)
-    refs: list[str | None] = []
-    for job in workflow.get("jobs", {}).values():
-        if not isinstance(job, dict):
-            continue
-        for step in job.get("steps", []):
-            if step.get("uses") == "actions/checkout@v4":
-                refs.append(step.get("with", {}).get("ref"))
-    return refs
+    return [
+        ref
+        for job in load_workflow(workflow_text).get("jobs", {}).values()
+        if isinstance(job, dict)
+        for ref in _job_checkout_refs(job)
+    ]
 
 
 def test_ci_checkout_steps_pin_pull_requests_to_the_exact_head():
@@ -289,10 +294,8 @@ def test_ci_checkout_steps_pin_pull_requests_to_the_exact_head():
     # a properly pinned job must not break every Python lane, while an unpinned
     # checkout in any PR-reachable reusable workflow must still fail preflight.
     ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    ci_jobs = yaml.load(ci, Loader=yaml.BaseLoader)["jobs"]
-    preflight_refs = _checkout_refs(
-        yaml.dump({"jobs": {"preflight": ci_jobs["preflight"]}})
-    )
+    ci_jobs = load_workflow(ci)["jobs"]
+    preflight_refs = _job_checkout_refs(ci_jobs["preflight"])
     live_base_ref = (
         "${{ github.event_name == 'pull_request' && "
         "format('refs/heads/{0}', github.base_ref) || github.sha }}"
@@ -302,9 +305,7 @@ def test_ci_checkout_steps_pin_pull_requests_to_the_exact_head():
     for job_name, job in ci_jobs.items():
         if job_name == "preflight" or not isinstance(job, dict):
             continue
-        for index, checkout_ref in enumerate(
-            _checkout_refs(yaml.dump({"jobs": {job_name: job}})), start=1
-        ):
+        for index, checkout_ref in enumerate(_job_checkout_refs(job), start=1):
             assert checkout_ref == pr_head_ref, (
                 f"ci.yml:{job_name} checkout step {index} is not exact-head pinned"
             )
@@ -340,9 +341,9 @@ def test_preflight_uses_evaluated_state_without_weakening_source_provenance():
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(
         encoding="utf-8"
     )
-    jobs = yaml.load(workflow, Loader=yaml.BaseLoader)["jobs"]
+    jobs = load_workflow(workflow)["jobs"]
     preflight = jobs["preflight"]
-    checkout_refs = _checkout_refs(yaml.dump({"jobs": {"preflight": preflight}}))
+    checkout_refs = _job_checkout_refs(preflight)
     live_base_ref = (
         "${{ github.event_name == 'pull_request' && "
         "format('refs/heads/{0}', github.base_ref) || github.sha }}"
@@ -476,7 +477,7 @@ def test_preflight_uses_evaluated_state_without_weakening_source_provenance():
     for job_name, job in jobs.items():
         if job_name == "preflight" or not isinstance(job, dict):
             continue
-        for checkout_ref in _checkout_refs(yaml.dump({"jobs": {job_name: job}})):
+        for checkout_ref in _job_checkout_refs(job):
             assert checkout_ref == pr_head_ref
         if isinstance(job.get("uses"), str) and job["uses"].startswith(
             "./.github/workflows/"

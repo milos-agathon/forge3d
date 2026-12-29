@@ -27,21 +27,19 @@ PUBLIC_COG_URLS = [
 ]
 
 
-def has_network_access(timeout: float = 2.0) -> bool:
-    """Check if we have network access to run remote tests."""
+@pytest.fixture(scope="class")
+def remote_cog_network():
+    """Probe S3 once, only when a remote test is about to run."""
+    reason = "Network access unavailable or FORGE3D_SKIP_NETWORK_TESTS=1"
+    if os.environ.get("FORGE3D_SKIP_NETWORK_TESTS") == "1":
+        pytest.skip(reason)
     try:
-        socket.create_connection(("sentinel-cogs.s3.us-west-2.amazonaws.com", 443), timeout=timeout)
-        return True
-    except (socket.timeout, socket.error, OSError):
-        return False
-
-
-def skip_if_no_network():
-    """Pytest skip decorator for network-dependent tests."""
-    return pytest.mark.skipif(
-        not has_network_access() or os.environ.get("FORGE3D_SKIP_NETWORK_TESTS", "0") == "1",
-        reason="Network access unavailable or FORGE3D_SKIP_NETWORK_TESTS=1"
-    )
+        with socket.create_connection(
+            ("sentinel-cogs.s3.us-west-2.amazonaws.com", 443), timeout=2.0
+        ):
+            pass
+    except OSError:
+        pytest.skip(reason)
 
 
 def get_test_dem() -> Path:
@@ -431,18 +429,14 @@ class TestCogAvailability:
             CogDataset("file:///nonexistent.tif")
 
 
+@pytest.mark.skipif(
+    not cog_available() and not rasterio_available(),
+    reason="Neither native COG nor rasterio available",
+)
+@pytest.mark.usefixtures("remote_cog_network")
 class TestRemoteCog:
-    """Remote COG integration tests (network-dependent).
-    
-    These tests require network access and will be skipped in CI
-    unless FORGE3D_SKIP_NETWORK_TESTS=0 is set.
-    """
-    
-    @skip_if_no_network()
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
+    """Remote COG integration tests. Set FORGE3D_SKIP_NETWORK_TESTS=1 to opt out."""
+
     def test_remote_cog_open(self):
         """Test opening a remote COG via HTTP."""
         from forge3d.cog import open_cog
@@ -453,11 +447,6 @@ class TestRemoteCog:
         assert ds is not None
         assert ds.overview_count >= 1
     
-    @skip_if_no_network()
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
     def test_remote_cog_bounds(self):
         """Test bounds from remote COG."""
         from forge3d.cog import open_cog
@@ -469,11 +458,6 @@ class TestRemoteCog:
         assert isinstance(bounds, tuple)
         assert len(bounds) == 4
     
-    @skip_if_no_network()
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
     def test_remote_cog_tile_read(self):
         """Test reading a tile from remote COG."""
         from forge3d.cog import open_cog
@@ -488,11 +472,6 @@ class TestRemoteCog:
         assert tile.shape[0] > 0
         assert tile.shape[1] > 0
     
-    @skip_if_no_network()
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
     def test_remote_cog_deterministic(self):
         """Test that remote tile reads are deterministic."""
         from forge3d.cog import open_cog
@@ -505,11 +484,6 @@ class TestRemoteCog:
         
         np.testing.assert_array_equal(tile1, tile2)
     
-    @skip_if_no_network()
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
     def test_remote_cog_cache_stats(self):
         """Test cache stats with remote COG."""
         from forge3d.cog import open_cog
