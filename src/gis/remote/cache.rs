@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     hash::{BuildHasher, RandomState},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -14,22 +14,93 @@ use super::{cache_key, extension_for};
 const INTERNAL: &str = ".forge3d-geodata";
 const SUFFIXES: [&str; 4] = ["geojson", "json", "tif", "png"];
 
-// A user who can replace one representation in a sticky shared directory
-// may not be able to replace a different user's record. Keep the sequence
-// number beside the representation that the same writer owns.
-fn record(dir: &Path, key: &str, suffix: &str) -> PathBuf {
-    dir.join(format!(".{key}.{suffix}.generation"))
+struct Generation {
+    suffix: &'static str,
+    sequence: u64,
+    path: PathBuf,
 }
 
-fn generation(dir: &Path, key: &str, suffix: &str) -> Option<u64> {
-    let path = record(dir, key, suffix);
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() != 8 {
-        return None;
+// Only needed when a URL has more than one representation. The sequence
+// lives in the filename so other writers need neither read nor write access
+// to the file. Only empty files in this reserved namespace are ours.
+fn generations(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
+    let prefix = format!(".{key}.");
+    let mut records = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((ext, number)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix(".generation"))
+            .and_then(|s| s.split_once('.'))
+        else {
+            continue;
+        };
+        let Some(suffix) = SUFFIXES.into_iter().find(|&s| s == ext) else {
+            continue;
+        };
+        let Ok(sequence) = u64::from_str_radix(number, 16) else {
+            continue;
+        };
+        if number != format!("{sequence:016x}") {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => records.push(Generation {
+                suffix,
+                sequence,
+                path: entry.path(),
+            }),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-    let mut bytes = [0; 8];
-    File::open(path).ok()?.read_exact(&mut bytes).ok()?;
-    Some(u64::from_le_bytes(bytes))
+    Ok(records)
+}
+
+fn activate(
+    dir: &Path,
+    key: &str,
+    suffix: &str,
+    previous: Option<Vec<Generation>>,
+) -> io::Result<()> {
+    // Reserve zero for simultaneous first arrivals. A writer that started
+    // before a second format appeared cannot tie a later explicit switch.
+    let next = match &previous {
+        None => 0,
+        Some(records) => records
+            .iter()
+            .map(|r| r.sequence)
+            .max()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("cache generation exhausted"))?,
+    };
+    let marker = dir.join(format!(".{key}.{suffix}.{next:016x}.generation"));
+    // A delayed writer can never replace a newer record. Concurrent writers
+    // choosing the same format and number need just one empty file.
+    if let Err(error) = File::create_new(&marker) {
+        if error.kind() != io::ErrorKind::AlreadyExists
+            || !marker
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 0)
+        {
+            return Err(error);
+        }
+    }
+    // Only retire earlier records we observed for this format. A record
+    // held open or owned by another user is safe to leave behind.
+    for record in previous
+        .into_iter()
+        .flatten()
+        .filter(|r| r.suffix == suffix)
+    {
+        let _ = fs::remove_file(record.path);
+    }
+    let _ = File::open(dir).and_then(|file| file.sync_all());
+    Ok(())
 }
 
 pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
@@ -57,11 +128,16 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
         // Only legacy data needs a time-based fallback. A copy, touch or
         // clock change must not reorder completed publications. Concurrent
         // writers can choose the same number. Break ties in suffix order.
+        let records = generations(dir, &key).ok()?;
         return [first, second]
             .into_iter()
             .chain(candidates)
             .max_by_key(|(ext, time, _)| {
-                let version = generation(dir, &key, ext);
+                let version = records
+                    .iter()
+                    .filter(|r| r.suffix == *ext)
+                    .map(|r| r.sequence)
+                    .max();
                 (version, if version.is_some() { None } else { *time })
             })
             .map(|(_, _, path)| path);
@@ -85,23 +161,20 @@ pub(super) fn publish(
     let key = cache_key(url);
     let suffix = extension_for(url, content_type).unwrap_or("bin");
     let path = dir.join(&key).with_extension(suffix);
+    let has_other_format = || {
+        extension_for(url, None).is_none()
+            && SUFFIXES
+                .into_iter()
+                .any(|ext| ext != suffix && path.with_extension(ext).is_file())
+    };
+    // Take the snapshot before replacing the body. A suspended writer must
+    // not pick a number higher than later refreshes of that very body.
+    let previous = has_other_format()
+        .then(|| generations(dir, &key))
+        .transpose()?;
     replace(&path, bytes)?;
-    if extension_for(url, None).is_none()
-        && SUFFIXES
-            .into_iter()
-            .any(|ext| ext != suffix && path.with_extension(ext).is_file())
-    {
-        // Publish the body first. An interruption before the format switch
-        // leaves the last committed generation usable. Single-format hits
-        // and writes need no record I/O.
-        let next = SUFFIXES
-            .into_iter()
-            .filter_map(|ext| generation(dir, &key, ext))
-            .max()
-            .unwrap_or_default()
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("cache generation exhausted"))?;
-        replace(&record(dir, &key, suffix), &next.to_le_bytes())?;
+    if previous.is_some() || has_other_format() {
+        activate(dir, &key, suffix, previous)?;
     }
     Ok(path)
 }

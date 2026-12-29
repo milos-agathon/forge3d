@@ -121,24 +121,81 @@ def test_format_change_survives_a_clock_rollback(tmp_path: Path):
     assert previous.stat().st_mtime_ns == before
 
 
-def test_record_ownership_is_local_to_each_format(tmp_path: Path):
+def test_missing_body_with_a_retained_record_can_be_refreshed(tmp_path: Path):
+    url = "https://example.test/service"
+    _publish(tmp_path, url, b"{}")
+    old = Path(_publish(tmp_path, url, b'{"revision":2}', "application/json")["cache_path"])
+    _publish(tmp_path, url, b'{"revision":3}')
+    old.unlink()
+    # A different user might own this record in a shared sticky directory.
+    # Hold it open on Windows so replacing it would fail.
+    (record,) = tmp_path.glob(".*.json.*generation")
+    with record.open("rb"):
+        update = _publish(tmp_path, url, b'{"revision":4}', "application/json")
+        hit = gis.cache_geodata(url, tmp_path)
+        assert hit["cache_path"] == update["cache_path"]
+        assert hit["checksum"] == update["checksum"]
+
+
+def test_delayed_generation_cannot_undo_a_later_format_switch(tmp_path: Path):
+    url = "https://example.test/service"
+    for folder in (tmp_path, tmp_path / "paused"):
+        _publish(folder, url, b"{}")
+        _publish(folder, url, b'{"revision":2}', "application/json")
+    # Save the real files produced by a writer that pauses between committing
+    # its body and its record. Replay only the latter after two more writers.
+    body = _publish(tmp_path / "paused", url, b'{"revision":3}')
+    path = Path(body["cache_path"])
+    shutil.copyfile(path, tmp_path / path.name)
+    (pending,) = (tmp_path / "paused").glob(".*.geojson.*generation")
+    _publish(tmp_path, url, b'{"revision":4}', "application/json")
+    latest = _publish(tmp_path, url, b'{"revision":5}')
+    pending.replace(tmp_path / pending.name)
+    hit = gis.cache_geodata(url, tmp_path)
+    assert hit["checksum"] == latest["checksum"]
+
+
+def test_reading_generations_needs_no_access_to_another_users_file(tmp_path: Path):
+    url = "https://example.test/service"
+    _publish(tmp_path, url, b"{}")
+    _publish(tmp_path, url, b'{"revision":2}', "application/json")
+    (old,) = tmp_path.glob(".*.generation")
+    old.chmod(0)
+    try:
+        expected = _publish(tmp_path, url, b'{"revision":3}')
+    finally:
+        old.chmod(0o600)
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == expected["checksum"]
+    assert old.stat().st_size == 0  # No contents to read, even under a restrictive umask.
+
+
+def test_initial_race_cannot_tie_a_later_format_switch(tmp_path: Path):
+    url = "https://example.test/service"
+    first = Path(_publish(tmp_path, url, b"{}", "application/json")["cache_path"])
+    latest = _publish(tmp_path, url, b'{"revision":2}')
+    # A writer that saw only one representation at startup resumed late.
+    (tmp_path / f".{first.name}.0000000000000000.generation").touch()
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == latest["checksum"]
+
+
+def test_generation_cleanup_only_retires_recognized_empty_records(tmp_path: Path):
     url = "https://example.test/service"
     first = Path(_publish(tmp_path, url, b"{}")["cache_path"])
-    # The other representation's record cannot be replaced by this writer.
-    blocked = tmp_path / f".{first.name}.generation"
-    blocked.mkdir()
-    sentinel = blocked / "keep"
-    sentinel.write_bytes(b"untouched")
-    update = _publish(tmp_path, url, b'{"revision":2}', "application/json")
-    hit = gis.cache_geodata(url, tmp_path)
-    assert hit["cache_path"] == update["cache_path"]
-    assert hit["checksum"] == update["checksum"]
-
-    # A writer that cannot commit its own switch must propagate the error.
-    with pytest.raises(OSError):
-        _publish(tmp_path, url, b'{"revision":3}')
-    assert gis.cache_geodata(url, tmp_path)["checksum"] == update["checksum"]
-    assert sentinel.read_bytes() == b"untouched"
+    _publish(tmp_path, url, b"{}", "application/json")
+    unrelated = [
+        tmp_path / f".{first.name}.ffffffffffffffff.generation",
+        tmp_path / f".{first.name}.3.generation",
+        tmp_path / f".{first.name}.000000000000000x.generation",
+        tmp_path / f".{first.name}.0000000000000003.generation.extra",
+    ]
+    for path in unrelated:
+        path.touch()
+    unrelated[0].write_bytes(b"keep")
+    _publish(tmp_path, url, b'{"revision":3}')
+    latest = _publish(tmp_path, url, b'{"revision":4}')
+    assert unrelated[0].read_bytes() == b"keep"
+    assert all(path.is_file() for path in unrelated)
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == latest["checksum"]
 
 
 def test_identical_replies_can_reactivate_either_format(tmp_path: Path):
@@ -157,9 +214,7 @@ def test_tied_format_generations_choose_consistently_then_accept_next_write(tmp_
     assert not list(tmp_path.glob(".*.generation"))
     second = Path(_publish(tmp_path, url, b'{"b":2}', "application/json")["cache_path"])
     # Concurrent publishers can read the same previous generation.
-    (tmp_path / f".{first.name}.generation").write_bytes(
-        (tmp_path / f".{second.name}.generation").read_bytes()
-    )
+    (tmp_path / f".{first.name}.0000000000000001.generation").touch()
     winner = gis.cache_geodata(url, tmp_path)["cache_path"]
     assert Path(winner) in (first, second)
     for path in (first, second):
