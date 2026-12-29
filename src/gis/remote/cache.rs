@@ -225,12 +225,25 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     result
-        .and_then(|()| fs::rename(&stage, path))
+        .and_then(|()| install(|| fs::rename(&stage, path)))
         .inspect_err(|_| {
             let _ = fs::remove_file(&stage);
         })?;
     let _ = File::open(dir).and_then(|file| file.sync_all());
     Ok(())
+}
+
+// Windows can briefly deny delete access during a concurrent replacement
+// (ERROR_ACCESS_DENIED). Retry the atomic rename, never unlink the live file.
+fn install(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(windows)]
+    for ms in [1, 2, 4] {
+        match rename() {
+            Err(e) if e.raw_os_error() == Some(5) => std::thread::sleep(Duration::from_millis(ms)),
+            result => return result,
+        }
+    }
+    rename()
 }
 
 fn stage_file(dir: &Path) -> io::Result<(PathBuf, File)> {

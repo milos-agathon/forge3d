@@ -44,3 +44,35 @@ fn sustained_churn_and_inaccessible_records_return_explicit_errors() {
         io::ErrorKind::PermissionDenied
     );
 }
+
+#[test]
+fn an_unrelated_rename_error_is_returned_immediately() {
+    let mut calls = 0;
+    let result = super::install(|| {
+        calls += 1;
+        Err(io::ErrorKind::NotFound.into())
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_temporary_rename_denial_can_recover_but_permanent_denial_is_bounded() {
+    for failures in [1, 3, 10] {
+        let mut calls = 0;
+        let result = super::install(|| {
+            calls += 1;
+            if calls <= failures {
+                Err(io::Error::from_raw_os_error(5))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(calls, (failures + 1).min(4));
+        assert_eq!(
+            result.err().and_then(|e| e.raw_os_error()),
+            (failures >= 4).then_some(5)
+        );
+    }
+}
