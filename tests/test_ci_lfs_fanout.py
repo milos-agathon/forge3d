@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from scripts.ci_pytest_lane import full_lane_files
+from tests._workflow_yaml import load_workflow
 
 
 ROOT = Path(
@@ -65,7 +66,7 @@ def test_ci_downloads_verified_lfs_media_once_and_shares_one_artifact() -> None:
         assert not re.search(r"\bgit\s+lfs\s+(?:pull|fetch|checkout)\b", text), (
             f"{path.name} reintroduced per-job LFS transfer"
         )
-        data = yaml.load(text, Loader=yaml.BaseLoader)
+        data = load_workflow(text)
         for job_name, job in data.get("jobs", {}).items():
             if not isinstance(job, dict):
                 continue
@@ -418,7 +419,7 @@ def test_m06_acceptance_keeps_only_unique_physical_coverage() -> None:
 
 
 def test_full_python_timing_artifact_does_not_upload_fixtures() -> None:
-    workflow = yaml.load((ROOT / ".github/workflows/test-python-wheel.yml").read_text(), Loader=yaml.BaseLoader)
+    workflow = load_workflow((ROOT / ".github/workflows/test-python-wheel.yml").read_text(encoding="utf-8"))
     steps = workflow["jobs"]["test"]["steps"]
     upload = next(step for step in steps if step.get("name") == "Upload full Python timing and skip evidence")
     assert "always()" in upload["if"]
@@ -427,7 +428,7 @@ def test_full_python_timing_artifact_does_not_upload_fixtures() -> None:
 
 
 def test_optional_metal_upload_retains_absent_probe_evidence() -> None:
-    job = yaml.load(_workflow(), Loader=yaml.BaseLoader)["jobs"]["test-substratia-gpu"]
+    job = load_workflow(_workflow())["jobs"]["test-substratia-gpu"]
     upload = next(step for step in job["steps"] if step.get("name") == "Upload optional Metal SUBSTRATIA evidence")
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "tests/artifacts/substratia-metal-diagnostic/"
@@ -435,7 +436,7 @@ def test_optional_metal_upload_retains_absent_probe_evidence() -> None:
 
 
 def test_release_gate_fetches_no_lfs_or_build_artifacts() -> None:
-    jobs = yaml.load((ROOT / '.github/workflows/publish.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs']
+    jobs = load_workflow((ROOT / '.github/workflows/publish.yml').read_text(encoding='utf-8'))['jobs']
     gate = jobs['release-full-ci']
     for step in gate['steps']:
         assert step.get('with', {}).get('lfs', 'false') == 'false'
@@ -445,7 +446,7 @@ def test_release_gate_fetches_no_lfs_or_build_artifacts() -> None:
 
 
 def test_d02_synthetic_fixtures_reuse_bound_visual_evidence() -> None:
-    jobs = yaml.load(_workflow(), Loader=yaml.BaseLoader)["jobs"]
+    jobs = load_workflow(_workflow())["jobs"]
     steps = jobs["test-golden-images-nvidia"]["steps"]
     d02 = next(step for step in steps
                if step.get("name") == "Run D02 thematic raster physical GPU gate")
