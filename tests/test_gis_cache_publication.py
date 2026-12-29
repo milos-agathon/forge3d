@@ -23,7 +23,12 @@ def _publish(folder, url, body, media="application/geo+json"):
     )
 
 
-def test_refresh_survives_changes_of_format_and_tied_timestamps(tmp_path: Path):
+@pytest.mark.parametrize("occupied", [False, True])
+def test_refresh_survives_changes_of_format_and_tied_timestamps(tmp_path: Path, occupied):
+    # Other users may have permission to publish in the cache root only.
+    internal = tmp_path / ".forge3d-geodata"
+    if occupied:
+        internal.write_bytes(b"leave alone")
     url = "https://example.test/service?layer=7"
     key = hashlib.sha256(url.encode()).hexdigest()
     files = {}
@@ -42,6 +47,9 @@ def test_refresh_survives_changes_of_format_and_tied_timestamps(tmp_path: Path):
         assert hit["cache_path"] == result["cache_path"]
         assert hit["checksum"] == result["checksum"]
         assert hit["content_type"] == media
+    if occupied:
+        assert internal.read_bytes() == b"leave alone"
+        assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_newest_legacy_representation_wins_without_a_format_record(tmp_path: Path):
@@ -56,19 +64,44 @@ def test_newest_legacy_representation_wins_without_a_format_record(tmp_path: Pat
 
 
 def test_writer_reclaims_interrupted_payload_without_sweeping_other_files(tmp_path: Path):
-    # This slot is reserved under the directory's writer lock.
     internal = tmp_path / ".forge3d-geodata"
     internal.mkdir()
-    stage = internal / "pending.tmp"
-    stage.write_bytes(b"interrupted")
-    other = tmp_path / ".geodata-1-2.tmp"
-    other.write_bytes(b"another writer")
-    os.utime(other, (1_500_000_000, 1_500_000_000))
+    stage = internal / (".forge3d-" + "a" * 32 + ".tmp")
+    recent = internal / (".forge3d-" + "b" * 32 + ".tmp")
+    recent.write_bytes(b"in progress")
+    other = internal / ".forge3d-test.tmp"
+    legacy = tmp_path / ".geodata-1-2.tmp"
+    for path in (stage, other, legacy):
+        path.write_bytes(b"old")
+        os.utime(path, (1_500_000_000, 1_500_000_000))
 
     result = _publish(tmp_path, "https://example.test/other.json", b"{}")
     assert Path(result["cache_path"]).read_bytes() == b"{}"
     assert not stage.exists()
-    assert other.read_bytes() == b"another writer"
+    assert recent.read_bytes() == b"in progress"
+    assert other.read_bytes() == legacy.read_bytes() == b"old"
+
+
+def test_cache_does_not_reap_an_old_but_active_writer(tmp_path: Path):
+    internal = tmp_path / ".forge3d-geodata"
+    internal.mkdir()
+    stage = internal / (".forge3d-" + "f" * 32 + ".tmp")
+    stage.write_bytes(b"in progress")
+    with stage.open("r+b") as file:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX)
+        os.utime(stage, (1_500_000_000, 1_500_000_000))
+        _publish(tmp_path, "https://example.test/sibling.json", b"{}")
+        assert stage.exists()
+    assert stage.read_bytes() == b"in progress"
+    _publish(tmp_path, "https://example.test/next.json", b"{}")
+    assert not stage.exists()
 
 
 def test_concurrent_vector_misses_keep_their_own_response_metadata(tmp_path: Path):

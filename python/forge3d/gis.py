@@ -892,9 +892,11 @@ def cache_geodata(
     successfully published format. Older files remain available by name.
     For older caches without a format record, modification time breaks ties.
 
-    The cache reserves ``.forge3d-geodata`` for its writer lock, a reusable
-    staging file and format records. Leave it in place while the cache is
-    in use. Sharing requires filesystem locks and atomic rename support.
+    Writers use separate temporary files and an atomic rename. The cache
+    reserves ``.<key>.format`` for format selection and ``.forge3d-geodata``
+    for staging. A later write can reclaim interrupted files there after
+    24 hours if file locking is supported. When that directory is unavailable,
+    writers stage beside the cache entries and leave interrupted files alone.
     """
     return _require_native().cache_geodata(key_or_url, os.fspath(cache_dir), refresh)
 

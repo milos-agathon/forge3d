@@ -1,9 +1,12 @@
 //! File publication for remote datasets and Terrarium tiles. Readers only open
-//! completed files. The writer lock covers local publication, never the download.
+//! completed files. Each writer owns its staging file until the final rename.
 use std::{
     fs::{self, File},
+    hash::{BuildHasher, RandomState},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime},
 };
 
 use super::{cache_key, extension_for};
@@ -35,7 +38,7 @@ pub(super) fn lookup(dir: &Path, url: &str) -> Option<PathBuf> {
         // A successful refresh records the winner when more than one file
         // exists. Compare only to known suffixes, never construct a path from
         // the contents. Older caches only have modification times.
-        let record = dir.join(INTERNAL).join(&key);
+        let record = dir.join(format!(".{key}.format"));
         let mut selected = String::new();
         if let Ok(file) = File::open(record) {
             // The longest supported suffix is seven bytes.
@@ -71,77 +74,103 @@ pub(super) fn publish(
     let key = cache_key(url);
     let suffix = extension_for(url, content_type).unwrap_or("bin");
     let path = dir.join(&key).with_extension(suffix);
-    let writer = Writer::acquire(dir)?;
-    writer.replace(&path, bytes)?;
+    replace(&path, bytes)?;
     if extension_for(url, None).is_none()
         && SUFFIXES
             .iter()
             .any(|ext| *ext != suffix && path.with_extension(ext).is_file())
     {
-        writer.replace(&dir.join(INTERNAL).join(key), suffix.as_bytes())?;
+        replace(&dir.join(format!(".{key}.format")), suffix.as_bytes())?;
     }
     Ok(path)
 }
 
 #[cfg(feature = "extension-module")]
 pub(in crate::gis) fn publish_tile(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().expect("tile paths include zoom and column");
-    Writer::acquire(dir)?.replace(path, bytes)
+    replace(path, bytes)
 }
 
-// Never rename or unlink the lock file. One fixed slot per directory bounds
-// the residue of an abrupt process exit to one body. The next lock holder
-// recovers that slot without guessing which PID or old file is still active.
-struct Writer {
-    lock: File,
-    slot: PathBuf,
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("expected a cache directory"))?;
+    fs::create_dir_all(dir)?;
+    let (stage, mut file) = stage_file(dir)?;
+    // This optional lock only helps a future cleanup skip a suspended writer.
+    // Publication needs exclusive creation and atomic rename, never flock.
+    let _ = file.try_lock();
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    result
+        .and_then(|()| fs::rename(&stage, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&stage);
+        })?;
+    let _ = File::open(dir).and_then(|file| file.sync_all());
+    Ok(())
 }
 
-impl Writer {
-    fn acquire(dir: &Path) -> io::Result<Self> {
-        let control = dir.join(INTERNAL);
-        fs::create_dir_all(&control)?;
-        if !control.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other("expected a geodata control directory"));
+fn stage_file(dir: &Path) -> io::Result<(PathBuf, File)> {
+    // Keep recovery work independent of the number of cached datasets. On a
+    // shared cache the staging directory may belong to a different user.
+    let internal = dir.join(INTERNAL);
+    if fs::create_dir(&internal).is_ok()
+        || internal.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    {
+        if let Ok(staged) = create_unique(&internal) {
+            reap_abandoned(&internal);
+            return Ok(staged);
         }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(control.join("writer.lock"))?;
-        lock.lock()?;
-        let writer = Self {
-            lock,
-            slot: control.join("pending.tmp"),
+    }
+    create_unique(dir)
+}
+
+fn create_unique(dir: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = RandomState::new().hash_one((std::process::id(), SystemTime::now()));
+    // Even identical PIDs and clocks on different hosts must not overwrite
+    // anyone else's temporary file. Only a successful create_new owns a name.
+    loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".forge3d-{nonce:016x}{seq:016x}.tmp"));
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+// A process killed mid-write can leave a body behind. Limit cleanup to our
+// reserved names, after a grace period, with a nonblocking lock. Skip cleanup
+// entirely if locking is unavailable or the file may still be in use.
+fn reap_abandoned(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(".forge3d-"))
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
         };
-        match fs::remove_file(&writer.slot) {
-            Ok(()) => (),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err),
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
         }
-        Ok(writer)
-    }
-
-    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = File::create_new(&self.slot)?;
-        let result = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        result
-            .and_then(|()| fs::rename(&self.slot, path))
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&self.slot);
-            })?;
-        if let Some(parent) = path.parent() {
-            let _ = File::open(parent).and_then(|file| file.sync_all());
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
+        if !meta.is_file() || !age.is_some_and(|d| d >= Duration::from_secs(86_400)) {
+            continue;
         }
-        Ok(())
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        // Release explicitly even if a concurrent fork inherited a descriptor.
-        let _ = self.lock.unlock();
+        if let Ok(file) = File::options().write(true).open(entry.path()) {
+            if file.try_lock().is_ok() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 }

@@ -174,7 +174,7 @@ def test_cache_writer_cleans_up_only_its_own_failed_replace(tmp_path: Path):
         gis.fetch_remote_geodata(url, cache={"cache_dir": tmp_path, "mock_body": b"{}"})
     assert sentinel.read_bytes() == b"original"
     assert set(tmp_path.iterdir()) == {occupied, tmp_path / ".forge3d-geodata"}
-    assert [file.name for file in (tmp_path / ".forge3d-geodata").iterdir()] == ["writer.lock"]
+    assert not list((tmp_path / ".forge3d-geodata").iterdir())
 
 
 def test_fetch_remote_geodata_validates_checksum_on_cache_hit(tmp_path: Path):
