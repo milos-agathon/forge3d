@@ -65,6 +65,25 @@ def test_extending_a_reference_sequence_batches_new_passes(tmp_path, monkeypatch
     assert cache.verify(root)["valid"] == len(extended.pass_keys)
 
 
+def test_incremental_reference_with_extra_work_still_publishes_each_pass(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    options = dict(reference_only=True, reference_work_factor=1, capabilities={"backend": "cpu"})
+    cache.render_sequence({}, range(2), root, **options)
+    original = Path.open
+    appends = 0
+
+    def observe(path, mode="r", *args, **kwargs):
+        nonlocal appends
+        if path == root / cache._Store.DATA and mode == "ab":
+            appends += 1
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe)
+    result = cache.render_sequence({}, range(5), root, **options)
+    assert appends == len(result.observed_recompute) > 1
+    assert result.frame_blobs == cache.render_sequence({}, range(5), None, **options).frame_blobs
+
+
 def test_interrupted_reference_extension_keeps_the_completed_tail(tmp_path, monkeypatch):
     root = tmp_path / "store"
     first = _reference(root, 2)

@@ -2074,8 +2074,12 @@ def render_sequence(
         # Only owned passes consume inputs without observing intermediate
         # store writes. Keep external callbacks on the synchronous path.
         cold_store = store._signature is None
-        reference_passes = (scene_adapter is None and reference_only
-                            and render_frame is None and not executors)
+        # A hard stop can discard the unpublished tail. Keep the existing
+        # per-pass publication for costly incremental reference workloads.
+        reference_passes = (
+            scene_adapter is None and reference_only and render_frame is None and not executors
+            and (cold_store or state["reference_work_factor"] == 0)
+        )
         owned = reference_passes
         if scene_adapter is not None:
             from ._anamnesis_scene import _SceneExecution

@@ -533,8 +533,10 @@ including LRU and protected reads.
 
 Digest-only reference runs without callbacks or custom executors publish
 completed passes in order, in batches of up to 128. This applies to new stores
-and to incremental writes with an appendable index. If a calculation raises,
-the writer also attempts to publish the completed tail. An abrupt process exit
-can leave the last batch unpublished. The next run rebuilds any derived entries
-it needs. External callbacks and custom executors keep synchronous per-pass
-writes, so they can observe earlier results in the same sequence.
+and to incremental writes with an appendable index and the default
+`reference_work_factor=0`. If a calculation raises, the writer also attempts
+to publish the completed tail. An abrupt process exit can leave the last
+batch unpublished. The next run rebuilds any derived entries it needs.
+Incremental reference runs with extra work keep synchronous per-pass writes.
+External callbacks and custom executors also keep synchronous writes so they
+can observe earlier results in the same sequence.
