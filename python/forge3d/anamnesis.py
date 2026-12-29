@@ -50,7 +50,7 @@ __all__ = [
 _DOMAIN = b"forge3d.anamnesis/1"
 _LEAF_DOMAIN = b"forge3d.anamnesis/1/leaf"
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024 * 1024
-_COLD_WRITE_BATCH_SIZE = 128
+_WRITE_BATCH_SIZE = 128
 # Like native GC, open for maintenance with the full u64 range. An implicit
 # render budget would evict records before inspection or GC accounting.
 _MAINTENANCE_MAX_BYTES = (1 << 64) - 1
@@ -962,7 +962,7 @@ class _Store:
         return meta
 
     @contextmanager
-    def batched_pass_writes(self, *, cold):
+    def batched_pass_writes(self, *, checkpoint):
         """Publish owned passes within the protected-read scope."""
         pending = []
 
@@ -973,7 +973,7 @@ class _Store:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=measured_wall_ms)
                 return
             pending.append((key, blob, material, frame, measured_wall_ms))
-            if cold and len(pending) == _COLD_WRITE_BATCH_SIZE:
+            if checkpoint and len(pending) == _WRITE_BATCH_SIZE:
                 # Detach before publication so a failed append is never retried.
                 batch, pending = pending, []
                 self.put_pass_batch(batch)
@@ -983,9 +983,9 @@ class _Store:
             yield write
             completed = True
         finally:
-            # Cold runs previously published each completed pass, even on a
-            # later computation error. Incremental runs commit only on success.
-            if pending and (cold or completed):
+            # Keep completed work on cold starts and reference runs. Warm
+            # native runs still publish only when the calculation succeeds.
+            if pending and (checkpoint or completed):
                 self.put_pass_batch(pending)
 
     @_serialized
@@ -2074,12 +2074,14 @@ def render_sequence(
         # Only owned passes consume inputs without observing intermediate
         # store writes. Keep external callbacks on the synchronous path.
         cold_store = store._signature is None
-        owned = cold_store and reference_only and render_frame is None and not executors
+        reference_passes = (scene_adapter is None and reference_only
+                            and render_frame is None and not executors)
+        owned = reference_passes
         if scene_adapter is not None:
             from ._anamnesis_scene import _SceneExecution
             owned = type(scene_adapter) is _SceneExecution and scene_adapter.fast_uniforms
         if owned and (cold_store or store._appendable_index):
-            writer = store.batched_pass_writes(cold=cold_store)
+            writer = store.batched_pass_writes(checkpoint=cold_store or reference_passes)
     with (prepare_executors(predicted_plans) if store is not None and not dry_run and prepare_executors is not None else nullcontext(),
           store.protect_reads(protected_keys, frozen=True) if store is not None and not dry_run else nullcontext(),
           store.prefetch_reads(restore_keys, subset=sparse_reads) if store is not None and not dry_run else nullcontext(),
