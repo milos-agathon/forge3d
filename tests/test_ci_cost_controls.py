@@ -329,13 +329,16 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     for job, artifact in physical_artifacts:
         assert "retention-days: 90" in _artifact_step(_job(workflow, job), artifact)
 
-    assert "inputs.scope == 'metal'" in jobs["build-wheel-macos"]["if"]
+    assert "inputs.scope != 'metal'" in jobs["build-wheel-windows"]["if"]
+    metal_enabled = """contains(fromJSON('["1", "true"]'), vars.FORGE3D_RUN_METAL_DIAGNOSTIC)"""
+    macos_wheel = " ".join(jobs["build-wheel-macos"]["if"].split())
+    assert f"(inputs.scope == 'metal' && {metal_enabled})" in macos_wheel
     for diagnostic in ("test-golden-images", "test-substratia-gpu"):
         metal = jobs[diagnostic]
         assert metal["runs-on"] == "macos-15"
         assert metal["continue-on-error"] == "true"
         assert "inputs.scope == 'metal'" in metal["if"]
-        assert "vars.FORGE3D_RUN_METAL_DIAGNOSTIC" in metal["if"]
+        assert metal_enabled in metal["if"]
         assert diagnostic not in jobs["pr-core-success"]["needs"]
         assert diagnostic not in jobs["full-acceptance-summary"]["needs"]
 
