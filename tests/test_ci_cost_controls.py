@@ -984,6 +984,35 @@ def test_full_python_matrix_uses_the_required_exact_head_vtpack_fixture() -> Non
     assert "prebuilt_vtpack" not in jobs["test-python-core"]["with"]
 
 
+def test_physical_vtpack_consumers_can_reuse_only_the_current_windows_fixture() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    producer = jobs["build-vtpack-fixture"]
+    action = "./.github/actions/use-vtpack"
+    for job, case in (
+        ("test-anamnesis-hermeticity", "test_native_production_10000_mutations"),
+        ("test-tessella-gpu", "tests/test_vt_out_of_core.py"),
+    ):
+        # Targeted dispatches have no matrix producer. They must still run.
+        assert "build-vtpack-fixture" not in jobs[job]["needs"]
+        steps = jobs[job]["steps"]
+        [reuse] = [step for step in steps if step.get("uses") == action]
+        assert reuse["if"] == producer["if"]
+        assert "continue-on-error" not in reuse
+        acceptance = next(step for step in steps if case in step.get("run", ""))
+        assert steps.index(reuse) < steps.index(acceptance)
+
+    spec = yaml.load((ROOT / action / "action.yml").read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    prepare, download, select = spec["runs"]["steps"]
+    assert "mkdtemp" in prepare["run"]
+    assert download["uses"] == "actions/download-artifact@v4"
+    assert download["with"] == {
+        "pattern": "vtpack-fixture-${{ runner.os }}-${{ github.sha }}",
+        "path": "${{ steps.scratch.outputs.directory }}",
+    }
+    assert "FORGE3D_TEST_VTPACK" in select["run"]
+    assert all("continue-on-error" not in step for step in spec["runs"]["steps"])
+
+
 def test_full_windows_python_requires_physical_adapter_without_reducing_coverage() -> None:
     jobs = _workflow_data("ci.yml")["jobs"]
     windows = jobs["test-python-full-windows"]

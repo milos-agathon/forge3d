@@ -2841,6 +2841,9 @@ jobs:
               raise SystemExit("Test terrain runtime unavailable after hardware probe")
           '@ | python -
           exit $LASTEXITCODE
+      - name: Reuse the Windows VT fixture tool when available
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
+        uses: ./.github/actions/use-vtpack
       - name: Prove native production input mutations and conservative recompute
         shell: pwsh
         env:
@@ -2978,6 +2981,9 @@ jobs:
             terrain::culling::two_phase::tests::hzb_cull_shader_matches_the_cpu_occlusion_predicate `
             -- --ignored --exact --nocapture *>&1 | Tee-Object "$env:FORGE3D_TESSELLA_ARTIFACT_DIR/hzb-conservativeness-differential.log"
           exit $LASTEXITCODE
+      - name: Reuse the Windows VT fixture tool when available
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope == 'full')
+        uses: ./.github/actions/use-vtpack
       - name: Run all six TESSELLA acceptance gates
         shell: pwsh
         run: |
