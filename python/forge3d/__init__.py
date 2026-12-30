@@ -21,7 +21,7 @@ Utilities:
 
 # Set before any submodule import: the native loader compares it with the
 # extension's own version (forge3d._native._check_native_identity).
-__version__ = "1.53.1"
+__version__ = "1.54.0"
 version = __version__
 
 from .terrain_materials import (MaterialGrid, MaterialTexture, MaterialMask, TerrainMaterialLayer,

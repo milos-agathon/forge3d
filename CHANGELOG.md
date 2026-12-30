@@ -6,6 +6,8 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [1.54.0]
+
 ### Added
 
 - SPLAT-FUSED adds `splat_color=` to `render_fused` and `render_fused_sequence`. 3DGS splat colours are display-referred sRGB, but the fused kernel used them as linear albedo without a decode, so splats shaded brighter than LiDAR returns of the same sRGB colour (sRGB 0.5 as 0.5 instead of 0.214, 0.2 as 0.2 instead of 0.033). `"albedo"` decodes the colour before lighting, which makes splats and LiDAR agree. `"captured"` shows the captured appearance as an unlit emitter through the inverse of the fused display transform, blended with the lit albedo by `splat_captured_strength` (0-1). Captured splats need an `exposure` in `CAPTURED_EXPOSURE_RANGE` (1e-11 to 1e30), where their radiance stays a finite, normal f32; other exposures raise `ValueError`. `"legacy"` keeps the former undecoded behaviour. Render certificates record `fused.splat_color` and `fused.splat_captured_strength`.
@@ -20,6 +22,13 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 ### Changed
 
 - SPLAT-FUSED splat colours default to `splat_color="albedo"`: splats render darker and more saturated than before (sRGB 0.5 is lit as 0.214, not 0.5) and now match LiDAR returns of the same colour. Pass `splat_color="legacy"` for the former look. The fused fixture golden was regenerated, and certificate digests of every fused render change because of the two new inputs. Milos approved this compatibility change.
+
+### Performance
+
+- MapScene reuses colour and depth buffers across terrain drapes and batches terrain projection for dense point clouds. Polygon fills and strokes limit their work to the samples they cover. [#500](https://github.com/milos-agathon/forge3d/pull/500), [#499](https://github.com/milos-agathon/forge3d/pull/499), [#496](https://github.com/milos-agathon/forge3d/pull/496)
+- Coordinate and geometry transforms process bounded batches. Label visibility is resolved once per requested sequence. [#491](https://github.com/milos-agathon/forge3d/pull/491), [#487](https://github.com/milos-agathon/forge3d/pull/487), [#492](https://github.com/milos-agathon/forge3d/pull/492)
+- Remote geodata cache lookups scan fewer entries and isolate concurrent writes. Incremental reference sequences batch cache writes while keeping completed passes visible to callbacks. [#498](https://github.com/milos-agathon/forge3d/pull/498), [#495](https://github.com/milos-agathon/forge3d/pull/495)
+- PNG decoding uses the native extension for Average and Paeth scanlines and unpacks low-bit-depth pixels one row at a time. [#488](https://github.com/milos-agathon/forge3d/pull/488), [#489](https://github.com/milos-agathon/forge3d/pull/489)
 
 ## [1.53.1]
 
