@@ -1,6 +1,7 @@
 //! File publication for remote datasets and Terrarium tiles. Readers only open
 //! completed files. Each writer owns its staging file until the final rename.
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     hash::{BuildHasher, RandomState},
     io::{self, Write},
@@ -13,6 +14,8 @@ use super::{cache_key, extension_for};
 
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
 
 const INTERNAL: &str = ".forge3d-geodata";
 const SUFFIXES: [&str; 4] = ["geojson", "json", "tif", "png"];
@@ -27,40 +30,53 @@ struct Generation {
 // Only needed when a URL has more than one representation. The sequence
 // lives in the filename so other writers need neither read nor write access
 // to the file. Only empty files in this reserved namespace are ours.
+fn parse_generation(dir: &Path, prefix: &str, name: &OsStr) -> Option<Generation> {
+    let (ext, number) = name
+        .to_str()?
+        .strip_prefix(prefix)?
+        .strip_suffix(".generation")?
+        .split_once('.')?;
+    let suffix = SUFFIXES.into_iter().find(|&s| s == ext)?;
+    let sequence = u64::from_str_radix(number, 16).ok()?;
+    (number == format!("{sequence:016x}")).then(|| Generation {
+        suffix,
+        sequence,
+        path: dir.join(name),
+    })
+}
+
 fn scan(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
     let prefix = format!(".{key}.");
+    let mut records = list_generations(dir, &prefix)?;
+    records.sort_unstable_by_key(|r| (r.suffix, r.sequence));
+    Ok(records)
+}
+
+fn list_generations(dir: &Path, prefix: &str) -> io::Result<Vec<Generation>> {
+    // Avoid returning every unrelated name in a large cache. If the filtered
+    // search is unavailable, the full listing below decides the result.
+    #[cfg(windows)]
+    if let Some(names) = windows::empty_files(dir, &format!("{prefix}*.generation")) {
+        return Ok(names
+            .iter()
+            .filter_map(|name| parse_generation(dir, prefix, name))
+            .collect());
+    }
+    list_directory(dir, prefix)
+}
+
+fn list_directory(dir: &Path, prefix: &str) -> io::Result<Vec<Generation>> {
     let mut records = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some((ext, number)) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix(&prefix))
-            .and_then(|s| s.strip_suffix(".generation"))
-            .and_then(|s| s.split_once('.'))
-        else {
+        let Some(record) = parse_generation(dir, prefix, &entry.file_name()) else {
             continue;
         };
-        let Some(suffix) = SUFFIXES.into_iter().find(|&s| s == ext) else {
-            continue;
-        };
-        let Ok(sequence) = u64::from_str_radix(number, 16) else {
-            continue;
-        };
-        if number != format!("{sequence:016x}") {
-            continue;
-        }
-        match entry.metadata() {
-            Ok(meta) if meta.is_file() && meta.len() == 0 => records.push(Generation {
-                suffix,
-                sequence,
-                path: entry.path(),
-            }),
-            Ok(_) => {}
-            Err(error) => return Err(error),
+        let meta = entry.metadata()?;
+        if meta.is_file() && meta.len() == 0 {
+            records.push(record);
         }
     }
-    records.sort_unstable_by_key(|r| (r.suffix, r.sequence));
     Ok(records)
 }
 

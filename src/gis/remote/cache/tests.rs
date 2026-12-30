@@ -89,3 +89,45 @@ fn a_temporary_rename_denial_can_recover_but_permanent_denial_is_bounded() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn filtered_generation_search_agrees_with_a_full_listing() {
+    use std::{fs, path::Path};
+
+    let dir = std::env::temp_dir().join(format!("f3d-listing-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let key = "a".repeat(64);
+    let prefix = format!(".{key}.");
+    let pattern = format!("{prefix}*.generation");
+    let search = |path: &Path| super::windows::empty_files(path, &pattern);
+    assert!(search(Path::new("x\0y")).is_none());
+    assert!(search(Path::new("x*y")).is_none());
+    assert!(search(Path::new("x?y")).is_none());
+    assert!(search(&dir.join("x".repeat(260))).is_none());
+    assert!(super::scan(&dir.join("missing"), &key).is_err());
+    assert!(super::scan(&dir, &key).unwrap().is_empty());
+
+    for (suffix, body) in [
+        ("json.0000000000000001", ""),
+        ("geojson.0000000000000002", ""),
+        ("tif.0000000000000003", "occupied"),
+        ("json.000000000000000A", ""),
+        ("JSON.000000000000000b", ""),
+        ("png.0", ""),
+    ] {
+        fs::write(dir.join(format!("{prefix}{suffix}.generation")), body).unwrap();
+    }
+    fs::create_dir(dir.join(format!("{prefix}png.0000000000000004.generation"))).unwrap();
+    fs::write(dir.join(".other.json.0000000000000005.generation"), "").unwrap();
+
+    let mut expected = super::list_directory(&dir, &prefix).unwrap();
+    expected.sort_unstable_by_key(|r| (r.suffix, r.sequence));
+    assert_eq!(expected.len(), 2);
+    assert!(super::scan(&dir, &key).unwrap() == expected);
+    if dir.join(&pattern).as_os_str().len() < 260 && !dir.to_string_lossy().contains('?') {
+        let names = search(&dir).expect("filtered listing available");
+        assert_eq!(names.len(), 5);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
