@@ -56,6 +56,29 @@ def test_repeated_legacy_rounding_covers_every_alpha_and_channel():
     np.testing.assert_array_equal(image, expected)
 
 
+@pytest.mark.parametrize("limit,bytes_per_pixel", [(255, 1), (256, 2), (65535, 2), (65536, 4)])
+def test_last_stroke_fits_at_each_counter_boundary(limit, bytes_per_pixel):
+    steps = draw._zero_coverage_steps()
+    assert steps is not None and not steps.flags.writeable
+    image = np.full((2, 2, 4), (143, 111, 7, 96), dtype=np.uint8)
+    strokes = draw._LegacyStrokes(image, steps, limit)
+    assert strokes.last.nbytes == 4 * bytes_per_pixel
+    strokes.count = limit - 1
+    strokes.last[0, 0] = limit - 1
+    expected = image.copy()
+    for channel in range(3):
+        expected[1, 1, channel] = steps[-1, 96, image[1, 1, channel]]
+    region = draw._image_region(strokes, slice(1), slice(1))
+    mask = np.ones((1, 1), dtype=np.float32)
+    paint = (115, 36, 225, 133)
+    draw._blend_region_legacy(expected[:1, :1], mask, paint)
+    draw._blend_region(region, mask, paint)
+    strokes.finish()
+    assert int(strokes.last[0, 0]) == limit
+    np.testing.assert_array_equal(image[0, 0], expected[0, 0])
+    np.testing.assert_array_equal(image[1, 1], expected[1, 1])
+
+
 def test_empty_masks_do_not_count_but_transparent_strokes_do(monkeypatch):
     color = (99, 221, 100, 0)
     points = [(i * 20, 1) for i in range(9)]

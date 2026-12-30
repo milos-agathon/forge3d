@@ -175,7 +175,9 @@ def _zero_coverage_steps() -> np.ndarray | None:
     for _ in range(32):
         following = once[alpha, steps[-1]]
         if np.array_equal(steps[-1], following):
-            return np.stack(steps)
+            table = np.stack(steps)
+            table.flags.writeable = False
+            return table
         steps.append(following)
     return None
 
@@ -183,11 +185,13 @@ def _zero_coverage_steps() -> np.ndarray | None:
 class _LegacyStrokes:
     """Account for full-frame rounding while rasterizing only the stroke bounds."""
 
-    def __init__(self, image: np.ndarray, steps: np.ndarray) -> None:
+    def __init__(self, image: np.ndarray, steps: np.ndarray, max_masks: int) -> None:
         self.image = image
         self.shape = image.shape
         self.steps = steps
-        self.last = np.zeros(self.shape[:2], dtype=np.int32)
+        # A nonempty mask increments the counter once. Most paths need
+        # only one or two bytes per pixel, including the final increment.
+        self.last = np.zeros(self.shape[:2], dtype=np.min_scalar_type(max_masks))
         self.count = 0
         self.drawing_joins = False
 
@@ -561,7 +565,10 @@ def _draw_polyline(
     ):
         steps = _zero_coverage_steps()
         if steps is not None:
-            image = _LegacyStrokes(image, steps)
+            # One mask per butt-capped segment and at most one polygon on
+            # each side of an interior join. Dashes suppress joins entirely.
+            max_masks = len(segments) + (0 if dash_array else 2 * (len(points) - 2))
+            image = _LegacyStrokes(image, steps, max_masks)
             clip_to_geometry = True
     for start, end in segments:
         _draw_line(
