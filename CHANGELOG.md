@@ -13,6 +13,8 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- `gis.load_building_footprints` places CityJSON buildings with the file's `transform` and reports its `referenceSystem`. It returned the raw integer vertices with no CRS, so a 540 m wide 3DBAG tile came out 540 km wide around the origin. `add_buildings_cityjson` also reads the URL form of `referenceSystem` that CityJSON 1.1 uses.
+- MapScene building footprints keep their courtyards, which were roofed over, and read heights with a unit such as `"45 m"` or `"150 ft"`, which became the 12 m default.
 - SPLAT-FUSED carries hit colours at 21 bits per channel in the sRGB domain. The former linear 16-bit pack returned dark LiDAR colours up to 20 % low (sRGB byte 1), so LiDAR and splats of the same near-black colour disagreed. The fused fixture golden is unchanged.
 
 ### Changed

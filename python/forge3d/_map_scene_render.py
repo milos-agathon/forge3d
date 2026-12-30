@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import fields
 from functools import lru_cache as _lru_cache
 from pathlib import Path
@@ -767,20 +768,6 @@ def _building_features(layer: Any) -> list[Mapping[str, Any]]:
     return []
 
 
-def _building_rings(geometry: Mapping[str, Any]) -> list[list[Sequence[Any]]]:
-    coordinates = geometry.get("coordinates")
-    geometry_type = str(geometry.get("type", "")).lower()
-    if geometry_type == "polygon" and isinstance(coordinates, Sequence) and coordinates:
-        return [list(coordinates[0])]
-    if geometry_type == "multipolygon" and isinstance(coordinates, Sequence):
-        rings = []
-        for polygon in coordinates:
-            if isinstance(polygon, Sequence) and polygon:
-                rings.append(list(polygon[0]))
-        return rings
-    return []
-
-
 def _geometry_polygon_rings(geometry: Mapping[str, Any]) -> list[list[Sequence[Any]]]:
     coordinates = geometry.get("coordinates")
     if not coordinates:
@@ -802,10 +789,18 @@ def _building_properties(feature: Mapping[str, Any]) -> Mapping[str, Any]:
     return properties if isinstance(properties, Mapping) else {}
 
 
+_HEIGHT_WITH_UNIT = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(m|met(?:re|er)s?|ft|feet)\s*", re.IGNORECASE)
+
+
 def _building_height(properties: Mapping[str, Any]) -> float:
+    """Height in metres. OSM heights may carry a unit, such as ``"45 m"`` or ``"150 ft"``."""
     for key in ("height", "building:height", "render_height"):
         if key in properties:
-            return max(1.0, _number(properties.get(key), 12.0))
+            value = properties.get(key)
+            if match := _HEIGHT_WITH_UNIT.fullmatch(str(value)):
+                feet = match[2].lower().startswith("f")
+                value = float(match[1]) * (0.3048 if feet else 1.0)
+            return max(1.0, _number(value, 12.0))
     levels = _number(properties.get("building:levels", properties.get("levels")), 0.0)
     return max(1.0, levels * 3.0) if levels > 0.0 else 12.0
 

@@ -170,3 +170,24 @@ fn multisolid_selection_and_unsupported_diagnostic() {
     assert_eq!(meta.skipped_buildings.len(), 1);
     assert_eq!(meta.skipped_buildings[0]["id"], "building1");
 }
+
+#[test]
+fn crs_is_read_from_both_reference_system_forms() {
+    for (name, epsg) in [
+        ("urn:ogc:def:crs:EPSG::28992", Some(28992)),
+        ("https://www.opengis.net/def/crs/EPSG/0/7415", Some(7415)),
+        ("EPSG:4326", Some(4326)),
+        ("https://www.opengis.net/def/crs/ESRI/0/102100", None),
+        (
+            "https://www.opengis.net/def/crs-compound?1=https://www.opengis.net/def/crs/EPSG/0/28992&2=https://www.opengis.net/def/crs/EPSG/0/5709",
+            None,
+        ),
+        ("not a crs", None),
+    ] {
+        let data = format!(
+            r#"{{"type":"CityJSON","metadata":{{"referenceSystem":"{name}"}},"vertices":[],"CityObjects":{{}}}}"#
+        );
+        let (_, meta) = parse_cityjson(data.as_bytes()).unwrap();
+        assert_eq!(meta.crs_epsg, epsg, "{name}");
+    }
+}

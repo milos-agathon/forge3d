@@ -23,8 +23,26 @@ pub fn geometry_extrude_polygon_py(
     polygon: PyReadonlyArray2<'_, f32>,
     height: f32,
     cap_uv_scale: Option<f32>,
+    holes: Option<Vec<PyReadonlyArray2<'_, f32>>>,
 ) -> PyResult<PyObject> {
     let points = read_rows(polygon, "polygon")?;
+
+    if let Some(holes) = holes.filter(|holes| !holes.is_empty()) {
+        let mut rings = vec![points];
+        for hole in holes {
+            rings.push(read_rows(hole, "hole")?);
+        }
+        let mut mesh = super::extrude_rings(&rings, height)
+            .map_err(|err| PyValueError::new_err(err.message().to_string()))?;
+        let scale = cap_uv_scale.unwrap_or(1.0);
+        // Caps only, as on the path without holes.
+        for (uv, normal) in mesh.uvs.iter_mut().zip(&mesh.normals) {
+            if normal[1] != 0.0 {
+                *uv = uv.map(|value| value * scale);
+            }
+        }
+        return mesh_to_python(py, &mesh);
+    }
 
     let mut options = ExtrudeOptions::default();
     options.height = height;

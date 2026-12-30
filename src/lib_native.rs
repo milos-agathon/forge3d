@@ -805,6 +805,8 @@ pub const NATIVE_CONTRACTS: &[&str] = &[
     "sky-hdri/1",
     // IBL.from_hdr / IBL.intensity refuse negative and non-finite values
     "ibl-intensity/1",
+    // geometry.extrude_polygon(..., holes=)
+    "extrude-holes/1",
 ];
 
 // PyO3 module entry point so Python can `import forge3d._forge3d`

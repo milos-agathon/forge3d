@@ -293,8 +293,17 @@ mod py {
         let dst_crs = crate::gis::extract_crs(dst_crs)?;
         let value = input_geojson_or_cityjson(path_or_features)?;
         let is_cityjson = value.get("type").and_then(Value::as_str) == Some("CityJSON");
-        let source_crs = select_value!(is_cityjson =>
-            None; otherwise crate::gis::vector::geojson_crs(&value)?);
+        let source_crs = if is_cityjson {
+            // Not `CrsSpec::from_string`: a file still loads, and still says what CRS
+            // it is in, when no built-in projection covers it, such as EPSG:7415 in 3DBAG.
+            crate::import::cityjson::parse_crs(&value).map(|code| crate::gis::raster_write::CrsSpec {
+                authority: Some(("EPSG".to_string(), code.to_string())),
+                wkt: None,
+                projection: None,
+            })
+        } else {
+            crate::gis::vector::geojson_crs(&value)?
+        };
         let mut features = if is_cityjson {
             cityjson_building_features(&value)?
         } else {
@@ -1218,6 +1227,8 @@ mod py {
             GisError::InvalidArgument,
             "unsupported_layout: CityJSON missing CityObjects",
         )?;
+        // Vertices are stored as integers; `transform` turns them into CRS coordinates.
+        let (scale, translate) = crate::import::cityjson::parse_transform(value);
         let mut features = Vec::new();
         for (id, object) in objects {
             let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1237,10 +1248,11 @@ mod py {
             let mut ring = Vec::new();
             for idx in ring_indices {
                 let_or!(Some(vertex) = vertices.get(idx).and_then(Value::as_array) => continue);
-                ring.push(json!([
-                    vertex.first().and_then(Value::as_f64).unwrap_or(0.0),
-                    vertex.get(1).and_then(Value::as_f64).unwrap_or(0.0)
-                ]));
+                let coordinate = |axis: usize| {
+                    vertex.get(axis).and_then(Value::as_f64).unwrap_or(0.0) * scale[axis]
+                        + translate[axis]
+                };
+                ring.push(json!([coordinate(0), coordinate(1)]));
             }
             if ring.first() != ring.last() {
                 apply_if!(let Some(first) = ring.first().cloned() => ring.push(first))

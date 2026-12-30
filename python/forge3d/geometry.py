@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -89,12 +89,21 @@ def _native_mesh(mesh: MeshBuffers) -> Tuple[Any, Dict[str, Any]]:
     return _ensure_native(), _mesh_to_py(mesh)
 
 
-def extrude_polygon(polygon: np.ndarray, height: float, cap_uv_scale: float = 1.0) -> MeshBuffers:
-    """Extrude a planar polygon into a prism mesh."""
+def extrude_polygon(
+    polygon: np.ndarray, height: float, cap_uv_scale: float = 1.0, *,
+    holes: Sequence[np.ndarray] = (),
+) -> MeshBuffers:
+    """Extrude a planar polygon into a prism mesh.
+
+    ``holes`` are rings cut through the prism, such as a building's courtyards.
+    """
 
     _forge3d = _ensure_native()
     poly = _to_float32(np.asarray(polygon), 2)
-    result = _forge3d.geometry_extrude_polygon_py(poly, float(height), float(cap_uv_scale))
+    result = _forge3d.geometry_extrude_polygon_py(
+        poly, float(height), float(cap_uv_scale),
+        [_to_float32(np.asarray(hole), 2) for hole in holes],
+    )
     return _mesh_from_py(result)  # type: ignore[arg-type]
 
 

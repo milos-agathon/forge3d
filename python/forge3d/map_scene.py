@@ -54,7 +54,6 @@ from ._map_scene_render import (
     _building_fill_color as _render_building_fill_color,
     _building_height as _render_building_height,
     _building_properties as _render_building_properties,
-    _building_rings as _render_building_rings,
     _building_roof_type as _render_building_roof_type,
     _compose_furniture,
     _dash_segments as _render_dash_segments,
@@ -4266,8 +4265,8 @@ def _building_scene_bounds(layers: Sequence["BuildingLayer"]) -> tuple[float, fl
     for layer in layers:
         for feature in _render_building_features(layer):
             geometry = feature.get("geometry") if isinstance(feature.get("geometry"), Mapping) else {}
-            for ring in _render_building_rings(geometry):
-                for point in ring:
+            for rings in _render_geometry_polygon_rings(geometry):
+                for point in rings[0] if rings else ():
                     if isinstance(point, Sequence) and len(point) >= 2:
                         xs.append(float(point[0]))
                         ys.append(float(point[1]))
@@ -4718,25 +4717,32 @@ def _native_building_mesh_batches_for_layers(
             all_positions: list[list[float]] = []
             all_normals: list[list[float]] = []
             all_indices: list[list[int]] = []
-            for ring in _render_building_rings(geometry):
-                if len(ring) < 3:
-                    continue
+            projector = (material_point_to_scene if material_point_to_scene is not None and
+                         isinstance(properties.get("forge3d:material"), Mapping) else point_to_scene)
+
+            def ring_to_scene(ring: Sequence[Any]) -> list[tuple[float, float]]:
                 in_terrain_crs = _building_points_in_terrain_crs(
                     ring, source_crs, terrain_crs, str(layer.layer_id)
                 )
-                projector = (material_point_to_scene if material_point_to_scene is not None and
-                             isinstance(properties.get("forge3d:material"), Mapping) else point_to_scene)
-                footprint = [
+                scene_ring = [
                     (projector(point) if projector is not None else
                      _building_point_to_scene(point, bounds, *frame))
                     for point in in_terrain_crs
                 ]
-                if len(footprint) >= 2 and footprint[0] == footprint[-1]:
-                    footprint = footprint[:-1]
+                return scene_ring[:-1] if len(scene_ring) >= 2 and scene_ring[0] == scene_ring[-1] else scene_ring
+
+            for rings in _render_geometry_polygon_rings(geometry):
+                if not rings or len(rings[0]) < 3:
+                    continue
+                footprint = ring_to_scene(rings[0])
                 if len(footprint) < 3:
                     continue
+                holes = [hole for hole in map(ring_to_scene, rings[1:]) if len(hole) >= 3]
                 try:
-                    mesh = extrude_polygon(np.asarray(footprint, dtype=np.float32), wall_height)
+                    mesh = extrude_polygon(
+                        np.asarray(footprint, dtype=np.float32), wall_height,
+                        holes=[np.asarray(hole, dtype=np.float32) for hole in holes],
+                    )
                 except Exception:
                     continue
                 offset = len(all_positions)
@@ -4748,7 +4754,9 @@ def _native_building_mesh_batches_for_layers(
                 all_normals.extend(normals.tolist())
                 all_indices.extend((np.asarray(mesh.indices, dtype=np.uint32).reshape(-1, 3) + offset).astype(int).tolist())
                 _append_roof_geometry(
-                    all_positions, all_normals, all_indices, footprint, wall_height, roof_type,
+                    all_positions, all_normals, all_indices, footprint, wall_height,
+                    # A pitched roof spans the outline, so it would cover a courtyard.
+                    "flat" if holes else roof_type,
                     metric_scaled=layer_span is not None,
                 )
             if all_positions and all_indices:
