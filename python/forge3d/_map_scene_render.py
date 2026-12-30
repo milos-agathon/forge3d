@@ -1183,13 +1183,19 @@ def _draw_graticule(image: Any, recipe: Any, options: Mapping[str, Any]) -> None
     scale = _output_dpi_scale(recipe, options)
     width_px = max(0.5, _number(options.get("width_px"), 1.0) * scale)
     dash_array = options.get("dash_array")
+    # Zero coverage is neutral in linear light. Legacy byte blending can
+    # requantize translucent pixels outside the stroke, so keep its extent.
+    clip = isinstance(image, RgbaLayer) and np.isfinite(width_px)
     for feature in graticule.get("features", ()):
         geometry = feature.get("geometry") if isinstance(feature, Mapping) else None
         if not isinstance(geometry, Mapping):
             continue
         coords = geometry.get("coordinates") or ()
         points = [_coord_to_pixel(point, pixel_bounds, width, height) for point in coords]
-        _draw_polyline(image, points, color, width_px=width_px, cap="butt", join="miter", dash_array=dash_array)
+        _draw_polyline(
+            image, points, color, width_px=width_px, cap="butt", join="miter",
+            dash_array=dash_array, clip_to_geometry=clip,
+        )
     if bool(options.get("include_labels", True)):
         for label in graticule.get("labels", ()):
             if not isinstance(label, Mapping):
