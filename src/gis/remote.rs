@@ -100,7 +100,12 @@ fn fetch_remote_geodata_inner(
                 format!("cache_stale: using stale cache after fetch failed: {err}"),
                 Some("cache"),
             );
-            return cached_payload(url, &path, "stale", vec![warning], checksum);
+            return match cached_payload(url, &path, "stale", vec![warning], checksum) {
+                // The selected body can disappear or be unreadable. Keep
+                // checksum and driver errors for bodies we did read.
+                Err(GisError::Io(_)) => Err(err),
+                result => result,
+            };
         }
         Err(err) => return Err(err),
     };

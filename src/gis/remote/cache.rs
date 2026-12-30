@@ -64,12 +64,33 @@ fn scan(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
     Ok(records)
 }
 
-// Directory enumeration is not a snapshot. Retirement can race metadata()
-// or fall between two directory buffers without producing a NotFound.
-// Retry a changing selection and surface persistent errors to the caller.
-fn generations(
-    mut read: impl FnMut() -> io::Result<Vec<Generation>>,
-) -> io::Result<Vec<Generation>> {
+fn generations(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
+    let stem = dir.join(key);
+    // Two buffered listings can both miss the active format if several
+    // refreshes retire its markers mid-scan. Check the bodies for this key
+    // as well. Timestamps detect changes but never order publications.
+    let (records, _) = stable_read(|| {
+        let records = scan(dir, key)?;
+        let bodies = SUFFIXES.map(|ext| {
+            let meta = fs::metadata(stem.with_extension(ext)).ok()?;
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            Some((
+                meta.len(),
+                meta.modified().ok(),
+                meta.created().ok(),
+                #[cfg(unix)]
+                (meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            ))
+        });
+        Ok((records, bodies))
+    })?;
+    Ok(records)
+}
+
+// Retirement can also race metadata(). Discard both samples in that
+// case and report sustained churn rather than guessing an active format.
+fn stable_read<T: PartialEq>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut previous = None;
     for _ in 0..32 {
         previous = match read() {
@@ -157,7 +178,7 @@ pub(super) fn lookup(dir: &Path, url: &str) -> io::Result<Option<PathBuf>> {
         // Only legacy data needs a time-based fallback. A copy, touch or
         // clock change must not reorder completed publications. Concurrent
         // writers can choose the same number. Break ties in suffix order.
-        let records = generations(|| scan(dir, &key))?;
+        let records = generations(dir, &key)?;
         return Ok([first, second]
             .into_iter()
             .chain(candidates)
@@ -201,7 +222,7 @@ pub(super) fn publish(
     // Take the snapshot before replacing the body. A suspended writer must
     // not pick a number higher than later refreshes of that very body.
     let previous = has_other_format()
-        .then(|| generations(|| scan(dir, &key)))
+        .then(|| generations(dir, &key))
         .transpose()?;
     replace(&path, bytes)?;
     if previous.is_some() || has_other_format() {

@@ -888,16 +888,17 @@ def cache_geodata(
     """Look up a key, or fetch a URL on a miss or explicit refresh.
 
     A failed HTTP refresh can return an intact entry marked ``stale``.
-    If the cache lookup itself fails during recovery, the original HTTP
-    error is raised. Direct lookups still report cache errors.
+    If the stale entry cannot be found or read, the original HTTP error
+    is raised. Direct lookups and checksum checks still report errors.
     For URLs without a file extension, the cache records completed format
     switches with empty ``.<key>.<extension>.<number>.generation`` files.
     A refresh can retain the preceding record for readers already scanning
     the directory. Copy these records with the cache. For multiple formats it
     needs permission to list the directory. It compares consecutive listings
-    to detect concurrent updates. If they keep changing for 32 scans, the
-    operation raises an I/O error and the caller can retry. Avoid sharing
-    the cache with older versions that do not record format switches.
+    and file metadata for the URL to detect concurrent updates. After 32
+    scans without a stable selection, the operation raises an I/O error
+    and the caller can retry. Avoid sharing the cache with older versions
+    that do not record format switches.
     A switch publishes the body before its generation.
     If interrupted, the previous recorded format stays active. When no
     records exist, the newest modification time wins. Concurrent writers

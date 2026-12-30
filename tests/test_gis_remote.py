@@ -204,8 +204,20 @@ def test_failed_refresh_preserves_the_network_error_without_a_usable_fallback(tm
         key = hashlib.sha256(url.encode()).hexdigest()
         for suffix in ("json", "geojson"):
             (tmp_path / f"{key}.{suffix}").write_bytes(b"{}")
-        assert gis.cache_geodata(url, tmp_path, refresh=True)["status"] == "stale"
+        fallback = gis.cache_geodata(url, tmp_path, refresh=True)
+        assert fallback["status"] == "stale"
         if os.name == "posix":
+            body = Path(fallback["cache_path"])
+            body_permissions = body.stat().st_mode
+            try:
+                body.chmod(0)
+                if not os.access(body, os.R_OK):
+                    with pytest.raises(OSError):
+                        gis.cache_geodata(url, tmp_path)
+                    with pytest.raises(RuntimeError, match="rate_limited"):
+                        gis.cache_geodata(url, tmp_path, refresh=True)
+            finally:
+                body.chmod(body_permissions)
             permissions = tmp_path.stat().st_mode
             try:
                 tmp_path.chmod(0o300)
