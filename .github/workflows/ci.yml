@@ -1737,6 +1737,8 @@ jobs:
         shell: pwsh
         env:
           FORGE3D_SPLAT_FUSION_REQUIRED_GPU: '1'
+          # Concurrent release LLVM jobs exhausted host memory on the GPU runner.
+          CARGO_BUILD_JOBS: '1'
         run: |
           $fusionDir = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'splat-fusion'
           New-Item -ItemType Directory -Force -Path $fusionDir | Out-Null
