@@ -382,6 +382,39 @@ mod production {
         }
         (occlusion, emissive, radiance)
     }
+    pub(super) fn record_shadow_cascades(
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &Queue,
+        receiver: &MeshInstancedRenderer,
+        casters: &[MeshInstancedRenderer],
+        pass_label: &str,
+    ) {
+        use crate::core::gpu_types::depth_attachment;
+        let csm = receiver
+            .pbr_pipeline()
+            .unwrap()
+            .shadow_manager
+            .as_ref()
+            .unwrap()
+            .renderer();
+        for (index, depth_view) in csm
+            .shadow_map_views
+            .iter()
+            .take(csm.uniforms.cascade_count as usize)
+            .enumerate()
+        {
+            let mut pass = encoder.render_pass(
+                pass_label,
+                &[],
+                Some(depth_attachment(depth_view, wgpu::LoadOp::Clear(1.0))),
+            );
+            let light_matrix =
+                Mat4::from_cols_array_2d(&csm.uniforms.cascades[index].light_view_proj);
+            for caster in casters {
+                caster.render_shadow(&mut pass, queue, light_matrix, 1);
+            }
+        }
+    }
 
     pub(super) fn render(
         device: &Device,
@@ -392,7 +425,6 @@ mod production {
         timing: Option<&mut crate::core::gpu_timing::OneShotTiming>,
         cache: Option<&RasterCacheOptions>,
     ) -> Result<(Vec<f32>, crate::core::anamnesis::CacheReport), RenderError> {
-        use crate::core::gpu_types::depth_attachment;
         let valid_size = |size: u32| {
             size.checked_mul(SSAA)
                 .filter(|size| *size > 0 && *size <= device.limits().max_texture_dimension_2d)
@@ -577,30 +609,9 @@ mod production {
         }
         let mut encoder = labeled_encoder(device, "adjudication-production-shadows");
         for receiver in &meshes {
-            let csm = receiver
-                .pbr_pipeline()
-                .unwrap()
-                .shadow_manager
-                .as_ref()
-                .unwrap()
-                .renderer();
-            for (index, depth_view) in csm
-                .shadow_map_views
-                .iter()
-                .take(csm.uniforms.cascade_count as usize)
-                .enumerate()
-            {
-                let mut pass = encoder.render_pass(
-                    "adjudication-production-shadow-cascade",
-                    &[],
-                    Some(depth_attachment(depth_view, wgpu::LoadOp::Clear(1.0))),
-                );
-                let light_matrix =
-                    Mat4::from_cols_array_2d(&csm.uniforms.cascades[index].light_view_proj);
-                for caster in &meshes {
-                    caster.render_shadow(&mut pass, queue, light_matrix, 1);
-                }
-            }
+            record_shadow_cascades(
+                &mut encoder, queue, receiver, &meshes, "adjudication-production-shadow-cascade",
+            );
         }
         queue.submit(Some(encoder.finish()));
         let mut descriptor = b"forge3d.production-instanced-pbr/v1;rgba32float;depth32float;ccw;back;less_equal;sample_count=1".to_vec();
@@ -819,39 +830,11 @@ mod tests {
             meshes.push(mesh);
         }
 
-        // Depth pass — identical loop to production::render.
         let mut encoder =
             crate::core::gpu_types::labeled_encoder(&device, "adjudication-shadow-dump");
-        {
-            let receiver = &meshes[0];
-            let csm = receiver
-                .pbr_pipeline()
-                .unwrap()
-                .shadow_manager
-                .as_ref()
-                .unwrap()
-                .renderer();
-            for (index, depth_view) in csm
-                .shadow_map_views
-                .iter()
-                .take(csm.uniforms.cascade_count as usize)
-                .enumerate()
-            {
-                let mut pass = encoder.render_pass(
-                    "adjudication-shadow-dump-pass",
-                    &[],
-                    Some(crate::core::gpu_types::depth_attachment(
-                        depth_view,
-                        wgpu::LoadOp::Clear(1.0),
-                    )),
-                );
-                let light_matrix =
-                    Mat4::from_cols_array_2d(&csm.uniforms.cascades[index].light_view_proj);
-                for caster in &meshes {
-                    caster.render_shadow(&mut pass, &queue, light_matrix, 1);
-                }
-            }
-        }
+        super::production::record_shadow_cascades(
+            &mut encoder, &queue, &meshes[0], &meshes, "adjudication-shadow-dump-pass",
+        );
         queue.submit(Some(encoder.finish()));
         crate::core::gpu::wait_for_device_idle(&device);
 

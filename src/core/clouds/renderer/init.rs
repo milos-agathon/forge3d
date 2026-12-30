@@ -87,7 +87,6 @@ impl CloudRenderer {
         let mut params = CloudParams::default();
         params.quality = match sample_count {
             0 | 1 | 2 => CloudQuality::Medium,
-            4 => CloudQuality::High,
             _ => CloudQuality::High,
         };
 

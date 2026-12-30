@@ -211,22 +211,6 @@ def alpha_bounds(
     )
 
 
-def resize_to_fit(
-    image: Image.Image,
-    *,
-    max_width: int,
-    max_height: int,
-) -> Image.Image:
-    scale = min(max_width / max(image.width, 1), max_height / max(image.height, 1))
-    target_size = (
-        max(1, int(round(image.width * scale))),
-        max(1, int(round(image.height * scale))),
-    )
-    if target_size == image.size:
-        return image
-    return image.resize(target_size, Image.Resampling.LANCZOS)
-
-
 def multiline_text_size(
     text: str,
     font: ImageFont.ImageFont,

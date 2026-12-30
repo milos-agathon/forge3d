@@ -1,6 +1,4 @@
-// src/cli/gi_config_parse.rs
 // GiCliConfig parsing implementation
-// Extracted from args.rs for maintainability (<300 lines)
 
 use super::gi_params::GiCliConfig;
 use super::gi_parsing::{

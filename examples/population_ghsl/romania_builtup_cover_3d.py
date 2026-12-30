@@ -12,12 +12,10 @@ from __future__ import annotations
 
 import argparse
 import math
-import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
-from urllib.request import urlopen
 
 import geopandas as gpd
 import numpy as np
@@ -25,8 +23,6 @@ import rasterio
 from affine import Affine
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from rasterio.enums import Resampling
-from rasterio.features import geometry_mask
-from rasterio.warp import reproject
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, box
 
 import sys
@@ -41,6 +37,13 @@ ensure_repo_import()
 
 import forge3d as f3d
 import bosnia_terrain_landcover_viewer as base_viewer
+from population_ghsl._raster import (
+    download as _download,
+    is_fresh as _is_fresh,
+    relief_multiplier,
+    subject_alpha as _subject_alpha,
+    write_on_dem_grid as _write_builtup_on_dem_grid,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "examples" / "out" / "romania_builtup_cover"
@@ -448,13 +451,6 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _is_fresh(output_path: Path, input_paths: list[Path]) -> bool:
-    return output_path.exists() and all(
-        path.exists() and path.stat().st_mtime <= output_path.stat().st_mtime
-        for path in input_paths
-    )
-
-
 def _overlay_style_path(overlay_path: Path) -> Path:
     return overlay_path.with_suffix(overlay_path.suffix + ".style")
 
@@ -476,23 +472,6 @@ def _overlay_matches_dem(overlay_path: Path, dem_path: Path) -> bool:
             return overlay.size == (dem.width, dem.height)
     except Exception:
         return False
-
-
-def _download(url: str, dest: Path, *, force: bool) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and not force:
-        return dest
-    with urlopen(url, timeout=120) as response:
-        with tempfile.NamedTemporaryFile(
-            prefix=dest.stem,
-            suffix=dest.suffix,
-            dir=str(dest.parent),
-            delete=False,
-        ) as handle:
-            tmp = Path(handle.name)
-            shutil.copyfileobj(response, handle, length=1024 * 1024)
-    tmp.replace(dest)
-    return dest
 
 
 def _ensure_hdri(*, force: bool = False) -> Path:
@@ -640,64 +619,6 @@ def _builtup_active_mask(builtup: np.ndarray, valid: np.ndarray, source_path: Pa
     return valid & np.isfinite(builtup) & (builtup >= threshold)
 
 
-def _write_builtup_on_dem_grid(
-    source_builtup_path: Path,
-    boundary_wgs84,
-    dem_path: Path,
-    output: Path,
-    *,
-    force: bool,
-) -> Path:
-    if _is_fresh(output, [source_builtup_path, dem_path]) and not force:
-        return output
-
-    with rasterio.open(dem_path) as dem, rasterio.open(source_builtup_path) as src:
-        dem_data = dem.read(1, masked=True)
-        destination = np.zeros((dem.height, dem.width), dtype=np.float32)
-        src_nodata = src.nodata if src.nodata is not None else 0.0
-        dst_nodata = 0.0
-
-        reproject(
-            source=rasterio.band(src, 1),
-            destination=destination,
-            src_transform=src.transform,
-            src_crs=src.crs,
-            src_nodata=src_nodata,
-            dst_transform=dem.transform,
-            dst_crs=dem.crs,
-            dst_nodata=dst_nodata,
-            init_dest_nodata=True,
-            resampling=Resampling.nearest,
-        )
-
-        boundary_dem = gpd.GeoSeries([boundary_wgs84], crs="EPSG:4326").to_crs(dem.crs).iloc[0]
-        outside_boundary = geometry_mask(
-            [boundary_dem],
-            out_shape=(dem.height, dem.width),
-            transform=dem.transform,
-            invert=False,
-        )
-        destination[np.asarray(dem_data.mask) | outside_boundary] = dst_nodata
-
-        profile = dem.profile.copy()
-        profile.update(
-            driver="GTiff",
-            width=dem.width,
-            height=dem.height,
-            count=1,
-            crs=dem.crs,
-            transform=dem.transform,
-            dtype="float32",
-            nodata=dst_nodata,
-            compress="lzw",
-        )
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with rasterio.open(output, "w", **profile) as dst:
-        dst.write(destination.astype(np.float32), 1)
-    return output
-
-
 def _build_builtup_data(boundary_wgs84, dem_path: Path, cache_dir: Path, *, force: bool) -> Path:
     source_builtup = _builtup_tif()
     source_kind = "population" if _is_population_fallback_raster(source_builtup) else "builtup"
@@ -793,23 +714,9 @@ def _reference_cast_shadow(dem: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
 
 def _builtup_relief_multiplier(shade: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    multiplier = np.ones_like(shade, dtype=np.float32)
-    finite = valid & np.isfinite(shade)
-    if not np.any(finite):
-        return multiplier
-
-    values = shade[finite].astype(np.float32)
-    low = float(np.percentile(values, 1.0))
-    high = float(np.percentile(values, 99.0))
-    span = high - low
-    if span <= 1e-6:
-        return multiplier
-
-    normalized = np.zeros_like(shade, dtype=np.float32)
-    normalized[finite] = np.clip((shade[finite].astype(np.float32) - low) / span, 0.0, 1.0)
-    relief = BUILTUP_SHADE_FLOOR + BUILTUP_SHADE_GAIN * np.power(normalized, BUILTUP_SHADE_GAMMA)
-    multiplier[finite] = np.clip(relief[finite], 0.0, 1.0)
-    return multiplier
+    return relief_multiplier(
+        shade, valid, floor=BUILTUP_SHADE_FLOOR, gain=BUILTUP_SHADE_GAIN, gamma=BUILTUP_SHADE_GAMMA
+    )
 
 
 def _builtup_rgba(
@@ -942,14 +849,6 @@ def _text_size(
 ) -> tuple[int, int]:
     bbox = draw.textbbox((0, 0), text, font=font)
     return bbox[2] - bbox[0], bbox[3] - bbox[1]
-
-
-def _subject_alpha(image: Image.Image) -> np.ndarray:
-    arr = np.asarray(image.convert("RGBA"), dtype=np.uint8)
-    corners = np.asarray([arr[0, 0, :3], arr[0, -1, :3], arr[-1, 0, :3], arr[-1, -1, :3]], dtype=np.float32)
-    bg = np.median(corners, axis=0)
-    dist = np.abs(arr[:, :, :3].astype(np.float32) - bg[None, None, :]).max(axis=2)
-    return np.clip((dist - 8.0) / 18.0, 0.0, 1.0)
 
 
 def _solidify_subject_alpha(alpha: np.ndarray) -> np.ndarray:
@@ -1399,7 +1298,6 @@ def _smooth_terrain_speckles(
     blend = float(COMPOSITE["speckle_blend"])
     out = arr.astype(np.float32)
     out[terrain, :3] = out[terrain, :3] * (1.0 - blend) + filtered[terrain, :3] * blend
-    out[builtup_yellow, :3] = arr[builtup_yellow, :3]
     smoothed = np.round(np.clip(out, 0.0, 255.0)).astype(np.uint8)
     smoothed = _tint_neutral_terrain_blue(smoothed, terrain)
     smoothed = _compress_terrain_saturation(smoothed, terrain)

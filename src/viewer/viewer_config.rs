@@ -1,7 +1,3 @@
-// src/viewer/viewer_config.rs
-// Configuration and utility types for the interactive viewer
-// RELEVANT FILES: src/viewer/mod.rs
-
 use std::time::{Duration, Instant};
 
 /// Global initial commands for viewer (set by CLI parser in example)

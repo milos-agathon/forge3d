@@ -1,10 +1,3 @@
-// src/viewer/cmd/mod.rs
-// Command handling for the interactive viewer
-// Extracted from mod.rs as part of the viewer refactoring
-//
-// This module dispatches ViewerCmd variants to specialized handler modules.
-// Each handler module focuses on a specific domain (GI, sky/fog, IBL, etc.)
-
 mod effects_command;
 mod gi_command;
 mod handler;
@@ -15,6 +8,3 @@ mod scene_command;
 mod scene_review_command;
 pub(crate) mod terrain_command;
 mod vector_overlay_command;
-
-// handler.rs contains the main handle_cmd impl block on Viewer
-// The other modules contain standalone helper functions

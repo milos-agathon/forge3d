@@ -470,8 +470,6 @@ def _raster_to_rgba8(data: Any, validity_mask: Any = None) -> Any:
     if arr.ndim == 2:
         arr = arr[:, :, None]
     _reject_if(arr.ndim != 3, "MapScene raster overlay must be 2D grayscale or 3D bands")
-    if arr.shape[0] in (1, 3, 4) and arr.shape[2] not in (1, 3, 4):
-        arr = np.moveaxis(arr, 0, -1)
     _reject_if(arr.shape[2] not in (1, 3, 4), "MapScene raster overlay must have 1, 3, or 4 bands")
 
     arr = arr.astype(np.float32, copy=False)
@@ -742,30 +740,6 @@ class _CategoricalRenderHistory:
     current: Any | None = None
 
 
-def _aov_arrays_for_rgba(recipe: "SceneRecipe", rgba: Any, requested: Sequence[str]) -> dict[str, Any]:
-    import numpy as np
-
-    rgb = np.asarray(rgba[..., :3], dtype=np.float32) / 255.0
-    height, width = rgb.shape[:2]
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-    denom_x = max(1.0, float(width - 1))
-    denom_y = max(1.0, float(height - 1))
-    result: dict[str, Any] = {}
-    for item in requested:
-        name = str(item).lower()
-        if name == "albedo":
-            result[name] = rgb
-        elif name == "normal":
-            normal = np.zeros((height, width, 3), dtype=np.float32)
-            normal[..., 2] = 1.0
-            result[name] = normal
-        elif name == "depth":
-            result[name] = (yy / denom_y).astype(np.float32)
-        elif name == "uv":
-            result[name] = np.dstack((xx / denom_x, yy / denom_y)).astype(np.float32)
-    return result
-
-
 def _resize_nearest_array(
     array: Any, target_shape: Sequence[int], *, pixel_centres: bool = False, rgba_input: bool = False,
 ) -> Any:
@@ -845,32 +819,12 @@ def _write_mapscene_aovs(
     recipe: "SceneRecipe",
     rgba: Any,
     *,
-    aov_frame: Any | None = None,
-    require_native: bool = False,
-    arrays: Mapping[str, Any] | None = None,
+    aov_frame: Any | None,
+    arrays: Mapping[str, Any],
 ) -> dict[str, str]:
     output = recipe.output
     if output is None or not output.aovs:
         return {}
-    if arrays is not None:
-        # Planes already read and checked from this frame's AovFrame.
-        arrays = {name: arrays[name] for name in output.aovs if name != "class_id"}
-    elif aov_frame is None:
-        if require_native:
-            raise RuntimeError("MapScene native AOV export requires a renderer AovFrame")
-        arrays = _aov_arrays_for_rgba(recipe, rgba, output.aovs)
-    else:
-        unsupported = sorted(set(output.aovs) - {"albedo", "normal", "depth", "class_id"})
-        if unsupported:
-            raise RuntimeError(
-                "MapScene native AOV export supports albedo, normal, depth, and class_id; "
-                f"unsupported: {', '.join(unsupported)}"
-            )
-        pixel_centres = _registered_screen_grid(recipe) is not None
-        arrays = {
-            name: _native_aov_array(aov_frame, name, rgba.shape[:2], pixel_centres=pixel_centres)
-            for name in output.aovs if name != "class_id"
-        }
     written: dict[str, str] = {}
     stem = target_path.with_suffix("")
     if "class_id" in output.aovs:
@@ -1284,8 +1238,6 @@ def _mapscene_cloud_config(recipe: "SceneRecipe") -> Mapping[str, Any] | None:
         data = lighting_settings.get("clouds") if isinstance(lighting_settings.get("clouds"), Mapping) else None
     if data is None:
         data = lighting_settings.get("cloud") if isinstance(lighting_settings.get("cloud"), Mapping) else None
-    if data is None:
-        return None
     return data
 
 
@@ -3579,7 +3531,6 @@ def _decoded_pnts_payload(
         metadata,
         width,
         height,
-        point_count=int(decoded.get("point_count", 0)),
     )
 
 
@@ -4686,8 +4637,6 @@ def _native_building_mesh_batches_for_layers(
             feature_counter += 1
             geometry = feature.get("geometry") if isinstance(feature.get("geometry"), Mapping) else {}
             properties = _render_building_properties(feature)
-            if not properties and isinstance(feature.get("properties"), Mapping):
-                properties = feature["properties"]  # type: ignore[assignment]
             fill = _render_building_fill_color(properties)
             color = (fill[0] / 255.0, fill[1] / 255.0, fill[2] / 255.0, fill[3] / 255.0)
             if isinstance(properties.get("forge3d:material"), Mapping):
@@ -5249,7 +5198,6 @@ def _apply_native_camera(
     if not hasattr(native_scene, "set_camera_look_at"):
         return
 
-    import math
 
     target_values = list(target_override if target_override is not None else camera.target or (0.0, 0.0, 0.0))
     while len(target_values) < 3:
@@ -5949,8 +5897,7 @@ class TypographySettings:
     halo_color: Sequence[float] | str | None = (1.0, 1.0, 1.0, 0.8)
 
     def measure_text(self, text: str) -> dict[str, Any]:
-        from ._map_scene_render import _text_font_chain
-        from .text import shape
+        from .text import _text_font_chain, shape
 
         lines = str(text).splitlines() or [""]
         font_chain = _text_font_chain()
@@ -7648,7 +7595,6 @@ class MapScene:
             self.recipe,
             rgba,
             aov_frame=aov_frame,
-            require_native=backend == "gpu_terrain",
             arrays=aov_exports,
         )
         output_format = str(output.format if output is not None else "png").lower()
@@ -7684,7 +7630,6 @@ class MapScene:
             save_png_deterministic(target_path, rgba, bit_depth=bit_depth)
             self.last_render_path = str(target_path)
         self.last_render_backend = backend
-        provenance_paths: dict[str, str] = {}
         if emit_provenance:
             # VERITAS: seal the frame's provenance and write the sibling
             # artifacts next to the rendered image. No silent fallback â€” a
@@ -7718,10 +7663,6 @@ class MapScene:
             manifest_path = target_path.with_name(f"{target_path.stem}.provenance.json")
             np.save(source_map_path, native_result.source_map)
             manifest_path.write_bytes(manifest_bytes)
-            provenance_paths = {
-                "source_map": str(source_map_path),
-                "manifest": str(manifest_path),
-            }
         metadata = {
             "samples_used": int(native_metadata.get("samples_used", 1)),
             "compositing_mode": output.compositing_mode if output is not None else "legacy",

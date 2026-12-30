@@ -1,6 +1,9 @@
 use super::{apply_lookup_at, Glyph, GlyphFilter};
 use crate::labels::shape::TextError;
-use ttf_parser::{opentype_layout::ChainedContextLookup, Face, Tag};
+use ttf_parser::{
+    opentype_layout::{ChainedContextLookup, ChainedSequenceRuleSet, SequenceLookupRecord},
+    Face, LazyArray16, Tag,
+};
 
 fn backward_matches(
     filter: GlyphFilter<'_>,
@@ -36,6 +39,33 @@ fn forward_positions(
     Some(positions)
 }
 
+fn match_chained_rules<'a>(
+    set: ChainedSequenceRuleSet<'a>,
+    filter: GlyphFilter<'_>,
+    buffer: &[Glyph],
+    position: usize,
+    backtrack: impl Fn(&Glyph) -> u16,
+    input: impl Fn(&Glyph) -> u16,
+    lookahead: impl Fn(&Glyph) -> u16,
+) -> Option<(LazyArray16<'a, SequenceLookupRecord>, Vec<usize>)> {
+    (0..set.len()).find_map(|index| {
+        let rule = set.get(index)?;
+        if !backward_matches(filter, buffer, position, rule.backtrack.len(), |i, glyph| {
+            rule.backtrack.get(i) == Some(backtrack(glyph))
+        }) {
+            return None;
+        }
+        let tail = forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
+            rule.input.get(i) == Some(input(glyph))
+        })?;
+        let end = tail.last().copied().unwrap_or(position);
+        forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
+            rule.lookahead.get(i) == Some(lookahead(glyph))
+        })?;
+        Some((rule.lookups, tail))
+    })
+}
+
 pub(super) fn apply_chain_context(
     face: &Face<'_>,
     data: Option<&[u8]>,
@@ -47,43 +77,15 @@ pub(super) fn apply_chain_context(
     script: Tag,
     depth: u8,
 ) -> Result<Option<usize>, TextError> {
-    let (records, input_positions) = match context {
+    let matched = match context {
         ChainedContextLookup::Format1 { coverage, sets } => {
             let_or! {
                 Some(set) = coverage
                     .get(buffer[position].id)
                     .and_then(|index| sets.get(index)) => return Ok(None),
             }
-            let mut matched = None;
-            for index in 0..set.len() {
-                let Some(rule) = set.get(index) else { continue };
-                if !backward_matches(
-                    filter,
-                    buffer,
-                    position,
-                    rule.backtrack.len(),
-                    |i, glyph| rule.backtrack.get(i) == Some(glyph.id.0),
-                ) {
-                    continue;
-                }
-                let_or! {
-                    Some(tail) = forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
-                            rule.input.get(i) == Some(glyph.id.0)
-                        }) => continue,
-                }
-                let end = tail.last().copied().unwrap_or(position);
-                exit_if!(
-                    forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
-                        rule.lookahead.get(i) == Some(glyph.id.0)
-                    })
-                    .is_some() => matched = Some((rule.lookups, tail));
-                    break,
-                )
-            }
-            let_or!(Some((records, tail)) = matched => return Ok(None));
-            let mut positions = vec![position];
-            positions.extend(tail);
-            (records, positions)
+            let id = |glyph: &Glyph| glyph.id.0;
+            match_chained_rules(set, filter, buffer, position, id, id, id)
         }
         ChainedContextLookup::Format2 {
             coverage,
@@ -96,36 +98,12 @@ pub(super) fn apply_chain_context(
             let Some(set) = sets.get(input_classes.get(buffer[position].id)) else {
                 return Ok(None);
             };
-            let mut matched = None;
-            for index in 0..set.len() {
-                let Some(rule) = set.get(index) else { continue };
-                if !backward_matches(
-                    filter,
-                    buffer,
-                    position,
-                    rule.backtrack.len(),
-                    |i, glyph| rule.backtrack.get(i) == Some(backtrack_classes.get(glyph.id)),
-                ) {
-                    continue;
-                }
-                let_or! {
-                    Some(tail) = forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
-                            rule.input.get(i) == Some(input_classes.get(glyph.id))
-                        }) => continue,
-                }
-                let end = tail.last().copied().unwrap_or(position);
-                exit_if!(
-                    forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
-                        rule.lookahead.get(i) == Some(lookahead_classes.get(glyph.id))
-                    })
-                    .is_some() => matched = Some((rule.lookups, tail));
-                    break,
-                )
-            }
-            let_or!(Some((records, tail)) = matched => return Ok(None));
-            let mut positions = vec![position];
-            positions.extend(tail);
-            (records, positions)
+            match_chained_rules(
+                set, filter, buffer, position,
+                |glyph| backtrack_classes.get(glyph.id),
+                |glyph| input_classes.get(glyph.id),
+                |glyph| lookahead_classes.get(glyph.id),
+            )
         }
         ChainedContextLookup::Format3 {
             coverage,
@@ -176,15 +154,15 @@ pub(super) fn apply_chain_context(
                 )
                 .is_none() => Ok(None),
             }
-            let mut positions = vec![position];
-            positions.extend(tail);
-            (lookups, positions)
+            Some((lookups, tail))
         }
     };
-
+    let Some((records, tail)) = matched else {
+        return Ok(None);
+    };
     let records: Vec<_> =
         crate::util::filter_map_collect(0..records.len(), |index| records.get(index));
-    let mut positions: Vec<Option<usize>> = input_positions.into_iter().map(Some).collect();
+    let mut positions: Vec<_> = std::iter::once(position).chain(tail).map(Some).collect();
     let origins: Vec<u64> = crate::util::map_collect(positions.iter(), |position| {
         buffer[position.expect("matched input")].origin
     });

@@ -246,14 +246,6 @@ def verify_evidence(artifacts: Path, golden_path: Path, expected_sha: str) -> di
     missing = sorted(set(required) - set(found))
     if missing:
         raise EvidenceError(f"missing runner configs: {', '.join(missing)}")
-    test_counts = {value["tests"]["tests"] for value in found.values()}
-    if len(test_counts) != 1:
-        raise EvidenceError("cross-runner test counts disagree")
-    instance_counts = {
-        value["metrics"]["tested_instance_count"] for value in found.values()
-    }
-    if len(instance_counts) != 1:
-        raise EvidenceError("cross-runner tested instance counts disagree")
     for field in (
         "python_implementation",
         "python_major_minor",

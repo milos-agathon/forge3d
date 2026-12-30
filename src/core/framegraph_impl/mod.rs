@@ -283,12 +283,6 @@ impl FrameGraph {
             return_if!(info_b.desc.writes.contains(&read_resource) => Ok(true));
         }
 
-        // Check if pass_a writes something that pass_b reads (reverse dependency)
-        for &write_resource in &info_a.desc.writes {
-            if info_b.desc.reads.contains(&write_resource) {
-                return Ok(false); // This would be pass_b depends on pass_a
-            }
-        }
 
         Ok(false)
     }

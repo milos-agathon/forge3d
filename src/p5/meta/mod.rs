@@ -54,14 +54,15 @@ where
 }
 
 fn insert_shader_hashes(meta: &mut BTreeMap<String, Value>) {
+    use crate::core::screen_space_effects::{ao_entry, bilateral_shader, GTAO_ENTRY, SSAO_ENTRY};
     let mut h = BTreeMap::new();
     repeat_calls! { run [method h => insert];
         (
             "ssao/common.wgsl".to_string(),
             sha256_hex(include_str!("../../shaders/ssao/common.wgsl")),
         ),
-        ("ssao/ssao.wgsl".to_string(), sha256_hex(include_str!("../../shaders/ssao/ssao.wgsl"))),
-        ("ssao/gtao.wgsl".to_string(), sha256_hex(include_str!("../../shaders/ssao/gtao.wgsl"))),
+        ("ssao/ssao.wgsl".to_string(), sha256_hex(&ao_entry(SSAO_ENTRY))),
+        ("ssao/gtao.wgsl".to_string(), sha256_hex(&ao_entry(GTAO_ENTRY))),
     };
     h.insert(
         "ssao/composite.wgsl".to_string(),
@@ -69,9 +70,7 @@ fn insert_shader_hashes(meta: &mut BTreeMap<String, Value>) {
     );
     h.insert(
         "filters/bilateral_separable.wgsl".to_string(),
-        sha256_hex(include_str!(
-            "../../shaders/filters/bilateral_separable.wgsl"
-        )),
+        sha256_hex(&bilateral_shader()),
     );
     h.insert(
         "temporal/resolve_ao.wgsl".to_string(),

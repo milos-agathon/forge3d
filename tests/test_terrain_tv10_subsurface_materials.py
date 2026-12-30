@@ -135,8 +135,6 @@ def _mean_luma(image: np.ndarray) -> float:
 
 @pytest.fixture(scope="module")
 def tv10_render_env():
-    if not GPU_AVAILABLE:
-        pytest.skip("TV10 rendering tests require GPU-backed forge3d module")
 
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)

@@ -1,4 +1,3 @@
-# tests/test_perspective_probe.py
 # Perspective probe tests using the native renderer in mesh mode.
 from __future__ import annotations
 

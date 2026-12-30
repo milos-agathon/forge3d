@@ -1,4 +1,3 @@
-// src/path_tracing/wavefront/mod.rs
 // Wavefront Path Tracer: Main scheduler and orchestration
 // Queue-based GPU path tracing with persistent threads
 

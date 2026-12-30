@@ -1,4 +1,3 @@
-// src/shaders/pt_inverse_shade.wgsl
 // DIFFERENTIA: reverse-mode shading for the shared terrain primal.
 //
 // Mapped terrain decomposes the direct-sun spectrum into a deterministic
@@ -25,7 +24,6 @@ struct InvSpectralState {
     d_baseline_tau: f32,
     d_spectrum_wy: vec3<f32>,
     d_baseline_wy: f32,
-    probabilities: vec3<f32>,
     dlogq_tau: vec3<f32>,
     dlogq_wy: vec3<f32>,
 }
@@ -95,7 +93,6 @@ fn inv_spectral_state() -> InvSpectralState {
         d_baseline_tau,
         d_spectrum_wy,
         d_baseline_wy,
-        probabilities,
         dlogq_tau,
         dlogq_wy);
 }

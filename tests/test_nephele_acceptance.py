@@ -30,8 +30,24 @@ def test_shader_builder_bindings_reject_unreviewed_sources() -> None:
             "forward_shader.label()",
             "&shader_source",
             "forward_terrain_source",
-            "forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?",
-            "forward_shader.specialize(Self::unreviewed_terrain_shader(device, false))?",
+            "Self::preprocess_terrain_shader(device, use_mrt_entry)",
+            "Self::unreviewed_terrain_shader(device, use_mrt_entry)",
+        ),
+        (
+            "src/terrain/renderer/pipeline_cache.rs",
+            "&label,",
+            "&shader_source",
+            "aov_terrain_source",
+            "shader.specialize(Self::preprocess_terrain_shader(device, true))?",
+            "shader.specialize(unreviewed_source)?",
+        ),
+        (
+            "src/terrain/renderer/pipeline_cache.rs",
+            "&label,",
+            "&shader_source",
+            "aov_terrain_source",
+            "crate::shader_sources::with_terrain_categorical_history(shader_source)?",
+            "unreviewed_history(shader_source)?",
         ),
         (
             "src/terrain/renderer/interactive.rs",
@@ -51,16 +67,49 @@ def test_shader_builder_bindings_reject_unreviewed_sources() -> None:
         ),
         (
             "src/path_tracing/hybrid_compute/render_terrain.rs",
-            'create_labeled_shader_module(device, "hybrid-pt-terrain-categorical-kernel"',
+            "create_labeled_shader_module(",
             "source",
             "hybrid_categorical_terrain",
             "Some((albedo, &categorical_source))",
             "Some((albedo, &unreviewed_source))",
         ),
+        (
+            "src/path_tracing/hybrid_compute/render_terrain.rs",
+            "create_labeled_shader_module(",
+            "source",
+            "hybrid_categorical_terrain",
+            "None => crate::shader_sources::hybrid_kernel(),\n        };\n        let categorical_source",
+            "None => unreviewed_kernel(),\n        };\n        let categorical_source",
+        ),
+        (
+            "src/core/screen_space_effects/ssgi.rs",
+            "super::concordia_effect_pipeline(",
+            "&source",
+            "concordia_ssgi_projection",
+            "SSGI_TRACE_SRC,",
+            "UNREVIEWED_TRACE_SRC,",
+        ),
+        (
+            "src/core/screen_space_effects/ssr.rs",
+            "super::concordia_effect_pipeline(",
+            "&source",
+            "concordia_ssr_projection",
+            "SSR_TRACE_SRC,",
+            "UNREVIEWED_TRACE_SRC,",
+        ),
+        (
+            "src/viewer/init/gbuffer_init.rs",
+            "let shader = device.registered_shader(",
+            "GBUFFER_GEOM_SHADER",
+            "viewer_gbuffer_source",
+            "pub const GBUFFER_GEOM_SHADER: &str = geometry_shader!(",
+            "pub const GBUFFER_GEOM_SHADER: &str = unreviewed_shader!(",
+        ),
     )
     for relative, constructor, expression, key, production, control in cases:
         path = root / relative
         text = path.read_text(encoding="utf-8")
+        assert text.count(production) == 1, relative
         selected = ["executed builder output"]
         sources = {key: selected}
         for rust, expected in ((text, selected), (text.replace(production, control, 1), [])):

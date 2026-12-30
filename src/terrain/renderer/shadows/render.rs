@@ -14,8 +14,6 @@ impl TerrainScene {
         height_exag: f32,
         height_min: f32,
         height_max: f32,
-        _view_matrix: glam::Mat4,
-        _proj_matrix: glam::Mat4,
         sun_direction: glam::Vec3,
         near_plane: f32,
         far_plane: f32,

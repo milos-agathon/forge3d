@@ -1,10 +1,5 @@
 """Input-only analytic budget proposal. Does not import or call the solver."""
-import hashlib
-import json
 import math
-from pathlib import Path
-
-
 
 
 def reference(data):

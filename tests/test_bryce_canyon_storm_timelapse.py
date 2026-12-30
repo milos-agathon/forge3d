@@ -300,9 +300,7 @@ def test_late_rain_breaks_into_lower_shaft_clusters() -> None:
         starts.append(float(rows[0]) / strong.shape[0])
         extents.append(float(rows[-1] - rows[0] + 1) / strong.shape[0])
 
-    yy, xx = np.nonzero(strong)
     assert extents
-    assert yy.size
     assert float(np.quantile(late["rain_sheet"], 0.97)) > 0.20
     assert 0.03 < float(np.mean(strong)) < 0.18
     assert float(np.mean(starts)) > 0.44

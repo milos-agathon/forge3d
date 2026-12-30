@@ -254,7 +254,7 @@ impl TaaRenderer {
             self.history_textures[1].ledger_id(),
         ]
     }
-
+    #[cfg(feature = "extension-module")]
     pub(crate) fn history_texture(&self) -> &Texture {
         &self.history_textures[self.read_index]
     }
@@ -276,7 +276,6 @@ impl TaaRenderer {
         &self.history_textures[write_index]
     }
 
-    /// Resize TAA buffers
     #[cfg(all(test, windows))]
     pub(crate) fn viewport_textures(&self) -> &[TrackedTexture; 2] {
         &self.history_textures

@@ -158,9 +158,6 @@ def test_save_aovs_exr_channels(tmp_path: Path) -> None:
     normal_path = Path(out_paths["normal"])
     depth_path = Path(out_paths["depth"])
 
-    for path in (albedo_path, normal_path, depth_path):
-        assert path.exists()
-
     channels, width, height = _read_exr_header(albedo_path)
     assert (width, height) == (4, 3)
     assert set(channels) == {"albedo.R", "albedo.G", "albedo.B"}

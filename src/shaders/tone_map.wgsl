@@ -1,7 +1,5 @@
-// shaders/tone_map.wgsl
 // Tone mapping curves for Workstream B PBR post-processing.
 // Exists to share curve math between GPU pass and CPU reference.
-// RELEVANT FILES:src/pipeline/pbr.rs,python/forge3d/pbr.py,tests/test_b2_tonemap.py,examples/pbr_spheres.py
 
 fn tone_map_unit(value: f32, mode: u32) -> f32 {
     let sample = vec3<f32>(max(value, 0.0));

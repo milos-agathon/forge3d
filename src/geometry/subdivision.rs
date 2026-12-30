@@ -1,4 +1,3 @@
-// src/geometry/subdivision.rs
 // Triangle subdivision: Loop refinement with crease and boundary preservation (basic)
 use std::collections::{HashMap, HashSet};
 
@@ -78,17 +77,14 @@ pub fn subdivide_triangles_with_options(
             .filter_map(|(e, &c)| if c == 1 { Some(*e) } else { None })
             .collect();
 
-        // Helper: is crease edge
         let is_crease_edge = |e: (u32, u32)| -> bool {
             crease_set.contains(&e) || (preserve_boundary && boundary_edges.contains(&e))
         };
 
-        // Map to new edge vertex index
         let mut edge_new_idx: HashMap<(u32, u32), u32> = HashMap::new();
         let mut new_positions = mesh.positions.clone();
         let mut new_uvs = if has_uv { mesh.uvs.clone() } else { Vec::new() };
 
-        // Create edge points
         for (e, opps) in opposites.iter() {
             let (a, b) = *e;
             let pa = mesh.positions[a as usize];
@@ -108,7 +104,6 @@ pub fn subdivide_triangles_with_options(
                 let uv = if is_crease_edge(*e) || opps.len() < 2 {
                     [(ua[0] + ub[0]) * 0.5, (ua[1] + ub[1]) * 0.5]
                 } else {
-                    // Use same weights for UVs
                     let uc = mesh.uvs[opps[0] as usize];
                     let ud = mesh.uvs[opps[1] as usize];
                     [0, 1].map(|i| 0.375 * (ua[i] + ub[i]) + 0.125 * (uc[i] + ud[i]))
@@ -216,7 +211,6 @@ pub fn subdivide_triangles_with_options(
             }
         }
 
-        // Apply smoothed old vertices + keep newly added edge vertices
         for vi in 0..old_vertex_count {
             new_positions[vi] = smoothed[vi];
             apply_if!(has_uv => new_uvs[vi] = smoothed_uv[vi])
@@ -280,7 +274,6 @@ cfg_items! { feature = "extension-module";
                 max_angle = max_angle.max(angle);
             }
         }
-        // Convert to degrees for easier thresholding by callers? Keep radians
         max_angle
     }
 
@@ -307,7 +300,6 @@ cfg_items! { feature = "extension-module";
             if curv_th > 0.0 {
                 let max_d = max_dihedral_angle(input);
                 if max_d > curv_th {
-                    // Add levels proportional to how much we exceed the threshold
                     let ratio = (max_d / curv_th).ceil();
                     let l = if ratio > 1.0 {
                         (ratio as u32).saturating_sub(1)

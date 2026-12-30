@@ -27,7 +27,6 @@ LIGHT_SURFACE_COLORS = {
 }
 SHADOW_TINT_RGB = (58, 71, 90)
 TIMER_FONT_CANDIDATES = (
-    "/Users/mpopovic3/Library/Fonts/Inconsolata.ttf",
     "/System/Library/Fonts/SFNSMono.ttf",
     "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
     "DejaVuSansMono.ttf",

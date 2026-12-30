@@ -1,4 +1,3 @@
-# python/forge3d/denoise.py
 # Edge-aware A-trous denoiser guided by albedo/normal/depth; pure NumPy implementation.
 # Provides a minimal, deterministic denoiser for Workstream A5 acceptance and tests.
 # RELEVANT FILES:python/forge3d/path_tracing.py,tests/test_a5_denoise.py,docs/api/api_reference.rst
@@ -87,8 +86,6 @@ def atrous_denoise(
                 wy = k[dy + 2]
                 wx = k[dx + 2]
                 base_w = wy * wx
-                if base_w == 0.0:
-                    continue
                 oy = dy * step
                 ox = dx * step
 

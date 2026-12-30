@@ -196,7 +196,6 @@ pub fn delta_track_counted(
 /// RGB-weighted delta tracking using the mean extinction as the real-event
 /// proposal. Real and null likelihood ratios preserve each channel's transport
 /// expectation while sharing geometry and scattering directions across RGB.
-/// The single-channel production sampler above remains unchanged.
 pub(super) fn spectral_delta_track(
     context: &TrackingContext,
     ray: Ray,

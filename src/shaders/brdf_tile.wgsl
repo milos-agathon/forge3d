@@ -25,13 +25,6 @@ fn alpha_from_roughness(r: f32) -> f32 {
     return max(1e-4, a);
 }
 
-fn G1_smith_height_ggx(nDotX: f32, roughness: f32) -> f32 {
-    let nx = saturate(nDotX);
-    let a = clamp(roughness, 1e-4, 1.0);
-    let k = ((a + 1.0) * (a + 1.0)) * 0.125;
-    return nx / (nx * (1.0 - k) + k);
-}
-
 fn ggx_ndf(NoH: f32, alpha: f32) -> f32 {
     let noh = saturate(NoH);
     let a2 = alpha * alpha;
@@ -87,20 +80,6 @@ fn apply_debug_stamp(uv: vec2<f32>, color_lin: vec3<f32>, stamp: vec3<f32>) -> v
         return stamp;
     }
     return color_lin;
-}
-
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    let a = 0.055;
-    var outc = vec3<f32>(0.0);
-    for (var i: i32 = 0; i < 3; i = i + 1) {
-        let x = c[i];
-        outc[i] = select(
-            x / 12.92,
-            pow((x + a) / (1.0 + a), 2.4),
-            x > 0.04045
-        );
-    }
-    return clamp(outc, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn burley_diffuse(base_color: vec3<f32>, n_dot_l: f32, n_dot_v: f32, v_dot_h: f32, roughness: f32) -> vec3<f32> {
@@ -243,28 +222,6 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return output;
 }
 
-// Milestone 1: Compute NDF (Normal Distribution Function) with correct GGX/GTR2 formula
-// Matches the D term in Cook-Torrance BRDF
-fn compute_ndf(normal: vec3<f32>, half_vec: vec3<f32>, roughness: f32) -> f32 {
-    // Milestone 1: Single roughness convention with clamping
-    let alpha = clamp(roughness * roughness, 1e-4, 1.0);
-    let alpha2 = alpha * alpha;
-    
-    // Milestone 1: Use saturate for proper [0,1] clamping
-    let n_dot_h = saturate(dot(normal, half_vec));
-    let n_dot_h2 = n_dot_h * n_dot_h;
-    
-    let denom = n_dot_h2 * (alpha2 - 1.0) + 1.0;
-    let denom2 = denom * denom;
-    
-    // Milestone 1: Stable division guard
-    if denom2 < 1e-6 {
-        return 0.0;
-    }
-    
-    return alpha2 / (PI * denom2);
-}
-
 // Inline BRDF implementations for main models
 
 // Fresnel-Schlick approximation
@@ -276,11 +233,6 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 // den_spec = max(4 * NL * NV, 1e-4)
 fn spec_den(n_dot_l: f32, n_dot_v: f32) -> f32 {
     return max(4.0 * n_dot_l * n_dot_v, 1e-4);
-}
-
-fn roughness_to_alpha(r: f32) -> f32 {
-    let rr = max(r, 0.001);
-    return rr * rr;
 }
 
 fn D_ggx(alpha: f32, n_dot_h: f32) -> f32 {
@@ -295,30 +247,10 @@ fn D_ggx(alpha: f32, n_dot_h: f32) -> f32 {
     return a2 / (PI * denom2);
 }
 
-fn ndf_ggx(NdotH: f32, a2: f32) -> f32 {
-    let nh = clamp(NdotH, 0.0, 1.0);
-    let denom = (nh * nh) * (a2 - 1.0) + 1.0;
-    return a2 / (PI * denom * denom + 1e-7);
-}
-
 // Milestone 1: GGX/GTR2 Normal Distribution Function with correct formula
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let alpha = clamp(roughness * roughness, 1e-4, 1.0);
     return D_ggx(alpha, n_dot_h);
-}
-
-fn G1_schlick(alpha: f32, n_dot_x: f32) -> f32 {
-    let ndx = clamp(n_dot_x, 0.0, 1.0);
-    let k = ((alpha + 1.0) * (alpha + 1.0)) / 8.0;
-    let denom = ndx * (1.0 - k) + k;
-    if denom < 1e-6 {
-        return 0.0;
-    }
-    return ndx / denom;
-}
-
-fn G_schlick(alpha: f32, n_dot_l: f32, n_dot_v: f32) -> f32 {
-    return G1_schlick(alpha, n_dot_l) * G1_schlick(alpha, n_dot_v);
 }
 
 // Helper: Heitz lambda(NdotX) for GGX
@@ -516,7 +448,6 @@ fn brdf_disney(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, base_color:
     let n_dot_l = saturate(dot(n, l));
     let n_dot_h = saturate(dot(n, h));
     let v_dot_h = saturate(dot(v, h));
-    let l_dot_h = saturate(dot(l, h));
     
     // Early exit if surface not visible
     if n_dot_v < 1e-6 || n_dot_l < 1e-6 {
@@ -558,7 +489,6 @@ fn brdf_disney(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, base_color:
     if clearcoat_strength > 1e-4 {
         // Clearcoat roughness: clamp to [0.03, 0.2] range
         let r_clearcoat = clamp(params.clearcoat_roughness, 0.03, 0.2);
-        let alpha_clearcoat = r_clearcoat * r_clearcoat;
         
         // Clearcoat uses separate half vector (same as base)
         let D_clearcoat = distribution_ggx(n_dot_h, r_clearcoat);
@@ -626,14 +556,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         normal = normalize(vec3<f32>(nx, 0.0, 1.0));
         view_dir = vec3<f32>(0.0, 0.0, 1.0);
         light_dir = vec3<f32>(0.0, 0.0, 1.0);
-        // Recompute dot products after override
-        let nl = dot(normal, light_dir);
-        let nv = dot(normal, view_dir);
-        // clamp to [0,1]
-        _ = 0; // no-op to preserve structure; WGSL requires statements
-        // overwrite locals
-        // Note: reusing the same names; redeclare is not allowed, so recompute now
-        // We will just shadow earlier calculations by reassigning below
     }
     // Derive N·L/N·V after potential override
     let NoL = saturate(dot(normal, light_dir));
@@ -708,7 +630,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
     let n_dot_l = NoL;
     let n_dot_v = NoV;
-    let n_dot_h = NoH;
 
     // M1: Track min/max N·L and N·V for debug validation (after override)
     let nl_u32: u32 = u32(clamp(n_dot_l, 0.0, 1.0) * 4294967295.0);

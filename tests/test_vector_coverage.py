@@ -322,7 +322,6 @@ def test_numpy_reference_distinguishes_nonzero_and_evenodd_star_center():
         fill_rules=["evenodd"],
         samples_per_axis=8,
     )
-    assert not np.array_equal(nonzero, evenodd)
     assert nonzero[0, 15, 15] > evenodd[0, 15, 15]
 
 
@@ -393,7 +392,6 @@ def test_native_ingest_materializes_reference_compatible_records(case):
         samples_per_axis=2,
     )
     assert reference.shape == (len(case["layers"]), case["height"], case["width"])
-    assert np.isfinite(reference).all()
     assert np.all((reference >= 0.0) & (reference <= 1.0))
 
 

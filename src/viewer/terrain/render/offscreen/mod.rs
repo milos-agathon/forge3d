@@ -15,7 +15,6 @@ impl ViewerTerrainScene {
         frame: crate::viewer::viewer_types::FrameCamera,
     ) -> Option<crate::core::resource_tracker::TrackedTexture> {
         assign_fields!(self; value None => snapshot_depth_texture, snapshot_class_texture);
-        eprintln!("[DEBUG render_to_texture ENTRY] {}x{}", width, height);
         exit_if!(self.terrain.is_none() =>
             eprintln!("[DEBUG render_to_texture] No terrain, returning None"); return None);
 

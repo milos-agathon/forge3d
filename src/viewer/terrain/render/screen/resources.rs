@@ -27,7 +27,6 @@ impl ViewerTerrainScene {
         let needs_volumetrics =
             self.canonical_media.is_none() && self.pbr_config.volumetrics.is_effectively_enabled();
         let denoise_requested = self.pbr_config.denoise.enabled;
-        let needs_denoise = false;
         let needs_dof_scratch = needs_volumetrics && needs_post_process && !needs_dof;
 
         if denoise_requested {
@@ -48,13 +47,6 @@ impl ViewerTerrainScene {
                 && self.post_process.is_none() => self.init_post_process(),
             (needs_dof || needs_dof_scratch) && self.dof_pass.is_none() => self.init_dof_pass(),
             needs_volumetrics && self.volumetrics_pass.is_none() => self.init_volumetrics_pass(),
-            needs_denoise && self.denoise_pass.is_none() => self.init_denoise_pass(),
-        }
-
-        if needs_denoise {
-            if let Some(ref mut denoise) = self.denoise_pass {
-                let _ = denoise.get_input_view(width, height);
-            }
         }
         if needs_dof || needs_dof_scratch {
             if let Some(ref mut dof) = self.dof_pass {
@@ -85,7 +77,6 @@ impl ViewerTerrainScene {
             needs_post_process,
             needs_volumetrics,
             needs_canonical_media,
-            needs_denoise,
         })
     }
 

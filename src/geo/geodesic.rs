@@ -1,4 +1,3 @@
-// src/geo/geodesic.rs
 // Karney direct and inverse geodesics on an ellipsoid, series to order 6 —
 // a faithful port of GeographicLib's geodesic.c (C library, MIT/X11 license,
 // (c) Charles Karney), which implements Karney, "Algorithms for geodesics",

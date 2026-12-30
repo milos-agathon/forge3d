@@ -77,7 +77,6 @@ impl KerningTable {
 
     /// Load common kerning pairs for Latin text.
     pub fn load_common_latin_pairs(&mut self) {
-        // Common kerning pairs for readable text
         let pairs = [
             ('A', 'V', -0.08),
             ('A', 'W', -0.06),
@@ -138,13 +137,10 @@ pub fn compute_advances_with_typography(
 
         let mut advance = base * font_size;
 
-        // Apply word spacing for spaces
         apply_if!(ch == ' ' => advance *= settings.word_spacing);
 
-        // Apply tracking
         advance += settings.tracking * font_size;
 
-        // Apply kerning
         if settings.kerning && i < chars.len() - 1 {
             if let Some(table) = kerning_table {
                 let kern = table.get_kerning(ch, chars[i + 1]);

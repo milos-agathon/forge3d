@@ -1,6 +1,3 @@
-// src/viewer/init/device_init.rs
-// Device and surface initialization for the Viewer
-
 use std::sync::Arc;
 use wgpu::{Adapter, Device, Instance, Queue, Surface, SurfaceConfiguration};
 use winit::window::Window;
@@ -41,7 +38,6 @@ pub async fn create_device_and_surface(
 ) -> Result<DeviceResources, Box<dyn std::error::Error>> {
     let size = window.inner_size();
 
-    // Create wgpu instance
     let requested_backend = crate::core::gpu::requested_backend_from_env()?;
     let backend_mask = requested_backend
         .as_ref()
@@ -52,7 +48,6 @@ pub async fn create_device_and_surface(
         ..Default::default()
     });
 
-    // Create surface
     let surface = instance.create_surface(Arc::clone(&window))?;
 
     #[cfg(all(test, windows))]
@@ -60,7 +55,6 @@ pub async fn create_device_and_surface(
     #[cfg(not(all(test, windows)))]
     let force_fallback = false;
 
-    // Request adapter
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -126,7 +120,6 @@ pub async fn create_device_and_surface(
     let device = Arc::new(device);
     let queue = Arc::new(queue);
 
-    // Configure surface
     let surface_caps = surface.get_capabilities(&adapter);
     let surface_format = surface_caps
         .formats

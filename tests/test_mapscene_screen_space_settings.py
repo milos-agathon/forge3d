@@ -386,7 +386,6 @@ def test_derive_water_mask_matches_hand_labeled_fixture():
     intersection = np.logical_and(mask, expected).sum()
     union = np.logical_or(mask, expected).sum()
 
-    assert union > 0
     assert intersection / union >= 0.9
 
 

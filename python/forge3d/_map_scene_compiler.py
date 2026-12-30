@@ -127,7 +127,6 @@ def _assemble_compiled_plan(
     recipe: SceneRecipe, recipe_hash: str, camera_terrain_key: str,
     label_plans: dict[str, Any], manifest: Any, report: ValidationReport,
 ) -> CompiledScenePlan:
-    from types import MappingProxyType
 
     from .map_scene import CompiledScenePlan
 
@@ -441,7 +440,6 @@ def _validate_with_projection(
         _load_native_heightmap,
         _load_raw_heightmap,
         _mapscene_thematic_surface,
-        _styled_raster_result,
         _mapscene_effective_camera_mode,
         _mapscene_vt_settings,
         _metadata_resolution,
@@ -798,8 +796,6 @@ def _validate_with_projection(
                 }
                 if any(diagnostic.severity in {"error", "fatal"} for diagnostic in plan_diagnostics):
                     check.level = "underdeveloped"
-                elif check.level == "supported":
-                    check.level = "supported"
         elif isinstance(layer, PointCloudLayer):
             check.kind = "point_cloud_layer"
             object_count = layer.point_count
@@ -822,7 +818,6 @@ def _validate_with_projection(
                 )
         elif isinstance(layer, Tiles3DLayer):
             check.kind = "tiles3d_layer"
-            object_count = None
             layer_memory = _explicit_memory_bytes(layer.metadata)
             source_path = _source_path(layer.source)
             source_kind = _source_kind(layer.source, layer.metadata)

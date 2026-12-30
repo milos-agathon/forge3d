@@ -9,7 +9,6 @@ import subprocess
 import sys
 
 import forge3d as f3d
-import numpy as np
 import pytest
 from PIL import Image
 

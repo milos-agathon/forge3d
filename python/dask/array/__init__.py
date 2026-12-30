@@ -1,7 +1,5 @@
-# python/dask/array/__init__.py
 # Minimal dask.array stub exposing functions and a random submodule for patching.
 # Exists to satisfy tests without real dask installed.
-# RELEVANT FILES:python/dask/array/random.py,python/forge3d/ingest/dask_adapter.py
 
 """
 Minimal dask.array stub for local testing.

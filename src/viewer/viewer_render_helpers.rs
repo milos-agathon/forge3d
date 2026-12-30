@@ -1,7 +1,3 @@
-// src/viewer/viewer_render_helpers.rs
-// GPU render helper functions for the interactive viewer
-// RELEVANT FILES: src/viewer/mod.rs
-
 use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, labeled_encoder};
 use crate::core::{resource_tracker::tracked_updatable_uniform_buffer, gpu_types::draw_fullscreen};
 use crate::renderer::readback::read_texture_tight;
@@ -43,13 +39,10 @@ pub fn render_view_to_rgba8_ex(args: RenderViewArgs) -> anyhow::Result<Vec<u8>> 
         mode,
     } = args;
 
-    // Uniform for mode and far
     let params: [f32; 4] = [mode as f32, far, 0.0, 0.0];
     let ub =
         tracked_updatable_uniform_buffer(device, "p51.comp.params", bytemuck::cast_slice(&params))?;
-    // Sampler
     let comp_sampler = device.create_sampler(&descriptor::labeled_sampler("p51.comp.sampler"));
-    // Bind group
     let bg = device.bind_group("p51.comp.bg", comp_bgl, &[
         binding::texture(0, src_view),
         binding::sampler(1, &comp_sampler),
@@ -58,7 +51,6 @@ pub fn render_view_to_rgba8_ex(args: RenderViewArgs) -> anyhow::Result<Vec<u8>> 
         binding::texture(4, depth_view),
         binding::texture(5, fog_view),
     ]);
-    // Offscreen texture
     let tex = device.tracked_readback_target("p51.offscreen", [width, height], surface_format)?;
     let view = tex.default_view();
     let mut enc = labeled_encoder(device, "p51.comp.encoder");
@@ -70,7 +62,6 @@ pub fn render_view_to_rgba8_ex(args: RenderViewArgs) -> anyhow::Result<Vec<u8>> 
         draw_fullscreen(&mut pass, comp_pl, &bg);
     }
     queue.submit(std::iter::once(enc.finish()));
-    // Read back and format
     let mut data = read_texture_tight(device, queue, &tex, (width, height), surface_format)
         .context("read back offscreen")?;
     match surface_format {

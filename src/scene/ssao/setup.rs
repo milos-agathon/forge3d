@@ -9,29 +9,23 @@ use wgpu::{BindGroupLayoutEntry, Device, Queue, SamplerBindingType};
 
 struct SsaoLayouts {
     ssao_bind_group_layout: wgpu::BindGroupLayout,
-    _ssao_output_bind_group_layout: wgpu::BindGroupLayout,
-    blur_bind_group_layout: wgpu::BindGroupLayout,
     composite_bind_group_layout: wgpu::BindGroupLayout,
 }
 struct SsaoPipelines {
     ssao_pipeline: wgpu::ComputePipeline,
-    _blur_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::ComputePipeline,
 }
 struct SsaoBuffers {
-    _sampler: wgpu::Sampler,
-    _blur_sampler: wgpu::Sampler,
     settings_buffer: TrackedBuffer,
-    blur_settings_buffer: TrackedBuffer,
     view_buffer: TrackedBuffer,
 }
 struct SsaoNoiseResources {
-    _texture: TrackedTexture,
+    texture: TrackedTexture,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
 }
 struct SsaoDepthResources {
-    _texture: TrackedTexture,
+    texture: TrackedTexture,
     view: wgpu::TextureView,
 }
 
@@ -54,16 +48,6 @@ fn create_ssao_layouts(device: &wgpu::Device) -> SsaoLayouts {
                 uniform_buffer_layout_entry(7),
             ],
         ),
-        ssao_output_bind_group_layout => ("ssao_output_bind_group_layout_dummy", &[]),
-        blur_bind_group_layout => (
-            "ssao_blur_bind_group_layout",
-            &[
-                sampled_texture_layout_entry(0),
-                storage_texture_layout_entry(1, wgpu::TextureFormat::R32Float),
-                uniform_buffer_layout_entry(2),
-                sampled_texture_layout_entry(3),
-            ],
-        ),
         composite_bind_group_layout => (
             "ssao_composite_bind_group_layout",
             &[
@@ -77,8 +61,6 @@ fn create_ssao_layouts(device: &wgpu::Device) -> SsaoLayouts {
 
     SsaoLayouts {
         ssao_bind_group_layout,
-        _ssao_output_bind_group_layout: ssao_output_bind_group_layout,
-        blur_bind_group_layout,
         composite_bind_group_layout,
     }
 }
@@ -99,17 +81,6 @@ fn create_ssao_pipelines(
             })
         });
 
-    let blur_pipeline =
-        crate::core::shader_registry::with_error_scope(device, "ssao-blur-pipeline", || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(device, &wgpu::ComputePipelineDescriptor {
-                label: Some("ssao-blur-pipeline"),
-                layout: Some(
-                    &device.layout_for("ssao-blur-pipeline-layout", &layouts.ssao_bind_group_layout),
-                ),
-                module: shader,
-                entry_point: "cs_ssao",
-            })
-        });
 
     let composite_pipeline =
         crate::core::shader_registry::with_error_scope(device, "ssao-composite-pipeline", || {
@@ -127,28 +98,18 @@ fn create_ssao_pipelines(
 
     SsaoPipelines {
         ssao_pipeline,
-        _blur_pipeline: blur_pipeline,
         composite_pipeline,
     }
 }
 
 fn create_ssao_buffers(device: &wgpu::Device) -> Result<SsaoBuffers, RenderError> {
-    let sampler = device.linear_sampler("ssao-sampler", wgpu::FilterMode::Linear);
-    let blur_sampler = device.linear_sampler("ssao-blur-sampler", wgpu::FilterMode::Linear);
-    repeat_calls! {
-        bind [function crate::core::resource_tracker::tracked_empty_uniform_buffer::<SsaoSettingsUniform>;
-            then (?)
-        ];
-        settings_buffer => (device, "ssao-settings"),
-        blur_settings_buffer => (device, "ssao-blur-settings"),
-    };
+    let settings_buffer = crate::core::resource_tracker::tracked_empty_uniform_buffer::<SsaoSettingsUniform>(
+        device, "ssao-settings",
+    )?;
     let view_buffer = device.tracked_uniform_upload("ssao-view-params", 256)?;
 
     Ok(SsaoBuffers {
-        _sampler: sampler,
-        _blur_sampler: blur_sampler,
         settings_buffer,
-        blur_settings_buffer,
         view_buffer,
     })
 }
@@ -176,7 +137,7 @@ fn create_ssao_noise_resources(device: &Device, queue: &Queue) -> RenderResult<S
     });
 
     Ok(SsaoNoiseResources {
-        _texture: texture,
+        texture,
         view,
         sampler,
     })
@@ -190,7 +151,7 @@ fn create_ssao_depth_resources(
     let texture =
         device.tracked_sampled_upload("ssao-depth", [width, height], wgpu::TextureFormat::R32Float)?;
     let view = texture.default_view();
-    Ok(SsaoDepthResources { _texture: texture, view })
+    Ok(SsaoDepthResources { texture, view })
 }
 
 fn sampler_layout_entry(binding: u32, sampler_type: SamplerBindingType) -> BindGroupLayoutEntry {

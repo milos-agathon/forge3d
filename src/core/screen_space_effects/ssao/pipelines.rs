@@ -81,12 +81,9 @@ pub(super) fn create_pipelines(
 ) -> SsaoPipelines {
     repeat_calls! {
         bind [function crate::core::shader_registry::create_labeled_shader_module; before (device)];
-        ssao_module => ("ssao_kernel_shader", SSAO_SHADER_SRC),
-        gtao_module => ("gtao_kernel_shader", GTAO_SHADER_SRC),
-        filter_shader => (
-            "ssao_filter_shader",
-            include_str!("../../../shaders/filters/bilateral_separable.wgsl"),
-        ),
+        ssao_module => ("ssao_kernel_shader", &ao_shader(SSAO_ENTRY)),
+        gtao_module => ("gtao_kernel_shader", &ao_shader(GTAO_ENTRY)),
+        filter_shader => ("ssao_filter_shader", &bilateral_shader()),
         temporal_shader => (
             "ssao_temporal_shader",
             include_str!("../../../shaders/temporal/resolve_ao.wgsl"),

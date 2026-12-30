@@ -1,4 +1,3 @@
-// src/geometry/simplify.rs
 // QEM (Quadric Error Metrics) edge-collapse mesh simplification
 // Exists to reduce triangle counts for LOD generation in terrain population pipelines
 // RELEVANT FILES:src/geometry/mod.rs,src/geometry/primitives.rs,src/geometry/weld.rs
@@ -121,7 +120,6 @@ impl Ord for CollapseCandidate {
 /// - Normals are recomputed (area-weighted vertex normals).
 /// - UVs and tangents are carried through best-effort (copied from surviving vertex).
 pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<MeshBuffers> {
-    // --- Validation ---
     reject_if! {
         via GeometryError::new;
         target_ratio <= 0.0 || target_ratio > 1.0 =>
@@ -148,7 +146,6 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
     let has_uvs = mesh.uvs.len() == vertex_count;
     let has_tangents = mesh.tangents.len() == vertex_count;
 
-    // --- Working copies ---
     let mut positions: Vec<[f64; 3]> =
         crate::util::map_collect(mesh.positions.iter(), |p| [p[0] as f64, p[1] as f64, p[2] as f64]);
     let mut uvs: Vec<[f32; 2]> = select_value!(has_uvs => mesh.uvs.clone(); otherwise Vec::new());
@@ -217,7 +214,6 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
     let mut generation: Vec<u32> = vec![0; vertex_count];
     let mut heap: BinaryHeap<CollapseCandidate> = BinaryHeap::new();
 
-    // Collect unique edges
     let mut seen_edges: HashSet<(u32, u32)> = HashSet::new();
     for tri in &triangles {
         for pair in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
@@ -265,7 +261,6 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
         let mid = [0, 1, 2].map(|i| (p0[i] + p1[i]) * 0.5);
         positions[rv0 as usize] = mid;
 
-        // Merge UVs (average)
         if has_uvs {
             let uv0 = uvs[rv0 as usize];
             let uv1 = uvs[rv1 as usize];
@@ -274,10 +269,8 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
 
         // Tangents: keep from rv0 (best-effort)
 
-        // Merge quadrics
         quadrics[rv0 as usize] = quadrics[rv0 as usize].add(&quadrics[rv1 as usize]);
 
-        // Union-find: rv1 -> rv0
         parent[rv1 as usize] = rv0;
 
         // Update triangles: replace rv1 with rv0 and remove degenerate triangles
@@ -318,10 +311,8 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
             }
         }
 
-        // Update vert_tris for rv0
         vert_tris[rv0 as usize] = surviving_tris;
 
-        // Bump generation for rv0
         generation[rv0 as usize] += 1;
 
         // Re-enqueue edges from rv0 to its neighbors
@@ -336,14 +327,9 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
                 generation: generation[rv0 as usize],
             });
         }
-
-        if live_tri_count <= target_tris {
-            break;
-        }
     }
 
     // --- Compact: build new mesh ---
-    // Collect live vertices and remap
     let mut used_verts: HashSet<u32> = HashSet::new();
     let mut live_indices: Vec<[u32; 3]> = Vec::new();
     for tri in &triangles {
@@ -385,7 +371,6 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
         result.indices.push(vert_remap[&tri[2]]);
     }
 
-    // --- Recompute area-weighted normals ---
     result.recompute_area_weighted_normals();
 
     Ok(result)

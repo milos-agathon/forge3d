@@ -1349,7 +1349,6 @@ fn polyline_lengths(points: &[Vec2]) -> (Vec<f32>, f32) {
 }
 
 fn sample_polyline(points: &[Vec2], cumulative: &[f32], total: f32, t: f32) -> Vec2 {
-    return_if!(total <= f32::EPSILON => points[0]);
     let distance = t.clamp(0.0, 1.0) * total;
     let upper = cumulative
         .partition_point(|value| *value < distance)
@@ -1360,7 +1359,6 @@ fn sample_polyline(points: &[Vec2], cumulative: &[f32], total: f32, t: f32) -> V
 }
 
 fn sample_polyline_scalar(values: &[f32], cumulative: &[f32], total: f32, t: f32) -> f32 {
-    return_if!(total <= f32::EPSILON => values[0]);
     let distance = t.clamp(0.0, 1.0) * total;
     let upper = cumulative
         .partition_point(|value| *value < distance)

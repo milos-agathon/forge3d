@@ -2,7 +2,6 @@ use super::*;
 
 #[pymethods]
 impl Scene {
-    // B5: Planar Reflections API
     #[pyo3(text_signature = "($self, quality='medium')")]
     pub fn enable_reflections(&mut self, quality: Option<&str>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();

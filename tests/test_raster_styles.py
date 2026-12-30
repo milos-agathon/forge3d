@@ -162,7 +162,6 @@ def test_style_bundle_canonical_parameters_results_legends(tmp_path, kind):
 def test_area_majority_style_identity_and_nodata():
     from types import SimpleNamespace
     from forge3d._map_scene_rasters import raster_content_hashes
-    from forge3d.raster_style import raster_style_from_dict
 
     palette = {97: PALETTE[0][1], 0: PALETTE[0][0]}
     nearest = f3d.CategoricalRasterStyle(palette, nodata=-1)

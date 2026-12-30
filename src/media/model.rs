@@ -208,8 +208,6 @@ impl Medium {
     }
 
     pub fn validate(&self) -> Result<(), MediaError> {
-        Rgb::new(self.sigma_a.0, "sigma_a")?;
-        Rgb::new(self.sigma_s.0, "sigma_s")?;
         Rgb::new(self.sigma_t().0, "sigma_t")?;
         self.phase.validate()?;
         self.density.validate()?;

@@ -110,7 +110,6 @@ fn reduce_level(
     used: &mut Vec<u32>,
     priorities: Option<Priorities<'_>>,
 ) -> Vec<u32> {
-    return_if!(block == 1 => classes.iter().copied().collect());
     let (height, width) = classes.dim();
     let mut texels = Vec::with_capacity(width.div_ceil(block) * height.div_ceil(block));
     for y in (0..height).step_by(block) {

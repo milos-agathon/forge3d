@@ -1,4 +1,3 @@
-# tests/_terrain_flythrough.py
 # TESSELLA win 5 ("zero popping, zero cracks"): fixtures for the 600-frame
 # streaming flythrough gate in tests/test_flythrough_popping.py.
 #

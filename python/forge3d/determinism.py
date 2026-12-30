@@ -1,4 +1,3 @@
-# python/forge3d/determinism.py
 # TERRA-DETERMINATA: fixed-seed reference render entry point for cross-vendor
 # bit-exact verification of the terrain PBR + CSM + IBL + shared-tonemap path.
 # RELEVANT FILES: src/core/gpu.rs, src/shaders/includes/determinism.wgsl,
@@ -164,7 +163,6 @@ def _render_reference_inprocess(
     height: int,
     out_png: Union[str, Path],
     certificate: Union[bool, str, Path] = False,
-    cache: Union[str, Path, None] = None,
 ) -> str:
     """Render the canonical scene in THIS process and return the PNG SHA-256.
 

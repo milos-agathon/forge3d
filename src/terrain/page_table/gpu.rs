@@ -449,40 +449,8 @@ pub fn create_disabled_page_table(device: &wgpu::Device) -> RenderResult<Tracked
 mod tests {
     use super::*;
 
-    fn table_for(entries: &[(TileId, (u32, u32))], bucket_count: usize) -> SerializedPageTable {
-        let mut buckets = vec![PageTableEntry::empty(); bucket_count];
-        let mask = (bucket_count - 1) as u32;
-        let mut longest = 1;
-        for &(id, (sx, sy)) in entries {
-            let mut bucket = hash_tile(id) & mask;
-            for probe in 1..=bucket_count as u32 {
-                if buckets[bucket as usize].lod == EMPTY_PAGE_KEY {
-                    buckets[bucket as usize] = PageTable::entry_for(id, sx, sy, 4);
-                    longest = longest.max(probe);
-                    break;
-                }
-                bucket = (bucket + 1) & mask;
-            }
-        }
-        SerializedPageTable {
-            header: PageTableHeader {
-                enabled: 1,
-                root_ready: 1,
-                table_mask: mask,
-                max_probe_count: longest,
-                target_lod: 3,
-                tile_resolution: 16,
-                atlas_width: 64,
-                atlas_height: 64,
-                overview_u_min: 0.0,
-                overview_v_min: 0.0,
-                overview_u_max: 0.0,
-                overview_v_max: 0.0,
-                overview_valid: 0,
-                _overview_pad: [0; 3],
-            },
-            buckets,
-        }
+    fn table_for(entries: &[(TileId, (u32, u32))]) -> SerializedPageTable {
+        SerializedPageTable::from_entries(entries, 4, 3, 16, (64, 64), 4).unwrap()
     }
 
     #[test]
@@ -504,7 +472,8 @@ mod tests {
             .enumerate()
             .map(|(index, id)| (*id, (index as u32, 0)))
             .collect();
-        let table = table_for(&entries, 8);
+        let table = table_for(&entries);
+        assert_eq!(table.header.table_mask, mask);
         assert_eq!(table.header.max_probe_count, 3);
         for (index, id) in colliders.iter().enumerate() {
             assert_eq!(table.lookup_exact(*id).unwrap().sx, index as u32);
@@ -517,7 +486,7 @@ mod tests {
         let root = TileId::new(0, 0, 0);
         let parent = TileId::new(2, 1, 2);
         let leaf = TileId::new(4, 6, 9);
-        let first = table_for(&[(root, (0, 0)), (parent, (1, 0))], 8);
+        let first = table_for(&[(root, (0, 0)), (parent, (1, 0))]);
         assert_eq!(
             first
                 .resolve_nearest_resident_ancestor(leaf)
@@ -525,7 +494,7 @@ mod tests {
                 .tile_id(),
             Some(parent)
         );
-        let after_eviction = table_for(&[(root, (0, 0))], 8);
+        let after_eviction = table_for(&[(root, (0, 0))]);
         assert!(after_eviction.lookup_exact(parent).is_none());
         assert_eq!(
             after_eviction

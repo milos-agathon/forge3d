@@ -1,6 +1,3 @@
-// src/viewer/init/gbuffer_init.rs
-// GBuffer pipeline initialization for the Viewer
-
 use crate::core::gpu_types::DeviceSetup as _;
 use crate::viewer::{render_targets::{Target, TargetKind}, viewer_types::PackedVertex};
 use std::sync::Arc;
@@ -26,8 +23,9 @@ pub struct GBufferResources {
     pub comp_pipeline: Option<RenderPipeline>,
 }
 
-/// GBuffer geometry shader source
-pub const GBUFFER_GEOM_SHADER: &str = r#"
+macro_rules! geometry_shader {
+    ($stages:literal) => {
+        concat!(r#"
 struct Camera {
     view : mat4x4<f32>,
     proj : mat4x4<f32>,
@@ -41,7 +39,12 @@ struct VSIn {
     @location(1) nrm : vec3<f32>,
     @location(2) uv  : vec2<f32>,
     @location(3) rough_metal : vec2<f32>,
-};
+};"#, $stages)
+    };
+}
+
+/// GBuffer geometry shader source
+pub const GBUFFER_GEOM_SHADER: &str = geometry_shader!(r#"
 struct VSOut {
     @builtin(position) pos : vec4<f32>,
     @location(0) v_nrm_vs : vec3<f32>,
@@ -81,23 +84,9 @@ fn fs_main(inp: VSOut) -> FSOut {
     out.depth_r = inp.v_depth_vs;
     return out;
 }
-"#;
+"#);
 
-const OBJECT_OVERLAY_SHADER: &str = r#"
-struct Camera {
-    view : mat4x4<f32>,
-    proj : mat4x4<f32>,
-};
-@group(0) @binding(0) var<uniform> uCam : Camera;
-@group(0) @binding(1) var tAlbedo : texture_2d<f32>;
-@group(0) @binding(2) var sAlbedo : sampler;
-
-struct VSIn {
-    @location(0) pos : vec3<f32>,
-    @location(1) nrm : vec3<f32>,
-    @location(2) uv  : vec2<f32>,
-    @location(3) rough_metal : vec2<f32>,
-};
+const OBJECT_OVERLAY_SHADER: &str = geometry_shader!(r#"
 struct VSOut {
     @builtin(position) pos : vec4<f32>,
     @location(0) nrm : vec3<f32>,
@@ -121,7 +110,7 @@ fn fs_main(inp: VSOut) -> @location(0) vec4<f32> {
     let lit = base * (0.35 + 0.65 * ndl);
     return vec4<f32>(lit, 1.0);
 }
-"#;
+"#);
 
 /// Create GBuffer resources if GI manager is available
 pub fn create_gbuffer_resources(
@@ -134,13 +123,11 @@ pub fn create_gbuffer_resources(
     use crate::core::gpu_types::{descriptor, layout};
     let gi_ref = value_or!(gi, g => return Ok(GBufferResources::default()));
 
-    // Z-buffer for rasterization
     let Target {
         texture: z_texture,
         view: z_view,
     } = TargetKind::Depth.create(device, width, height)?;
 
-    // Camera uniform
     let geom_camera_buffer = device.tracked_uniform_upload(
         "viewer.gbuf.cam", (std::mem::size_of::<[[f32; 4]; 4]>() * 2) as u64,
     )?;
@@ -150,10 +137,8 @@ pub fn create_gbuffer_resources(
         "viewer.gbuf.geom.bgl", &layout::uniform_fragment_texture_sampler(wgpu::ShaderStages::VERTEX),
     );
 
-    // Shader for geometry GBuffer write
     let shader = device.registered_shader("viewer.gbuf.geom.shader", GBUFFER_GEOM_SHADER);
 
-    // Pipeline layout
     let pipeline_layout = device.pipeline_layout("viewer.gbuf.geom.pl", &[&geom_bgl]);
 
     let gb = gi_ref.gbuffer();
@@ -207,7 +192,6 @@ pub fn create_gbuffer_resources(
         },
     );
 
-    // Composite bind group layout and pipeline - delegated to composite_init
     let comp_bgl = super::composite_init::create_composite_bind_group_layout(device);
     let comp_pipeline =
         super::composite_init::create_composite_pipeline(device, &comp_bgl, surface_format);

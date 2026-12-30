@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from _cog_http_fixtures import (
-    _clear_cog_cache,
     _codes,
     _serve_bad_range,
     _serve_no_range,
@@ -25,6 +24,13 @@ pytestmark = pytest.mark.skipif(
     not NATIVE_AVAILABLE,
     reason="GIS COG/tile tests require the compiled _forge3d extension",
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cog_cache(tmp_path, monkeypatch):
+    # Rust uses the OS temporary directory for full downloads, keyed by URL.
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(name, str(tmp_path))
 
 
 def test_read_cog_remote_windowed_read_streams_only_needed_bytes(tmp_path: Path):
@@ -223,7 +229,10 @@ def test_read_cog_remote_invalid_window_on_unsupported_layout_raises_without_ful
 def test_read_cog_remote_range_fallback_cache_miss_diagnostics(tmp_path: Path):
     # A range failure reaching an uncached full fetch reports BOTH a range_fallback
     # (with a stable reason) and a distinct cache_miss.
-    _clear_cog_cache()
+    cache = tmp_path / "forge3d" / "cog_cache"
+    cache.mkdir(parents=True)
+    sentinel = cache / "unrelated.tif"
+    sentinel.write_bytes(b"keep")
     path = tmp_path / "striped.tif"
     data = (np.arange(64 * 64, dtype=np.uint16).reshape(64, 64) % 3000).astype(np.uint16)
     gis.write_raster(path, data, crs="EPSG:4326", transform=(1.0, 0.0, 0.0, 0.0, -1.0, 64.0))
@@ -240,13 +249,14 @@ def test_read_cog_remote_range_fallback_cache_miss_diagnostics(tmp_path: Path):
     codes = _codes(remote)
     assert "range_fallback" in codes
     assert "cache_miss" in codes
+    assert sentinel.read_bytes() == b"keep"
+    assert any(p != sentinel and p.read_bytes() == body for p in cache.iterdir())
     assert "range_not_supported" in _warning_message(remote, "range_fallback")
 
 
 def test_read_cog_remote_range_fallback_cache_hit_diagnostics(tmp_path: Path):
     # Priming the cache with a full read, then a windowed read whose range attempt
     # fails, yields BOTH a range_fallback and a cache_hit (distinct codes).
-    _clear_cog_cache()
     path = tmp_path / "striped.tif"
     data = (np.arange(64 * 64, dtype=np.uint16).reshape(64, 64) % 3000).astype(np.uint16)
     gis.write_raster(path, data, crs="EPSG:4326", transform=(1.0, 0.0, 0.0, 0.0, -1.0, 64.0))

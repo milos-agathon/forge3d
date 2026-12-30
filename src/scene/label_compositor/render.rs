@@ -79,9 +79,6 @@ impl LabelCompositor {
                     crate::core::shader_registry::record_shader_use(
                         crate::core::text_overlay::text_overlay_shader_label(self.linear_light),
                     );
-                    text.set_resolution(self.width, self.height);
-                    text.set_alpha(self.text_overlay_alpha);
-                    text.set_enabled(true);
                     text.set_label_starts(&self.text_label_starts);
                     text.upload_instances(&g.device, &g.queue, &self.text_instances)?;
                     text.upload_uniforms(&g.queue);

@@ -1,4 +1,3 @@
-// src/shaders/radix_sort_pairs.wgsl
 // GPU radix sort passes for key-value pairs (Morton code, primitive index)
 // using 4-bit digits (16 buckets). Includes a fallback bitonic sorter for
 // tiny arrays (<=256 elements) and multi-pass radix for larger arrays.

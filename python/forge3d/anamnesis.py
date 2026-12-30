@@ -24,7 +24,6 @@ from pathlib import Path
 import shutil
 import stat
 import sys
-import tempfile
 import time
 import threading
 from types import BuiltinFunctionType, FunctionType
@@ -623,7 +622,6 @@ class _Store:
         self._native_snapshot = None
         self._invalid_index = False
         self._bad_index_bytes = b""
-        self._manifest_may_be_incomplete = False
         self._batch_depth, self._admitted_limit = 0, None
         self._admitting, self._keep_packed_files = False, False
         self.admission_cleanup_bytes = 0
@@ -1232,7 +1230,6 @@ class _Store:
 
     def _invalidate_manifest(self):
         (self.root / _LAST_MANIFEST).unlink(missing_ok=True)
-        self._manifest_may_be_incomplete = True
 
     def _rewrite(self, records):
         self._native_snapshot = None
@@ -1580,7 +1577,6 @@ class _Store:
             # resident plan, preserving the existing empty directory entry.
             payload = self._resident_manifest(payload)
             self._write_control_file(target, payload, 0)
-            self._manifest_may_be_incomplete = False
         else:
             # Generic controls retain atomic publication. Reserve both the
             # staging-file data and the create/rename index mutations first.

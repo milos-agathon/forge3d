@@ -247,7 +247,7 @@ impl TerrainScene {
         }
         stages.end(&mut timing, &mut encoder, resources_scope, 0);
         let shadow_scope = stages.begin(&mut timing, &mut encoder, "concordia.shadows");
-        let shadow = self.prepare_interactive_shadow_setup(
+        let shadow = self.prepare_shadow_setup_with_mode(
             &mut encoder,
             params,
             decoded,
@@ -255,6 +255,7 @@ impl TerrainScene {
             &curve_view,
             height_inputs.width,
             height_inputs.height,
+            crate::terrain::renderer::shadows::ShadowFrame::Shared,
         )?;
         let sun_visibility = self.compute_sun_visibility_pass(
             &mut encoder,

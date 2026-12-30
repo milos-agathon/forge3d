@@ -142,14 +142,6 @@ def classify_landmark_hue(rgb: np.ndarray) -> np.ndarray:
     return names
 
 
-def env_to_zup(env: np.ndarray, rotation_rad: float = 0.0) -> np.ndarray:
-    """Inverse of `zup_to_env`."""
-    s, c = math.sin(rotation_rad), math.cos(rotation_rad)
-    unrotated = np.stack([env[..., 0] * c - env[..., 2] * s, env[..., 1], env[..., 0] * s + env[..., 2] * c],
-                         axis=-1)
-    return unrotated[..., [0, 2, 1]]
-
-
 def quadrant_of_u(u: float) -> str:
     u = u % 1.0
     return min(CARDINAL_CENTRES, key=lambda name: min(abs(u - CARDINAL_CENTRES[name]),

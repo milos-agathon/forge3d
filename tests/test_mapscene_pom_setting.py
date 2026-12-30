@@ -1,4 +1,3 @@
-# tests/test_mapscene_pom_setting.py
 # MapScene exposes parallax occlusion mapping through lighting.settings["pom"].
 # POM ray-marches height in discrete steps; on a displaced mesh (camera_mode
 # "mesh") the stepping shows as contour-like bands, so callers must be able to

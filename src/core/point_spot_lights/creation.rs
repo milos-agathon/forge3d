@@ -55,41 +55,6 @@ impl PointSpotLightRenderer {
             descriptor::additive_target(wgpu::TextureFormat::Rgba8UnormSrgb),
         );
 
-        // Create forward rendering pipeline (simplified vertex layout)
-        let forward_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("point_spot_lights_forward_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_forward",
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: 32, // position(12) + normal(12) + uv(8)
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &repeat_calls! { array
-                            using [record wgpu::VertexAttribute;
-                                fields (offset, shader_location, format)
-                            ];
-                            (0, 0, wgpu::VertexFormat::Float32x3),
-                            (12, 1, wgpu::VertexFormat::Float32x3),
-                            (24, 2, wgpu::VertexFormat::Float32x2),
-                        },
-                    }],
-                },
-                fragment: Some(descriptor::fragment_stage(
-                    &shader,
-                    "fs_forward",
-                    &[Some(wgpu::ColorTargetState::from(wgpu::TextureFormat::Rgba8UnormSrgb))],
-                )),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(descriptor::depth_test(
-                    wgpu::TextureFormat::Depth32Float, true, wgpu::CompareFunction::Less,
-                )),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
-        );
 
         // Create buffers
         let mut uniforms = PointSpotLightUniforms::default();
@@ -112,12 +77,10 @@ impl PointSpotLightRenderer {
 
         Ok(Self {
             deferred_pipeline,
-            _forward_pipeline: forward_pipeline,
             main_bind_group_layout,
             shadow_bind_group_layout,
             uniforms_buffer,
             lights_buffer,
-            _shadow_map_array: None,
             shadow_map_view: None,
             shadow_sampler,
             main_bind_group: None,
@@ -127,7 +90,6 @@ impl PointSpotLightRenderer {
             light_id_map: HashMap::new(),
             max_lights,
             uniforms,
-            _shadow_map_size: 1024,
         })
     }
 }

@@ -489,11 +489,6 @@ def _polygon_parts(geom) -> list[Polygon]:
         return [polygonal]
     if isinstance(polygonal, MultiPolygon):
         return [part for part in polygonal.geoms if not part.is_empty]
-    if isinstance(polygonal, GeometryCollection):
-        parts: list[Polygon] = []
-        for part in polygonal.geoms:
-            parts.extend(_polygon_parts(part))
-        return parts
     return []
 
 
@@ -1478,8 +1473,6 @@ def compose_poster(
         (width - placed.width) // 2,
         int(round(max(top_margin, south_band_top - placed.height - map_gap))),
     )
-    subject_mask_canvas = Image.new("L", (width, height), 0)
-    subject_mask_canvas.paste(placed.getchannel("A"), dest)
     add_reflection_plane(canvas, placed, dest=dest)
     add_subject_shadow(canvas, placed, dest=dest)
     add_subject_halo(canvas, placed, dest=dest)
@@ -1650,78 +1643,6 @@ def draw_tracked_text(
         if index < len(text) - 1:
             cursor_x += float(tracking_px)
     return (start_x, y, start_x + width, y + height)
-
-
-def box_intersects_mask(
-    mask_values: np.ndarray,
-    *,
-    box: tuple[float, float, float, float],
-    clearance_px: float,
-) -> bool:
-    height, width = mask_values.shape
-    x0, y0, x1, y1 = box
-    ix0 = max(0, int(math.floor(x0 - clearance_px)))
-    iy0 = max(0, int(math.floor(y0 - clearance_px)))
-    ix1 = min(width, int(math.ceil(x1 + clearance_px)))
-    iy1 = min(height, int(math.ceil(y1 + clearance_px)))
-    if ix1 <= ix0 or iy1 <= iy0:
-        return False
-    return bool(np.any(mask_values[iy0:iy1, ix0:ix1] > 6))
-
-
-def find_clear_text_top(
-    mask_values: np.ndarray,
-    *,
-    preferred_top: float,
-    min_top: float,
-    max_top: float,
-    box_width: float,
-    box_height: float,
-    align_x: float,
-    clearance_px: float,
-    align: str,
-    step_px: float,
-) -> float:
-    min_top = float(min_top)
-    max_top = max(float(max_top), min_top)
-    preferred_top = float(np.clip(preferred_top, min_top, max_top))
-    step_px = max(float(step_px), 1.0)
-    if align == "left":
-        x0 = float(align_x)
-    else:
-        x0 = float(align_x) - float(box_width)
-    x1 = x0 + float(box_width)
-
-    candidates = [preferred_top]
-    span = max_top - min_top
-    steps = max(1, int(math.ceil(span / step_px)))
-    for index in range(1, steps + 1):
-        offset = index * step_px
-        down = preferred_top + offset
-        up = preferred_top - offset
-        if down <= max_top:
-            candidates.append(down)
-        if up >= min_top:
-            candidates.append(up)
-
-    fallback = preferred_top
-    best_score: tuple[float, float] | None = None
-    for candidate in candidates:
-        box = (x0, candidate, x1, candidate + float(box_height))
-        if not box_intersects_mask(mask_values, box=box, clearance_px=clearance_px):
-            return candidate
-        overlap_region = (
-            max(0, int(math.floor(x0 - clearance_px))),
-            max(0, int(math.floor(candidate - clearance_px))),
-            min(mask_values.shape[1], int(math.ceil(x1 + clearance_px))),
-            min(mask_values.shape[0], int(math.ceil(candidate + float(box_height) + clearance_px))),
-        )
-        overlap = float(mask_values[overlap_region[1]:overlap_region[3], overlap_region[0]:overlap_region[2]].sum())
-        score = (overlap, abs(candidate - preferred_top))
-        if best_score is None or score < best_score:
-            best_score = score
-            fallback = candidate
-    return fallback
 
 
 def shade_rgba(

@@ -218,7 +218,6 @@ fn apply_subtable(
                         )
                     }) => continue,
                 }
-                continue_if!(!mark.base_coverage.contains(buffer[parent].id));
                 let_or! {
                     Some(base_index) = mark.base_coverage.get(buffer[parent].id) => continue,
                     Some((class, mark_anchor)) = mark.marks.get(mark_index) => continue,
@@ -246,7 +245,6 @@ fn apply_subtable(
                         .rev()
                         .find(|&parent| !filter.ignored_id(buffer[parent].id)) => continue,
                 }
-                continue_if!(!mark.ligature_coverage.contains(buffer[parent].id));
                 let_or! {
                     Some(ligature_index) = mark.ligature_coverage.get(buffer[parent].id) => continue,
                     Some(matrix) = mark.ligature_array.get(ligature_index) => continue,
@@ -288,7 +286,6 @@ fn apply_subtable(
                         .rev()
                         .find(|&parent| !filter.ignored_id(buffer[parent].id)) => continue,
                 }
-                continue_if!(!mark.mark2_coverage.contains(buffer[parent].id));
                 let_or! {
                     Some(parent_index) = mark.mark2_coverage.get(buffer[parent].id) => continue,
                     Some((class, mark_anchor)) = mark.marks.get(mark_index) => continue,

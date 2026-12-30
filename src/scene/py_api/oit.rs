@@ -7,7 +7,6 @@ impl OptionalSceneRenderer for crate::core::dual_source_oit::DualSourceOITRender
 
 #[pymethods]
 impl Scene {
-    // B16: Dual-source blending OIT Methods
 
     #[pyo3(text_signature = "($self, mode, quality)")]
     pub fn enable_dual_source_oit(
@@ -18,7 +17,6 @@ impl Scene {
         let _allocation_scope = self.allocation_owner.activate();
         let g = self.gpu_generation.checked_lease()?;
 
-        // Parse mode
         let oit_mode = match mode {
             Some("dual_source") => crate::core::dual_source_oit::DualSourceOITMode::DualSource,
             Some("wboit_fallback") => {
@@ -32,7 +30,6 @@ impl Scene {
             }
         };
 
-        // Parse quality
         let oit_quality = match quality {
             Some("low") => crate::core::dual_source_oit::DualSourceOITQuality::Low,
             Some("medium") | None => crate::core::dual_source_oit::DualSourceOITQuality::Medium,
@@ -45,7 +42,6 @@ impl Scene {
             }
         };
 
-        // Create dual-source OIT renderer
         let mut renderer = crate::core::dual_source_oit::DualSourceOITRenderer::new(
             &g.device,
             self.width,
@@ -144,7 +140,6 @@ impl Scene {
         if let Some(ref renderer) = self.dual_source_oit_renderer {
             Ok(renderer.is_dual_source_supported())
         } else {
-            // Check hardware support without creating renderer
             let g = self.gpu_generation.checked_lease()?;
             let test_renderer = crate::core::dual_source_oit::DualSourceOITRenderer::new(
                 &g.device,
@@ -169,7 +164,6 @@ impl Scene {
         ))
     }
 
-    // P0.1/M1: Simple OIT API (alias for enable_dual_source_oit with sensible defaults)
     /// Enable Order-Independent Transparency for correct rendering of overlapping
     /// transparent surfaces (water, volumetrics, vector overlays).
     ///
@@ -186,7 +180,6 @@ impl Scene {
     pub fn enable_oit(&mut self, mode: Option<&str>) -> PyResult<()> {
         let oit_mode = match mode {
             Some("standard") | Some("disabled") => {
-                // Standard alpha blending (disable OIT)
                 self.dual_source_oit_enabled = false;
                 self.dual_source_oit_renderer = None;
                 return Ok(());
@@ -200,7 +193,6 @@ impl Scene {
                 )))
             }
         };
-        // Delegate to the full implementation with medium quality
         self.enable_dual_source_oit(oit_mode, Some("medium"))
     }
 

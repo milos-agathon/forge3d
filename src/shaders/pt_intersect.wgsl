@@ -71,7 +71,6 @@ struct HairSegment {
 // Instance data for TLAS-style instancing (A22)
 struct Instance {
     // Object-to-world and world-to-object transforms
-    // Use full matrices for clarity; could be packed as 3x4 for efficiency
     object_to_world: mat4x4<f32>,
     world_to_object: mat4x4<f32>,
     // Extended fields
@@ -218,7 +217,6 @@ fn bvh_intersect_mesh(ray: Ray) -> HitResult {
 }
 // src/shaders/pt_intersect.wgsl
 // Wavefront Path Tracer: Intersection Stage
-// This file exists to intersect rays with scene acceleration structures and write hit information to the hit queue.
 // RELEVANT FILES:src/path_tracing/wavefront/mod.rs,src/shaders/pt_raygen.wgsl,src/shaders/pt_shade.wgsl
 
 // Bind Group 0: Uniforms (width, height, frame_index, camera params, exposure, seed_hi/lo)
@@ -478,47 +476,43 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Test instanced meshes (per-instance BLAS selection)
-        if (inst_count > 0u) {
-            for (var ii: u32 = 0u; ii < inst_count; ii = ii + 1u) {
-                let inst = instances[ii];
-                let r_obj = transform_ray_to_object(ray, inst.world_to_object);
-                let h_obj = bvh_intersect_mesh_desc(r_obj, inst.blas_index);
-                if (h_obj.hit && h_obj.t < t_best) {
-                    t_best = h_obj.t;
-                    hit_normal = transform_normal_to_world(h_obj.normal, inst.world_to_object);
-                    // Per-instance material selection (clamped to available materials)
-                    let mat_count = arrayLength(&scene_spheres);
-                    if (mat_count > 0u) {
-                        let mid = min(inst.material_id, mat_count - 1u);
-                        material_idx = mid;
-                    } else {
-                        material_idx = 0u;
-                    }
+        for (var ii: u32 = 0u; ii < inst_count; ii = ii + 1u) {
+            let inst = instances[ii];
+            let r_obj = transform_ray_to_object(ray, inst.world_to_object);
+            let h_obj = bvh_intersect_mesh_desc(r_obj, inst.blas_index);
+            if (h_obj.hit && h_obj.t < t_best) {
+                t_best = h_obj.t;
+                hit_normal = transform_normal_to_world(h_obj.normal, inst.world_to_object);
+                // Per-instance material selection (clamped to available materials)
+                let mat_count = arrayLength(&scene_spheres);
+                if (mat_count > 0u) {
+                    let mid = min(inst.material_id, mat_count - 1u);
+                    material_idx = mid;
+                } else {
+                    material_idx = 0u;
                 }
             }
         }
         
         // Test hair segments (world-space cylinders)
         let hcount = arrayLength(&hair_segments);
-        if (hcount > 0u) {
-            for (var hi: u32 = 0u; hi < hcount; hi = hi + 1u) {
-                let seg = hair_segments[hi];
-                let axis = seg.p1 - seg.p0;
-                let r = max(0.0, 0.5 * (seg.r0 + seg.r1) * HAIR_RADIUS_SCALE);
-                var hseg = ray_cylinder_segment(ray, seg.p0, seg.p1, r);
-                if (hseg.hit && hseg.t < t_best) {
-                    t_best = hseg.t;
-                    hit_normal = hseg.normal;
-                    // Clamp material id
-                    let mat_count = arrayLength(&scene_spheres);
-                    if (mat_count > 0u) {
-                        material_idx = min(seg.material_id, mat_count - 1u);
-                    } else {
-                        material_idx = 0u;
-                    }
-                    is_hair = true;
-                    hair_tangent = normalize(axis);
+        for (var hi: u32 = 0u; hi < hcount; hi = hi + 1u) {
+            let seg = hair_segments[hi];
+            let axis = seg.p1 - seg.p0;
+            let r = max(0.0, 0.5 * (seg.r0 + seg.r1) * HAIR_RADIUS_SCALE);
+            var hseg = ray_cylinder_segment(ray, seg.p0, seg.p1, r);
+            if (hseg.hit && hseg.t < t_best) {
+                t_best = hseg.t;
+                hit_normal = hseg.normal;
+                // Clamp material id
+                let mat_count = arrayLength(&scene_spheres);
+                if (mat_count > 0u) {
+                    material_idx = min(seg.material_id, mat_count - 1u);
+                } else {
+                    material_idx = 0u;
                 }
+                is_hair = true;
+                hair_tangent = normalize(axis);
             }
         }
         

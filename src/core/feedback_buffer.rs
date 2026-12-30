@@ -150,7 +150,6 @@ impl FeedbackBuffer {
             .max(1)
             .min(FEEDBACK_MAX_SLOTS)
             .next_power_of_two()
-            .min(FEEDBACK_MAX_SLOTS)
     }
 
     /// Append capacity in slots, excluding the two header words.

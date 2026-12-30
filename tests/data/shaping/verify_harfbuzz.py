@@ -47,11 +47,11 @@ def main():
     for path in sorted(DATA.glob("*.json")):
         cases = json.loads(path.read_text(encoding="utf-8"))
         for case in cases:
-            for i, run in enumerate(case["runs"]):
+            for run in case["runs"]:
                 glyphs = shape_run(case, run)
-                assert [{k: glyph[k] for k in PROJECTION} for glyph in glyphs] == run["glyphs"], case["id"]
-                if "mark_positions" in case:
-                    assert glyphs == case["mark_positions"][i], case["id"]
+                if path.name != "hebrew.json":
+                    glyphs = [{k: glyph[k] for k in PROJECTION} for glyph in glyphs]
+                assert glyphs == run["glyphs"], case["id"]
         count += len(cases)
         print(path.name, len(cases))
     print(f"uharfbuzz {hb.__version__}, HarfBuzz {hb.version_string()}, {count} identities match")

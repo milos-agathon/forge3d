@@ -12,7 +12,7 @@ From the repository root, run `python tests/data/shaping/verify_harfbuzz.py`
 in an offline oracle environment with uharfbuzz 0.51.5. The script uses the
 stored run ranges, direction, script, language and expected face selection
 as inputs. It derives glyph IDs, clusters and positions with HarfBuzz.
-The Hebrew cases also pin both advance and offset axes.
+Each Hebrew glyph stores both advance and offset axes in its run.
 
 HarfBuzz fonts were scaled to `(64, 64)`, so `x_advance` and `x_offset` are the
 same deterministic 1/64-em integers returned by LITTERA. Buffers were populated
@@ -36,7 +36,7 @@ invariance is also locked separately.
 |---|---:|---|
 | `latin.json` | 36 | `a2903c92e2070ab860e36734deaa861384e508d389b77c8202d59b826ebd0ac1` |
 | `arabic.json` | 36 | `bca82a0213fd7e7bbc2ce08d926f2cee35e52d520f8eaffa6b49738f95e9f862` |
-| `hebrew.json` | 41 | `eff5403d28da27797afdb17943746e261699f16f10a43cbae1a1858d676ab7f8` |
+| `hebrew.json` | 41 | `41ea854fac1727beba218886ceb5133eb3a30414307197add6469cf118164d30` |
 | `devanagari.json` | 36 | `073c1407eeb13c9430f851c1e2dd54eb33cbcee8e09749deb55d092edcc31b7f` |
 | `cjk.json` | 36 | `09557fddc9f1daa4ef4ab32032ad52d8b81b34588abc05f82f4df3ea6f9d916a` |
 | `mixed.json` | 36 | `b2d762379d2ef77edcd7830a3b833983bbd9add27edc381123e9b8ca21467700` |

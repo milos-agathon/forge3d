@@ -85,7 +85,6 @@ def test_read_raster_schema_full_read_and_public_surface(tmp_path: Path):
         "warnings",
     }
     np.testing.assert_array_equal(result["array"], data)
-    assert result["array"].shape == (3, 2, 4)
     assert result["bands"] == (1, 2, 3)
     assert result["window"] is None
     assert result["window_transform"] is None
@@ -112,7 +111,6 @@ def test_read_raster_band_selection_is_one_based_and_ordered(tmp_path: Path):
     np.testing.assert_array_equal(all_bands["array"], data)
     np.testing.assert_array_equal(single["array"], data[[0]])
     np.testing.assert_array_equal(reordered["array"], data[[2, 0]])
-    assert single["array"].shape == (1, 2, 3)
     assert single["bands"] == (1,)
     assert reordered["bands"] == (3, 1)
     assert reordered["info"]["band_count"] == 2
@@ -201,8 +199,6 @@ def test_read_raster_masked_true_valid_nodata_and_nan(tmp_path: Path):
             dtype=bool,
         ),
     )
-    assert masked["mask"][0, 0, 0]
-    assert masked["mask"][1, 0, 0]
 
 
 def test_read_raster_masked_zero_nodata_and_empty_raster_warning(tmp_path: Path):

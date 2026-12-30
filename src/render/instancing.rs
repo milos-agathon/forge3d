@@ -1,4 +1,3 @@
-// src/render/instancing.rs
 // Minimal CPU instancing utility: duplicates a base mesh for each transform.
 // This serves as a portable fallback in environments where GPU instancing may not be available.
 #[cfg(feature = "extension-module")]
@@ -72,7 +71,6 @@ pub fn geometry_instance_mesh_py(
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 pub fn gpu_instancing_available_py() -> PyResult<bool> {
-    // Report availability based on the feature flag.
     Ok(cfg!(feature = "enable-gpu-instancing"))
 }
 
@@ -192,7 +190,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
         ));
     }
 
-    // Base mesh
     let base = crate::geometry::mesh_from_python(mesh)?;
     let vcount = base.positions.len();
     reject_if!(vcount == 0 || base.indices.is_empty() => PyValueError::new_err("base mesh is empty"));
@@ -211,7 +208,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
         "PBR meshes require finite positions, nonzero normals and valid indices",
     ));
     // Build PN vertices (default normal if missing)
-    #[cfg(feature = "enable-gpu-instancing")]
     use crate::render::mesh_instanced::VertexPN as Vpn;
     let vertices: Vec<Vpn> = crate::util::map_collect(0..vcount, |i| Vpn {
         position: base.positions[i],
@@ -220,13 +216,10 @@ pub fn geometry_instance_mesh_gpu_render_py(
     });
     let indices: Vec<u32> = base.indices.clone();
 
-    // GPU context
     let g = crate::core::gpu::try_ctx()?;
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let depth_format = Some(wgpu::TextureFormat::Depth32Float);
 
-    // Renderer
-    #[cfg(feature = "enable-gpu-instancing")]
     let mut renderer = crate::render::mesh_instanced::MeshInstancedRenderer::new(
         &g.device,
         color_format,
@@ -235,7 +228,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
     renderer
         .set_mesh(&g.device, &g.queue, &vertices, &indices).map_err(value_error)?;
 
-    // Camera
     let view = glam::Mat4::look_at_rh(
         glam::Vec3::new(3.0, 2.0, 3.0),
         glam::Vec3::ZERO,
@@ -317,7 +309,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
     renderer
         .upload_instances_from_rowmajor(&g.device, &g.queue, &rows).map_err(value_error)?;
 
-    // Offscreen targets
     let color =
         g.device.tracked_sampled_readback_target("instanced_color", [width, height], color_format)?;
     let color_view = color.default_view();
@@ -326,7 +317,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
     )?;
     let depth_view = depth.default_view();
 
-    // Encode render pass
     let mut encoder = crate::core::gpu_types::labeled_encoder(&g.device, "instanced_encoder");
     // CENSOR F-04: live per-pass timing for the certificate; falls back to a
     // 0.0 pass record when TIMESTAMP_QUERY is not granted.
@@ -345,7 +335,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
     }
     timing.end(&mut encoder, timing_scope, 1);
 
-    // Readback
     let row_bytes = (width * 4) as u32;
     let padded_bpr = crate::core::gpu::align_copy_bpr(row_bytes);
     let output_size = (padded_bpr * height) as u64;
@@ -382,7 +371,6 @@ pub fn geometry_instance_mesh_gpu_render_py(
     drop(data);
     readback.unmap();
 
-    // Return numpy array (H,W,4)
     let arr1 = PyArray1::<u8>::from_vec_bound(py, rgba);
     let out = arr1.reshape([height as usize, width as usize, 4])?;
     apply_if!(!timing.record_into_certificate() =>

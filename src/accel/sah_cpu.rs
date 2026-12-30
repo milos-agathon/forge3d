@@ -1,7 +1,4 @@
-// src/accel/sah_cpu.rs
 // CPU Surface Area Heuristic BVH builder as fallback for GPU LBVH construction.
-// This file exists to provide API-compatible CPU BVH building when GPU is unavailable or for small scenes.
-// RELEVANT FILES:src/accel/lbvh_gpu.rs,src/accel/types.rs,src/accel/mod.rs
 
 use crate::accel::types::{Aabb, BuildOptions, BuildStats, BvhHandle, BvhNode, Triangle};
 use crate::accel::{BuildRange, BvhBackend, CpuBvhData};
@@ -10,7 +7,6 @@ use std::time::Instant;
 
 /// CPU SAH-based BVH builder
 pub struct CpuSahBuilder {
-    // No persistent state needed for CPU builder
 }
 
 impl CpuSahBuilder {

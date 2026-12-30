@@ -32,7 +32,6 @@ impl Viewer {
 
         let view_mat = frame.view();
         let model_view = view_mat * self.anchored_object_model(frame);
-        self.log_snapshot_geometry_transform();
 
         let cam_pack = [mat4_to_array(model_view), mat4_to_array(proj)];
         self.queue
@@ -111,32 +110,6 @@ impl Viewer {
         }
     }
 
-    fn log_snapshot_geometry_transform(&self) {
-        if self.snapshot_request.is_some() {
-            let t = self.object_translation;
-            let s = self.object_scale;
-            let msg = format!(
-                "[D1-GEOM] frame={} transform_identity={} index_count={} trans=[{:.3},{:.3},{:.3}] scale=[{:.3},{:.3},{:.3}]\n",
-                self.frame_count,
-                self.object_transform_is_identity(),
-                self.geom_index_count,
-                t.x,
-                t.y,
-                t.z,
-                s.x,
-                s.y,
-                s.z
-            );
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("examples/out/d1_debug.log")
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    f.write_all(msg.as_bytes())
-                });
-        }
-    }
 
     pub(in crate::viewer::render::main_loop) fn ensure_geometry_bind_group_fallback(&mut self) {
         if let Err(e) = self.prepare_geometry_fallback_albedo(

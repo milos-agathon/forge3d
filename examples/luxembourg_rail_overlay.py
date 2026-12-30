@@ -99,9 +99,6 @@ try:
 except ImportError:
     Image = None
 
-# find_viewer_binary, send_ipc imported from forge3d.viewer_ipc
-# hex_to_rgba imported from forge3d.colors
-
 
 def generate_dem_mask(dem_path: Path, output_path: Path) -> bool:
     """Generate a transparency mask from the DEM nodata values.
@@ -117,7 +114,6 @@ def generate_dem_mask(dem_path: Path, output_path: Path) -> bool:
         with rasterio.open(dem_path) as src:
             mask = src.read_masks(1)  # 255=valid, 0=nodata
 
-            h, w = mask.shape
             ones = np.full_like(mask, 255)
             rgba = np.dstack((ones, ones, ones, mask))  # white + alpha
 
@@ -468,16 +464,6 @@ def load_gpkg_lines_sqlite(gpkg_path: Path, dem_path: Path, color: List[float], 
     except Exception as e:
         print(f"  Could not query gpkg_geometry_columns: {e}, using default 'geom'")
     
-    # Get terrain dimensions for scaling
-    terrain_width = 1000.0
-    terrain_depth = 1000.0
-    if HAS_RASTERIO and dem_path.exists():
-        try:
-            with rasterio.open(dem_path) as dem:
-                terrain_width, terrain_depth = _terrain_world_dimensions(dem.width, dem.height)
-        except:
-            pass
-            
     # Read geometries
     raw_lines = []
     
@@ -552,13 +538,15 @@ def load_gpkg_lines_sqlite(gpkg_path: Path, dem_path: Path, color: List[float], 
     data_min_y, data_max_y = min(all_y), max(all_y)
     print(f"  Native Bounds: X[{data_min_x:.1f}, {data_max_x:.1f}], Y[{data_min_y:.1f}, {data_max_y:.1f}]")
 
-    # Use DEM bounds for normalization (NOT data bounds) so rails align with terrain
+    # Align both the normalization bounds and world dimensions to the DEM.
+    terrain_width = terrain_depth = 1000.0
     norm_min_x, norm_max_x = data_min_x, data_max_x
     norm_min_y, norm_max_y = data_min_y, data_max_y
 
     if HAS_RASTERIO and dem_path.exists():
         try:
             with rasterio.open(dem_path) as dem:
+                terrain_width, terrain_depth = _terrain_world_dimensions(dem.width, dem.height)
                 dem_bounds = dem.bounds
                 # Use DEM bounds directly if they are in the same CRS as the data
                 # (native GPKG CRS, since we didn't reproject here)
@@ -1248,7 +1236,6 @@ def main() -> int:
         use_raw_dict = len(vertices) > 10000 or not HAS_VECTOR_API or VectorOverlayConfig is None
         
         if not use_raw_dict:
-            # Use the new Python API classes (demonstrates Option B API from plan)
             try:
                 vertex_objects = [
                     VectorVertex(x=v[0], y=v[1], z=v[2], r=v[3], g=v[4], b=v[5], a=v[6])

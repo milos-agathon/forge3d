@@ -154,7 +154,6 @@ impl RasterMaskPolarity {
     }
 }
 
-#[derive(Clone)]
 struct TargetGrid {
     info: RasterInfo,
     transform: AffineTransform,
@@ -162,7 +161,6 @@ struct TargetGrid {
     crs: CrsSpec,
 }
 
-#[derive(Clone)]
 struct VectorSource {
     features: Vec<Value>,
     crs: CrsSpec,

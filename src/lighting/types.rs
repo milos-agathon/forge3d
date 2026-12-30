@@ -1,8 +1,6 @@
-// src/lighting/types.rs
 // P0 lighting type definitions - coordinator module
 // Re-exports types from focused submodules
 
-// Re-export all types from submodules
 pub use crate::lighting::atmospherics::{
     AtmosphericsSettings, SkyModel, SkySettings, VolumetricPhase, VolumetricSettings,
 };

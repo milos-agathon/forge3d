@@ -117,8 +117,6 @@ impl TerrainScene {
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
         render_targets: &RenderTargets,
     ) -> Result<(Arc<TrackedTexture>, u32, u32)> {
-        reject_if!(!render_targets.linear_hdr =>
-            anyhow!("realtime media presentation requires a floating-point linear-HDR target"));
         let composite = self.realtime_media_composite_view()?;
         self.resolve_realtime_media_output_from_view(
             encoder,

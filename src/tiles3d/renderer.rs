@@ -288,10 +288,8 @@ impl BuildingRenderData {
                 extend_slices!(self.normals, for _ in 0..n_verts => &[0.0, 0.0, 1.0]);
             }
 
-            // Add indices (offset by vertex base)
             push_each! { self.indices, for &idx in &building.indices => idx + vertex_offset }
 
-            // Add instance
             self.instances.push(BuildingInstance {
                 vertex_offset,
                 index_offset,
@@ -341,7 +339,6 @@ impl Tiles3dRenderer {
     /// P4.4: Prepare building render data from BuildingGeom slice
     ///
     /// This batches multiple buildings into a single draw call-ready format.
-    /// Use with `get_building_render_data` to access the prepared data.
     pub fn prepare_buildings(&self, buildings: &[BuildingGeom]) -> BuildingRenderData {
         BuildingRenderData::from_buildings(buildings)
     }
@@ -361,7 +358,6 @@ impl Tiles3dRenderer {
             .iter()
             .filter(|b| {
                 return_if!(b.positions.len() < 3 => false);
-                // Use first vertex as building position
                 let [bx, by, bz] = [0, 1, 2].map(|i| b.positions[i]);
                 let dist_sq = (bx - camera_pos.x).powi(2)
                     + (by - camera_pos.y).powi(2)

@@ -36,7 +36,6 @@ impl Viewer {
             let lit_bg = self.device.bind_group("viewer.lit.bg.gi_baseline", &self.lit.layout, &[
                 binding::texture(0, &gi.gbuffer().normal_view),
                 binding::texture(1, &gi.gbuffer().material_view),
-                binding::texture(2, &gi.gbuffer().depth_view),
                 binding::texture(3, &self.lit.output.view),
                 binding::texture(4, env_view),
                 binding::sampler(5, env_samp),
@@ -68,7 +67,6 @@ impl Viewer {
             let split_bg = binding::group!(
                 self.device, "viewer.gi.baseline.split.bg", &self.gi_targets.gi_split_bgl;
                 texture 0 => &self.lit.output.view,
-                texture 1 => &gi.gbuffer().normal_view,
                 texture 2 => &gi.gbuffer().material_view,
                 texture 3 => &self.gi_targets.gi_diffuse.view,
                 texture 4 => &self.gi_targets.gi_specular.view,

@@ -1,5 +1,3 @@
-// src/viewer/terrain/vector_overlay.rs
-// Option B: Vector overlay geometry rendered as additional lit passes
 // Renders vector overlays (points/lines/polygons) as GPU geometry in world space,
 // optionally draped onto terrain heightfield, with proper lighting and shadowing.
 
@@ -215,7 +213,6 @@ pub struct VectorOverlayStack {
     layers: Vec<VectorOverlayGpu>,
     next_id: u32,
     enabled: bool,
-    dirty: bool,
 
     // Global settings
     global_opacity: f32,
@@ -369,10 +366,6 @@ pub struct RenderLayerParams {
     pub highlight_color: [f32; 4],
 }
 
-// ============================================================================
-// Shader source (Milestone 3)
-// ============================================================================
-
 /// WGSL shader for vector overlay rendering with lighting and shadows
 pub const VECTOR_OVERLAY_SHADER: &str = r#"
 // Vector Overlay Shader with Lighting, Shadow Integration, and Picking Highlight
@@ -425,24 +418,17 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let opacity = u.layer_params.x;
+fn lit_feature_color(in: VertexOutput) -> vec3<f32> {
     let sun_intensity = u.lighting.x;
     let ambient = u.lighting.y;
     let shadow_strength = u.lighting.z;
     
-    // Normalize normal
     let normal = normalize(in.normal);
     let sun_dir = normalize(u.sun_dir.xyz);
     
-    // Directional lighting (simple Lambertian)
     let ndotl = max(dot(normal, sun_dir), 0.0);
     let diffuse = ndotl * sun_intensity;
     
-    // Sample sun visibility for shadow (use world position to compute UV)
-    // UV is based on world XZ normalized to [0,1] (terrain goes from 0 to terrain_width)
-    // Clamp to [0,1] to ensure valid texture sampling even for vertices slightly outside bounds
     let uv = clamp(
         (in.world_pos.xz - u.render_origin_span.xy) / u.render_origin_span.zw,
         vec2<f32>(0.0),
@@ -453,19 +439,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Shadow factor: 1.0 = fully lit, 0.0 = fully shadowed
     let shadow = mix(1.0, sun_vis, shadow_strength);
     
-    // Combine lighting
     let light = ambient + diffuse * shadow;
     
-    // Apply lighting to color
     var lit_color = in.color.rgb * light;
     
-    // Apply highlight if this feature is selected
     if (u.selected_feature_id != 0u && in.feature_id == u.selected_feature_id) {
-        // Blend with highlight color
         lit_color = mix(lit_color, u.highlight_color.rgb, u.highlight_color.a);
     }
-    
-    return vec4<f32>(lit_color, in.color.a * opacity);
+    return lit_color;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(lit_feature_color(in), in.color.a * u.layer_params.x);
 }
 
 // P0.1/M1: OIT fragment shader for WBOIT accumulation
@@ -478,30 +464,7 @@ struct OitOutput {
 @fragment
 fn fs_main_oit(in: VertexOutput) -> OitOutput {
     let opacity = u.layer_params.x;
-    let sun_intensity = u.lighting.x;
-    let ambient = u.lighting.y;
-    let shadow_strength = u.lighting.z;
-    
-    let normal = normalize(in.normal);
-    let sun_dir = normalize(u.sun_dir.xyz);
-    let ndotl = max(dot(normal, sun_dir), 0.0);
-    let diffuse = ndotl * sun_intensity;
-    
-    let uv = clamp(
-        (in.world_pos.xz - u.render_origin_span.xy) / u.render_origin_span.zw,
-        vec2<f32>(0.0),
-        vec2<f32>(1.0),
-    );
-    let sun_vis = textureSampleLevel(sun_vis_tex, sun_vis_sampler, uv, 0.0).r;
-    let shadow = mix(1.0, sun_vis, shadow_strength);
-    let light = ambient + diffuse * shadow;
-    
-    var lit_color = in.color.rgb * light;
-    
-    if (u.selected_feature_id != 0u && in.feature_id == u.selected_feature_id) {
-        lit_color = mix(lit_color, u.highlight_color.rgb, u.highlight_color.a);
-    }
-    
+    let lit_color = lit_feature_color(in);
     let alpha = in.color.a * opacity;
     
     // WBOIT weight calculation based on depth and alpha
@@ -573,7 +536,3 @@ mod option2_precision_tests {
         assert_eq!(layer.vertices[0].position, layer.vertices[1].position);
     }
 }
-
-// ============================================================================
-// Pipeline and Rendering Implementation (Milestone 3)
-// ============================================================================

@@ -1,6 +1,4 @@
-// src/lighting/screen_space.rs
 // Screen-space effect settings (SSAO, SSGI, SSR)
-// Split from types.rs for single-responsibility
 
 use bytemuck::{Pod, Zeroable};
 

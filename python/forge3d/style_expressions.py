@@ -1,4 +1,3 @@
-# python/forge3d/style_expressions.py
 """Mapbox Style Spec expression evaluation.
 
 Supported expression families include ``interpolate``, ``step``, ``match``,
@@ -106,7 +105,6 @@ def _eval_interpolate(arr: list, ctx: EvalContext) -> Any:
     if not isinstance(input_val, (int, float)):
         return None
     
-    # Parse interpolation type
     is_exponential = False
     base = 1.0
     if isinstance(interp_type, list) and interp_type:
@@ -114,7 +112,6 @@ def _eval_interpolate(arr: list, ctx: EvalContext) -> Any:
             is_exponential = True
             base = float(interp_type[1])
     
-    # Parse stops
     stops = []
     for i in range(3, len(arr) - 1, 2):
         stop = arr[i]
@@ -175,7 +172,6 @@ def _eval_step(arr: list, ctx: EvalContext) -> Any:
     if not isinstance(input_val, (int, float)):
         return evaluate(default, ctx)
     
-    # Parse stops
     result = default
     for i in range(3, len(arr) - 1, 2):
         stop = arr[i]
@@ -421,7 +417,6 @@ _OPERATORS = {
     "zoom": lambda arr, ctx: ctx.zoom,
     "geometry-type": lambda arr, ctx: ctx.geometry_type,
     "literal": lambda arr, ctx: arr[1] if len(arr) > 1 else None,
-    # Property access
 }
 
 

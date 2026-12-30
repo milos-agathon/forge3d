@@ -18,8 +18,6 @@ ensure_repo_import()
 
 import forge3d.terrain_pbr_pom as _impl  # type: ignore[import]
 
-# P0.3/M2: Sun ephemeris - calculate realistic sun position from location and time
-
 # Re-export selected symbols for tests and external callers
 DEFAULT_DEM = _impl.DEFAULT_DEM
 DEFAULT_HDR = _impl.DEFAULT_HDR

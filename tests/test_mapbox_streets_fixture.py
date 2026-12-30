@@ -1,4 +1,3 @@
-# tests/test_mapbox_streets_fixture.py
 """Tests for Mapbox Streets v8 fixture parsing and application."""
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ def test_mapbox_streets_water_style(mapbox_streets):
     
     style = layer_to_vector_style(water_layer)
     
-    # Water should be blue (B channel > R and G)
     r, g, b, a = style.fill_color
     assert b > r, "Water should have more blue than red"
     assert b > 0.4, "Water should have significant blue component"

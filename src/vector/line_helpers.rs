@@ -1,4 +1,3 @@
-// src/vector/line_helpers.rs
 // Helper functions for line rendering calculations
 // RELEVANT FILES: shaders/line_aa.wgsl
 

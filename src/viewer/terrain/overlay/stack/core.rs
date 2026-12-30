@@ -88,7 +88,6 @@ impl OverlayStack {
         terrain_grid: Option<&RasterInfo>,
         extent: Option<[f32; 4]>,
         opacity: f32,
-        blend_mode: BlendMode,
         z_order: i32,
     ) -> anyhow::Result<Option<u32>> {
         use anyhow::ensure;
@@ -96,7 +95,6 @@ impl OverlayStack {
         return_if!(!CategoricalOverlaySpec::recognizes(path) => Ok(None));
         ensure!(self.categorical.is_none(), "the viewer supports one categorical overlay");
         ensure!(self.layers.is_empty(), "the viewer cannot stack image overlays with a categorical overlay");
-        ensure!(matches!(blend_mode, BlendMode::Normal), "categorical overlays use normal blending");
         ensure!((0.0..=1.0).contains(&opacity), "categorical overlay opacity must be in [0, 1]");
         let (spec, source) = CategoricalOverlaySpec::read(path)?;
         let grid = Self::geotiff_grid(&source, terrain_grid, extent)?;

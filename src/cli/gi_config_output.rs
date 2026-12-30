@@ -1,6 +1,4 @@
-// src/cli/gi_config_output.rs
 // GiCliConfig serialization methods (to_commands, to_cli_string)
-// Extracted from args.rs for maintainability (<300 lines)
 
 use super::gi_formatting::{format_bool_word, format_float};
 use super::gi_params::GiCliConfig;

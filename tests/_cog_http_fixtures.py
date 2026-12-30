@@ -313,20 +313,6 @@ def _tiled_uint16_fixture(path: Path, *, size: int = 1024, tile: int = 64) -> by
     return path.read_bytes()
 
 
-def _clear_cog_cache() -> None:
-    """Remove the shared remote-COG byte cache so a fetch is a deterministic miss.
-
-    read_cog caches full remote fetches under a per-URL key in the OS temp dir;
-    ephemeral test ports can be reused across a session, so cache-code assertions
-    must start from a known-empty cache.
-    """
-    import shutil
-    import tempfile
-
-    cache_dir = Path(tempfile.gettempdir()) / "forge3d" / "cog_cache"
-    shutil.rmtree(cache_dir, ignore_errors=True)
-
-
 def _codes(result) -> set[str]:
     return {warning["code"] for warning in result.get("warnings", [])}
 

@@ -9,7 +9,6 @@ impl GpuBvhBuilder {
         prim_count: u32,
     ) -> Result<()> {
         use crate::core::gpu_types::descriptor;
-        return_if!(prim_count == 0 => Ok(()));
         // Uniforms
         let uniforms = MortonUniforms {
             prim_count,

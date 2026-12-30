@@ -16,14 +16,12 @@ use numpy::PyArray2;
 use pyo3::prelude::*;
 use pyo3::Bound;
 
-// Re-export validation functions for internal use
 pub use validation::{
     validate_aspect, validate_camera_params, validate_clip_space, validate_far, validate_fovy,
     validate_near, validate_ortho_bottom_top, validate_ortho_left_right, validate_up_not_colinear,
     validate_vec3_finite,
 };
 
-// Re-export DOF functions
 pub use dof::{
     camera_aperture_to_f_stop, camera_circle_of_confusion, camera_depth_of_field_range,
     camera_dof_params, camera_f_stop_to_aperture, camera_hyperfocal_distance,
@@ -103,7 +101,6 @@ pub fn camera_perspective<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let clip_space = clip_space.as_deref().unwrap_or("wgpu");
 
-    // Validate inputs
     validate_fovy(fovy_deg)?;
     validate_aspect(aspect)?;
     validate_near(znear)?;
@@ -112,7 +109,6 @@ pub fn camera_perspective<'py>(
 
     let fovy_rad = fovy_deg.to_radians();
 
-    // Always start with GL projection
     let proj_gl = Mat4::perspective_rh_gl(fovy_rad, aspect, znear, zfar);
 
     let proj_matrix = match clip_space {
@@ -139,7 +135,6 @@ pub fn camera_orthographic<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let clip_space = clip_space.as_deref().unwrap_or("wgpu");
 
-    // Validate inputs
     validate_ortho_left_right(left, right)?;
     validate_ortho_bottom_top(bottom, top)?;
     validate_near(znear)?;

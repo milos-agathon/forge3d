@@ -16,6 +16,7 @@ pub(super) const AOV_ALL_BITS: u8 = AOV_ALBEDO_BIT | AOV_NORMAL_BIT | AOV_DEPTH_
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct AovPipelineKey {
+    pub(super) shader: super::pipeline_cache::ForwardShader,
     pub(super) sample_count: u32,
     pub(super) color_format: wgpu::TextureFormat,
     /// Selects the albedo, normal and depth attachments independently.
@@ -28,8 +29,9 @@ pub(super) struct AovPipelineKey {
 }
 
 pub(super) struct CachedAovPipeline {
-    key: AovPipelineKey,
-    pipeline: wgpu::RenderPipeline,
+    pub(super) key: AovPipelineKey,
+    pub(super) pipeline: wgpu::RenderPipeline,
+    pub(super) label: String,
 }
 
 pub(super) fn ordered_aov_main_passes(
@@ -354,7 +356,7 @@ pub(super) enum AovPass<'a> {
         history_view: Option<&'a wgpu::TextureView>,
         primary_depth_preinitialized: bool,
     },
-    Offline(&'a wgpu::RenderPipeline),
+    Offline(&'a CachedAovPipeline),
 }
 
 fn aov_color_attachment(target: &AovAttachmentTarget) -> wgpu::RenderPassColorAttachment<'_> {
@@ -411,7 +413,7 @@ impl TerrainScene {
             self.terrain_layouts(light_buffer.bind_group_layout()),
             key,
         )?;
-        *cache = Some(CachedAovPipeline { key, pipeline });
+        *cache = Some(pipeline);
         Ok(())
     }
 
@@ -516,7 +518,7 @@ impl TerrainScene {
 
         let offline = matches!(mode, AovPass::Offline(_));
         let cached_pipeline;
-        let (pipeline, history_view, primary_depth_preinitialized) = match mode {
+        let (cached, history_view, primary_depth_preinitialized) = match mode {
             AovPass::Capture {
                 history_view,
                 primary_depth_preinitialized,
@@ -525,12 +527,13 @@ impl TerrainScene {
                 let cached = cached_pipeline
                     .as_ref()
                     .or_failure("terrain AOV pipeline not initialized")?;
-                (&cached.pipeline, history_view, primary_depth_preinitialized)
+                (cached, history_view, primary_depth_preinitialized)
             }
             // The offline background may come from an AETHER color copy.
             // That copy leaves depth untouched, so the terrain draw clears it.
             AovPass::Offline(pipeline) => (pipeline, None, false),
         };
+        let pipeline = &cached.pipeline;
         let history_bind_group = history_view.map(|view| {
             self.device.bind_group(
                 "terrain.categorical_history",
@@ -591,10 +594,7 @@ impl TerrainScene {
                 )),
             );
 
-            Self::record_terrain_pipeline_use(
-                self.device.features(),
-                AOV_SHADER_LABELS[usize::from(history_view.is_some())],
-            );
+            Self::record_terrain_pipeline_use(self.device.features(), &cached.label);
             pass.set_pipeline(pipeline);
             bindings.bind(&mut pass, light_bind_group);
             apply_if!(let Some(group) = &history_bind_group => pass.set_bind_group(7, group, &[]));
@@ -789,7 +789,8 @@ impl TerrainScene {
         let (certificate_capture, _allocation_scope) =
             self.begin_certificate_capture("terrain.render_internal_with_aov");
         let decoded = params.decoded();
-        let shadows_enabled = self.ensure_shadow_atlas(&decoded.shadow)?.is_some();
+        let shadow_technique = self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadows_enabled = shadow_technique.is_some();
         let media_graph = self.realtime_media_graph_config(params.size_px)?;
         let media_enabled = media_graph.enabled;
         reject_if!(acceptance_no_medium_presentation && media_enabled =>
@@ -863,12 +864,7 @@ impl TerrainScene {
             )?;
         }
 
-        let uniforms = self.build_uniforms(
-            params,
-            decoded,
-            height_inputs.width as f32,
-            height_inputs.height as f32,
-        )?;
+        let uniforms = self.build_uniforms(params, decoded)?;
         super::runtime_contract::record_observation(
             "terrain.render_internal_with_aov",
             &uniforms,
@@ -918,8 +914,12 @@ impl TerrainScene {
         )));
 
         let needs_clipmap = is_clipmap_camera_mode(&params.camera_mode);
-        self.ensure_pipeline_sample_count(effective_msaa, needs_clipmap, render_format)?;
+        let shader = self.forward_shader_for_draw(
+            params, shadow_technique, &height_inputs.heightmap_texture, &materials.overlay_binding.uniform,
+        );
+        self.ensure_forward_pipeline(effective_msaa, needs_clipmap, render_format, shader)?;
         self.ensure_aov_pipeline(AovPipelineKey {
+            shader,
             sample_count: effective_msaa,
             color_format: render_format,
             output_mask: aov_output_mask,
@@ -1003,7 +1003,7 @@ impl TerrainScene {
             } else {
                 None
             };
-            let setup = self.prepare_shadow_setup(
+            let setup = self.prepare_shadow_setup_with_mode(
                 &mut encoder,
                 params,
                 decoded,
@@ -1011,6 +1011,7 @@ impl TerrainScene {
                 &height_curve_view,
                 height_inputs.width,
                 height_inputs.height,
+                crate::terrain::renderer::shadows::ShadowFrame::Independent,
             )?;
             ts_end(&mut timing, &mut encoder, shadow_scope, 0);
             Ok::<_, anyhow::Error>(setup)

@@ -1343,7 +1343,6 @@ mod tests {
             total_width: 20.0,
             success: true,
         };
-        let original = layout.glyphs.clone();
         let view_proj = glam::Mat4::from_scale(glam::Vec3::new(0.5, 0.25, 1.0));
         let projected =
             super::super::curved::project_curved_glyphs(&layout, view_proj, 200.0, 100.0);
@@ -1375,8 +1374,6 @@ mod tests {
         assert_eq!(candidate.position, expected.position);
         assert_ne!(candidate.position, [0.0, 0.1]);
         assert_ne!(projected[0].rotation, layout.glyphs[0].rotation);
-        assert_eq!(layout.glyphs[0].rotation, original[0].rotation);
-        assert_eq!(layout.glyphs[1].path_offset, original[1].path_offset);
     }
 
     #[test]

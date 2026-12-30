@@ -21,7 +21,6 @@ pub fn camera_dof_params(
     auto_focus: Option<bool>,
     auto_focus_speed: Option<f32>,
 ) -> PyResult<(f32, f32, f32, bool, f32)> {
-    // Validate DOF parameters
     validate_aperture(aperture)?;
     validate_focus_distance(focus_distance)?;
     validate_focal_length(focal_length)?;

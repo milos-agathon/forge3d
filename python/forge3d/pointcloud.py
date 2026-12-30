@@ -517,7 +517,6 @@ class PointCloudRenderer:
         self.viewport_height = viewport_height
         self.fov_y = fov_y
         self.max_depth = max_depth
-        self._cache: Dict[str, PointData] = {}
 
     def set_point_budget(self, budget: int):
         self.point_budget = budget

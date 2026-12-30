@@ -1,4 +1,3 @@
-// src/core/reflections_math.rs
 // Mathematical utilities for planar reflections (B5)
 // RELEVANT FILES: shaders/planar_reflections.wgsl
 

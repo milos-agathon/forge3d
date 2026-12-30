@@ -1,4 +1,3 @@
-# tests/test_tonemap_lut.py
 # M6: Test suite for Tonemap Enhancements (LUT + White Balance)
 # Verifies tonemap operator selection, 3D LUT support, and white balance
 #

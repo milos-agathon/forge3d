@@ -2,13 +2,10 @@ use crate::core::{error::runtime_context, gpu_types::labeled_encoder};
 use crate::core::screen_space_effects::ScreenSpaceEffect as SSE;
 use super::super::*;
 
-// P5: Screen-space GI Python bindings
 #[pyclass(module = "forge3d._forge3d", name = "ScreenSpaceGI")]
 pub struct PyScreenSpaceGI {
     gpu_generation: Arc<crate::core::gpu::GpuGeneration>,
     manager: crate::core::screen_space_effects::ScreenSpaceEffectsManager,
-    width: u32,
-    height: u32,
 }
 
 impl PyScreenSpaceGI {
@@ -33,8 +30,6 @@ impl PyScreenSpaceGI {
         Ok(Self {
             gpu_generation: g,
             manager,
-            width,
-            height,
         })
     }
 
@@ -71,7 +66,6 @@ impl PyScreenSpaceGI {
         self.manager
             .gbuffer_mut()
             .resize(g.device.as_ref(), width, height).map_err(runtime_context("resize failed"))?;
-        assign_fields!(self; locals => width, height);
         Ok(())
     }
 

@@ -100,8 +100,6 @@ except ImportError:
     def sun_position_utc(*args, **kwargs): raise NotImplementedError("Sun ephemeris requires native build (maturin develop --release)")
     class SunPosition: pass
 
-# P3: CRS reprojection utilities
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(

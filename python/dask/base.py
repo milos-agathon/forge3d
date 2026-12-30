@@ -1,4 +1,3 @@
-# python/dask/base.py
 # Minimal dask.base stub for optional xarray compatibility.
 # RELEVANT FILES:python/dask/__init__.py,examples/belgium_bivariate_climate_map.py,tests/test_dask_stub.py
 

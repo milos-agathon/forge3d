@@ -12,12 +12,10 @@
 // samples use INVALID_Q and therefore never contaminate predictor neighbors.
 
 const DESC_STRIDE: u32 = 40u;
-const TABLE_STRIDE: u32 = 4608u;
 const SCALE_MASK: u32 = 4095u;
 const SCALE_BITS: u32 = 12u;
 const RANS_L: u32 = 8388608u;
 const RAW_TOKEN: u32 = 4294967294u;
-const NAN_TOKEN: u32 = 4294967295u;
 const INVALID_Q: i32 = -2147483647i - 1i;
 const MAX_PAGE_DIAGONALS: u32 = 127u;
 
@@ -87,10 +85,6 @@ fn word_at(byte_offset: u32) -> u32 {
         (byte_scratch[start + 1u] << 8u) |
         (byte_scratch[start + 2u] << 16u) |
         (byte_scratch[start + 3u] << 24u);
-}
-
-fn is_nan_bits(bits: u32) -> bool {
-    return (bits & 2139095040u) == 2139095040u && (bits & 8388607u) != 0u;
 }
 
 fn is_finite_bits(bits: u32) -> bool {
@@ -281,6 +275,23 @@ fn lorenzo_prediction(index: u32, width: u32) -> i32 {
     return 0i;
 }
 
+fn reconstruct_independent(page: u32, lid: u32, count: u32, width: u32, predictor: u32) {
+    for (var index = lid; index < count; index = index + 64u) {
+        let encoded_residual = work_q[index];
+        if (encoded_residual != INVALID_Q) {
+            let residual = mul_checked(encoded_residual, desc(page, 34u), page);
+            var predicted = 0i;
+            if (predictor == 1u) {
+                let x = i32(index % width);
+                let y = i32(index / width);
+                predicted = bitcast<i32>(desc(page, 12u)) * x +
+                    bitcast<i32>(desc(page, 13u)) * y + bitcast<i32>(desc(page, 14u));
+            }
+            work_q[index] = add_checked(predicted, residual, page);
+        }
+    }
+}
+
 fn reconstruct_base(page: u32, lid: u32, enabled: bool) {
     let width = desc(page, 0u);
     let height = desc(page, 1u);
@@ -308,20 +319,7 @@ fn reconstruct_base(page: u32, lid: u32, enabled: bool) {
         workgroupBarrier();
     }
     if (enabled && predictor != 0u) {
-        for (var index = lid; index < count; index = index + 64u) {
-            let encoded_residual = work_q[index];
-            if (encoded_residual != INVALID_Q) {
-                let residual = mul_checked(encoded_residual, desc(page, 34u), page);
-                var predicted = 0i;
-                if (predictor == 1u) {
-                    let x = i32(index % width);
-                    let y = i32(index / width);
-                    predicted = bitcast<i32>(desc(page, 12u)) * x +
-                        bitcast<i32>(desc(page, 13u)) * y + bitcast<i32>(desc(page, 14u));
-                }
-                work_q[index] = add_checked(predicted, residual, page);
-            }
-        }
+        reconstruct_independent(page, lid, count, width, predictor);
     }
     workgroupBarrier();
     let base_q_offset = desc(page, 33u);
@@ -378,20 +376,7 @@ fn reconstruct_base_fast(page: u32, lid: u32) {
         }
     }
     if (predictor != 0u) {
-        for (var index = lid; index < count; index = index + 64u) {
-            let encoded_residual = work_q[index];
-            if (encoded_residual != INVALID_Q) {
-                let residual = mul_checked(encoded_residual, desc(page, 34u), page);
-                var predicted = 0i;
-                if (predictor == 1u) {
-                    let x = i32(index % width);
-                    let y = i32(index / width);
-                    predicted = bitcast<i32>(desc(page, 12u)) * x +
-                        bitcast<i32>(desc(page, 13u)) * y + bitcast<i32>(desc(page, 14u));
-                }
-                work_q[index] = add_checked(predicted, residual, page);
-            }
-        }
+        reconstruct_independent(page, lid, count, width, predictor);
     }
     workgroupBarrier();
 

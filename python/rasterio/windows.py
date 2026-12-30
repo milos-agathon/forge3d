@@ -1,8 +1,3 @@
-# python/rasterio/windows.py
-# Minimal windows stub providing Window and transform for tests and demos.
-# Exists to satisfy imports in adapters without real rasterio.
-# RELEVANT FILES:python/forge3d/adapters/rasterio_tiles.py,python/forge3d/adapters/reproject.py
-
 """
 Stub window utilities.
 """

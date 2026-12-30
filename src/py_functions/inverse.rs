@@ -1,4 +1,3 @@
-// src/py_functions/inverse.rs
 // DIFFERENTIA Python seam: `inverse_solve` runs the GPU reverse-mode solve
 // (per-texel albedo + sun direction/intensity + turbidity) and
 // `inverse_render_primal` renders the differentiable primal at explicit

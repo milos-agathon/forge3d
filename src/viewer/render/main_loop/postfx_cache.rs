@@ -174,7 +174,6 @@ impl Viewer {
             &[
                 binding::texture(0, &gi.gbuffer().normal_view),
                 binding::texture(1, &gi.gbuffer().material_view),
-                binding::texture(2, &gi.gbuffer().depth_view),
                 binding::texture(3, &self.lit.output.view),
                 binding::texture(4, env_view),
                 binding::sampler(5, env_sampler),

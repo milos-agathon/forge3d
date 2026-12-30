@@ -1,5 +1,4 @@
 // SSAO - Screen-Space Ambient Occlusion (P5.1)
-// Hemisphere sampling with bilateral blur and optional temporal accumulation
 
 struct SsaoSettings {
     radius: f32,
@@ -215,66 +214,6 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     
     textureStore(output_ao, pixel, vec4<f32>(ao));
-}
-
-// ============================================================================
-// Bilateral blur (depth + normal aware)
-// ============================================================================
-
-@group(0) @binding(0) var input_ao: texture_2d<f32>;
-@group(0) @binding(1) var depth_tex: texture_2d<f32>;
-@group(0) @binding(2) var output_blurred: texture_storage_2d<r32float, write>;
-@group(0) @binding(3) var<uniform> blur_settings: SsaoSettings;
-
-fn bilateral_weight(center_depth: f32, sample_depth: f32) -> f32 {
-    let depth_diff = abs(center_depth - sample_depth);
-    // More aggressive depth sigma to ensure blur reduces noise effectively
-    let depth_sigma = 0.01;
-    return exp(-depth_diff * depth_diff / (2.0 * depth_sigma * depth_sigma));
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn cs_ssao_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pixel = gid.xy;
-    let dims = textureDimensions(input_ao);
-    
-    if (pixel.x >= dims.x || pixel.y >= dims.y) {
-        return;
-    }
-    
-    let center_depth = textureLoad(depth_tex, pixel, 0).r;
-    let center_ao = textureLoad(input_ao, pixel, 0).r;
-    
-    var ao_sum = center_ao;
-    var weight_sum = 1.0;
-    
-    // Larger blur radius to ensure noise reduction meets acceptance criteria
-    let radius = 3i;
-    
-    for (var dy = -radius; dy <= radius; dy++) {
-        for (var dx = -radius; dx <= radius; dx++) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            
-            let sample_pixel = vec2<i32>(pixel) + vec2<i32>(dx, dy);
-            if (sample_pixel.x < 0 || sample_pixel.x >= i32(dims.x) ||
-                sample_pixel.y < 0 || sample_pixel.y >= i32(dims.y)) {
-                continue;
-            }
-            
-            let sample_depth = textureLoad(depth_tex, vec2<u32>(sample_pixel), 0).r;
-            let sample_ao = textureLoad(input_ao, vec2<u32>(sample_pixel), 0).r;
-            
-            let weight = bilateral_weight(center_depth, sample_depth);
-            
-            ao_sum += sample_ao * weight;
-            weight_sum += weight;
-        }
-    }
-    
-    let blurred_ao = ao_sum / weight_sum;
-    textureStore(output_blurred, pixel, vec4<f32>(blurred_ao));
 }
 
 // ============================================================================

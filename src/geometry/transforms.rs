@@ -86,7 +86,6 @@ pub fn compose_trs<'py>(
     let t = Vec3::new(translation.0, translation.1, translation.2);
     let s = Vec3::new(scale.0, scale.1, scale.2);
 
-    // Create rotation quaternion from Euler angles (in degrees)
     let rx = Quat::from_rotation_x(rotation_degrees.0.to_radians());
     let ry = Quat::from_rotation_y(rotation_degrees.1.to_radians());
     let rz = Quat::from_rotation_z(rotation_degrees.2.to_radians());
@@ -94,7 +93,6 @@ pub fn compose_trs<'py>(
     // Apply rotations in Z * Y * X order (standard Euler order)
     let rotation = rz * ry * rx;
 
-    // Compose T * R * S matrix
     let matrix = Mat4::from_scale_rotation_translation(s, rotation, t);
     mat4_to_numpy(py, matrix)
 }
@@ -116,13 +114,11 @@ pub fn look_at_transform<'py>(
     // Compute forward direction (object looks towards target)
     let forward = (tgt - pos).normalize();
 
-    // Compute right direction
     let right = forward.cross(up_vec).normalize();
 
     // Recompute up to ensure orthogonality
     let corrected_up = right.cross(forward);
 
-    // Create rotation matrix from basis vectors
     // Note: This creates an object-to-world transform (opposite of camera look-at)
     let rotation = Mat4::from_cols(
         right.extend(0.0),
@@ -145,11 +141,9 @@ pub fn multiply_matrices<'py>(
     left: &pyo3::types::PyAny,
     right: &pyo3::types::PyAny,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    // Convert input arrays to glam matrices
     let left_mat = numpy_to_mat4(left)?;
     let right_mat = numpy_to_mat4(right)?;
 
-    // Multiply matrices
     let result = left_mat * right_mat;
 
     mat4_to_numpy(py, result)
@@ -168,10 +162,8 @@ pub fn invert_matrix<'py>(py: Python<'py>, matrix: &PyAny) -> PyResult<Bound<'py
 /// This is the inverse transpose of the upper-left 3x3 submatrix
 /// Used for transforming normals when the model matrix has non-uniform scaling
 pub fn normal_matrix3x3(model_matrix: Mat4) -> glam::Mat3 {
-    // Extract the upper-left 3x3 rotation/scale part
     let mat3 = glam::Mat3::from_mat4(model_matrix);
 
-    // Compute inverse transpose for proper normal transformation
     mat3.inverse().transpose()
 }
 
@@ -196,17 +188,14 @@ pub fn compute_normal_matrix<'py>(
 fn numpy_to_mat4(array: &pyo3::types::PyAny) -> PyResult<Mat4> {
     use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 
-    // Try to convert to readonly array
     let array_f32: PyReadonlyArray2<f32> = array.extract()?;
 
-    // Check shape
     reject_if!(array_f32.shape() != [4, 4] =>
         pyo3::exceptions::PyRuntimeError::new_err(format!(
             "Expected (4,4) matrix, got shape {:?}",
             array_f32.shape()
         )));
 
-    // Check contiguity
     reject_if!(!array_f32.is_contiguous() =>
         pyo3::exceptions::PyRuntimeError::new_err("Matrix must be C-contiguous"));
 
@@ -214,7 +203,6 @@ fn numpy_to_mat4(array: &pyo3::types::PyAny) -> PyResult<Mat4> {
     let data = array_f32.as_slice()?;
     let mut cols_array = [0.0f32; 16];
 
-    // Convert from row-major to column-major
     for (row, col) in crate::util::grid_indices(0..4, 0..4) {
         cols_array[col * 4 + row] = data[row * 4 + col];
     }

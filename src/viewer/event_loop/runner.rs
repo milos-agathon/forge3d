@@ -1,7 +1,3 @@
-// src/viewer/event_loop/runner.rs
-// Event loop runner functions for the interactive viewer
-// Extracted from mod.rs as part of the viewer refactoring
-
 use crate::core::error::{OrError as _, string_context};
 use std::{io, sync::{mpsc, Arc, Mutex}, time::{Duration, Instant}};
 
@@ -301,7 +297,6 @@ fn run_window<T: 'static>(
             }
             Event::AboutToWait => {
                 // Poll global IPC queue for commands
-                let mut has_pending_snapshot = false;
                 if let Some(viewer) = viewer_opt.as_mut().filter(|_| ipc_port.is_some()) {
                     if let Ok(mut q) = get_ipc_queue().lock() {
                         let mut queued: Vec<QueuedIpcCommand> = q.drain(..).collect();
@@ -331,14 +326,11 @@ fn run_window<T: 'static>(
                             }
                         }
                     }
-                    has_pending_snapshot = viewer.snapshot_request.is_some();
                 }
                 let can_render = viewer_opt
                     .as_ref()
                     .is_some_and(|viewer| viewer.window_can_render());
                 apply_if!(can_render => window.request_redraw());
-                // If snapshot is pending, keep requesting redraws until it's captured
-                apply_if!(has_pending_snapshot && can_render => window.request_redraw())
             }
             Event::UserEvent(event) => {
                 let_or!(Some(cmd) = user_command(event) => return);

@@ -291,8 +291,6 @@ def point_batches(recipe):
         edl,strength,radius=ms._edl_settings(metadata)
         batches.append({'points':np.ascontiguousarray(values,dtype=np.float32).reshape(-1,8),
                         'edl':edl,'edl_strength':strength,'edl_radius_px':radius})
-    if not batches:
-        return []
     edl={(batch['edl'],batch['edl_strength'],batch['edl_radius_px']) for batch in batches}
     if len(edl)!=1:
         raise ms.MapSceneNativeUnavailable([diagnostic_block(layer='point_clouds',

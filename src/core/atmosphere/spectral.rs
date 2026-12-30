@@ -119,7 +119,6 @@ mod tests {
     #[test]
     fn flat_spectrum_is_neutral() {
         let rgb = spectral_to_linear_rgb(&[1.0; NUM_WAVELENGTHS]);
-        assert!(rgb.iter().all(|v| v.is_finite()));
         assert!((rgb[0] - 1.0).abs() < 1.0e-5);
         assert!((rgb[0] - rgb[1]).abs() < 1.0e-5);
         assert!((rgb[1] - rgb[2]).abs() < 1.0e-5);

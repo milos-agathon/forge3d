@@ -21,7 +21,6 @@ settings_with_defaults! {
         // Z-bias to prevent z-fighting
         pub z_bias: f32 = 0.0001, // Small bias to prevent z-fighting
 
-        // Grid parameters
 
         // Grid settings - metric-style grid
         // Spacing between major grid lines
@@ -33,7 +32,6 @@ settings_with_defaults! {
         // Width of minor grid lines
         pub minor_width: f32 = 1.0, // Thin minor lines
 
-        // Colors
 
         // Colors - neutral grid
         // Base ground color (RGB)
@@ -46,7 +44,6 @@ settings_with_defaults! {
         pub minor_grid_color: Vec3 = Vec3::new(0.4, 0.4, 0.4), // Medium gray minor lines
         pub minor_grid_alpha: f32 = 0.4,  // Minor grid line alpha
 
-        // Fading
 
         // Fading to prevent grid noise at distance
         // Distance at which ground plane starts fading
@@ -125,20 +122,15 @@ impl GroundPlaneUniforms {
     }
 
     fn from_params(p: &GroundPlaneParams, view_proj: [[f32; 4]; 4], grid_enabled: f32) -> Self {
-        // Update world transform
         let world = Mat4::from_translation(Vec3::new(0.0, p.height, 0.0));
         Self {
             view_proj,
             world_transform: world.to_cols_array_2d(),
-            // Update plane parameters
             plane_params: [p.size, p.height, grid_enabled, p.z_bias],
-            // Update grid parameters
             grid_params: [p.major_spacing, p.minor_spacing, p.major_width, p.minor_width],
-            // Update color parameters
             color_params: p.albedo.extend(p.alpha).to_array(),
             grid_color_params: p.major_grid_color.extend(p.major_grid_alpha).to_array(),
             minor_grid_color_params: p.minor_grid_color.extend(p.minor_grid_alpha).to_array(),
-            // Update fade parameters
             fade_params: [p.fade_distance, p.fade_power, p.grid_fade_distance, p.grid_fade_power],
         }
     }

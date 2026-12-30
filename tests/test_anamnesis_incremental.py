@@ -285,7 +285,6 @@ def test_full_store_preserves_unread_frames_during_larger_label_edit(tmp_path, v
     # seeded stores differ in size even for the same recipe.
     budget = _Store._tree_bytes(cache)
     assert (cache / "last_manifest.json").exists()
-    assert _Store._tree_bytes(cache) == budget
     result = render_sequence(modified, frames=frames, cache=cache, max_bytes=budget, reference_only=True)
     fresh = render_sequence(modified, frames=frames, cache=None, reference_only=True)
     assert result.frame_blobs == fresh.frame_blobs
@@ -672,7 +671,6 @@ def test_resident_manifest_uses_inventory_and_excludes_protected_evictions(tmp_p
 
 @pytest.mark.parametrize("damage", ["removed", "prefetch_removed", "corrupt"])
 def test_resident_manifest_drops_missing_and_quarantined_entries(tmp_path, damage):
-    import shutil
     from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
 
     store = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)

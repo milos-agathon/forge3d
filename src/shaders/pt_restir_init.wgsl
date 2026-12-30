@@ -1,4 +1,3 @@
-// src/shaders/pt_restir_init.wgsl
 // ReSTIR DI: Initial reservoir population (MVP stub)
 // Writes a minimal reservoir per pixel by sampling a light via alias table.
 
@@ -30,15 +29,7 @@ struct AreaLight {
     importance: f32,
 }
 
-struct DirectionalLight {
-    direction: vec3<f32>,
-    intensity: f32,
-    color: vec3<f32>,
-    importance: f32,
-}
-
 @group(1) @binding(4) var<storage, read> area_lights: array<AreaLight>;
-@group(1) @binding(5) var<storage, read> directional_lights: array<DirectionalLight>;
 @group(1) @binding(10) var<storage, read_write> restir_gbuffer: array<vec4<f32>>;      // normal.xyz, roughness
 @group(1) @binding(11) var<storage, read_write> restir_gbuffer_pos: array<vec4<f32>>;  // world pos.xyz, 1
 
@@ -82,7 +73,6 @@ fn xorshift32(state: ptr<function, u32>) -> f32 {
 
 fn alias_sample(u: f32) -> u32 {
     let n = arrayLength(&alias_entries);
-    if (n == 0u) { return 0u; }
     let s = u * f32(n);
     let bin = u32(clamp(floor(s), 0.0, f32(n - 1u)));
     let frac = s - floor(s);

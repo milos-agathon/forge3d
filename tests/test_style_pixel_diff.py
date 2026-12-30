@@ -1,4 +1,3 @@
-# tests/test_style_pixel_diff.py
 """Tests for style integration with color-diff verification."""
 
 from __future__ import annotations

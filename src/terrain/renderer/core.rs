@@ -46,7 +46,7 @@ pub struct TerrainScene {
     pub(super) _atmosphere_scattering_fallback_texture: TrackedTexture,
     pub(super) atmosphere_scattering_fallback_view: wgpu::TextureView,
     pub(super) _height_curve_identity_texture: TrackedTexture,
-    pub(super) height_curve_identity_view: wgpu::TextureView,
+    pub(super) height_curve_identity_view: Arc<wgpu::TextureView>,
     pub(super) _water_mask_fallback_texture: TrackedTexture,
     pub(super) water_mask_fallback_view: wgpu::TextureView,
     pub(super) ao_debug_view: Option<wgpu::TextureView>,
@@ -114,7 +114,6 @@ pub struct TerrainScene {
     pub(super) reflection_probe_grid_uniform_buffer: TrackedBuffer,
     pub(super) reflection_probe_sampler: wgpu::Sampler,
     pub(super) reflection_probe_fallback_texture: TrackedTexture,
-    pub(super) _reflection_probe_fallback_view: wgpu::TextureView,
     pub(super) reflection_probe_texture: Option<TrackedTexture>,
     pub(super) reflection_probe_view: wgpu::TextureView,
     pub(super) reflection_probe_grid_uniform_alloc_bytes: u64,
@@ -147,7 +146,6 @@ pub struct TerrainScene {
     pub(super) orbis_earth_textured: bool,
     #[cfg(feature = "enable-globe")]
     pub(super) orbis_globe_background_pipeline: Mutex<Option<(u32, wgpu::RenderPipeline)>>,
-    pub(super) _dof_renderer: Mutex<Option<crate::core::dof::DofRenderer>>,
     pub(super) offline_state: Mutex<Option<OfflineAccumulationState>>,
     #[cfg(feature = "enable-gpu-instancing")]
     pub(super) scatter_renderer: crate::render::mesh_instanced::MeshInstancedRenderer,
@@ -248,8 +246,8 @@ pub(super) struct OfflineAccumulationState {
     /// The HDR the IBL was built from and its rotation, for the HDRI sky.
     pub(super) sky_environment_image: Option<std::sync::Arc<crate::formats::hdr::HdrImage>>,
     pub(super) sky_environment_rotation_rad: f32,
-    pub(super) height_curve_lut_uploaded: Option<(TrackedTexture, wgpu::TextureView)>,
-    pub(super) hdr_aov_pipeline: wgpu::RenderPipeline,
+    pub(super) height_curve_lut_uploaded: Option<(TrackedTexture, Arc<wgpu::TextureView>)>,
+    pub(super) hdr_aov_pipeline: super::aov::CachedAovPipeline,
     pub(super) hdr_background_blit_pipeline: wgpu::RenderPipeline,
     pub(super) render_targets: super::draw::RenderTargets,
     pub(super) aov_targets: super::aov::TerrainAovTargets,
@@ -269,7 +267,6 @@ pub(super) struct OfflineAccumulationState {
     pub(super) internal_width: u32,
     pub(super) internal_height: u32,
     pub(super) needs_scaling: bool,
-    pub(super) prev_tile_means: Vec<f32>,
     pub(super) prev_tile_mean_history: Vec<Vec<f32>>,
     pub(super) prev_tile_size: u32,
 }
@@ -337,13 +334,7 @@ pub(super) const TERRAIN_DEFAULT_CASCADE_SPLITS: [f32; 4] = [50.0, 200.0, 800.0,
 pub(super) const MATERIAL_LAYER_CAPACITY: usize = 4;
 pub(super) const TERRAIN_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-pub(super) fn terrain_camera_mode_tag(camera_mode: &str) -> &str {
-    camera_mode.split(':').next().unwrap_or(camera_mode).trim()
-}
-
-pub(super) fn is_mesh_camera_mode(camera_mode: &str) -> bool {
-    terrain_camera_mode_tag(camera_mode).eq_ignore_ascii_case("mesh")
-}
+pub(super) use crate::terrain::camera_mode::{is_mesh_camera_mode, terrain_camera_mode_tag};
 
 pub(super) fn is_dem_mesh_camera_mode(camera_mode: &str) -> bool {
     is_mesh_camera_mode(camera_mode)

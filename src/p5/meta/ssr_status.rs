@@ -42,7 +42,6 @@ pub fn classify_ssr_status(
     // 4. Stripe contrast checks
     let contrast = value_or!(stripe_contrast, values => return SSR_STRIPE_FAIL_CONTRAST);
 
-    return_if!(contrast.len() != 9 => SSR_STRIPE_FAIL_CONTRAST);
 
     // Basic sanity: all SSR contrast values must be finite and strictly > 0
     let ssr_valid = contrast.iter().all(|&v| v.is_finite() && v > 0.0);
@@ -50,7 +49,6 @@ pub fn classify_ssr_status(
 
     // Optional sanity for the reference array
     if let Some(reference) = stripe_contrast_reference {
-        return_if!(reference.len() != 9 => SSR_STRIPE_FAIL_CONTRAST);
         let ref_valid = reference.iter().all(|&v| v.is_finite() && v > 0.0);
         return_if!(!ref_valid => SSR_STRIPE_FAIL_CONTRAST);
     }

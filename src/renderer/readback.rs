@@ -1,7 +1,5 @@
-// src/renderer/readback.rs
 // Canonical RGBA8 texture readback helper yielding tight CPU buffers
 // Exists to guarantee consistent depadded downloads for image export paths
-// RELEVANT FILES: src/renderer.rs, src/terrain_renderer.rs, src/util/image_write.rs, src/gpu.rs
 
 use anyhow::{bail, ensure, Result};
 

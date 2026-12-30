@@ -1,6 +1,4 @@
-// src/picking/unified.rs
 // Unified picking system with BVH-accelerated ray intersection
-// Part of Plan 3: Premium - Unified Picking with BVH + Python Callbacks
 
 use super::{ray::Ray, selection::{SelectionManager, SelectionStyle}};
 use crate::accel::types::{Aabb as BvhAabb, BvhNode, Triangle};

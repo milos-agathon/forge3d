@@ -79,7 +79,6 @@ fn vs_main(
     // Apply quad offset
     out.clip_position = clip_pos + vec4<f32>(offset * size_clip * clip_pos.w, 0.0, 0.0);
     
-    // Compute color based on mode (with fallback to grayscale elevation if data unavailable)
     var color: vec3<f32>;
     switch uniforms.color_mode {
         case 1u: {

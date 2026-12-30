@@ -1,4 +1,3 @@
-# python/forge3d/animation.py
 """
 Camera animation module for keyframe-based camera paths.
 

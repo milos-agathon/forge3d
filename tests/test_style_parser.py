@@ -1,4 +1,3 @@
-# tests/test_style_parser.py
 """Tests for Mapbox Style Spec parsing."""
 
 from __future__ import annotations

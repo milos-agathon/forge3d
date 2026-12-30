@@ -245,8 +245,6 @@ def test_default_run_nonblank_and_deterministic(tmp_path):
     assert s1 == s2, "the map sheet is not byte-identical across reruns"
     # Report structure.
     report = json.loads((out1 / "report.json").read_text())
-    assert "hit_counts" in report
-    assert "stats" in report
     assert report["stats"]["logical_primitives"] > 0
     # At least terrain or splat hits (not all miss).
     hc = report["hit_counts"]

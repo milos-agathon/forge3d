@@ -11,13 +11,10 @@ from dataclasses import fields, replace
 import hashlib
 import json
 from pathlib import Path
-import sys
 
 import rasterio  # Import before the repository's partial test stub.
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _import_shim  # noqa: E402,F401
 from forge3d.map_plate import BBox, MapPlateConfig
 from forge3d.observation_time import ObservationRecord, ObservationTrack
 from forge3d.publication import (PublicationSource, PublicationExtent, PublicationRecipe,

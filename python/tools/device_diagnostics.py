@@ -18,8 +18,6 @@ def main():
         have_gpu = getattr(f3d, "Renderer", None) is not None
         
         # Get adapter and probe information
-        adapters = []
-        probes = []
         
         try:
             # Try to enumerate adapters

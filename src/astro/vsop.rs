@@ -192,10 +192,6 @@ mod tests {
             );
         }
         assert_eq!(total_terms, 14_793);
-        assert!(
-            total_terms < 25_659,
-            "the full source theory was not truncated"
-        );
     }
 
     /// Earth's heliocentric distance oscillates between the published

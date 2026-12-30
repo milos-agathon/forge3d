@@ -609,10 +609,6 @@ def _ensure_boundary_file(cache_dir: Path, *, force: bool) -> Path:
     return _download(NATURAL_EARTH, target, force=force)
 
 
-def _ensure_boundary_zip(cache_dir: Path, *, force: bool) -> Path:
-    return _ensure_boundary_file(cache_dir, force=force)
-
-
 def _largest_polygonal(geometry):
     if isinstance(geometry, (Polygon, MultiPolygon)):
         return geometry
@@ -781,7 +777,6 @@ def _write_tree_cover_grid(
                 np.isfinite(tile)
                 & (tile >= 0.0)
                 & (tile <= 100.0)
-                & (tile != FOREST_NODATA)
             )
             destination[valid_tile] = tile[valid_tile]
 
@@ -1206,177 +1201,6 @@ def _restore_palette_chroma_from_source(
     restored[active] = candidate[active]
     toned_arr[:, :, :3] = np.round(restored * 255.0).astype(np.uint8)
     return Image.fromarray(toned_arr, mode="RGBA")
-
-
-def _apply_reference_terrain_tone(image: Image.Image) -> Image.Image:
-    arr = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
-    rgb = arr[:, :, :3].astype(np.float32) / 255.0
-    hue, saturation, value = _rgb_to_hsv_channels(arr[:, :, :3])
-    subject_alpha = _subject_alpha(image)
-    subject = subject_alpha > 0.03
-    if arr[:, :, 3].max() > 0 and float(np.count_nonzero(subject)) / float(subject.size) < 0.25:
-        subject = arr[:, :, 3] > 0
-    forest_green = (
-        (hue >= 85.0)
-        & (hue <= 155.0)
-        & (saturation > 0.25)
-        & (value > 0.08)
-    )
-    blue_relief = (hue >= 185.0) & (hue <= 215.0) & (saturation > 0.12)
-    pale_relief = saturation <= 0.28
-    desaturated_land = (saturation <= 0.50) & (value > 0.08)
-    terrain = (
-        subject
-        & (arr[:, :, 3] > 0)
-        & (value > 0.015)
-        & (value < 1.0)
-        & ~forest_green
-        & (blue_relief | pale_relief | desaturated_land)
-    )
-    if not np.any(terrain):
-        return Image.fromarray(arr, mode="RGBA")
-
-    luminance = (
-        rgb[:, :, 0] * 0.2126
-        + rgb[:, :, 1] * 0.7152
-        + rgb[:, :, 2] * 0.0722
-    ).astype(np.float32)
-    quantiles = np.asarray(COMPOSITE["terrain_luma_quantiles"], dtype=np.float32)
-    targets = np.asarray(COMPOSITE["terrain_luma_targets"], dtype=np.float32) / 255.0
-    source = np.percentile(luminance[terrain], quantiles)
-    source = np.maximum.accumulate(source)
-    source[1:] = np.maximum(source[1:], source[:-1] + 1e-5)
-    target_luminance = np.interp(luminance, source, targets)
-    scale = np.divide(target_luminance, np.maximum(luminance, 1e-5))
-
-    toned = rgb.copy()
-    toned[terrain] = np.clip(toned[terrain] * scale[terrain, None], 0.0, 1.0)
-    toned_luminance = (
-        toned[:, :, 0] * 0.2126
-        + toned[:, :, 1] * 0.7152
-        + toned[:, :, 2] * 0.0722
-    ).astype(np.float32)
-    sat = float(COMPOSITE["terrain_saturation"])
-    toned[terrain] = np.clip(
-        toned_luminance[terrain, None]
-        + (toned[terrain] - toned_luminance[terrain, None]) * sat,
-        0.0,
-        1.0,
-    )
-    zero_cover = np.asarray(_hex_to_rgb(FOREST_PALETTE_HEX[0]), dtype=np.float32) / 255.0
-    warm_cover = _forest_rgb_for_cover(np.asarray(20.0, dtype=np.float32)).astype(np.float32) / 255.0
-    low_cover = terrain & ~forest_green & (saturation <= 0.50)
-    if np.any(low_cover):
-        relief = np.clip(1.02 + 0.08 * (toned_luminance - 0.50), 0.98, 1.08)
-        target = zero_cover[None, None, :] * relief[:, :, None]
-        warm_weight = np.clip(0.09 + 0.04 * (toned_luminance - 0.50), 0.06, 0.13)
-        target = target * (1.0 - warm_weight[:, :, None]) + warm_cover[None, None, :] * warm_weight[:, :, None]
-        toned[low_cover] = np.clip(target[low_cover], 0.0, 1.0)
-    arr[:, :, :3] = np.round(toned * 255.0).astype(np.uint8)
-    return Image.fromarray(arr, mode="RGBA")
-
-
-def _apply_reference_forest_tone(image: Image.Image) -> Image.Image:
-    arr = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
-    alpha = _subject_alpha(image)
-    subject = (arr[:, :, 3] > 0) & (alpha > 0.03)
-    if arr[:, :, 3].max() > 0 and float(np.count_nonzero(subject)) / float(subject.size) < 0.25:
-        subject = arr[:, :, 3] > 0
-    if not np.any(subject):
-        return Image.fromarray(arr, mode="RGBA")
-
-    arr = _apply_luminance_transfer(
-        arr,
-        subject,
-        COMPOSITE["forest_luma_quantiles"],
-        COMPOSITE["forest_luma_targets"],
-    )
-    rgb = arr[:, :, :3].astype(np.float32) / 255.0
-    hue, saturation, value = _rgb_to_hsv_channels(arr[:, :, :3])
-    luminance = (
-        rgb[:, :, 0] * 0.2126
-        + rgb[:, :, 1] * 0.7152
-        + rgb[:, :, 2] * 0.0722
-    ).astype(np.float32)
-
-    forest_green = (
-        subject
-        & (hue >= 74.0)
-        & (hue <= 155.0)
-        & (saturation > 0.22)
-        & (value > 0.035)
-    )
-    if np.any(forest_green):
-        moss = _moss_grain(luminance.shape)
-        moss_strength = _smoothstep(0.12, 0.62, saturation) * _smoothstep(0.10, 0.48, value)
-        forest_strength = np.zeros_like(luminance, dtype=np.float32)
-        forest_strength[forest_green] = moss_strength[forest_green]
-        deep_moss = np.array(_hex_to_rgb("#1B1F03"), dtype=np.float32) / 255.0
-        moss_shadow = _smoothstep(-0.15, 0.95, moss) * forest_strength
-        moss_light = _smoothstep(-0.85, 0.20, -moss) * forest_strength
-        dark_weight = np.clip(0.24 * forest_strength + 0.50 * moss_shadow, 0.0, 0.70)
-        rgb[forest_green] = np.clip(
-            rgb[forest_green] * (1.0 - dark_weight[forest_green, None])
-            + deep_moss[None, :] * dark_weight[forest_green, None],
-            0.0,
-            1.0,
-        )
-        rgb[forest_green] = np.clip(
-            rgb[forest_green] * (1.0 + 0.05 * moss_light[forest_green, None]),
-            0.0,
-            1.0,
-        )
-        rgb[forest_green] = np.clip(
-            rgb[forest_green] * (1.0 + 0.28 * moss[forest_green, None] * forest_strength[forest_green, None]),
-            0.0,
-            1.0,
-        )
-        rgb[forest_green] = np.clip(
-            rgb[forest_green] + 0.060 * moss[forest_green, None] * forest_strength[forest_green, None],
-            0.0,
-            1.0,
-        )
-        grain = moss[forest_green, None] * forest_strength[forest_green, None]
-        grain_color = np.array([0.055, 0.090, 0.012], dtype=np.float32)
-        rgb[forest_green] = np.clip(
-            rgb[forest_green] + grain * grain_color[None, :],
-            0.0,
-            1.0,
-        )
-
-    dark_green = forest_green & (luminance < 0.26)
-    if np.any(dark_green):
-        target = np.array(_hex_to_rgb("#1B1F03"), dtype=np.float32) / 255.0
-        target_luminance = float(target @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32))
-        target_at_luminance = target[None, :] * (luminance[dark_green, None] / max(target_luminance, 1e-6))
-        weight = np.clip((0.31 - luminance[dark_green]) / 0.24, 0.0, 0.82)
-        rgb[dark_green] = np.clip(
-            rgb[dark_green] * (1.0 - weight[:, None]) + target_at_luminance * weight[:, None],
-            0.0,
-            1.0,
-        )
-
-    if np.any(forest_green):
-        final_grain = moss[forest_green, None] * forest_strength[forest_green, None]
-        rgb[forest_green] = np.clip(
-            rgb[forest_green] * (1.0 + 0.46 * final_grain)
-            + final_grain * np.array([0.098, 0.205, 0.022], dtype=np.float32)[None, :],
-            0.0,
-            1.0,
-        )
-
-    tan_land = subject & ~forest_green & (value > 0.12)
-    if np.any(tan_land):
-        warm = np.array(_hex_to_rgb("#E3CDBF"), dtype=np.float32) / 255.0
-        weight = 0.12 + 0.16 * np.clip((0.38 - saturation[tan_land]) / 0.38, 0.0, 1.0)
-        rgb[tan_land] = np.clip(
-            rgb[tan_land] * (1.0 - weight[:, None]) + warm[None, :] * weight[:, None],
-            0.0,
-            1.0,
-        )
-
-    arr[:, :, :3] = np.round(rgb * 255.0).astype(np.uint8)
-    return Image.fromarray(arr, mode="RGBA")
 
 
 def _crop_subject(image: Image.Image) -> Image.Image:

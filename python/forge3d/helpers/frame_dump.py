@@ -1,9 +1,3 @@
-# python/forge3d/helpers/frame_dump.py
-# Workstream I3: Frame sequence dumper for animation recording
-# - Captures sequences of frames to disk
-# - Auto-numbered filenames with zero-padding
-# - Configurable output directory and frame prefix
-
 from __future__ import annotations
 
 from pathlib import Path

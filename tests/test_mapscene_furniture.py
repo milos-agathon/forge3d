@@ -36,7 +36,6 @@ def test_automatic_scale_rejects_bounds_outside_declared_crs(tmp_path, bounds, c
 def test_automatic_scale_uses_registered_bounds_not_graticule_bounds(tmp_path, monkeypatch):
     from dataclasses import replace
     from forge3d._map_scene_render import _compose_scale_bar, _validate_scale_bounds
-    from forge3d.scale_bar import ScaleBar
     # Small projected coordinates can be valid: do not guess units by magnitude.
     _validate_scale_bounds((0, 0, 1, 1), "EPSG:3857")
     scene = _furniture_scene(tmp_path / "registered.png", furniture=f3d.MapFurnitureLayer(

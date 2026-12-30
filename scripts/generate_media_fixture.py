@@ -281,8 +281,6 @@ def _render_reference(
 ) -> None:
     tiles = _spatial_tiles()
     worker_count = min(requested_workers or (os.cpu_count() or 1), len(tiles))
-    if worker_count < 1:
-        raise ValueError("worker count must be positive")
     payloads = [
         (terrain, density, tile, samples_per_pixel, REFERENCE_SEED)
         for tile in tiles

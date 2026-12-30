@@ -241,21 +241,18 @@ impl ShadowManager {
         queue: &Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) -> RenderResult<()> {
-        // Only execute if technique requires moments
         return_if!(!self.requires_moments => Ok(()));
 
         let moment_pass = value_or!(&mut self.moment_pass, pass => return Ok(()));
 
         let moment_texture = value_or!(&self.renderer.evsm_maps, tex => return Ok(()));
 
-        // Prepare bind group
         moment_pass.prepare_textures_checked(
             device,
             self.renderer.shadow_maps.as_ref(),
             moment_texture,
         )?;
 
-        // Execute moment generation compute pass
         moment_pass.execute_checked(
             queue,
             encoder,

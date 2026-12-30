@@ -1,7 +1,5 @@
-# tests/test_terrain_demo.py
 # Terrain demo integration test validating synthetic DEM renders
 # Exists to guard PBR terrain output and artifact-free PNG saves
-# RELEVANT FILES: src/terrain_renderer.rs, src/material_set.rs, src/ibl_wrapper.rs, tools/validate_rows.py
 from __future__ import annotations
 
 import os
@@ -70,39 +68,30 @@ def test_terrain_demo_build_renderer_config() -> None:
         preset=None,
     )
     
-    # Build config (no rendering, CPU-only)
     config = _build_renderer_config(args)
     
-    # Assert config is a RendererConfig instance
     from forge3d.config import RendererConfig
     assert isinstance(config, RendererConfig)
     
-    # Validate config structure
     config.validate()
     
-    # Get dict representation for assertions
     config_dict = config.to_dict()
     
-    # Assert lighting configuration
     assert len(config_dict["lighting"]["lights"]) == 1
     light = config_dict["lighting"]["lights"][0]
     assert light["type"] == "directional"
     assert light["intensity"] == pytest.approx(8.0)
     assert config_dict["lighting"]["exposure"] == pytest.approx(1.5)
     
-    # Assert shading configuration
     assert config_dict["shading"]["brdf"] == "cooktorrance-ggx"
     
-    # Assert shadow configuration
     assert config_dict["shadows"]["technique"] == "pcf"
     assert config_dict["shadows"]["map_size"] == 2048
     assert config_dict["shadows"]["cascades"] == 3
     
-    # Assert GI configuration
     assert "ibl" in config_dict["gi"]["modes"]
     assert "ssao" in config_dict["gi"]["modes"]
     
-    # Assert atmosphere configuration
     assert config_dict["atmosphere"]["sky"] == "hosek-wilkie"
 
 
@@ -142,7 +131,6 @@ def test_terrain_demo_build_renderer_config_with_preset() -> None:
         preset="outdoor_sun",  # Apply preset
     )
     
-    # Build config
     config = _build_renderer_config(args)
     config.validate()
     config_dict = config.to_dict()
@@ -189,7 +177,6 @@ def test_terrain_demo_build_renderer_config_minimal() -> None:
         preset=None,
     )
     
-    # Build config
     config = _build_renderer_config(args)
     config.validate()
     config_dict = config.to_dict()

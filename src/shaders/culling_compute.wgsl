@@ -51,8 +51,6 @@ var<storage, read_write> draw_commands: array<IndirectDrawCommand>;
 @group(0) @binding(3)
 var<storage, read_write> counters: Counters;
 
-const WORKGROUP_SIZE: u32 = 64u;
-
 // FXC is brittle around uniform array indexing in generated HLSL, so keep the
 // six planes as named fields and select them explicitly.
 fn get_frustum_plane(index: u32) -> vec4<f32> {
@@ -119,13 +117,6 @@ fn cs_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
     
-    // TODO: Occlusion culling
-    if (is_visible && uniforms.enable_occlusion_cull != 0u) {
-        // Placeholder for hierarchical Z-buffer occlusion culling
-        // Would test object against depth pyramid/Hi-Z buffer
-        // is_visible = is_visible && !is_occluded(world_center, radius);
-    }
-    
     // Generate draw command if visible
     if (is_visible) {
         atomicAdd(&counters.visible_objects, 1u);
@@ -151,11 +142,4 @@ fn cs_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             );
         }
     }
-}
-
-// Helper function for sphere-AABB intersection (for future occlusion culling)
-fn sphere_aabb_intersect(sphere_center: vec3<f32>, sphere_radius: f32, aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
-    let closest_point = clamp(sphere_center, aabb_min, aabb_max);
-    let distance_squared = dot(sphere_center - closest_point, sphere_center - closest_point);
-    return distance_squared <= sphere_radius * sphere_radius;
 }

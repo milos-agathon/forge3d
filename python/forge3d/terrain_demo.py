@@ -152,7 +152,6 @@ def check_camera_sun_alignment(
     Returns:
         Dot product in range [-1, 1]. Higher = more aligned = flatter lighting.
     """
-    # Convert to radians
     cam_phi = math.radians(cam_phi_deg)
     cam_theta = math.radians(cam_theta_deg)
     sun_az = math.radians(sun_azimuth_deg)
@@ -168,7 +167,6 @@ def check_camera_sun_alignment(
     light_y = math.sin(sun_el)
     light_z = math.cos(sun_el) * math.cos(sun_az)
     
-    # Dot product
     dot = view_x * light_x + view_y * light_y + view_z * light_z
     return dot
 
@@ -258,11 +256,9 @@ def _build_renderer_config(args: Any):
             overrides[option] = getattr(args, option)
     if getattr(args, "volumetric", None):
         overrides["volumetric"] = _parse_volumetric_spec(str(args.volumetric))
-    # P0.1/M1: Wire OIT mode to renderer config
     oit_mode = getattr(args, "oit", None)
     if oit_mode is not None:
         overrides["oit_mode"] = oit_mode
-    # P1.4: Wire TAA settings to renderer config
     if getattr(args, "taa", False):
         overrides["taa_enabled"] = True
     taa_weight = getattr(args, "taa_history_weight", None)
@@ -346,7 +342,6 @@ def _make_terrain_shadow_settings(shadow_config) -> TerrainShadowSettings:
         ValueError: If the technique is not supported for terrain.
     """
     settings = TerrainShadowSettings._from_renderer_config(shadow_config)
-    # Validate that technique is implemented in terrain shader
     settings.validate_for_terrain()
     return settings
 
@@ -405,7 +400,6 @@ def _build_colormap(
         except Exception as exc:  # pragma: no cover - defensive
             print(f"Warning: Failed to load colormap '{colormap_name}': {exc}")
             print("Falling back to terrain colormap (earth tones)")
-            colormap_name = "terrain"
 
     # Fallback: terrain colormap using DEFAULT_COLORMAP_STOPS
     original_min = DEFAULT_COLORMAP_STOPS[0][0]
@@ -555,7 +549,6 @@ def _build_params(
         lambert_contrast=lambert_contrast,  # P5-L: Pass lambert contrast
     )
     
-    # P6.1: Set color space correctness toggles
     config.colormap_srgb = colormap_srgb
     config.output_srgb_eotf = output_srgb_eotf
 
@@ -597,7 +590,6 @@ def _apply_luminance_unsharp(frame, strength: float):
     """
     from scipy.ndimage import gaussian_filter
     
-    # Get numpy array from frame
     if hasattr(frame, "to_numpy"):
         img = frame.to_numpy()
     elif hasattr(frame, "__array__"):
@@ -605,7 +597,6 @@ def _apply_luminance_unsharp(frame, strength: float):
     else:
         img = frame
     
-    # Convert to float [0,1] if needed
     if img.dtype == np.uint8:
         img = img.astype(np.float32) / 255.0
         was_uint8 = True
@@ -613,7 +604,6 @@ def _apply_luminance_unsharp(frame, strength: float):
         img = img.astype(np.float32)
         was_uint8 = False
     
-    # Extract RGB (ignore alpha if present)
     rgb = img[..., :3]
     alpha = img[..., 3:4] if img.shape[-1] == 4 else None
     
@@ -639,25 +629,20 @@ def _apply_luminance_unsharp(frame, strength: float):
     luma_enhanced = np.clip(luma + strength * 2.0 * combined_detail * shadow_protect, 0.0, 1.0)
     
     # Scale RGB to match new luminance (preserve color ratios)
-    # Avoid division by zero
     luma_safe = np.maximum(luma, 1e-6)
     scale = luma_enhanced / luma_safe
     rgb_enhanced = np.clip(rgb * scale[..., np.newaxis], 0.0, 1.0)
     
-    # Reconstruct with alpha
     result = np.concatenate([rgb_enhanced, alpha], axis=-1) if alpha is not None else rgb_enhanced
     
-    # Convert back to uint8 if needed
     if was_uint8:
         result = (result * 255.0).astype(np.uint8)
     
-    # Wrap back in Frame if needed
     if hasattr(frame, "from_numpy"):
         return frame.from_numpy(result)
     elif hasattr(f3d, "Frame"):
         return f3d.Frame.from_numpy(result)
     else:
-        # Return a simple wrapper that has .save()
         class _FrameWrapper:
             def __init__(self, data):
                 self._data = data
@@ -969,7 +954,6 @@ def run(args: Any) -> int:
         custom_size=int(getattr(args, "colormap_size", 256)),
     )
 
-    # P5-N: Get normal_strength from CLI (default 1.0, range 0.25-4.0)
     normal_strength = float(getattr(args, "normal_strength", 1.0))
     triplanar_config = TriplanarSettings(
         scale=6.0,
@@ -1009,8 +993,6 @@ def run(args: Any) -> int:
         ibl.set_cache_dir(str(args.ibl_cache))
 
     # Respect GI configuration: enable IBL only when 'ibl' is present in gi.modes.
-    # This mirrors render_sunrise_to_noon_sequence(), where cfg.gi.modes controls
-    # whether the native TerrainRenderer receives env_maps or None.
     ibl_enabled = "ibl" in renderer_config.gi.modes
 
     sun_azimuth_deg = float(args.sun_azimuth) if getattr(args, "sun_azimuth", None) is not None else 135.0
@@ -1018,13 +1000,10 @@ def run(args: Any) -> int:
     sun_intensity = float(args.sun_intensity) if getattr(args, "sun_intensity", None) is not None else 3.0
     sun_color = tuple(args.sun_color) if getattr(args, "sun_color", None) is not None else None
 
-    # Check for camera-sun alignment that causes flat lighting
     cam_phi_deg = float(args.cam_phi)
     cam_theta_deg = float(args.cam_theta)
     fov_y_deg = float(args.cam_fov)
     
-    # PHASE 0: Debug camera logging (FORGE3D_DEBUG_CAMERA=1)
-    # Proves whether the engine is honoring the requested low-angle lighting and camera orientation.
     # cam_theta is polar angle from +Y axis: theta=0 = top-down, theta=90 = horizon
     # elevation_above_horizon = 90 - theta
     # camera_pitch = elevation (angle looking up from horizon)
@@ -1063,7 +1042,6 @@ def run(args: Any) -> int:
             f"Shadows will appear flat. Adjust sun or camera angles to introduce cross-lighting."
         )
 
-    # P2: Parse fog parameters from CLI
     fog_density = float(getattr(args, "fog_density", 0.0) or 0.0)
     fog_height_falloff = float(getattr(args, "fog_height_falloff", 0.0) or 0.0)
     fog_inscatter_str = getattr(args, "fog_inscatter", "1.0,1.0,1.0") or "1.0,1.0,1.0"
@@ -1083,7 +1061,6 @@ def run(args: Any) -> int:
             inscatter=fog_inscatter,
         )
 
-    # P4: Parse reflection parameters from CLI
     water_reflections = bool(getattr(args, "water_reflections", False))
     reflection_intensity = float(getattr(args, "reflection_intensity", 0.8) or 0.8)
     reflection_fresnel_power = float(getattr(args, "reflection_fresnel_power", 5.0) or 5.0)
@@ -1109,7 +1086,6 @@ def run(args: Any) -> int:
               f"(strength={detail_config.detail_strength:.2f}, "
               f"fade={detail_config.fade_start:g}–{detail_config.fade_end:g} world units)")
 
-    # Log shadow technique selection (P6.2 acceptance criterion B)
     shadow_cfg = renderer_config.shadows
     print(f"[SHADOW] technique={shadow_cfg.technique.upper()}, cascades={shadow_cfg.cascades}, res={shadow_cfg.map_size}")
 
@@ -1177,9 +1153,7 @@ def run(args: Any) -> int:
         target=None,
     )
 
-    # P5-US: Apply luminance unsharp mask for gradient enhancement
     unsharp_strength = float(getattr(args, "unsharp_strength", 0.0))
-    # P6: Check render mode preset for unsharp override
     render_mode = getattr(args, "render", None)
     if render_mode == "p5":
         # P5 preset: may use unsharp for gradients (legacy behavior)

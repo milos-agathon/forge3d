@@ -1,6 +1,4 @@
-// src/viewer/p5/ssr_helpers.rs
 // Helper functions for SSR capture methods
-// Split from ssr.rs as part of the viewer refactoring
 
 use crate::core::screen_space_effects::{ScreenSpaceEffect as SSE, SsrStats};
 use crate::p5::ssr::SsrScenePreset;

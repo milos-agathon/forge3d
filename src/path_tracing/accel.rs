@@ -1,6 +1,4 @@
-// src/path_tracing/accel.rs
 // Integration layer between BVH acceleration structures and path tracing system.
-// This file exists to provide BVH traversal utilities and integration with the path tracing renderer.
 // RELEVANT FILES:src/accel/mod.rs,src/path_tracing/mod.rs,python/forge3d/path_tracing.py
 
 use crate::accel::{types::{Aabb, BvhNode}, BvhBackend, BvhHandle, CpuBvhData, Triangle};
@@ -19,12 +17,7 @@ pub struct Ray {
     pub t_max: f32,
 }
 
-// ----------------------------------------------------------------------------
-// A7: Begin GPU LBVH/SAH refit entry (thin wrapper around lbvh_gpu::GpuBvhBuilder)
-// ----------------------------------------------------------------------------
 /// Thin wrapper to expose GPU BVH refit to the path tracing layer.
-/// This starts wiring for A7 (LBVH/SAH builder & refit). The underlying builder
-/// is still partial in `src/accel/lbvh_gpu.rs`; this wrapper keeps the API stable.
 pub struct GpuBvhRefitter {
     inner: crate::accel::lbvh_gpu::GpuBvhBuilder,
 }
@@ -158,7 +151,6 @@ impl BvhTraverser {
         return_if!(cpu_data.nodes.is_empty() => Ok(None));
 
         let mut closest_hit: Option<HitInfo> = None;
-        let mut closest_t = ray.t_max;
         let mut current_ray = *ray;
 
         self.cpu_stack.clear();
@@ -183,20 +175,15 @@ impl BvhTraverser {
                     if let Some(mut hit) =
                         self.ray_triangle_intersect(&current_ray, &triangles[prim_idx])
                     {
-                        if hit.t < closest_t {
-                            hit.triangle_idx = prim_idx as u32;
-                            closest_hit = Some(hit);
-                            closest_t = hit.t;
-                            current_ray.t_max = hit.t; // Shrink ray for early termination
-                        }
+                        hit.triangle_idx = prim_idx as u32;
+                        closest_hit = Some(hit);
+                        current_ray.t_max = hit.t; // Shrink ray for early termination
                     }
                 }
             } else {
                 // Internal node - add children to stack
                 let (left_idx, right_idx) = node.children().unwrap();
 
-                // Add children in order that may improve traversal efficiency
-                // (closer node first, but requires more computation)
                 push_each!(self.cpu_stack; right_idx, left_idx);
             }
         }

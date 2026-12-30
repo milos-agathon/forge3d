@@ -1,4 +1,3 @@
-// src/sdf/hybrid.rs
 // Hybrid traversal combining SDF raymarching with BVH mesh traversal
 // Provides unified intersection testing for both analytic SDFs and polygonal meshes
 
@@ -13,7 +12,6 @@ use crate::core::gpu::{try_ctx_generation, GpuGeneration, GpuHandleGeneration};
 use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
 use crate::sdf::SdfScene;
 
-// Re-export types from hybrid_types
 pub use super::hybrid_types::{
     HybridHitResult, HybridMetrics, MeshBuffers, Ray, SdfBuffers, Vertex,
 };

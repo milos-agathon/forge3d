@@ -1,4 +1,3 @@
-// src/geometry/py_bindings.rs
 // Core PyO3 bindings for geometry operations
 // RELEVANT FILES: python/forge3d/geometry.py
 

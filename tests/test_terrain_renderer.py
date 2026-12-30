@@ -1,7 +1,5 @@
-# tests/test_terrain_renderer.py
 # Tests for the TerrainRenderer PyO3 GPU pipeline
 # Exists to confirm renderer creation and RGBA frame output at the native layer
-# RELEVANT FILES: src/terrain_renderer.rs, src/terrain_render_params.rs, tests/test_terrain_render_params_native.py, src/overlay_layer.rs
 from __future__ import annotations
 
 import os
@@ -117,7 +115,6 @@ def test_terrain_renderer_produces_rgba_frame():
         target=None,
     )
 
-    # Convert to numpy for validation
     arr = frame.to_numpy()
     assert isinstance(arr, np.ndarray)
     assert arr.shape == (256, 256, 4)

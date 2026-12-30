@@ -1,6 +1,4 @@
-// src/viewer/viewer_p5_ao.rs
 // P5.1 AO grid and parameter sweep capture methods
-// RELEVANT FILES: src/viewer/mod.rs
 
 use crate::core::gpu_types::labeled_encoder;
 use anyhow::Context;
@@ -9,9 +7,7 @@ use std::{fs, path::Path};
 
 use super::super::{viewer_analysis::{gradient_energy, mean_luma_region}, Viewer};
 use super::super::viewer_constants::P51_MAX_MEGAPIXELS;
-use super::super::viewer_image_utils::{
-    add_debug_noise_rgba8, flatten_rgba8_to_mean_luma, luma_std_rgba8,
-};
+use super::super::viewer_image_utils::luma_std_rgba8;
 
 impl Viewer {
     pub(crate) fn capture_p51_ao_grid(&mut self) -> anyhow::Result<()> {
@@ -33,14 +29,6 @@ impl Viewer {
                     .ao_blur_view()
                     .context("blur (blurred) AO view missing")?;
                 let temporal = gi.ao_resolved_view().context("resolved AO view missing")?;
-                let mut raw_b = self.capture_composite_view(
-                    raw,
-                    &gi.gbuffer().depth_view,
-                    (self.config.width, self.config.height),
-                    far,
-                    3,
-                )?;
-                add_debug_noise_rgba8(&mut raw_b, w, h, *tech);
                 repeat_calls! {
                     bind [method self => capture_composite_view;
                         after (
@@ -51,12 +39,11 @@ impl Viewer {
                         )
                         then (?)
                     ];
-                    blur_v_b => (blur_v),
-                    temporal_b => (temporal),
+                    raw_b => (raw),
+                    blur_b => (blur_v),
+                    resolved_b => (temporal),
                 };
-                let blur_b = flatten_rgba8_to_mean_luma(&blur_v_b, w, h);
-                let temporal_b_cpu = flatten_rgba8_to_mean_luma(&temporal_b, w, h);
-                (raw_b, blur_b, temporal_b_cpu)
+                (raw_b, blur_b, resolved_b)
             };
             push_each!(tiles; raw_bytes, blur_bytes, resolved_bytes);
         }

@@ -1,4 +1,3 @@
-# python/forge3d/_memory.py
 # Memory accounting utilities shared across the Python facade.
 # Keeps host-visible usage tracking consistent with the Rust telemetry bridge.
 # RELEVANT FILES:python/forge3d/__init__.py, python/forge3d/_memory.py

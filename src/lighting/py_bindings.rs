@@ -1,4 +1,3 @@
-// src/lighting/py_bindings.rs
 // PyO3 bindings for lighting wrapper families.
 
 /// A Python lighting record and its constructor share the same ordered field list.
@@ -11,7 +10,6 @@ macro_rules! lighting_parameters {
     (@record $label:literal => $name:ident $([$($validation:tt)*])?
         ($($field:ident: $ty:ty = $default:tt $(=> $convert:ident)?),* $(,)?) $($methods:tt)*
     ) => {
-        #[cfg(feature = "extension-module")]
         #[pyclass(get_all, set_all, module = "forge3d._forge3d", name = $label)]
         #[derive(Clone)]
         pub struct $name {
@@ -23,7 +21,6 @@ macro_rules! lighting_parameters {
     ($name:ident $([validate_with($validate:ident)])? ($($field:ident: $ty:ty = $default:tt $(=> $convert:ident)?),* $(,)?)
         $($method:item)*
     ) => {
-        #[cfg(feature = "extension-module")]
         #[pymethods]
         impl $name {
             #[new]

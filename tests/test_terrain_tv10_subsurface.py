@@ -1,4 +1,3 @@
-# tests/test_terrain_tv10_subsurface.py
 # TV10: Terrain subsurface regression and acceptance coverage.
 # Verifies shader wiring, per-layer controls, zero-strength neutrality, and
 # visible output differences across two terrain lighting setups.
@@ -179,8 +178,6 @@ def _diff_stats(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
 
 @pytest.fixture(scope="module")
 def tv10_render_env():
-    if not GPU_AVAILABLE:
-        pytest.skip("TV10 rendering tests require GPU-backed forge3d module")
 
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)

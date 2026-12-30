@@ -130,7 +130,6 @@ mod tests {
     #[test]
     fn exact_anchor_assets_match_locked_sha256() {
         for (index, expected) in ANCHOR_SHA256.iter().enumerate() {
-            assert_eq!(ANCHORS[index].len(), ANCHOR_BYTES);
             assert_eq!(format!("{:x}", Sha256::digest(ANCHORS[index])), *expected);
         }
     }

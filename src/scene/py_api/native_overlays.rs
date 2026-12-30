@@ -3,9 +3,6 @@ use super::*;
 
 #[pymethods]
 impl Scene {
-    // -----------------------------
-    // D: Native overlays compositor (upload overlay texture, altitude toggle)
-    // -----------------------------
     #[pyo3(text_signature = "($self)")]
     pub fn enable_native_overlays(&mut self) -> PyResult<()> {
         let Some(ref mut ov) = self.overlay_renderer else {
@@ -88,7 +85,6 @@ impl Scene {
         let padded_bpr = crate::core::gpu::align_copy_bpr(row_bytes);
         let padded = crate::core::texture_layout::stage_image_rows(&rgba, row_bytes, padded_bpr, h);
 
-        // Create texture and upload
         let tex = g.device.tracked_sampled_upload(
             "native_overlay_tex", [w, h], wgpu::TextureFormat::Rgba8UnormSrgb,
         )?;

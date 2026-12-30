@@ -1,4 +1,3 @@
-// src/passes/ssgi.rs
 // P5.2: SSGI pass wrapper that delegates to core::screen_space_effects::SsgiRenderer
 
 use crate::core::{error::RenderResult, gbuffer::GBuffer};

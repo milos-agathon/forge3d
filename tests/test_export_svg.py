@@ -246,7 +246,6 @@ class TestSvgExport:
 
         try:
             export_svg(scene, path)
-            assert path.exists()
 
             content = path.read_text(encoding='utf-8')
             assert '<?xml version' in content

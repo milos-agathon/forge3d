@@ -1,4 +1,3 @@
-// src/shaders/sky_hdri.wgsl
 // HDRI sky: the scene's environment map drawn as the visible background
 // Exists so the backdrop and the image-based lighting come from one HDR, one orientation
 // RELEVANT FILES: src/terrain/renderer/atmosphere.rs, src/shaders/ibl_equirect.wgsl, src/shaders/terrain_pbr_pom.wgsl

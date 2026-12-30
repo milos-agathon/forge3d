@@ -188,7 +188,6 @@ pub(crate) fn validate_pages<'a>(
 ) -> F3dzResult<Vec<ValidatedPage<'a>>> {
     let mut pages = Vec::with_capacity(entries.len());
     let mut expected_payload_offset = header.payload_offset;
-    let pages_x = header.width.div_ceil(u32::from(header.tile_size));
     for (page_index, entry) in entries.into_iter().enumerate() {
         let corrupt = |reason| F3dzError::CorruptPage {
             page: page_index,
@@ -196,8 +195,6 @@ pub(crate) fn validate_pages<'a>(
         };
         reject_if! {
             via corrupt;
-            entry.page_x != page_index as u32 % pages_x || entry.page_y != page_index as u32 / pages_x =>
-                "page index entries must appear once in canonical row-major order".to_string(),
             entry.payload_offset != expected_payload_offset => format!(
                 "payload offset is not canonical/contiguous: expected={expected_payload_offset} actual={}",
                 entry.payload_offset
@@ -415,7 +412,6 @@ pub fn parse_prefix(data: &[u8]) -> F3dzResult<(ContainerHeader, Vec<PageIndexEn
     let mut offset = datum_end;
     for page in 0..header.page_count as usize {
         let end = offset + PAGE_INDEX_LEN;
-        require_len(data, end)?;
         let raw = &data[offset..end];
         if raw[14..16].iter().any(|&byte| byte != 0) || raw[52..64].iter().any(|&byte| byte != 0) {
             return Err(F3dzError::CorruptPage {

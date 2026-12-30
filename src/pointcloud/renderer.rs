@@ -69,7 +69,6 @@ impl PointBuffer {
 
     /// Create GPU data after rebasing positions against an explicit anchor.
     pub fn create_gpu_buffer_anchored(&self, anchor: &crate::camera::Anchor) -> Vec<f32> {
-        return_if!(self.point_count == 0 => Vec::new());
         let mut out = Vec::with_capacity(self.point_count * GPU_FLOATS_PER_VERTEX);
         let colors = self.colors.as_deref();
 
@@ -121,7 +120,6 @@ impl PointBuffer {
         bounds_min: [f64; 3],
         bounds_max: [f64; 3],
     ) -> Vec<f32> {
-        return_if!(self.point_count == 0 => Vec::new());
         let elev_range = (bounds_max[1] - bounds_min[1]).max(0.001);
         let mut out = Vec::with_capacity(self.point_count * VIEWER_FLOATS_PER_VERTEX);
         let colors = self.colors.as_deref();

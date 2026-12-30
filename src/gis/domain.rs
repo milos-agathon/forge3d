@@ -121,9 +121,6 @@ mod py {
             RangeStep::FullFetch(reason) => reason,
         };
 
-        // Local read, or remote fall-back: fetch the whole object (remote, through
-        // the cache-aware gis-remote path) or open the local file, then decode and
-        // slice the window. The remote fall-back downloads the complete object.
         let mut remote_warnings: Vec<RasterWarning> = Vec::new();
         let read_path: PathBuf = if crate::gis::remote::is_remote_url(&path_or_url) {
             let cache_dir = remote_cog_cache_dir()?;

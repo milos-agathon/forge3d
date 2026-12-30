@@ -1,4 +1,3 @@
-# tests/test_inverse_pt.py
 # DIFFERENTIA DoD gates: differentiable inverse path tracing recovers
 # per-texel albedo, sun direction/intensity and atmospheric turbidity from a
 # single observed image. The observation is rendered by the independent

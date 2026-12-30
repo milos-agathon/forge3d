@@ -116,7 +116,6 @@ impl<'a> LayoutTable<'a> {
 
     fn feature_lookups(&self, index: usize) -> Result<Vec<u16>, TextError> {
         let reader = Reader::new(self.data);
-        reject_if!(index >= self.feature_count => TextError::MalformedOpenType("FeatureList"));
         let record = self.feature_list + 2 + index * 6;
         let table = self.feature_list + usize::from(reader.u16(record + 4)?);
         let count = usize::from(reader.u16(table + 2)?);

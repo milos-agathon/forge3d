@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _toml_compat import parse_toml_fallback
 
 import forge3d as f3d
 from forge3d import atmosphere
@@ -223,6 +224,7 @@ def test_aether_terrain_segment_contract_locks_actual_distance_and_domain_guards
     assert "fog_enabled && !(aether_enabled && sky_aerial_enabled)" in shader
     assert "sky.aerial_density must be finite and in [0.0, 10.0]" in decoder
     apply_contract = contract.split('name = "aether_terrain_apply_segment"', 1)[1]
+    apply_contract = apply_contract.split("[[entry]]", 1)[0]
     assert '"value:camera_height_m:0:10000000"' in apply_contract
     assert '"value:surface_height_m:0:10000000"' not in apply_contract
     assert '"value:view_direction:-20000000:20000000"' in apply_contract
@@ -243,7 +245,7 @@ def test_aether_terrain_segment_contract_locks_actual_distance_and_domain_guards
     assert terrain_host.count(".clamp(0.0, AETHER_RADIOMETRIC_SCALE_MAX)") >= 2
     assert "norm_ge:view_direction" not in apply_contract
     assert "norm_ge:sun_direction" not in apply_contract
-    assert "invariants = []" in apply_contract
+    assert parse_toml_fallback(apply_contract).get("invariants", []) == []
 
     blit = (ROOT / "src" / "shaders" / "terrain_aether_blit.wgsl").read_text(
         encoding="utf-8"

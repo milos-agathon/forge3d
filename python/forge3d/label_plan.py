@@ -616,7 +616,6 @@ def _produce_geometry_authority(
         # Reserve the actual atlas quads, including padding and rotation, before
         # decluttering. The native producer's half-font-size baseline envelope
         # cannot contain ascenders, atlas padding or arbitrary glyph rotations.
-        from pathlib import Path
         from .text_atlas import default_latin_atlas_paths, load_atlas_metrics
         _, metrics_path = default_latin_atlas_paths()
         atlas = dict(glyph_atlas) if isinstance(glyph_atlas, Mapping) else {}
@@ -1885,7 +1884,6 @@ class LabelPlan:
                     continue
                 coords = projected if projected is not None else world_anchor
                 if projected is not None:
-                    assert world_anchor is not None
                     record["projected_depth"] = coords[2]
                     record["projection_authority"] = projection_authority
 
@@ -1932,9 +1930,6 @@ class LabelPlan:
             _ensure_candidate_bounds(
                 candidates,
                 _label_screen_size(record, text, shaping_details, typography),
-            )
-            candidate = next(
-                item for item in candidates if item.candidate_id == candidate.candidate_id
             )
             explicit_bounds = _rect_bounds(record.get("screen_bounds"))
             if authority is None and explicit_bounds is not None:

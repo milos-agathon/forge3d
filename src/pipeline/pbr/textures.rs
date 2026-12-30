@@ -23,7 +23,6 @@ pub struct PbrTextures {
 /// Create texture from raw data
 pub(super) fn create_texture_from_data(
     device: &Device,
-
     queue: &Queue,
     label: &str,
     data: &[u8],
@@ -31,42 +30,26 @@ pub(super) fn create_texture_from_data(
     height: u32,
     format: TextureFormat,
 ) -> RenderResult<TrackedTexture> {
-    let texture = device.tracked_sampled_upload(label, [width, height], format)?;
+    use crate::core::error::RenderError;
 
-    // Calculate bytes per pixel based on format
     let bytes_per_pixel = match format {
         TextureFormat::R8Unorm => 1,
-        TextureFormat::Rg8Unorm => 2,
         TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => 4,
-        _ => 4, // Default to 4 bytes
+        _ => return Err(RenderError::upload(format!("Unsupported PBR texture format {format:?}"))),
     };
-
-    let bytes_per_row = width * bytes_per_pixel;
-    let padded_bytes_per_row = {
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        ((bytes_per_row + alignment - 1) / alignment) * alignment
-    };
-
-    // Create padded data if necessary
-    if bytes_per_row == padded_bytes_per_row {
-        // No padding needed
-        queue.write_image_2d(&texture, data, bytes_per_row, width, height);
-    } else {
-        // Need to pad rows
-        let mut padded_data = vec![0u8; (padded_bytes_per_row * height) as usize];
-        for y in 0..height {
-            let src_offset = (y * bytes_per_row) as usize;
-            let dst_offset = (y * padded_bytes_per_row) as usize;
-            let src_range = src_offset..(src_offset + bytes_per_row as usize);
-            let dst_range = dst_offset..(dst_offset + bytes_per_row as usize);
-
-            apply_if!(src_range.end <= data.len() && dst_range.end <= padded_data.len() =>
-                padded_data[dst_range].copy_from_slice(&data[src_range]));
-        }
-
-        queue.write_image_2d(&texture, &padded_data, padded_bytes_per_row, width, height);
+    let bytes_per_row = width
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| RenderError::upload("PBR texture row size overflow"))?;
+    let required = u64::from(bytes_per_row) * u64::from(height);
+    if required == 0 || (data.len() as u64) < required {
+        return Err(RenderError::upload(format!(
+            "{label} requires a nonempty {width}x{height} texture ({required} bytes), got {}",
+            data.len()
+        )));
     }
-
+    let texture = device.tracked_sampled_upload(label, [width, height], format)?;
+    // Queue writes accept tight rows. Only buffer-to-texture copies require 256-byte alignment.
+    queue.write_image_2d(&texture, data, bytes_per_row, width, height);
     Ok(texture)
 }
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import csv
 import math
-import sys
 import tempfile
 import time
 from dataclasses import dataclass

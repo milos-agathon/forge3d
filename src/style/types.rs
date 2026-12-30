@@ -295,13 +295,10 @@ fn evaluate_filter_array(
 pub fn parse_color_string(s: &str) -> Option<[f32; 4]> {
     let s = s.trim();
 
-    // Hex colors
     return_if!(s.starts_with('#') => parse_hex_color(s));
 
-    // RGB/RGBA functions
     return_if!(s.starts_with("rgb") => parse_rgb_color(s));
 
-    // HSL/HSLA functions
     return_if!(s.starts_with("hsl") => parse_hsl_color(s));
 
     // Named colors (subset)
@@ -394,7 +391,6 @@ fn parse_hsl_color(s: &str) -> Option<[f32; 4]> {
 
     let a = select_value!(parts.len() >= 4 => parts[3].parse().unwrap_or(1.0); otherwise 1.0);
 
-    // HSL to RGB conversion
     let (r, g, b) = hsl_to_rgb(h / 360.0, s_val, l);
     Some([r, g, b, a])
 }

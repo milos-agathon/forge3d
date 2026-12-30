@@ -1,4 +1,3 @@
-// src/splat/stream.rs
 // Out-of-core paging for the fused scene. Primitives live in *pages* (a chunk
 // of splat SoA records or one COPC octree node's points) that are streamed
 // from disk on demand into a fixed GPU residency pool with LRU eviction.
@@ -835,7 +834,8 @@ pub fn build_splat_page_store_from_ply(
     const CHUNK: usize = 1 << 16;
     let ply = ply.as_ref();
     let out = out.as_ref();
-
+    reject_if!(out.try_exists()? && out.canonicalize()? == ply.canonicalize()? =>
+        RenderError::Upload("page store output must differ from the input PLY".into()));
     let mut reader = SplatPlyReader::open(ply)?;
     let degree = reader.header().sh_degree;
     let per_rest = sh_rest_count(degree);
@@ -897,11 +897,8 @@ pub fn build_splat_page_store_from_ply(
     }
 
     // Pass 2: distribute records to bucket files.
-    let stem = out
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "pages".into());
-    let bucket_path = |index: usize| out.with_file_name(format!("{stem}.bucket{index}.tmp"));
+    let sort = crate::io::OutputDirectory::new(out)?;
+    let bucket_path = |index: usize| sort.path().join(format!("bucket{index}"));
     let mut buckets = (0..bucket_sizes.len())
         .map(|index| File::create(bucket_path(index)).map(BufWriter::new))
         .collect::<Result<Vec<_>, _>>()?;
@@ -919,7 +916,8 @@ pub fn build_splat_page_store_from_ply(
     drop(buckets);
 
     // Pass 3: paginate each bucket in memory and emit pages.
-    let mut writer = PageStoreWriter::create(out, PageKind::Splat, page_capacity, degree)?;
+    let staged = sort.path().join("pages");
+    let mut writer = PageStoreWriter::create(&staged, PageKind::Splat, page_capacity, degree)?;
     for index in 0..bucket_sizes.len() {
         let path = bucket_path(index);
         let bytes_on_disk = std::fs::metadata(&path)?.len();
@@ -949,6 +947,7 @@ pub fn build_splat_page_store_from_ply(
             "page store build lost primitives: wrote {} of {total}",
             summary.logical_primitives
         )));
+    std::fs::rename(staged, out)?;
     Ok(summary)
 }
 
@@ -1773,7 +1772,6 @@ mod tests {
             let meta = source.meta(page);
             assert_eq!(meta.kind, PageKind::Points);
             assert!(meta.aabb.is_valid());
-            assert!(meta.aabb.min[0] <= meta.aabb.max[0]);
             let PagePayload::Points {
                 positions,
                 colors,
@@ -1951,6 +1949,29 @@ mod tests {
         assert_eq!(collect_splats(&in_memory).len(), 5000);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn external_sort_failure_preserves_existing_files() {
+        let dir = temp_dir("sort-failure");
+        let ply = dir.join("cloud.ply");
+        super::super::save_gaussian_splats(&ply, &test_cloud(12, 1)).unwrap();
+        let source = std::fs::read(&ply).unwrap();
+        let out = dir.join("store");
+        let sibling = dir.join("store.bucket0.tmp");
+        std::fs::write(&out, b"previous").unwrap();
+        std::fs::write(&sibling, b"other build").unwrap();
+        assert!(build_splat_page_store_from_ply(&ply, &ply, 4, 65536).is_err());
+        assert_eq!(std::fs::read(&ply).unwrap(), source);
+        // Capacity is checked by the writer after the buckets have been filled.
+        assert!(build_splat_page_store_from_ply(&ply, &out, 0, 65536).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"other build");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        build_splat_page_store_from_ply(&ply, &out, 4, 65536).unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"other build");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

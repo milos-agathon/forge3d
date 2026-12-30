@@ -32,7 +32,6 @@ pub struct BenchResult {
     pub avg_time_per_upload_ms: f64,
     pub throughput_mb_s: f64,
     pub cpu_time_ms: f64,
-    pub data_size_mb: f64,
 }
 
 /// Upload policy implementations
@@ -233,7 +232,6 @@ fn benchmark_policy(
     let bench_start = Instant::now();
 
     for i in 0..config.iterations {
-        let _upload_start = Instant::now();
         policy.upload(device, queue, &test_data)?;
 
         if i % 20 == 0 {
@@ -260,7 +258,6 @@ fn benchmark_policy(
         avg_time_per_upload_ms,
         throughput_mb_s,
         cpu_time_ms,
-        data_size_mb: config.data_size as f64 / (1024.0 * 1024.0),
     })
 }
 

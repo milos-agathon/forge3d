@@ -1,7 +1,5 @@
-// src/geometry/extrude.rs
 // Polygon extrusion helpers producing Forge3D mesh buffers
 // Exists to bridge vector tessellation with reusable geometry generation
-// RELEVANT FILES:src/geometry/mod.rs,src/vector/extrusion.rs,tests/test_f1_extrude.py,examples/f1_extrude_demo.py
 
 use glam::Vec2;
 

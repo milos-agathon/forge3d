@@ -33,7 +33,7 @@ impl Scene {
         );
 
         let ssao = value_or!(
-            SsaoResources::new(&g.device, &g.queue, width, height, &color, &normal), ssao, _ => {
+            SsaoResources::new(&g.device, &g.queue, width, height), ssao, _ => {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(
                     "SSAO system temporarily disabled due to pipeline validation issues",
                 ));
@@ -105,8 +105,6 @@ impl Scene {
         let mut text_renderer =
             crate::core::text_overlay::TextOverlayRenderer::new(&g.device, TEXTURE_FORMAT)?;
         text_renderer.set_resolution(width, height);
-        text_renderer.set_alpha(1.0);
-        text_renderer.set_enabled(false);
         text_renderer.upload_uniforms(&g.queue);
 
         let mut text3d_renderer =

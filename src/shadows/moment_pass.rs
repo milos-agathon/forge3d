@@ -1,4 +1,3 @@
-// src/shadows/moment_pass.rs
 // Moment generation pass for VSM/EVSM/MSM shadow techniques
 // Converts depth maps into moment statistics via compute shader
 
@@ -68,28 +67,23 @@ impl MomentGenerationPass {
     /// Create a new moment generation pass
     pub fn new(device: &Device) -> RenderResult<Self> {
         use crate::core::gpu_types::descriptor;
-        // Load shader
         let shader = device.registered_shader(
             "moment_generation_shader", include_str!("../shaders/moment_generation.wgsl"),
         );
 
-        // Create bind group layout
         let bind_group_layout = moment_bind_group_layout(
             device,
             "moment_gen_bind_group_layout",
             TextureSampleType::Depth,
         );
 
-        // Create pipeline layout
         let pipeline_layout = device.pipeline_layout("moment_gen_pipeline_layout", &[&bind_group_layout]);
 
-        // Create compute pipeline
         let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
             device,
             &descriptor::compute_main("moment_gen_pipeline", Some(&pipeline_layout), &shader),
         );
 
-        // Create params buffer
         let params_buffer = tracked_empty_uniform_buffer::<MomentGenParams>(
             device,
             "moment_gen_params",
@@ -176,7 +170,6 @@ impl MomentGenerationPass {
 
         queue.write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&[params]));
 
-        // Execute compute pass
         let bind_group = self
             .bind_group
             .as_ref()
@@ -502,7 +495,6 @@ mod tests {
             return;
         };
         let _pass = MomentGenerationPass::new(&device).expect("alloc");
-        // Just verify it constructs without panicking
     }
 
     #[test]

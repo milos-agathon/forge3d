@@ -82,7 +82,7 @@ pub(crate) use resize::PreparedSsgiTargets;
 impl SsgiRenderer {
     pub(crate) fn configure_concordia_projection(&mut self, device: &Device) -> RenderResult<()> {
         let source = super::concordia_reconstruction(
-            include_str!("../../shaders/ssgi/trace.wgsl"),
+            SSGI_TRACE_SRC,
             "uCam",
             "reconstruct_view_position",
         )?;

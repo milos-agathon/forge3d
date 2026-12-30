@@ -6,6 +6,20 @@ use crate::viewer::viewer_enums::VizMode;
 use crate::viewer::Viewer;
 
 impl Viewer {
+    fn dispatch_lighting(
+        &self,
+        gi: &ScreenSpaceEffectsManager,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+    ) {
+        self.ensure_lit_bind_group(gi);
+        let cached = self.lit_bind_group_cache.borrow();
+        let bg = cached.as_ref().expect("lit bind group cache populated");
+        let grid = [(self.config.width + 7) / 8, (self.config.height + 7) / 8, 1];
+        let mut pass = encoder.begin_compute_pass(&crate::core::gpu_types::descriptor::compute_pass(label));
+        dispatch_single_group(&mut pass, &self.lit.pipeline, bg, grid);
+    }
+
     pub(super) fn render_postfx_stage(
         &mut self,
         gi: &mut ScreenSpaceEffectsManager,
@@ -13,23 +27,10 @@ impl Viewer {
         zv: &wgpu::TextureView,
         target_view: &wgpu::TextureView,
     ) {
-        use crate::core::gpu_types::{descriptor, color_attachment};
-        // If SSR is enabled, compute the pre-tonemap lighting now so SSR can sample it
-        if gi.is_enabled(crate::core::screen_space_effects::ScreenSpaceEffect::SSR) {
-            // Build lighting into lit_output_view
-            self.ensure_lit_bind_group(gi);
-            let lit_bind_group_cache = self.lit_bind_group_cache.borrow();
-            let bg = lit_bind_group_cache
-                .as_ref()
-                .expect("lit bind group cache populated");
-            let gx = (self.config.width + 7) / 8;
-            let gy = (self.config.height + 7) / 8;
-            {
-                let mut cpass = encoder
-                    .begin_compute_pass(&descriptor::compute_pass("viewer.lit.compute.pre_ssr"));
-                dispatch_single_group(&mut cpass, &self.lit.pipeline, &bg, [gx, gy, 1]);
-            }
-            // Provide SSR with the lit buffer as scene color
+        use crate::core::gpu_types::color_attachment;
+        let ssr = gi.is_enabled(crate::core::screen_space_effects::ScreenSpaceEffect::SSR);
+        if ssr {
+            self.dispatch_lighting(gi, encoder, "viewer.lit.compute.pre_ssr");
             let lit_view_for_ssr = self
                 .lit.output.texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -44,21 +45,8 @@ impl Viewer {
 
         // Composite the material GBuffer to the swapchain
         if let Some(comp_pl) = self.geometry.comp_pipeline.as_ref() {
-            // Select source texture based on viz_mode
-            // If Lit, compute into lit_output first
-            if matches!(self.viz_mode, VizMode::Lit) {
-                self.ensure_lit_bind_group(gi);
-                let lit_bind_group_cache = self.lit_bind_group_cache.borrow();
-                let bg = lit_bind_group_cache
-                    .as_ref()
-                    .expect("lit bind group cache populated");
-                let gx = (self.config.width + 7) / 8;
-                let gy = (self.config.height + 7) / 8;
-                {
-                    let mut cpass =
-                        encoder.begin_compute_pass(&descriptor::compute_pass("viewer.lit.compute"));
-                    dispatch_single_group(&mut cpass, &self.lit.pipeline, &bg, [gx, gy, 1]);
-                }
+            if !ssr && matches!(self.viz_mode, VizMode::Lit) {
+                self.dispatch_lighting(gi, encoder, "viewer.lit.compute");
             }
 
             // P1.3: Execute TAA resolve if enabled

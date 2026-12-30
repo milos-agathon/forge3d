@@ -61,6 +61,14 @@ pub struct F3dzGpuDecoder {
     fast_atlas_pipeline: ComputePipeline,
 }
 
+struct BatchResources<'a> {
+    source: &'a PreparedBatch,
+    bind_group: BindGroup,
+    status: TrackedBuffer,
+    // Retain every allocation in the tracker until status readback.
+    _buffers: [TrackedBuffer; 6],
+}
+
 impl F3dzGpuDecoder {
     pub fn new(device: &Device) -> F3dzResult<Self> {
         use crate::core::gpu_types::layout;
@@ -221,72 +229,63 @@ impl F3dzGpuDecoder {
         pipeline: &ComputePipeline,
     ) -> F3dzResult<()> {
         use crate::core::gpu_types::descriptor;
-        repeat_calls! {
-            bind [function init_u32_buffer; before (device) after (BufferUsages::STORAGE) then (?)];
-            compressed => ("f3dz.decode.compressed", &batch.compressed),
-            descriptors => ("f3dz.decode.descriptors", &batch.descriptors),
-            tables => ("f3dz.decode.tables", &batch.tables),
-        };
-        let byte_scratch = storage_buffer(device, "f3dz.decode.byte-scratch", batch.decoded_bytes)?;
-        let q_scratch = storage_buffer(device, "f3dz.decode.q-scratch", batch.samples)?;
-        let value_bits = storage_buffer(device, "f3dz.decode.value-bits", batch.samples)?;
-        let status_zeros = vec![0u32; batch.page_count];
-        let status = init_u32_buffer(
-            device,
-            "f3dz.decode.status",
-            &status_zeros,
-            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        )?;
-        let bind_group = self.create_bind_group(
-            device,
-            &compressed,
-            &descriptors,
-            &tables,
-            &byte_scratch,
-            &q_scratch,
-            &value_bits,
-            output,
-            &status,
-            atlas_view,
-        );
+        let resources = self.prepare_batch(device, batch, output, atlas_view, false)?;
         let mut encoder = labeled_encoder(device, "f3dz.decode.encoder");
         {
             let mut pass =
                 encoder.begin_compute_pass(&descriptor::compute_pass("f3dz.decode.pass"));
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &resources.bind_group, &[]);
             pass.dispatch_workgroups(batch.page_count as u32, 1, 1);
         }
         queue.submit(Some(encoder.finish()));
-        let bytes = read_buffer(device, queue, &status, byte_size(batch.page_count)?)?;
+        let bytes = read_buffer(device, queue, &resources.status, byte_size(batch.page_count)?)?;
         check_status(&bytes, batch.first_page, "GPU decoder")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn create_bind_group(
+    fn prepare_batch<'a>(
         &self,
         device: &Device,
-        compressed: &TrackedBuffer,
-        descriptors: &TrackedBuffer,
-        tables: &TrackedBuffer,
-        byte_scratch: &TrackedBuffer,
-        q_scratch: &TrackedBuffer,
-        value_bits: &TrackedBuffer,
+        batch: &'a PreparedBatch,
         output: &TrackedBuffer,
-        status: &TrackedBuffer,
         atlas_view: &wgpu::TextureView,
-    ) -> BindGroup {
-        device.bind_group("f3dz.decode.bind-group", &self.bind_group_layout, &[
-            binding(0, compressed),
-            binding(1, descriptors),
-            binding(2, tables),
-            binding(3, byte_scratch),
-            binding(4, q_scratch),
-            binding(5, value_bits),
+        benchmark: bool,
+    ) -> F3dzResult<BatchResources<'a>> {
+        let label = |decode, bench| if benchmark { bench } else { decode };
+        repeat_calls! {
+            bind [function init_u32_buffer; before (device) after (BufferUsages::STORAGE) then (?)];
+            compressed => (label("f3dz.decode.compressed", "f3dz.bench.compressed"), &batch.compressed),
+            descriptors => (label("f3dz.decode.descriptors", "f3dz.bench.descriptors"), &batch.descriptors),
+            tables => (label("f3dz.decode.tables", "f3dz.bench.tables"), &batch.tables),
+        };
+        let byte_scratch = storage_buffer(
+            device, label("f3dz.decode.byte-scratch", "f3dz.bench.byte-scratch"), batch.decoded_bytes,
+        )?;
+        let q_scratch = storage_buffer(device, label("f3dz.decode.q-scratch", "f3dz.bench.q-scratch"), batch.samples)?;
+        let value_bits = storage_buffer(device, label("f3dz.decode.value-bits", "f3dz.bench.value-bits"), batch.samples)?;
+        let status = init_u32_buffer(
+            device,
+            label("f3dz.decode.status", "f3dz.bench.status"),
+            &vec![0u32; batch.page_count],
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        )?;
+        let bind_group = device.bind_group("f3dz.decode.bind-group", &self.bind_group_layout, &[
+            binding(0, &compressed),
+            binding(1, &descriptors),
+            binding(2, &tables),
+            binding(3, &byte_scratch),
+            binding(4, &q_scratch),
+            binding(5, &value_bits),
             binding(6, output),
-            binding(7, status),
+            binding(7, &status),
             binding::texture(8, atlas_view),
-        ])
+        ]);
+        Ok(BatchResources {
+            source: batch,
+            bind_group,
+            status,
+            _buffers: [compressed, descriptors, tables, byte_scratch, q_scratch, value_bits],
+        })
     }
 }
 
@@ -338,63 +337,9 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
         "f3dz.bench.timestamp-resolve", 2 * std::mem::size_of::<u64>() as u64,
     )
     .map_err(gpu_error)?;
-    struct BenchBatch {
-        _compressed: TrackedBuffer,
-        _descriptors: TrackedBuffer,
-        _tables: TrackedBuffer,
-        _byte_scratch: TrackedBuffer,
-        _q_scratch: TrackedBuffer,
-        _value_bits: TrackedBuffer,
-        status: TrackedBuffer,
-        bind_group: BindGroup,
-        first_page: usize,
-        page_count: usize,
-        gpu_fast: bool,
-        gpu_direct: bool,
-    }
-    let mut resources = Vec::with_capacity(prepared.batches.len());
-    for batch in &prepared.batches {
-        repeat_calls! {
-            bind [function init_u32_buffer; before (device) after (BufferUsages::STORAGE) then (?)];
-            compressed => ("f3dz.bench.compressed", &batch.compressed),
-            descriptors => ("f3dz.bench.descriptors", &batch.descriptors),
-            tables => ("f3dz.bench.tables", &batch.tables),
-        };
-        let byte_scratch = storage_buffer(device, "f3dz.bench.byte-scratch", batch.decoded_bytes)?;
-        let q_scratch = storage_buffer(device, "f3dz.bench.q-scratch", batch.samples)?;
-        let value_bits = storage_buffer(device, "f3dz.bench.value-bits", batch.samples)?;
-        let status = init_u32_buffer(
-            device,
-            "f3dz.bench.status",
-            &vec![0u32; batch.page_count],
-            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        )?;
-        let bind_group = decoder.create_bind_group(
-            device,
-            &compressed,
-            &descriptors,
-            &tables,
-            &byte_scratch,
-            &q_scratch,
-            &value_bits,
-            &output,
-            &status,
-            &atlas_view,
-        );
-        resources.push(record_fields! { BenchBatch;
-            (fields
-                _compressed: compressed,
-                _descriptors: descriptors,
-                _tables: tables,
-                _byte_scratch: byte_scratch,
-                _q_scratch: q_scratch,
-                _value_bits: value_bits,
-                status,
-                bind_group,
-            )
-            (from batch; first_page, page_count, gpu_fast, gpu_direct)
-        });
-    }
+    let resources = prepared.batches.iter()
+        .map(|batch| decoder.prepare_batch(device, batch, &output, &atlas_view, true))
+        .collect::<F3dzResult<Vec<_>>>()?;
     let mut encoder = labeled_encoder(device, "f3dz.bench.encoder");
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
@@ -406,12 +351,12 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
             }),
         });
         for batch in &resources {
-            let pipeline = select_value!(batch.gpu_fast =>
+            let pipeline = select_value!(batch.source.gpu_fast =>
                 &decoder.fast_buffer_pipeline; otherwise &decoder.buffer_pipeline);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &batch.bind_group, &[]);
             for _ in 0..iterations {
-                pass.dispatch_workgroups(batch.page_count as u32, 1, 1);
+                pass.dispatch_workgroups(batch.source.page_count as u32, 1, 1);
             }
         }
     }
@@ -432,8 +377,8 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
         F3dzError::GpuUnavailable(format!("invalid F3DZ GPU timestamps: begin={begin} end={end}")));
     let elapsed_seconds = (end - begin) as f64 * f64::from(queue.get_timestamp_period()) / 1.0e9;
     for batch in &resources {
-        let status_bytes = read_buffer(device, queue, &batch.status, byte_size(batch.page_count)?)?;
-        check_status(&status_bytes, batch.first_page, "GPU benchmark decoder")?;
+        let status_bytes = read_buffer(device, queue, &batch.status, byte_size(batch.source.page_count)?)?;
+        check_status(&status_bytes, batch.source.first_page, "GPU benchmark decoder")?;
     }
     let pixels_per_iteration = output_len as u64;
     let gigapixels_per_second =
@@ -442,8 +387,8 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
         adapter: context.adapter.get_info().name,
         iterations,
         pixels_per_iteration,
-        fast_path: resources.iter().all(|batch| batch.gpu_fast),
-        direct_tokens: resources.iter().all(|batch| batch.gpu_direct),
+        fast_path: resources.iter().all(|batch| batch.source.gpu_fast),
+        direct_tokens: resources.iter().all(|batch| batch.source.gpu_direct),
         elapsed_seconds,
         wall_seconds,
         timing_source: "gpu_timestamp",

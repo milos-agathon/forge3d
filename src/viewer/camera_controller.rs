@@ -1,8 +1,3 @@
-// src/viewer/camera_controller.rs
-// Workstream I1: Camera controllers for interactive viewer
-// - Orbit camera: rotate around target with mouse
-// - FPS camera: WASD movement with mouse look
-
 use glam::{DVec3, Mat4, Vec3};
 use std::f32::consts::PI;
 

@@ -100,5 +100,3 @@ pub(crate) fn numpy_to_exr(
         ))
     }
 }
-
-// Core modules

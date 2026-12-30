@@ -1,7 +1,4 @@
-// src/ibl_wrapper.rs
 // PyO3 wrapper for image-based lighting resource setup
-// Exists to bridge Python IBL configuration with GPU resource generation
-// RELEVANT FILES: src/core/ibl.rs, src/terrain_renderer.rs, python/forge3d/terrain_params.py, src/shaders/terrain_pbr_pom.wgsl
 
 use crate::core::error::OrError as _;
 use crate::core::{gpu_types::{DeviceSetup as _, descriptor::cube_view_descriptor}, ibl::IBLQuality};
@@ -14,7 +11,6 @@ use wgpu::{TextureViewDescriptor};
 use crate::util::memory_budget;
 
 /// Shared GPU handles consumed by the terrain renderer
-/// Shared IBL GPU resources. Some fields are not yet read by all code paths; keep them for future integration.
 pub(crate) struct IblGpuResources {
     pub irradiance_view: Arc<wgpu::TextureView>,
     pub specular_view: Arc<wgpu::TextureView>,
@@ -23,7 +19,6 @@ pub(crate) struct IblGpuResources {
     pub specular_mip_count: u32,
 }
 
-/// Cached GPU state for IBL. Fields may be unused in some builds while plumbing lands.
 pub(crate) struct IblGpuState {
     device: Arc<wgpu::Device>,
     quality: crate::core::ibl::IBLQuality,
@@ -113,7 +108,6 @@ impl IBL {
             ));
         }
 
-        // Log HDR info
         log::info!(
             "Loaded HDR environment map: {} ({}x{}, {:.2} MB)",
             path,
@@ -412,7 +406,6 @@ impl IBL {
         }
 
         let mut renderer = crate::core::ibl::IBLRenderer::new(device.as_ref(), quality_to_use)?;
-        // Apply enforced sizes
         renderer.set_base_resolution(base_face);
         renderer.override_specular_mip_levels(spec_mips);
         renderer.override_irradiance_size(irr_face);
@@ -475,7 +468,6 @@ impl IBL {
             shared: shared.clone(),
         });
 
-        // Log final IBL sizes
         log::info!(
             "IBL final sizes: base={} irr={} spec={} (mips={}) brdf={} -> {:.2} MiB",
             base_face,

@@ -1,8 +1,5 @@
-# tests/test_bloom_effect.py
 # M2: Test suite for Bloom post-processing feature
 # Verifies that bloom settings work correctly and produce expected results
-#
-# RELEVANT FILES: src/terrain/bloom_processor.rs, python/forge3d/terrain_params.py
 
 import pytest
 

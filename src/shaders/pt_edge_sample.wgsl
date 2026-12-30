@@ -1,4 +1,3 @@
-// src/shaders/pt_edge_sample.wgsl
 // DIFFERENTIA: replay complete nonlinear loss jumps at host-certified terrain
 // visibility events. The host proves event support, first-hit ordering,
 // receiver density and signed boundary velocity for the restricted contract.

@@ -293,7 +293,6 @@ mod py {
             (bounds.right - bounds.left).abs() / array.width as f64,
             (bounds.top - bounds.bottom).abs() / array.height as f64,
         ));
-        info.nodata_per_band = vec![None];
         info.is_georeferenced = true;
         // Terrarium tiles encode orthometric (EGM96-ish) elevations; persist it
         // on the RasterInfo, not only the sidecar dict key.

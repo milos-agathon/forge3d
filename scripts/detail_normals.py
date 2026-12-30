@@ -10,10 +10,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "python"))
 
 from forge3d._detail_normals import (
     compute_detail_residual,
-    compute_file_hash,
     detail_to_normal_map,
-    gaussian_blur,
-    load_dem,
     main as _main,
     save_normal_map,
 )

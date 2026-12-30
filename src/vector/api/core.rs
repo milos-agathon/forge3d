@@ -120,7 +120,6 @@ impl VectorApi {
         polygons: Vec<PolygonDef>,
         crs: CrsType,
     ) -> Result<Vec<VectorId>, RenderError> {
-        // Validate CRS (planar-only).
         require_planar(
             crs,
             "Only planar CRS supported; geographic projections not implemented",
@@ -166,7 +165,6 @@ impl VectorApi {
     /// H1: Add graph (nodes + edges)  
     pub fn add_graph(&mut self, graph: GraphDef, crs: CrsType) -> Result<VectorId, RenderError> {
         require_planar(crs, "Only planar CRS supported")?;
-        // Validate graph structure during insertion.
         append(
             &mut self.next_id,
             &mut self.graphs,
@@ -199,12 +197,10 @@ impl VectorApi {
         reject_if!(polygon.exterior.len() < 3 =>
             RenderError::upload("Polygon exterior must have at least 3 vertices"));
 
-        // Check for finite coordinates
         validate_positions(&polygon.exterior, |i| {
             format!("Polygon exterior vertex {i}")
         })?;
 
-        // Validate holes
         for (hole_idx, hole) in polygon.holes.iter().enumerate() {
             reject_if!(hole.len() < 3 =>
                 RenderError::Upload(format!("Polygon hole {} must have at least 3 vertices", hole_idx)));
@@ -242,10 +238,8 @@ impl VectorApi {
         reject_if!(graph.nodes.is_empty() =>
             RenderError::upload("Graph must have at least one node"));
 
-        // Validate node positions
         validate_positions(&graph.nodes, |i| format!("Graph node {i}"))?;
 
-        // Validate edge indices
         let node_count = graph.nodes.len() as u32;
         for (i, &(from, to)) in graph.edges.iter().enumerate() {
             reject_if! {

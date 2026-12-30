@@ -49,8 +49,6 @@ pub use transform::{center_to_target, compute_bounds, flip_axis, scale_about_piv
 pub use validate::{validate_mesh, MeshStats, MeshValidationIssue, MeshValidationReport};
 pub use weld::{weld_mesh, WeldOptions, WeldResult};
 
-// Re-export Python bindings
-
 /// Shared mesh container used by the geometry module family.
 #[derive(Debug, Clone, Default)]
 pub struct MeshBuffers {

@@ -1,6 +1,4 @@
-// src/cli/gi_formatting.rs
 // GI CLI formatting helper functions
-// Extracted from args.rs for maintainability (<300 lines)
 
 /// Format a boolean as "on"/"off" for CLI output.
 pub fn format_bool_word(v: bool) -> &'static str {

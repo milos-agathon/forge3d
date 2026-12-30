@@ -51,7 +51,6 @@ def _render_with_probe(
         "1",
         "--output",
         str(output_path),
-        "--overwrite",
     ]
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)

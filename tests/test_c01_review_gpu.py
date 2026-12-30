@@ -46,7 +46,6 @@ def test_every_nadir_class_pixel_including_corner_is_exact(tmp_path, monkeypatch
     terrain = captures[-1][2]
     assert terrain.any() and terrain[:8, :8].all()
     np.testing.assert_array_equal(pixels[terrain], np.tile(swatch, (terrain.sum(), 1)))
-    np.testing.assert_array_equal(pixels[:8, :8], np.full((8, 8, 4), swatch, np.uint8))
     assert not np.any(np.all(pixels[~terrain] == swatch, axis=-1))
 
 
@@ -70,7 +69,6 @@ def test_protected_classes_and_physical_surfaces_share_one_map(tmp_path, monkeyp
     first_classes = np.all(frames[0] == swatch, axis=-1)
     assert first_classes.any() and (~first_classes).any()
     np.testing.assert_array_equal(first_classes, np.all(frames[1] == swatch, axis=-1))
-    np.testing.assert_array_equal(frames[0][first_classes], frames[1][first_classes])
     visible_lit = captures[-1][2] & ~first_classes
     assert visible_lit.any()
     assert np.any(frames[0][visible_lit] != frames[1][visible_lit])

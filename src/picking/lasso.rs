@@ -1,6 +1,4 @@
-// src/picking/lasso.rs
 // Lasso and box selection for multi-feature picking
-// Part of Plan 3: Premium - Unified Picking with BVH + Python Callbacks
 
 crate::core::record_with_constructor! {
     /// A 2D point in screen space
@@ -251,7 +249,6 @@ default_from_constructor!(LassoSelection => new());
 
 /// Point-in-polygon test using ray casting algorithm
 fn point_in_polygon(point: Point2D, polygon: &[Point2D]) -> bool {
-    return_if!(polygon.len() < 3 => false);
 
     let mut inside = false;
     let n = polygon.len();

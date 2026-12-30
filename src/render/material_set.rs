@@ -1,4 +1,3 @@
-// src/material_set.rs
 //! Material set for terrain rendering with triplanar mapping support
 
 mod core;

@@ -1,4 +1,3 @@
-// src/shadows/blur_pass.rs
 // P0.2/M3: Separable Gaussian blur pass for VSM/EVSM/MSM moment maps
 // Applies two-pass blur (horizontal then vertical) to smooth moment statistics
 

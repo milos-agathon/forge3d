@@ -470,8 +470,6 @@ class TerrainOrbitRig(_BaseTerrainRig):
 
     def _normalize_keyframes(self, keyframes: Iterable[CameraKeyframe]) -> list[CameraKeyframe]:
         ordered = sorted(keyframes, key=lambda keyframe: keyframe.time)
-        if not ordered:
-            return []
 
         result: list[CameraKeyframe] = []
         for keyframe in ordered:

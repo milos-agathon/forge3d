@@ -50,9 +50,8 @@ class _HorizontalRidge:
 def test_compile_bridges_every_candidate_and_reconstructs_native_choice(monkeypatch):
     observed = {}
 
-    def solver(candidates, **kwargs):
+    def solver(candidates, **_kwargs):
         observed["candidates"] = list(candidates)
-        observed["kwargs"] = kwargs
         return (
             [(0, 1)],
             0.0,

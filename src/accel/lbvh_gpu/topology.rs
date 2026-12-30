@@ -21,7 +21,6 @@ impl GpuBvhBuilder {
 
         let bgl0_leaves = self.init_leaves_pipeline.get_bind_group_layout(0);
         let bgl0_link = self.link_nodes_pipeline.get_bind_group_layout(0);
-        // For init_leaves entry: group(1) uses codes, indices, and primitive AABBs
         let bgl1_leaves = self.init_leaves_pipeline.get_bind_group_layout(1);
         let bgl2_leaves = self.init_leaves_pipeline.get_bind_group_layout(2);
         // For link_nodes entry: group(1) uses only codes and indices

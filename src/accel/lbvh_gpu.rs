@@ -1,7 +1,4 @@
-// src/accel/lbvh_gpu.rs
 // GPU LBVH builder orchestrating WGSL compute pipelines for Morton code generation, radix sort, and BVH linking.
-// This file exists to implement GPU-accelerated BVH construction using WGSL compute shaders with memory budget compliance.
-// RELEVANT FILES:src/shaders/lbvh_*.wgsl,src/accel/types.rs,src/accel/mod.rs
 
 use crate::core::{gpu_types::DeviceSetup as _, resource_tracker::TrackedBuffer};
 use crate::accel::types::{Aabb, BuildOptions, BuildStats, BvhHandle, BvhNode, Triangle};
@@ -70,8 +67,6 @@ pub struct GpuBvhBuilder {
     sort_bitonic_pipeline: ComputePipeline,
     link_nodes_pipeline: ComputePipeline,
     init_leaves_pipeline: ComputePipeline,
-    _refit_leaves_pipeline: ComputePipeline,
-    _refit_internal_pipeline: ComputePipeline,
     refit_iterative_pipeline: ComputePipeline,
 }
 

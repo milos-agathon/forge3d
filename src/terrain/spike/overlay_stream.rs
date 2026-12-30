@@ -36,7 +36,6 @@ impl TerrainSpike {
 
         // Request loads for missing tiles and drain/upload under budget
         let max_uploads = max_uploads.unwrap_or(8);
-        let mut uploaded = 0usize;
 
         for id in &visible_ids {
             if mosaic.slot_of(id).is_none() {
@@ -49,14 +48,12 @@ impl TerrainSpike {
         // Drain and upload
         let completed = loader.drain_completed(max_uploads);
         for td in completed {
-            break_if!(uploaded >= max_uploads);
             if visible_ids.iter().any(|t| *t == td.tile_id) && mosaic.slot_of(&td.tile_id).is_none()
             {
                 mosaic
                     .upload_tile(&self.queue, td.tile_id, &td.rgba_data)
                     .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
                 mosaic.mark_used(td.tile_id);
-                uploaded += 1;
             }
         }
 

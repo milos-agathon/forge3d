@@ -32,8 +32,6 @@ TARGET_CRS = "EPSG:3035"
 CONTOUR_BREAKS = (0.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2500.0, 5000.0, float("inf"))
 CONTOUR_LABELS = ("<25", "25-50", "50-100", "100-200", "200-500", "500-1k", "1k-2.5k", "2.5k-5k", ">5k")
 VINTAGE_COLOURS = ("#b4c79d", "#c8cf8f", "#e3d685", "#e8c374", "#dfb39b", "#d88b83", "#b85c62", "#954957", "#733745")
-CONTOUR_LINE_DARKEN = 0.92
-CONTOUR_LINE_WIDTH = 0
 
 WINDOW_SIZE = 2200
 SNAP_SIZE = 8192
@@ -86,10 +84,6 @@ def hex_to_rgb(value: str) -> tuple[int, int, int]:
     if len(value) != 6:
         raise ValueError(f"Expected #rrggbb color, got {value!r}")
     return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
-
-
-def darken_rgb(rgb: tuple[int, int, int], factor: float = CONTOUR_LINE_DARKEN) -> tuple[int, int, int]:
-    return tuple(max(0, min(255, round(channel * factor))) for channel in rgb)
 
 
 def apply_soft_contour_relief(rgb: np.ndarray, bg_mask: np.ndarray | None = None) -> np.ndarray:

@@ -1,6 +1,3 @@
-// src/offscreen/brdf_tile/math.rs
-// Matrix helpers for BRDF tile rendering (extracted from brdf_tile.rs)
-
 /// Create identity matrix
 pub fn identity_matrix() -> [[f32; 4]; 4] {
     [

@@ -1,6 +1,4 @@
-// src/core/ltc_lut.rs
 // LTC lookup table generation for rectangular area lights (B14)
-// RELEVANT FILES: shaders/ltc_area_lights.wgsl
 
 use crate::core::{error::error_string, gpu_types::{labeled_encoder, DeviceSetup as _}};
 use super::ltc_types::LTC_LUT_SIZE;

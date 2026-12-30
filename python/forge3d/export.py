@@ -1,4 +1,3 @@
-# python/forge3d/export.py
 """Vector export functionality for SVG and PDF formats.
 
 This module provides print-grade vector export capabilities for terrain
@@ -311,9 +310,6 @@ class VectorScene:
         for label in self.labels:
             all_points.append(label.position)
 
-        if not all_points:
-            return Bounds()
-
         bounds = Bounds.from_points(all_points)
         if bounds is None:
             return Bounds()
@@ -365,30 +361,19 @@ def _native_label_path(
     text: str, font_size: float, font_family: str, font_weight: str, precision: int
 ) -> tuple[str, tuple[float, float, float, float]]:
     """Return native outline data and bounds without consulting host fonts."""
-    from .text import shape
+    from .text import _text_font_chain, shape
 
-    root = Path(__file__).resolve().parent / "data" / "fonts"
     requested = Path(font_family)
     family_key = font_family.strip().lower()
     if requested.is_file():
-        requested_fonts = [requested]
+        requested_fonts = [str(requested)]
     elif family_key in {"sans-serif", "noto sans", "noto-sans"}:
         requested_fonts = []
     else:
         raise SvgTextStyleError("unsupported_font_family", "font_family", font_family)
     if font_weight.strip().lower() not in {"normal", "400"}:
         raise SvgTextStyleError("unsupported_font_weight", "font_weight", font_weight)
-    fonts = requested_fonts + [
-        root / name
-        for name in (
-            "NotoSansLatin-subset.ttf",
-            "NotoSansArabic-subset.ttf",
-            "NotoSansHebrew-subset.ttf",
-            "NotoSansDevanagari-subset.ttf",
-            "NotoSansSC-subset.ttf",
-        )
-    ]
-    shaped = shape(text, [str(path) for path in fonts], float(font_size))
+    shaped = shape(text, _text_font_chain(requested_fonts), float(font_size))
     path = shaped.svg_path(precision=max(0, min(8, int(precision))))
     bounds = shaped.outline_bounds()
     return path, bounds or (0.0, 0.0, 0.0, 0.0)
@@ -727,7 +712,6 @@ def validate_svg(svg_content: str) -> bool:
     return has_viewbox or has_dimensions
 
 
-# Convenience re-exports
 def render_to_geotiff(result, path, *, layer: str = "rgba", overwrite: bool = False):
     """Write one registered render layer as a GeoTIFF on its actual output grid."""
     import numpy as np

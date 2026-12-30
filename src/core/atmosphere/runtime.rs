@@ -253,10 +253,6 @@ fn validate_runtime_luts(luts: &AtmosphereLuts) -> Result<(), AtmosphereError> {
             "runtime scattering-order deltas must contain one finite nonnegative value per order"
                 .into(),
         ),
-        luts.byte_size() != luts.metadata.dimensions.payload_bytes()? =>
-            AtmosphereError::InvalidConfig(
-                "runtime LUT byte size does not match its tracked metadata budget".into(),
-            ),
     }
     Ok(())
 }

@@ -6,7 +6,6 @@ impl OptionalSceneRenderer for crate::core::clouds::CloudRenderer {
 
 scene_effect_methods! {
     cloud_renderer;
-    // B8: Realtime Clouds API
     #[pyo3(text_signature = "($self, quality='medium')")]
     pub fn enable_clouds(&mut self, quality: Option<&str>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
@@ -33,7 +32,6 @@ scene_effect_methods! {
             .prepare_frame(&g.device, &g.queue)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
         renderer.upload_uniforms(&g.queue);
-        renderer.set_enabled(true);
 
         self.cloud_renderer = Some(renderer);
         self.clouds_enabled = true;

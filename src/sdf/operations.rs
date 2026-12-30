@@ -1,4 +1,3 @@
-// src/sdf/operations.rs
 // Constructive Solid Geometry (CSG) operations for SDF primitives
 // Implements union, intersection, subtraction, and smooth variants
 
@@ -229,7 +228,6 @@ impl CsgTree {
         let node = &self.nodes[root_node as usize];
 
         if node.is_leaf != 0 {
-            // Leaf node: evaluate primitive
             return_if!(node.left_child as usize >= self.primitives.len() =>
                 CsgResult { distance: f32::INFINITY, material_id: node.material_id });
 
@@ -241,7 +239,6 @@ impl CsgTree {
                 material_id: node.material_id,
             }
         } else {
-            // Operation node: evaluate children and apply operation
             let left_result = self.evaluate(point, node.left_child);
             let right_result = self.evaluate(point, node.right_child);
 

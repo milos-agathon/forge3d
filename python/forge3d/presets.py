@@ -1,5 +1,4 @@
 """
-python/forge3d/presets.py
 High-level rendering presets for Python UX polish (P7-01).
 
 Each preset returns a plain dict compatible with

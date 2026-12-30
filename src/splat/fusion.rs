@@ -1,4 +1,3 @@
-// src/splat/fusion.rs
 // Fused scene for the single ReSTIR integrator: Gaussian splat pages, COPC /
 // LiDAR pages and terrain tiles under ONE top-level acceleration structure,
 // with the GPU residency pool, page table and paging service that keep a

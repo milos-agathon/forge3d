@@ -156,11 +156,6 @@ impl<'py> RecipeCopier<'py> {
         return_if!(self.atomics.iter().any(|atomic| kind.is(atomic)) => Ok(value.clone()));
         let identity = value.as_ptr() as usize;
         apply_if!(let Some(owned) = memo.get_item(identity)? => return Ok(owned));
-        // Since Python 3.12 the C recursion guard is independent of the
-        // interpreter's configured limit. Keep both bounds for native copies.
-        reject_if!(depth >= self.recursion_limit => pyo3::exceptions::PyRecursionError::new_err(
-            "maximum recursion depth exceeded while copying an ANAMNESIS recipe",
-        ));
         // Rust frames can exhaust a small native stack before Python's C
         // guard notices, especially in debug builds. Deep subtrees use the
         // already-validated Python copier and the same alias/cycle memo.
@@ -608,8 +603,6 @@ fn _anamnesis_prepare_label_scene(
     height: u32,
     linear_light: bool,
 ) -> PyResult<crate::scene::label_compositor::LabelCompositor> {
-    reject_if!(width == 0 || height == 0 =>
-        PyValueError::new_err("label compositor dimensions must be non-zero"));
     py.allow_threads(|| crate::scene::label_compositor::LabelCompositor::new(width, height, linear_light))
 }
 

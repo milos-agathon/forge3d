@@ -9,13 +9,6 @@ impl Viewer {
         // Submit rendering
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        // Auto-snapshot once if env var is set and we haven't requested yet
-        if self.snapshot_request.is_none() && !self.auto_snapshot_done {
-            if let Some(ref p) = self.auto_snapshot_path {
-                self.snapshot_request = Some(p.clone());
-                self.auto_snapshot_done = true;
-            }
-        }
 
         // Snapshot if requested (read back the texture before present)
         // CRITICAL: Only write the file when we have the offscreen texture.

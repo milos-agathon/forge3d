@@ -2,14 +2,12 @@ use crate::core::error::string_context;
 use super::types::*;
 use std::{collections::HashMap, io::{Cursor, Read, Seek, SeekFrom}};
 
-/// Helper to read little-endian u32
 fn read_u32_le(reader: &mut Cursor<&[u8]>) -> Result<u32, String> {
     let mut bytes = [0u8; 4];
     reader.read_exact(&mut bytes).map_err(string_context("Failed to read u32"))?;
     Ok(u32::from_le_bytes(bytes))
 }
 
-/// Helper to read little-endian u64
 fn read_u64_le(reader: &mut Cursor<&[u8]>) -> Result<u64, String> {
     let mut bytes = [0u8; 8];
     reader.read_exact(&mut bytes).map_err(string_context("Failed to read u64"))?;
@@ -18,7 +16,6 @@ fn read_u64_le(reader: &mut Cursor<&[u8]>) -> Result<u64, String> {
 
 /// Parse KTX2 header
 pub fn parse_header(reader: &mut Cursor<&[u8]>) -> Result<Ktx2Header, String> {
-    // Check magic number
     let mut magic = [0u8; 12];
     reader.read_exact(&mut magic).map_err(string_context("Failed to read KTX2 magic"))?;
 
@@ -69,11 +66,9 @@ pub fn parse_data_format_descriptor(
     reader: &mut Cursor<&[u8]>,
     header: &Ktx2Header,
 ) -> Result<Ktx2DataFormatDescriptor, String> {
-    // Seek to DFD offset
     reader.seek(SeekFrom::Start(header.dfd_byte_offset as u64))
         .map_err(string_context("Failed to seek to DFD"))?;
 
-    // Read DFD header
     Ok(Ktx2DataFormatDescriptor {
         vendor_id: read_u32_le(reader)?,
         descriptor_type: read_u32_le(reader)?,
@@ -89,7 +84,6 @@ pub fn parse_key_value_data(
     reader: &mut Cursor<&[u8]>,
     header: &Ktx2Header,
 ) -> Result<HashMap<String, Vec<u8>>, String> {
-    // Seek to KVD offset
     reader.seek(SeekFrom::Start(header.kvd_byte_offset as u64))
         .map_err(string_context("Failed to seek to KVD"))?;
 
@@ -97,13 +91,11 @@ pub fn parse_key_value_data(
     let mut bytes_read = 0u32;
 
     while bytes_read < header.kvd_byte_length {
-        // Read key-value pair length
         let kv_length = read_u32_le(reader)?;
         bytes_read += 4;
 
         break_if!(kv_length == 0 || bytes_read + kv_length > header.kvd_byte_length);
 
-        // Read key-value data
         let mut kv_data = vec![0u8; kv_length as usize];
         reader.read_exact(&mut kv_data).map_err(string_context("Failed to read KVD entry"))?;
 

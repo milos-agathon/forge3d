@@ -68,14 +68,6 @@ struct TileUniforms {
   world_remap: vec4<f32>,
 };
 @group(3) @binding(0) var<uniform> tile : TileUniforms;
-// E1b: Per-draw tile slot (lod,x,y,slot index) and mosaic params
-struct TileSlot { lod: u32, x: u32, y: u32, slot: u32 };
-struct MosaicParams { inv_tiles_x: f32, inv_tiles_y: f32, tiles_x: u32, tiles_y: u32 };
-@group(3) @binding(2) var<uniform> TileSlotU : TileSlot;
-@group(3) @binding(3) var<uniform> MParams : MosaicParams;
-// E1: Page table storage buffer for tile->slot mapping (demonstration read only)
-struct PageTableEntry { lod: u32, x: u32, y: u32, _pad0: u32, sx: u32, sy: u32, slot: u32, _pad1: u32 };
-@group(3) @binding(1) var<storage, read> PageTable : array<PageTableEntry>;
 
 // ---------- IO ----------
 struct VsIn {
@@ -95,22 +87,6 @@ struct FsOut {
   @location(0) color : vec4<f32>,
   @location(1) normal_depth : vec4<f32>,
 };
-
-// Analytic fallback height that varies across the grid. Amplitude ≈ ±0.5 (matches Globals defaults).
-@group(1) @binding(2) var height_coverage : texture_2d<f32>;
-fn covered_height(uv: vec2<f32>) -> vec2<f32> {
-  let sample = textureSampleLevel(height_tex,height_samp,uv,0.0).rg;
-  var support = 1.0 - sample.g;
-  if ((MParams.tiles_y & 0x80000000u) != 0u) {
-    support = textureSampleLevel(height_coverage,height_samp,uv,0.0).r;
-  }
-  if (support >= 1.0) { return vec2<f32>(sample.r,1.0); }
-  return vec2<f32>(sample.r / max(0.5,support), support);
-}
-
-fn analytic_height(x: f32, z: f32) -> f32 {
-  return sin(x * 1.3) * 0.25 + cos(z * 1.1) * 0.25;
-}
 
 fn sample_height_with_fallback(
   uv: vec2<f32>,
@@ -225,40 +201,12 @@ fn apply_planar_reflection(
 // ---------- Vertex ----------
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-  let spacing      = max(globals.spacing_h_exag_pad.x, 1e-8);
   let exaggeration = globals.spacing_h_exag_pad.z;
 
-  // Remap UV into the tile's atlas sub-rect via slot + mosaic params
-  let inv = vec2<f32>(MParams.inv_tiles_x, MParams.inv_tiles_y);
-  let tiles_x = max(MParams.tiles_x, 1u);
-  let sx = f32(TileSlotU.slot % tiles_x);
-  let sy = f32(TileSlotU.slot / tiles_x);
-  let base = vec2<f32>(sx, sy) * inv;
-  let uv_tile = clamp(in.uv * inv + base, vec2<f32>(0.0), vec2<f32>(1.0));
-
+  let uv_tile = tile_uv(in.uv);
   let tex_dims_u32 = textureDimensions(height_tex, 0);
   let use_fallback = tex_dims_u32.x <= 1u && tex_dims_u32.y <= 1u;
-  // Sample height with a NonFiltering sampler; level 0 to avoid filtering.
-  let fine = covered_height(uv_tile);
-  var h_tex = fine.x;
-
-  // E2: Geomorphing – blend between a coarse (quantized) sample and fine sample
-  let morph = clamp(globals._pad_tail.x, 0.0, 1.0);
-  let coarse_factor = max(globals._pad_tail.y, 1.0);
-  if (morph < 1.0) {
-    // Quantize UVs to emulate a coarser grid without mips
-    let tex_dims = vec2<f32>(max(f32(tex_dims_u32.x), 1.0), max(f32(tex_dims_u32.y), 1.0));
-    let step = vec2<f32>(coarse_factor) / tex_dims;
-    // Guard against zero step by clamping denominator above
-    let uv_q = (floor(uv_tile / step) + 0.5) * step;
-    let uv_qc = clamp(uv_q, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let coarse = covered_height(uv_qc);
-    if (coarse.y >= 0.5) {
-      h_tex = select(coarse.x, mix(coarse.x, h_tex, morph), fine.y >= 0.5);
-    }
-  }
-
-  var h_base = h_tex;
+  var h_base = morphed_height(uv_tile, tex_dims_u32);
   if (use_fallback) {
     // Height atlas is a 1x1 sentinel; add deterministic variation to avoid flat shading.
     h_base = h_base + analytic_height(in.pos_xy.x, in.pos_xy.y);
@@ -299,13 +247,7 @@ fn fs_main(in: VsOut) -> FsOut {
   let exaggeration = globals.spacing_h_exag_pad.z;
   let h_range = max(globals.spacing_h_exag_pad.y, 1e-8);
 
-  let uv = in.uv;
-  let inv = vec2<f32>(MParams.inv_tiles_x, MParams.inv_tiles_y);
-  let tiles_x = max(MParams.tiles_x, 1u);
-  let sx = f32(TileSlotU.slot % tiles_x);
-  let sy = f32(TileSlotU.slot / tiles_x);
-  let base = vec2<f32>(sx, sy) * inv;
-  let uv_tile = clamp(uv * inv + base, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_tile = tile_uv(in.uv);
   let tex_dims_u32 = textureDimensions(height_tex, 0);
   let use_fallback = tex_dims_u32.x <= 1u && tex_dims_u32.y <= 1u;
   let tex_dims = vec2<f32>(max(f32(tex_dims_u32.x), 1.0), max(f32(tex_dims_u32.y), 1.0));
@@ -318,23 +260,7 @@ fn fs_main(in: VsOut) -> FsOut {
   let h_down = sample_height_with_fallback(uv_tile, vec2<f32>(0.0, -texel.y), in.xz, spacing, use_fallback);
   let h_up = sample_height_with_fallback(uv_tile, vec2<f32>(0.0, texel.y), in.xz, spacing, use_fallback);
 
-  let left = covered_height(clamp(uv_tile-vec2<f32>(texel.x,0.0),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  let right = covered_height(clamp(uv_tile+vec2<f32>(texel.x,0.0),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  let down = covered_height(clamp(uv_tile-vec2<f32>(0.0,texel.y),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  let up = covered_height(clamp(uv_tile+vec2<f32>(0.0,texel.y),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  var dx = h_right - h_left;
-  var dz = h_up - h_down;
-  if (left < 0.5 || right < 0.5) {
-    dx = select(0.0, 2.0*(h_right-center.x), right >= 0.5) + select(0.0,2.0*(center.x-h_left),left >= 0.5);
-  }
-  if (down < 0.5 || up < 0.5) {
-    dz = select(0.0, 2.0*(h_up-center.x), up >= 0.5) + select(0.0,2.0*(center.x-h_down),down >= 0.5);
-  }
-  let spacing_step_x = max(spacing * texel.x, 1e-5);
-  let spacing_step_z = max(spacing * texel.y, 1e-5);
-  let grad_x = (dx * exaggeration) / (2.0 * spacing_step_x);
-  let grad_z = (dz * exaggeration) / (2.0 * spacing_step_z);
-  let normal_ws = normalize(vec3<f32>(-grad_x, 1.0, -grad_z));
+  let normal_ws = height_normal(uv_tile, texel, center, spacing, h_left, h_right, h_down, h_up);
 
   let t = clamp(0.5 + in.height / (2.0 * h_range), 0.0, 1.0);
   let palette_index = globals.spacing_h_exag_pad.w;
@@ -367,12 +293,6 @@ fn fs_main(in: VsOut) -> FsOut {
   var out: FsOut;
   out.color = vec4<f32>(gamma_corrected, 1.0);
   out.normal_depth = vec4<f32>(normal_encoded, linear_depth);
-
-  // E1: No-op read from page table buffer to demonstrate binding (and prevent DCE)
-  if (arrayLength(&PageTable) > 0u) {
-    let _pt_dbg = f32(PageTable[0u].slot) * 0.0;
-    out.color = out.color + vec4<f32>(0.0) * _pt_dbg;
-  }
   return out;
 }
 

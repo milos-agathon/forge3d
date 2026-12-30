@@ -1,9 +1,6 @@
-// src/viewer/terrain/scene.rs
 // Terrain scene management for the interactive viewer
 
-use super::denoise::DenoisePass;
-use super::render::TerrainUniforms;
-use super::shader::TERRAIN_SHADER;
+use super::{render::TerrainUniforms, shader::TERRAIN_SHADER};
 use super::vector_overlay::{VectorOverlayLayer, VectorOverlayStack};
 use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
 use crate::shadows::{CsmConfig, CsmRenderer};
@@ -346,17 +343,12 @@ pub struct ViewerTerrainScene {
     pub(super) motion_blur_depth_pass: Option<super::motion_blur_depth::MotionBlurDepthAccumulator>,
     // P5: Volumetrics pass
     pub(super) volumetrics_pass: Option<super::volumetrics::VolumetricsPass>,
-    // M5: Denoise pass
-    pub(super) denoise_pass: Option<DenoisePass>,
     pub(super) surface_format: wgpu::TextureFormat,
     // Overlay layer stack for lit draped overlays
     pub overlay_stack: Option<super::overlay::OverlayStack>,
-    // Option B: Vector overlay geometry stack
     pub vector_overlay_stack: Option<VectorOverlayStack>,
-    // P0.1/M1: OIT mode for transparent overlay rendering
     pub oit_enabled: bool,
     pub oit_mode: String,
-    // P0.1/M1: WBOIT accumulation resources
     pub(super) wboit_color_texture: Option<TrackedTexture>,
     pub(super) wboit_color_view: Option<wgpu::TextureView>,
     pub(super) wboit_reveal_texture: Option<TrackedTexture>,
@@ -366,7 +358,6 @@ pub struct ViewerTerrainScene {
     pub(super) wboit_compose_bind_group_layout: Option<wgpu::BindGroupLayout>,
     pub(super) wboit_sampler: Option<wgpu::Sampler>,
     pub(super) wboit_size: (u32, u32),
-    // P6.2: Shadow mapping support
     pub(super) csm_renderer: Option<crate::shadows::CsmRenderer>,
     pub(super) moment_pass: Option<crate::shadows::MomentGenerationPass>,
     pub(super) moment_blur_pass: Option<crate::shadows::ShadowBlurPass>,
@@ -379,7 +370,6 @@ pub struct ViewerTerrainScene {
     /// Terrain revision captured by every live shadow bind group.
     pub(crate) shadow_bind_group_revision: u64,
 
-    // P1.4: TAA support for terrain viewer
     pub(super) taa_renderer: Option<crate::core::taa::TaaRenderer>,
     pub(super) taa_jitter: crate::core::jitter::JitterState,
     pub(super) taa_velocity_texture: Option<TrackedTexture>,

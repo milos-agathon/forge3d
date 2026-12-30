@@ -129,11 +129,8 @@ pub fn generate_rounded_rect_vertices(
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    // Clamp radius to half the smaller dimension
     let r = radius.min(width / 2.0).min(height / 2.0);
 
-    // For simplicity, generate a simple rectangle
-    // A proper implementation would generate corner arcs
     let corners = [
         [x, y],                  // Top-left
         [x + width, y],          // Top-right
@@ -154,7 +151,6 @@ pub fn generate_rounded_rect_vertices(
         corner_radius: r,
     });
 
-    // Two triangles for the quad
     indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
 
     (vertices, indices)
@@ -218,7 +214,6 @@ pub fn generate_callout_geometry(callout: &Callout) -> (Vec<CalloutVertex>, Vec<
     let mut all_vertices = Vec::new();
     let mut all_indices = Vec::new();
 
-    // Generate shadow if enabled
     if callout.style.shadow_color[3] > 0.0 {
         let shadow_x = callout.box_pos[0] + callout.style.shadow_offset[0];
         let shadow_y = callout.box_pos[1] + callout.style.shadow_offset[1];
@@ -235,7 +230,6 @@ pub fn generate_callout_geometry(callout: &Callout) -> (Vec<CalloutVertex>, Vec<
         all_indices.extend(shadow_idxs.iter().map(|i| i + base));
     }
 
-    // Generate main box
     let (box_verts, box_idxs) = generate_rounded_rect_vertices(
         callout.box_pos[0],
         callout.box_pos[1],
@@ -248,7 +242,6 @@ pub fn generate_callout_geometry(callout: &Callout) -> (Vec<CalloutVertex>, Vec<
     all_vertices.extend(box_verts);
     all_indices.extend(box_idxs.iter().map(|i| i + base));
 
-    // Generate pointer
     if callout.pointer_direction != PointerDirection::None {
         let (tip, base_center) = compute_pointer_positions(callout);
         let (ptr_verts, ptr_idxs) = generate_pointer_vertices(
@@ -263,11 +256,6 @@ pub fn generate_callout_geometry(callout: &Callout) -> (Vec<CalloutVertex>, Vec<
         all_indices.extend(ptr_idxs.iter().map(|i| i + base));
     }
 
-    // Generate border if enabled
-    if callout.style.border_width > 0.0 {
-        // Border would be generated as line segments around the box
-        // For simplicity, we'll skip detailed border generation here
-    }
 
     (all_vertices, all_indices)
 }

@@ -7,7 +7,6 @@ impl OptionalSceneRenderer for crate::core::soft_light_radius::SoftLightRadiusRe
 
 scene_effect_methods! {
     soft_light_radius_renderer;
-    // B12: Soft Light Radius (Raster) API
     #[pyo3(text_signature = "($self)")]
     pub fn enable_soft_light_radius(&mut self) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();

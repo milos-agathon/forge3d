@@ -12,7 +12,6 @@ impl VectorOverlayStack {
                 layers: Vec::new(),
                 next_id: 0,
                 enabled: true,
-                dirty: false,
                 global_opacity: 1.0,
             )
             (value None;
@@ -36,7 +35,6 @@ impl VectorOverlayStack {
     ) -> anyhow::Result<u32> {
         let id = id.unwrap_or(self.next_id);
         let next_id = self.next_id.max(id.saturating_add(1));
-        // Create vertex buffer
         let vertex_buffer = tracked_create_buffer_from_bytes(
             &self.device,
             &format!("vector_overlay_vertices_{}", id),
@@ -44,7 +42,6 @@ impl VectorOverlayStack {
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         )?;
 
-        // Create index buffer
         let index_buffer = tracked_create_buffer_from_bytes(
             &self.device,
             &format!("vector_overlay_indices_{}", id),
@@ -66,9 +63,6 @@ impl VectorOverlayStack {
         // allocations succeed. A rejected layer consumes no public ID.
         self.next_id = next_id;
         self.layers.push(gpu_layer);
-        self.dirty = true;
-
-        // Sort by z_order
         self.layers.sort_by_key(|l| l.config.z_order);
 
         println!("[vector_overlay] Added layer '{layer_name}' (id={id})");
@@ -101,7 +95,6 @@ impl VectorOverlayStack {
     pub fn remove(&mut self, id: u32) -> bool {
         if let Some(pos) = self.layers.iter().position(|l| l.id == id) {
             self.layers.remove(pos);
-            self.dirty = true;
             true
         } else {
             false
@@ -112,7 +105,6 @@ impl VectorOverlayStack {
     pub fn set_visible(&mut self, id: u32, visible: bool) {
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
             layer.config.visible = visible;
-            self.dirty = true;
         }
     }
 
@@ -120,7 +112,6 @@ impl VectorOverlayStack {
     pub fn set_opacity(&mut self, id: u32, opacity: f32) {
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
             layer.config.opacity = opacity.clamp(0.0, 1.0);
-            self.dirty = true;
         }
     }
 

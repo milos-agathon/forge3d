@@ -59,22 +59,3 @@ fn cs_resolve_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     
     textureStore(output_ao, pixel, vec4<f32>(result));
 }
-
-// Fallback: simple box temporal without motion vectors
-@compute @workgroup_size(8, 8, 1)
-fn cs_resolve_box_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pixel = gid.xy;
-    let dims = textureDimensions(current_ao);
-    
-    if (pixel.x >= dims.x || pixel.y >= dims.y) {
-        return;
-    }
-    
-    let current = textureLoad(current_ao, pixel, 0).r;
-    let history = textureLoad(history_ao, pixel, 0).r;
-    
-    let alpha = params.temporal_alpha;
-    let result = mix(current, history, alpha);
-    
-    textureStore(output_ao, pixel, vec4<f32>(result));
-}

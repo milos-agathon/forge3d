@@ -601,7 +601,7 @@ def _undo_vacuum_inventory(sites):
 
 
 def _pre_resurgam_inventory(sites=None):
-    sites = _current_production_inventory() if sites is None else sites
+    sites = _main_production_inventory() if sites is None else sites
     transition = _ledger_data()["resurgam"]
     assert (len(sites), _inventory_digest(sites)) == (
         transition["result_count"], transition["result_digest"],
@@ -624,9 +624,33 @@ def _pre_vacuum_inventory():
     )
 
 
+def _before_shared_terrain_lod(sites):
+    change = _ledger_data()["terrain_shared_lod"]
+    added = list(map(tuple, change["added"]))
+    removed = list(map(tuple, change["removed_tail"]))
+    camera, texture = added[0][0], removed[0][0]
+    assert [s for s in sites if s[0] == camera] == added, "viewport casts changed"
+    retained = [s for s in sites if s[0] == texture]
+    assert _inventory_digest(retained) == change["retained_digest"], "texture casts changed"
+    assert _inventory_digest(retained + removed) == change["prior_digest"]
+    prior = [s for s in sites if s[0] != camera]
+    end = prior.index(retained[-1]) + 1
+    return prior[:end] + removed + prior[end:]
+
+
+def _before_uniform_dimension_removal(sites):
+    files = _ledger_data()["unused_terrain_uniform_dimensions"]["files"]
+    return _restore_file_inventories(sites, files, "terrain uniform dimensions")
+
+
+def _before_terrain_cleanup(sites):
+    return _before_uniform_dimension_removal(_before_shared_terrain_lod(sites))
+
+
 def _main_production_inventory():
-    """Reconstruct the production inventory before the raster and shadow changes."""
-    sites = _pre_raster_inventory(_current_production_inventory())
+    """Reconstruct the production inventory before the cleanup, raster and shadow changes."""
+    sites = _before_terrain_cleanup(_current_production_inventory())
+    sites = _pre_raster_inventory(sites)
     return _undo_studio_branch_transition(sites)
 
 
@@ -1422,6 +1446,33 @@ def test_splat_fused_env_map_inventory_transition_is_exact():
         assert current[site] > 0, f"recorded addition missing: {site}"
 
 
+def test_shared_lod_casts_match_the_reviewed_transition():
+    import pytest
+
+    sites = _current_production_inventory()
+    prior = _before_shared_terrain_lod(sites)
+    assert len(prior) == len(sites) + 4
+    for path in ("src/terrain/camera_mode.rs", "src/terrain/renderer/virtual_texture.rs"):
+        cast = next(site for site in sites if site[0] == path)
+        with pytest.raises(AssertionError, match="casts changed"):
+            _before_shared_terrain_lod([*sites, cast])
+        with pytest.raises(AssertionError, match="casts changed"):
+            _before_shared_terrain_lod([site for site in sites if site != cast])
+
+
+def test_unused_terrain_uniform_dimensions_are_absent():
+    import pytest
+
+    sites = _current_production_inventory()
+    restored = _before_uniform_dimension_removal(sites)
+    for path in ("src/terrain/renderer/aov.rs", "src/terrain/renderer/draw/mod.rs"):
+        assert not any(site[0] == path for site in sites)
+        casts = [site for site in restored if site[0] == path]
+        assert len(casts) == 2
+        with pytest.raises(AssertionError, match="terrain uniform dimensions drift"):
+            _before_uniform_dimension_removal([*sites, casts[0]])
+
+
 def _check_raster_digests(parent):
     import pytest
 
@@ -1467,7 +1518,7 @@ def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
     # (the scale-relative split experiment is out of this PR), so it is back to
     # its base inventory and is not part of this record.
     assert set(files) == {"src/terrain/renderer/shadows/render.rs"}
-    sites = _pre_raster_inventory(_current_production_inventory())
+    sites = _pre_raster_inventory(_before_terrain_cleanup(_current_production_inventory()))
     _check_raster_digests(sites)
     assert (len(sites), _inventory_digest(sites)) == (
         record["result_count"], record["result_digest"],

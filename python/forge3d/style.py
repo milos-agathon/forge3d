@@ -1,4 +1,3 @@
-# python/forge3d/style.py
 """Mapbox Style Spec import for vector/label styling.
 
 This module provides parsing and conversion of Mapbox GL Style Spec JSON
@@ -538,14 +537,12 @@ def apply_style(
     for feature in features:
         props = _filter_properties(feature)
         
-        # Find first matching layer
         for layer in layers:
             if layer.matches_filter(props):
                 style = layer_to_vector_style(layer)
                 result.append((feature, style))
                 break
         else:
-            # No matching layer, use default style
             result.append((feature, VectorStyle()))
 
     return result
@@ -693,14 +690,12 @@ def parse_color(color_str: str) -> tuple[float, float, float, float] | None:
     """
     s = color_str.strip()
 
-    # Hex colors
     if s.startswith("#"):
         return _parse_hex_color(s)
 
     if s.startswith(("rgb", "hsl")):
         return _parse_function_color(s)
 
-    # Named colors
     named = {
         "black": (0.0, 0.0, 0.0, 1.0),
         "white": (1.0, 1.0, 1.0, 1.0),
@@ -976,22 +971,16 @@ def load_sprite_atlas(
             sdf=props.get("sdf", False),
         )
     
-    # Determine image path
     image_path = json_path.with_suffix(".png") if image_path is None else Path(image_path)
     
-    # Read image data if exists
     image_data = None
     width = height = 0
     if image_path.exists():
         image_data = image_path.read_bytes()
-        # Try to get dimensions from PNG header
-        try:
-            # PNG header: 8 bytes magic, then IHDR chunk
-            if image_data[:8] == b'\x89PNG\r\n\x1a\n':
-                width = int.from_bytes(image_data[16:20], 'big')
-                height = int.from_bytes(image_data[20:24], 'big')
-        except Exception:
-            pass
+        # PNG header: 8 bytes magic, then IHDR chunk
+        if image_data[:8] == b'\x89PNG\r\n\x1a\n':
+            width = int.from_bytes(image_data[16:20], 'big')
+            height = int.from_bytes(image_data[20:24], 'big')
     
     return SpriteAtlas(
         entries=entries,

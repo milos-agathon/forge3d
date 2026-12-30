@@ -6,16 +6,10 @@ pub(super) fn create_pipelines(
     layouts: &ConstructorLayouts,
 ) -> ConstructorPipelines {
     repeat_calls! { bind [function create_labeled_shader_module; before (device)];
-        trace_shader => ("p5.ssgi.trace", include_str!("../../../../shaders/ssgi/trace.wgsl")),
-        shade_shader => ("p5.ssgi.shade", include_str!("../../../../shaders/ssgi/shade.wgsl")),
-        temporal_shader => (
-            "p5.ssgi.temporal",
-            include_str!("../../../../shaders/ssgi/resolve_temporal.wgsl"),
-        ),
-        upsample_shader => (
-            "p5.ssgi.upsample",
-            include_str!("../../../../shaders/filters/edge_aware_upsample.wgsl"),
-        ),
+        trace_shader => ("p5.ssgi.trace", SSGI_TRACE_SRC),
+        shade_shader => ("p5.ssgi.shade", SSGI_SHADE_SRC),
+        temporal_shader => ("p5.ssgi.temporal", SSGI_RESOLVE_TEMPORAL_SRC),
+        upsample_shader => ("p5.ssgi.upsample", FILTERS_EDGE_AWARE_UPSAMPLE_SRC),
         composite_shader => (
             "p5.ssgi.composite",
             include_str!("../../../../shaders/ssgi/composite.wgsl"),

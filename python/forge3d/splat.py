@@ -1,4 +1,3 @@
-# python/forge3d/splat.py
 """SPLAT-FUSED: path-traced Gaussian splats + LiDAR/COPC + terrain fusion.
 
 One physically lit integrator — the hybrid ReSTIR path tracer — renders three

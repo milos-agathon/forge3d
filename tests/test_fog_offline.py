@@ -1,9 +1,4 @@
-# tests/test_fog_offline.py
 # M3: Test suite for Atmospheric Fog in offline terrain rendering
-# Verifies that fog settings work correctly and produce expected results
-#
-# RELEVANT FILES: src/terrain/renderer.rs, src/shaders/terrain_pbr_pom.wgsl,
-#                 python/forge3d/terrain_params.py
 
 import pytest
 

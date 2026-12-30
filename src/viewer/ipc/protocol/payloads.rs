@@ -61,21 +61,15 @@ pub struct IpcHlodConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct IpcTerrainScatterBatch {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub color: Option<[f32; 4]>,
-    #[serde(default)]
     pub max_draw_distance: Option<f32>,
-    #[serde(default)]
     pub terrain_blend: Option<IpcTerrainScatterBlend>,
-    #[serde(default)]
     pub terrain_contact: Option<IpcTerrainScatterContact>,
     #[serde(default)]
     pub transforms: Vec<[f32; 16]>,
     #[serde(default)]
     pub levels: Vec<IpcTerrainScatterLevel>,
-    #[serde(default)]
     pub wind: Option<IpcScatterWind>,
     pub hlod: Option<IpcHlodConfig>,
 }
@@ -151,9 +145,7 @@ pub struct IpcSceneBaseState {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct IpcReviewLayer {
     pub id: String,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub raster_overlays: Vec<IpcRasterOverlaySpec>,

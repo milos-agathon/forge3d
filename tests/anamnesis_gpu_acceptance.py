@@ -189,18 +189,15 @@ def run_acceptance(root: str | Path) -> dict[str, Any]:
             print(f"ANAMNESIS GPU {outer_phase[0]} frame {frame}/600", flush=True)
         return rgba
 
-    def identity(_state: Any, frame: int, inputs: list[bytes]) -> bytes:
-        outer_calls.append((outer_phase[0], "identity", frame))
+    def identity(_state: Any, _frame: int, inputs: list[bytes]) -> bytes:
         return inputs[0]
 
     def compile_labels(
-        state: list[dict[str, Any]], frame: int, _inputs: list[bytes]
+        state: list[dict[str, Any]], _frame: int, _inputs: list[bytes]
     ) -> bytes:
-        outer_calls.append((outer_phase[0], "label.compile", frame))
         return json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
-    def composite_label(_state: Any, frame: int, inputs: list[bytes]) -> bytes:
-        outer_calls.append((outer_phase[0], "label.composite", frame))
+    def composite_label(_state: Any, _frame: int, inputs: list[bytes]) -> bytes:
         return _composite_label(inputs[0], json.loads(inputs[1])[0]["text"])
 
     pass_executors = {

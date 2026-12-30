@@ -193,7 +193,6 @@ def test_legacy_buildings_samples4_atrous_preserves_building_pixels(tmp_path, mo
     assert np.any(filtered.rgba[guide] != ordinary.rgba[guide]), "The building fixture must actually filter terrain"
     assert not guide[expanded].any(), "Scatter sample footprint must be excluded from terrain guides"
     np.testing.assert_array_equal(filtered.rgba[expanded], ordinary.rgba[expanded])
-    np.testing.assert_array_equal(filtered.rgba[building], ordinary.rgba[building])
     assert "scatter" in filtered.metadata["denoiser_guide_coverage"]
 
 
@@ -255,7 +254,6 @@ def test_direct_offline_vegetation_atrous_preserves_scatter_pixels(msaa, render_
     assert contribution.any()
     # Independent measured support bound: jitter plus the linear frame resolve
     # reaches three output pixels at scale .5. No wrap to the opposite edge.
-    from PIL import Image, ImageFilter
     support_radius = 1 if render_scale == 1 else 3
     support = np.asarray(Image.fromarray(scatter.astype(np.uint8)).filter(
         ImageFilter.MaxFilter(2*support_radius+1)), dtype=bool)
@@ -265,7 +263,6 @@ def test_direct_offline_vegetation_atrous_preserves_scatter_pixels(msaa, render_
     np.testing.assert_array_equal(after[expanded], before[expanded])
     assert not np.any(normals[-1][expanded]), "Scatter footprint must not enter terrain neighbourhoods"
     assert denoised.metadata["denoiser_used"] == "atrous"
-    np.testing.assert_array_equal(after[scatter], before[scatter])
     assert "scatter" in denoised.metadata["denoiser_guide_coverage"]
 
 

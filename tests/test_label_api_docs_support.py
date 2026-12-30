@@ -1,18 +1,6 @@
 from pathlib import Path
 
 
-SUPPORT_TERMS = {
-    "supported",
-    "underdeveloped",
-    "missing",
-    "Pro-gated",
-    "placeholder/fallback",
-    "experimental",
-    "unsupported",
-    "non-goal",
-}
-
-
 REQUIRED_LABEL_CAPABILITIES = {
     "point labels": "supported",
     "line labels": "supported",
@@ -34,17 +22,14 @@ def _read(path: str) -> str:
 
 def _support_rows(path: str):
     rows = {}
-    for line_number, line in enumerate(_read(path).splitlines(), start=1):
+    for line in _read(path).splitlines():
         if not line.startswith("|") or "---" in line:
             continue
         cells = [cell.strip() for cell in line.strip("|").split("|")]
         if len(cells) < 4 or cells[0] == "Capability":
             continue
         rows[cells[0].strip("`").lower()] = {
-            "line": line_number,
             "support": cells[1].strip("`"),
-            "scope": cells[2],
-            "diagnostics": cells[3],
         }
     return rows
 
@@ -55,7 +40,6 @@ def test_label_support_matrix_covers_public_api_support_levels():
     for capability, expected_support in REQUIRED_LABEL_CAPABILITIES.items():
         assert capability in rows, f"missing support row for {capability}"
         row = rows[capability]
-        assert row["support"] in SUPPORT_TERMS, f"invalid support term at row {row['line']}"
         assert row["support"] == expected_support, capability
 
     assert "stable id" in _read("docs/guides/label_support_matrix.md").lower()

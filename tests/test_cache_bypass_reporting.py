@@ -44,7 +44,7 @@ def test_chronos_exposes_sequence_and_certificate_bypasses(tmp_path, monkeypatch
     monkeypatch.setattr(anamnesis, "render_sequence", lambda *a, **kw: result)
     reason = "certificate" if certificate else "scene_furniture"
     with pytest.warns(RuntimeWarning, match=reason):
-        _render_frames({0: scene}, {}, {0: tmp_path / "frame.png"},
+        _render_frames({0: scene}, {0: tmp_path / "frame.png"},
                        certificate_paths={0: tmp_path / "certificate.json"} if certificate else None,
                        cache=tmp_path / "cache")
     if not certificate:
@@ -53,7 +53,6 @@ def test_chronos_exposes_sequence_and_certificate_bypasses(tmp_path, monkeypatch
 
 def test_unsupported_renderers_report_cache_requests_and_none_is_quiet():
     from forge3d._cache_policy import report_cache_bypass
-    import warnings
     with warnings.catch_warnings(record=True) as caught:
         report_cache_bypass(None, "render")
     assert not caught
@@ -155,7 +154,6 @@ def test_registered_terrain_reports_cache_bypass_once(monkeypatch, cache):
 @pytest.mark.parametrize("entrypoint", ["render_oit", "render_snapshot", "render_pick_map", "render_oit_and_pick"])
 @pytest.mark.parametrize("cache", [None, "cache"])
 def test_vector_cache_bypass_runtime(monkeypatch, entrypoint, cache):
-    import warnings
     from forge3d.vector import VectorScene
     marker = object()
     for name in ("vector_render_oit_py", "vector_render_pick_map_py", "vector_render_oit_and_pick_py"):
@@ -171,7 +169,6 @@ def test_vector_cache_bypass_runtime(monkeypatch, entrypoint, cache):
 @pytest.mark.parametrize("entrypoint", ["render_fused", "render_fused_sequence", "render_fused_reference"])
 @pytest.mark.parametrize("cache", [None, "cache"])
 def test_splat_cache_bypass_precedes_native_dispatch(monkeypatch, entrypoint, cache):
-    import warnings
     import forge3d.splat as splat
     class ReachedNative(Exception):
         pass
@@ -194,7 +191,6 @@ def test_splat_cache_bypass_precedes_native_dispatch(monkeypatch, entrypoint, ca
 
 @pytest.mark.parametrize("cache", [None, "cache"])
 def test_offscreen_native_scene_cache_bypass(monkeypatch, cache):
-    import warnings
     import forge3d.helpers.offscreen as offscreen
     marker = object()
     monkeypatch.setattr(offscreen, "_is_native_scene", lambda scene: True)

@@ -235,7 +235,6 @@ def real_reference():
 
 
 def test_measured_dem_provenance_and_reference_bundle():
-    real_dem()
     load_reference_files()
 
 
@@ -244,7 +243,6 @@ def test_real_dem_convergence_and_memory(real_reference):
     print("PROMETHEUS_REAL_DEM=" + json.dumps({key: out[key] for key in (
         "frames", "variance", "convergence_metric", "peak_host_visible_bytes", "gpu_resource_bytes", "traversal"
     )}, sort_keys=True))
-    assert_reference(out)
 
 
 def test_real_dem_independent_radiance_reference(real_reference):

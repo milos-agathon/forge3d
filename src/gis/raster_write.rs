@@ -1224,12 +1224,8 @@ fn temporary_sibling_path(path: &Path) -> PathBuf {
     path.with_file_name(tmp_name)
 }
 
-fn replace_file(source: &Path, target: &Path) -> GisResult<()> {
-    replace_file_impl(source, target)
-}
-
 #[cfg(windows)]
-fn replace_file_impl(source: &Path, target: &Path) -> GisResult<()> {
+fn replace_file(source: &Path, target: &Path) -> GisResult<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -1261,7 +1257,7 @@ fn replace_file_impl(source: &Path, target: &Path) -> GisResult<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file_impl(source: &Path, target: &Path) -> GisResult<()> {
+fn replace_file(source: &Path, target: &Path) -> GisResult<()> {
     fs::rename(source, target).map_err(|err| GisError::WriteFailed(err.to_string()))
 }
 

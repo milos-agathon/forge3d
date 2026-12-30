@@ -1,4 +1,3 @@
-# tests/test_vector_overlay_drape.py
 # Unit tests for vector overlay draping logic
 # Tests the Python API classes and validation
 

@@ -166,7 +166,6 @@ def add_polygons(
         exterior_coords, "exterior_coords", 3, "Polygon exterior must have at least 3 vertices"
     )
     
-    # Validate holes if provided
     validated_holes = None
     if holes is not None:
         validated_holes = []
@@ -175,7 +174,6 @@ def add_polygons(
                 hole, f"Hole {i}", 3, f"Hole {i} must have at least 3 vertices", "M"
             ))
     
-    # Validate colors
     _validate_color(fill_color, "fill_color")
     
     _validate_color(stroke_color, "stroke_color")
@@ -224,7 +222,6 @@ def add_lines(
         path_coords, "path_coords", 2, "Line path must have at least 2 vertices"
     )
     
-    # Validate color
     _validate_color(stroke_color, "stroke_color")
             
     _reject_if(stroke_width <= 0, "stroke_width must be positive")
@@ -269,7 +266,6 @@ def add_points(
         positions, "positions", 1, "Must provide at least one point"
     )
     
-    # Validate color
     _validate_color(fill_color, "fill_color")
             
     _reject_if(point_size <= 0, "point_size must be positive")
@@ -324,23 +320,19 @@ def add_graph(
         nodes, "nodes", 1, "Graph must have at least one node"
     )
     
-    # Validate edges
     edges = np.asarray(edges, dtype=np.uint32)
     if edges.ndim != 2 or edges.shape[1] != 2:
         raise ValueError(f"edges must have shape (M, 2), got {edges.shape}")
     
-    # Ensure C-contiguous
     if not edges.flags.c_contiguous:
         edges = np.ascontiguousarray(edges)
     
-    # Validate edge indices
     node_count = nodes.shape[0]
     if edges.size > 0:  # Only check if there are edges
         max_edge_index = edges.max()
         if max_edge_index >= node_count:
             raise ValueError(f"Edge index {max_edge_index} exceeds node count {node_count}")
     
-    # Validate colors
     _validate_color(node_fill_color, "node_fill_color")
     
     _validate_color(edge_stroke_color, "edge_stroke_color")

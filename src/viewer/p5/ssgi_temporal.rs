@@ -1,6 +1,4 @@
-// src/viewer/p5/ssgi_temporal.rs
 // P5.2 SSGI temporal comparison capture methods
-// Split from core.rs as part of the viewer refactoring
 
 use anyhow::Context;
 use serde_json::json;

@@ -1,7 +1,3 @@
-// src/viewer/event_loop/ipc_state.rs
-// IPC state management for the interactive viewer
-// Extracted from mod.rs as part of the viewer refactoring
-
 use std::{collections::VecDeque, sync::{mpsc, Mutex, OnceLock}};
 
 use super::super::{ipc::{TerrainVolumetricsReport, ViewerStats}, scene_review::SceneReviewSnapshot};

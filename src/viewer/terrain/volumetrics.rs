@@ -1,6 +1,3 @@
-// src/viewer/terrain/volumetrics.rs
-// P5: Volumetric fog pass for terrain viewer
-
 use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, draw_fullscreen};
 use std::sync::Arc;
 use wgpu;
@@ -53,17 +50,12 @@ pub struct VolumetricsPass {
 impl VolumetricsPass {
     pub fn new(device: Arc<Device>, target_format: TextureFormat) -> anyhow::Result<Self> {
         use crate::core::gpu_types::{descriptor, layout};
-        // Create shader module
         let shader_source = include_str!("../../shaders/viewer_volumetrics.wgsl");
         let shader = device.registered_shader("viewer_volumetrics.wgsl", shader_source);
 
-        // Create bind group layout
         let bind_group_layout = device.bind_group_layout("volumetrics.bind_group_layout", &[
-            // Uniforms
             layout::uniform(0, wgpu::ShaderStages::FRAGMENT),
-            // Color texture
             layout::filterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
-            // Color sampler
             layout::filtering_sampler(2, wgpu::ShaderStages::FRAGMENT),
             // Depth texture (Depth32Float, non-filterable on some backends)
             layout::depth_texture_2d(3, wgpu::ShaderStages::FRAGMENT),
@@ -76,17 +68,14 @@ impl VolumetricsPass {
             layout::filtering_sampler(7, wgpu::ShaderStages::FRAGMENT),
         ]);
 
-        // Create pipeline layout
         let pipeline_layout = device.layout_for("volumetrics.pipeline_layout", &bind_group_layout);
 
-        // Create render pipeline
         let pipeline = descriptor::fullscreen_main(
             &device, "volumetrics.pipeline",
             &pipeline_layout, &shader,
             target_format,
         );
 
-        // Create uniform buffer
         let uniform_buffer = tracked_empty_uniform_buffer::<VolumetricsUniforms>(
             &device,
             "volumetrics.uniforms",
@@ -243,10 +232,8 @@ impl VolumetricsPass {
             state.shader_z_scale,
             state.h_range,
         ];
-        // Update uniforms with proper alignment
         let mode = match config.mode.as_str() {
             "uniform" => 0u32,
-            "height" => 1u32,
             _ => 1u32,
         };
 
@@ -319,7 +306,6 @@ impl VolumetricsPass {
             .map(|atlas| &atlas.sampler)
             .unwrap_or(&self.density_volume_sampler);
 
-        // Create bind group
         let bind_group = self.device.bind_group("volumetrics.bind_group", &self.bind_group_layout, &[
             binding::resource(0, self.uniform_buffer.as_entire_binding()),
             binding::texture(1, color_view),

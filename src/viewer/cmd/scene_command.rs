@@ -14,14 +14,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     if let Err(e) = viewer.upload_mesh(&obj.mesh) {
                         eprintln!("Failed to upload OBJ mesh: {}", e);
                     } else {
-                        if let Some(mat) = obj.materials.first() {
-                            if let Some(tex_rel) = &mat.diffuse_texture {
-                                if let Some(base) = Path::new(path).parent() {
-                                    let tex_path = base.join(tex_rel);
-                                    let _ = viewer.load_albedo_texture(tex_path.as_path());
-                                }
-                            }
-                        }
                         println!("Loaded OBJ geometry: {}", path);
                     }
                 }

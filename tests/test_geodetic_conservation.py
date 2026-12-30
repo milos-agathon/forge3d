@@ -1,4 +1,3 @@
-# tests/test_geodetic_conservation.py
 # MENSURA win 1 (CI-gated): the conservation law.
 # EPSG:4326 -> UTM zone -> EPSG:3857 -> ECEF -> EPSG:4326 over 10,000
 # pseudo-random points (fixed seed, +/-80 deg latitude):

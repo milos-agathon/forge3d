@@ -158,12 +158,7 @@ impl TerrainScene {
                 materials.terrain_trace_albedo,
             )?;
         }
-        let uniforms = self.build_uniforms(
-            params,
-            decoded,
-            height_inputs.width as f32,
-            height_inputs.height as f32,
-        )?;
+        let uniforms = self.build_uniforms(params, decoded)?;
         super::runtime_contract::record_observation(
             "terrain.render_internal",
             &uniforms,
@@ -365,7 +360,7 @@ impl TerrainScene {
                             } else {
                                 None
                             };
-                            let setup = self.prepare_shadow_setup(
+                            let setup = self.prepare_shadow_setup_with_mode(
                                 context.encoder(),
                                 params,
                                 decoded,
@@ -373,6 +368,7 @@ impl TerrainScene {
                                 &height_curve_view,
                                 height_inputs.width,
                                 height_inputs.height,
+                                crate::terrain::renderer::shadows::ShadowFrame::Independent,
                             )?;
                             ts_end(&mut timing, context.encoder(), scope, 0);
                             Ok::<_, anyhow::Error>(setup)

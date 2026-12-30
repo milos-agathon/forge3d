@@ -1,4 +1,3 @@
-// src/path_tracing/restir.rs
 // ReSTIR DI (Reservoir-based Spatio-Temporal Importance Resampling for Direct Illumination) implementation
 
 mod buffers;

@@ -1,25 +1,6 @@
-// src/shaders/pt_scatter.wgsl
 // Wavefront Path Tracer: Scatter Stage
 // This file exists to spawn next-bounce rays from shade outputs and push them back to the ray queue.
 // RELEVANT FILES:src/path_tracing/wavefront/mod.rs,src/shaders/pt_shade.wgsl,src/shaders/pt_intersect.wgsl
-
-// Bind Group 0: Uniforms (width, height, frame_index, camera params, exposure, seed_hi/lo)
-struct Uniforms {
-    width: u32,
-    height: u32,
-    frame_index: u32,
-    spp: u32,
-    cam_origin: vec3<f32>,
-    cam_fov_y: f32,
-    cam_right: vec3<f32>,
-    cam_aspect: f32,
-    cam_up: vec3<f32>,
-    cam_exposure: f32,
-    cam_forward: vec3<f32>,
-    seed_hi: u32,
-    seed_lo: u32,
-    _pad: u32,
-}
 
 // Bind Group 2: Queues (read/write storage buffers with atomic counters)
 struct Ray {
@@ -33,19 +14,6 @@ struct Ray {
     depth: u32,             // bounce depth
     rng_hi: u32,            // RNG state high
     rng_lo: u32,            // RNG state low
-}
-
-struct ScatterRay {
-    o: vec3<f32>,           // origin
-    tmin: f32,              // minimum ray parameter  
-    d: vec3<f32>,           // direction
-    tmax: f32,              // maximum ray parameter
-    throughput: vec3<f32>,  // updated throughput
-    pdf: f32,               // updated pdf
-    pixel: u32,             // pixel index
-    depth: u32,             // bounce depth + 1
-    rng_hi: u32,            // updated RNG state high
-    rng_lo: u32,            // updated RNG state low
 }
 
 struct QueueHeader {
@@ -63,10 +31,9 @@ struct ReferenceEnvironment {
 }
 
 // Bind Group 3: Accum/Output (HDR accum buffer or storage texture)
-@group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(1) @binding(21) var<uniform> reference_environment: ReferenceEnvironment;
 @group(2) @binding(0) var<storage, read_write> scatter_queue_header: QueueHeader;
-@group(2) @binding(1) var<storage, read_write> scatter_queue: array<ScatterRay>;
+@group(2) @binding(1) var<storage, read_write> scatter_queue: array<Ray>;
 @group(2) @binding(2) var<storage, read_write> ray_queue_header: QueueHeader;
 @group(2) @binding(3) var<storage, read_write> ray_queue: array<Ray>;
 @group(2) @binding(4) var<storage, read_write> miss_queue_header: QueueHeader;
@@ -90,20 +57,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             break; // Safety check
         }
         
-        let scatter_ray = scatter_queue[scatter_idx];
-        
-        // Convert scatter ray back to regular ray format
-        var next_ray: Ray;
-        next_ray.o = scatter_ray.o;
-        next_ray.tmin = scatter_ray.tmin;
-        next_ray.d = scatter_ray.d;
-        next_ray.tmax = scatter_ray.tmax;
-        next_ray.throughput = scatter_ray.throughput;
-        next_ray.pdf = scatter_ray.pdf;
-        next_ray.pixel = scatter_ray.pixel;
-        next_ray.depth = scatter_ray.depth;
-        next_ray.rng_hi = scatter_ray.rng_hi;
-        next_ray.rng_lo = scatter_ray.rng_lo;
+        let next_ray = scatter_queue[scatter_idx];
         
         // Push ray back to ray queue for next iteration
         let ray_queue_idx = atomicAdd(&ray_queue_header.in_count, 1u);

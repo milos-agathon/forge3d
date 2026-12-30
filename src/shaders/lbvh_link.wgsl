@@ -1,6 +1,4 @@
-// src/shaders/lbvh_link.wgsl
 // WGSL compute kernel for building linear BVH topology from sorted Morton codes using Karras-style algorithm.
-// This file exists to implement parallel BVH node linking: determining parent-child relationships and computing AABBs from sorted primitives.
 // RELEVANT FILES:src/accel/lbvh_gpu.rs,src/accel/types.rs,src/shaders/radix_sort_pairs.wgsl,src/shaders/bvh_refit.wgsl
 
 struct Uniforms {

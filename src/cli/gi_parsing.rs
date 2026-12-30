@@ -1,6 +1,4 @@
-// src/cli/gi_parsing.rs
 // GI CLI parsing helper functions
-// Extracted from args.rs for maintainability (<300 lines)
 
 use super::gi_types::{GiCliError, GiEffect, GiEntry, Toggle};
 use crate::render::params::SsrParams;

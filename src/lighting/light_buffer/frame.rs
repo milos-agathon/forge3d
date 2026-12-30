@@ -120,7 +120,6 @@ impl LightBuffer {
         &self.environment_stub
     }
 
-    // P1-07: Debug inspection API
 
     /// Get reference to last uploaded lights (P1-07)
     ///
@@ -184,7 +183,6 @@ impl LightBuffer {
             )
             .unwrap();
 
-            // Type-specific fields
             match light.kind {
                 0 => {
                     // Directional
@@ -284,7 +282,6 @@ impl LightBuffer {
     }
 }
 
-// Helper function for light type names
 pub(crate) fn light_type_name(kind: u32) -> &'static str {
     match kind {
         0 => "Directional",

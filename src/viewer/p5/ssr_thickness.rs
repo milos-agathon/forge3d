@@ -1,6 +1,4 @@
-// src/viewer/p5/ssr_thickness.rs
 // P5.3 SSR thickness ablation capture methods
-// Split from ssr.rs as part of the viewer refactoring
 
 use std::{fs, path::Path};
 
@@ -16,7 +14,6 @@ impl Viewer {
 
         self.prepare_ssr_capture()?;
 
-        let _far = self.viz_depth_max_override.unwrap_or(self.view_config.zfar);
         let capture_w = self.config.width.max(1);
         let capture_h = self.config.height.max(1);
         let original_thickness = self.ssr_params.ssr_thickness;

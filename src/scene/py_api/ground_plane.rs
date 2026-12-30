@@ -7,7 +7,6 @@ impl OptionalSceneRenderer for crate::core::ground_plane::GroundPlaneRenderer {
 
 scene_effect_methods! {
     ground_plane_renderer;
-    // B10: Ground Plane (Raster) API
     #[pyo3(text_signature = "($self)")]
     pub fn enable_ground_plane(&mut self) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();

@@ -1,6 +1,3 @@
-// src/viewer/init/fog_init.rs
-// Fog pipeline initialization for the Viewer
-
 use crate::core::gpu_types::{DeviceSetup as _, texture_usage};
 use crate::viewer::render_targets::{Target, TargetKind};
 use std::sync::Arc;
@@ -137,27 +134,22 @@ fn create_fog_resources_internal(
         froxel_apply_pipeline => ("viewer.fog.froxel.apply", &fog_froxel_pl, "cs_apply_froxels"),
     };
 
-    // Fog params buffer
     let fog_params_data = [0u8; std::mem::size_of::<VolumetricUniformsStd140>()];
     let fog_params =
         tracked_updatable_uniform_buffer(device, "viewer.fog.params", &fog_params_data)?;
 
-    // Fog camera buffer
     let fog_camera_data = [0u8; std::mem::size_of::<FogCameraUniforms>()];
     let fog_camera =
         tracked_updatable_uniform_buffer(device, "viewer.fog.camera", &fog_camera_data)?;
 
-    // Fog output textures
     let fog_output = TargetKind::FogOutput.create(device, width, height)?;
 
     let fog_history = TargetKind::FogHistory.create(device, width, height)?;
 
-    // Half-res fog textures
     let fog_output_half = TargetKind::FogOutputHalf.create(device, width, height)?;
 
     let fog_history_half = TargetKind::FogHistoryHalf.create(device, width, height)?;
 
-    // Samplers
     let fog_depth_sampler =
         device.linear_sampler("viewer.fog.depth.sampler", wgpu::FilterMode::Nearest);
 
@@ -186,12 +178,10 @@ fn create_fog_resources_internal(
         bytemuck::cast_slice(&glam::Mat4::IDENTITY.to_cols_array()),
     )?;
 
-    // Zero fallback texture
     let fog_zero_tex =
         device.tracked_sampled_texture("viewer.fog.zero", [1, 1], wgpu::TextureFormat::Rgba16Float)?;
     let fog_zero_view = fog_zero_tex.default_view();
 
-    // Froxel 3D texture
     let froxel_tex = tracked_single_level_texture(
         device, "viewer.fog.froxel", crate::core::texture_layout::extent_3d(16, 8, 64),
         wgpu::TextureDimension::D3, wgpu::TextureFormat::Rgba16Float, texture_usage::SAMPLED_STORAGE,
@@ -199,7 +189,6 @@ fn create_fog_resources_internal(
     let froxel_view = froxel_tex.default_view();
     let froxel_sampler = device.linear_sampler("viewer.fog.froxel.sampler", wgpu::FilterMode::Nearest);
 
-    // Fog upsample pipeline
     let fog_upsample_bgl = device.bind_group_layout("viewer.fog.upsample.bgl", &[
         layout::filterable_texture_2d(0, wgpu::ShaderStages::COMPUTE),
         layout::filtering_sampler(1, wgpu::ShaderStages::COMPUTE),

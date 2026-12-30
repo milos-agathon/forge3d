@@ -1,4 +1,3 @@
-# tests/test_geoid_egm96.py
 # MENSURA win 3 (CI-gated): EGM96 geoid.
 # N(lat, lon) at degree/order 120 matches the committed NGA-published test
 # values to < 0.5 m, and a DEM tagged orthometric converts to ellipsoidal

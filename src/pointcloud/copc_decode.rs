@@ -84,10 +84,6 @@ pub(crate) fn parse_uncompressed_points(
     })
 }
 
-// ---------------------------------------------------------------------------
-// LAZ decompression (feature-gated)
-// ---------------------------------------------------------------------------
-
 #[cfg(not(feature = "copc_laz"))]
 fn decompress_and_parse(
     _data: &[u8],

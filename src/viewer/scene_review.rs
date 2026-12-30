@@ -25,11 +25,8 @@ macro_rules! scene_review_records {
             IpcRasterOverlaySpec => ViewerRasterOverlayConfig {
                 name: String,
                 path: String,
-                #[serde(default)]
                 extent: Option<[f32; 4]>,
-                #[serde(default)]
                 opacity: Option<f32>,
-                #[serde(default)]
                 z_order: Option<i32>,
             }
         }
@@ -63,13 +60,10 @@ macro_rules! scene_review_records {
             #[derive(Debug, Clone, Deserialize, Default)]
             IpcSceneVariant => ViewerSceneVariantConfig {
                 id: String,
-                #[serde(default)]
                 name: Option<String>,
-                #[serde(default)]
                 description: Option<String>,
                 #[serde(default)]
                 active_layer_ids: Vec<String>,
-                #[serde(default)]
                 preset: Option<Map<String, Value>>,
             }
         }
@@ -125,7 +119,6 @@ pub struct SceneVariantSummary {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
     pub active_layer_ids: Vec<String>,
     pub has_preset: bool,
 }
@@ -947,31 +940,18 @@ crate::viewer::viewer_enums::for_each_viewer_effect!(viewer_effect_preset, viewe
 struct PointLabelPayload {
     text: String,
     world_pos: [f64; 3],
-    #[serde(default)]
     size: Option<f32>,
-    #[serde(default)]
     color: Option<[f32; 4]>,
-    #[serde(default)]
     halo_color: Option<[f32; 4]>,
-    #[serde(default)]
     halo_width: Option<f32>,
-    #[serde(default)]
     priority: Option<i32>,
-    #[serde(default)]
     min_zoom: Option<f32>,
-    #[serde(default)]
     max_zoom: Option<f32>,
-    #[serde(default)]
     offset: Option<[f32; 2]>,
-    #[serde(default)]
     rotation: Option<f32>,
-    #[serde(default)]
     underline: Option<bool>,
-    #[serde(default)]
     small_caps: Option<bool>,
-    #[serde(default)]
     leader: Option<bool>,
-    #[serde(default)]
     horizon_fade_angle: Option<f32>,
 }
 
@@ -979,23 +959,14 @@ struct PointLabelPayload {
 struct LineLabelPayload {
     text: String,
     polyline: Vec<[f64; 3]>,
-    #[serde(default)]
     size: Option<f32>,
-    #[serde(default)]
     color: Option<[f32; 4]>,
-    #[serde(default)]
     halo_color: Option<[f32; 4]>,
-    #[serde(default)]
     halo_width: Option<f32>,
-    #[serde(default)]
     priority: Option<i32>,
-    #[serde(default)]
     placement: Option<String>,
-    #[serde(default)]
     repeat_distance: Option<f32>,
-    #[serde(default)]
     min_zoom: Option<f32>,
-    #[serde(default)]
     max_zoom: Option<f32>,
 }
 
@@ -1003,15 +974,10 @@ struct LineLabelPayload {
 struct CurvedLabelPayload {
     text: String,
     polyline: Vec<[f64; 3]>,
-    #[serde(default)]
     size: Option<f32>,
-    #[serde(default)]
     color: Option<[f32; 4]>,
-    #[serde(default)]
     halo_color: Option<[f32; 4]>,
-    #[serde(default)]
     halo_width: Option<f32>,
-    #[serde(default)]
     priority: Option<i32>,
 }
 
@@ -1019,11 +985,8 @@ struct CurvedLabelPayload {
 struct CalloutLabelPayload {
     text: String,
     anchor: [f64; 3],
-    #[serde(default)]
     offset: Option<[f32; 2]>,
-    #[serde(default)]
     text_size: Option<f32>,
-    #[serde(default)]
     text_color: Option<[f32; 4]>,
 }
 

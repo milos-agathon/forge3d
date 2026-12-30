@@ -1,4 +1,3 @@
-// src/path_tracing/alias_table.rs
 // Alias table implementation for efficient light sampling in ReSTIR DI
 
 use bytemuck::{Pod, Zeroable};

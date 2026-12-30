@@ -1,4 +1,3 @@
-// src/shaders/pt_kernel.wgsl
 // Path tracing compute kernel with minimal ground plane + sky and AOVs.
 // Exists to provide a deterministic GPU path for tests and a simple PBR-like plane with reflections.
 // RELEVANT FILES:src/path_tracing/compute.rs,src/path_tracing/aov.rs,python/forge3d/path_tracing.py
@@ -54,8 +53,6 @@ fn env_color(dir: vec3<f32>) -> vec3<f32> {
   return mix(ground, sky, t);
 }
 
-// Return payload for shading functions (WGSL requires a named struct; anonymous return structs
-// are not accepted by current wgpu's WGSL parser)
 struct ShadeOut {
   color: vec3<f32>,
   albedo: vec3<f32>,

@@ -1,4 +1,3 @@
-// src/geometry/curves.rs
 // Curve & Tube primitives (F17)
 use glam::Vec3;
 

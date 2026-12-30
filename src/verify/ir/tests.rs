@@ -697,15 +697,11 @@ fn main(gid: vec3<u32>, width: u32, height: u32) {
 #[test]
 fn current_determinism_lemmas_are_proved_through_ir() {
     let source = include_str!("../../shaders/includes/determinism.wgsl");
-    let parsed =
-        parse_contract(include_str!("../../../shaders/contracts/determinism.toml")).unwrap();
-    let mut failures = Vec::new();
-    for contract in &parsed.entries {
-        let proof = prove_wgsl(source, &contract.name, contract).unwrap();
-        if !proof.alarms.is_empty() {
-            failures.push((contract.name.as_str(), proof.alarms));
-        }
-    }
+    let parsed = parse_contract(include_str!("../../../shaders/contracts/determinism.toml")).unwrap();
+    let failures: Vec<_> = parsed.entries.iter().filter_map(|c| {
+        let p = prove_wgsl(source, &c.name, c).unwrap();
+        (!p.alarms.is_empty()).then_some((c.name.as_str(), p.alarms))
+    }).collect();
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

@@ -1,4 +1,3 @@
-// src/geo/projections/mod.rs
 // MENSURA: pure-Rust, f64, EPSG-conformant projection engine.
 // Every method ships its EPSG Guidance Note 7-2 worked example as a unit test (≤ 1 mm).
 // RELEVANT FILES: src/geo/projections/tmerc.rs, src/gis/crs.rs, src/geo/geodesic.rs

@@ -1,7 +1,3 @@
-# python/forge3d/helpers/mpl_display.py
-# Display helpers for showing forge3d RGBA arrays in Matplotlib.
-# This exists to provide a thin, optional Matplotlib bridge with zero-copy paths for uint8 data.
-# RELEVANT FILES:python/forge3d/helpers/__init__.py,python/forge3d/adapters/mpl_cmap.py,examples/mpl_imshow_demo.py
 """
 Matplotlib display helpers for forge3d RGBA buffers.
 
@@ -224,9 +220,6 @@ def imshow_rgba(
 
     if display_data.dtype in (np.float32, np.float64):
         display_data = np.clip(display_data, 0.0, 1.0)
-    elif display_data.dtype != np.uint8:
-        # Unsupported type; do a minimal, explicit conversion.
-        display_data = display_data.astype(np.uint8, copy=True)
 
     # Set up display parameters
     display_kwargs = {
@@ -318,8 +311,6 @@ def imshow_rgba_subplots(
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, dpi=dpi)
     if n_arrays == 1:
         axes = [axes]
-    elif nrows == 1 or ncols == 1:
-        axes = axes.flatten()
     else:
         axes = axes.flatten()
     

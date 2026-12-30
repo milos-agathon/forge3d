@@ -1,7 +1,5 @@
-// src/path_tracing/hybrid_compute/terrain_albedo.rs
 // Encodings of the optional per-texel terrain albedo map uploaded by
 // `TerrainPtScene::new_with_options`.
-// RELEVANT FILES: src/path_tracing/hybrid_compute/terrain_heightfield.rs
 
 /// Optional per-texel albedo map on the DEM grid.
 pub enum TerrainAlbedoMap<'a> {

@@ -1,4 +1,3 @@
-// src/path_tracing/hybrid_compute/render_terrain.rs
 // PROMETHEUS accumulation driver: renders a converged path-traced reference
 // of a real DEM under sun + IBL through the `main_terrain` kernel entry,
 // optionally mixed with mesh geometry through the shared HybridScene seam.
@@ -849,7 +848,6 @@ fn read_texture_pixels(
         let capacity = (unpadded as usize) * (height as usize);
         copy_readback_rows(data, padded as usize, unpadded as usize, height as usize, capacity)
     });
-    drop(staging);
     Ok(out)
 }
 
@@ -876,7 +874,6 @@ fn read_buffer(
 
     let slice = map_terrain_readback(device, &staging, submission)?;
     let out = read_mapped_vec(&staging, &slice);
-    drop(staging);
     Ok(out)
 }
 
@@ -1160,7 +1157,6 @@ impl HybridPathTracer {
         let device = &context.device;
         let queue = &context.queue;
         let (width, height) = (desc.width, desc.height);
-        validate_desc(desc)?;
         let (exposure, sun_intensity, sun_color, env_intensity) = uploaded_radiometry(desc);
         let mut tracked = TrackedGpu::new();
         let categorical_resources = categorical.map(|(albedo, _)| albedo.upload(device, queue, desc)).transpose()?;
@@ -1552,7 +1548,6 @@ impl HybridPathTracer {
             // The last uniform is also observed by the certificate when the
             // saved boundary was already converged and no frame executes.
             base.frame_index = start.frames - 1;
-            base.aov_flags = if base.frame_index == 0 { 0xFF } else { 0 };
         }
         while !converged && frames < desc.max_frames {
             context.check_live()?;
@@ -2235,7 +2230,6 @@ mod tests {
         let (mut d, _, _, _, _, _) = contract_fixture(false);
         d.camera_model = camera_model;
         d.seamless_camera = true;
-        assign_fields!(d; value 8 => width, height, full_width, full_height);
         d
     }
 

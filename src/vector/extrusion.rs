@@ -1,7 +1,4 @@
-// src/vector/extrusion.rs
-// CPU polygon prism mesh builder with triangulation, normals, and UV generation
 // Exists to provide deterministic CPU fallback and shared prep for GPU extrusion
-// RELEVANT FILES: src/vector/gpu_extrusion.rs, shaders/extrusion.wgsl, src/vector/api.rs, docs/api/polygon_extrusion.md
 
 //! F1: Polygon Extrusion
 //! Reference CPU implementation and shared tessellation utilities.
@@ -136,7 +133,6 @@ fn build_prism(
 
     // Side faces
     let mut side_vertices_written = 0usize;
-    let mut _side_indices_written = 0usize;
     for (i, current) in tess.ring.iter().enumerate() {
         let next = tess.ring[(i + 1) % ring_vertex_count];
         let u_curr = tess.ring_u[i];
@@ -175,7 +171,6 @@ fn build_prism(
         ]);
 
         side_vertices_written += 4;
-        _side_indices_written += 6;
     }
 
     (positions, indices, normals, uvs)

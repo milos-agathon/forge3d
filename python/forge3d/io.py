@@ -644,7 +644,6 @@ def load_obj(
     """
     _forge3d = _ensure_native()
     result = _forge3d.io_import_obj_py(str(path))
-    # result is a dict with keys: mesh, materials, groups
     mesh = _mesh_from_py(result["mesh"])  # type: ignore[arg-type]
     if not return_metadata:
         return mesh
@@ -661,14 +660,12 @@ def load_obj(
             )
         )
 
-    # Backward-compat: prefer "material_groups" if present, otherwise fallback to "groups"
-    mat_groups_src: Dict[str, Any] = result.get("material_groups", result.get("groups", {}))
     return (
         mesh,
         materials,
-        _obj_groups(mat_groups_src),
-        _obj_groups(result.get("g_groups", {})),
-        _obj_groups(result.get("o_groups", {})),
+        _obj_groups(result["material_groups"]),
+        _obj_groups(result["g_groups"]),
+        _obj_groups(result["o_groups"]),
     )
 
 

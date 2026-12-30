@@ -401,8 +401,6 @@ def validate_manifest(manifest: RecipeManifest | Mapping[str, Any], *, repo_root
 
 
 def _list(value: Any) -> list[Any]:
-    if value is None:
-        return []
     if isinstance(value, list):
         return value
     return list(value) if isinstance(value, tuple) else []

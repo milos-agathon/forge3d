@@ -3,9 +3,6 @@ use super::*;
 
 #[pymethods]
 impl Scene {
-    // -----------------------------
-    // D11: 3D Text Meshes API
-    // -----------------------------
     #[pyo3(text_signature = "($self)")]
     pub fn enable_text_meshes(&mut self) -> PyResult<()> {
         self.text3d_enabled = true;
@@ -48,7 +45,6 @@ impl Scene {
         bevel_segments: Option<u32>,
     ) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        // Extract font bytes
         let font_bytes: Vec<u8> = if let Ok(b) = font.extract::<&PyBytes>() {
             b.as_bytes().to_vec()
         } else if let Ok(arr) = font.extract::<PyReadonlyArray1<u8>>() {
@@ -76,7 +72,6 @@ impl Scene {
         let bevel = bevel_strength.unwrap_or(0.0);
         let bev_segs = bevel_segments.unwrap_or(3).max(1);
 
-        // Build mesh on CPU
         let (verts, inds) =
             crate::core::text_mesh::build_text_mesh(&text, &font_bytes, sz, dp, bevel, bev_segs)
                 .map_err(format_error!(block py e => pyo3::exceptions::PyRuntimeError;
@@ -84,7 +79,6 @@ impl Scene {
                     e
                 ))?;
 
-        // Upload to GPU
         let g = self.gpu_generation.checked_lease()?;
         let vsize = (verts.len() * std::mem::size_of::<crate::core::text_mesh::VertexPN>()) as u64;
         let isize = (inds.len() * std::mem::size_of::<u32>()) as u64;

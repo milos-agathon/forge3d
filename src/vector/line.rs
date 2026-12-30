@@ -9,10 +9,8 @@ use crate::core::resource_tracker::{
 };
 use crate::vector::{api::PolylineDef, layer::Layer};
 
-// Re-export types from line_types module
 pub use super::line_types::{LineCap, LineInstance, LineJoin, LineUniform};
 
-// Import pipeline creation helpers
 use super::line_pipeline::{
     create_line_pipeline, create_pick_bind_group, create_pick_bind_group_layout,
     create_pick_uniform_buffer, create_pipeline_layout, create_uniform_bind_group,
@@ -20,7 +18,6 @@ use super::line_pipeline::{
 };
 use wgpu::{Device, TextureFormat};
 
-// Re-export helper function
 pub use super::line_helpers::calculate_line_joins;
 
 /// Anti-aliased line renderer with GPU-based quad expansion.
@@ -56,18 +53,14 @@ impl LineRenderer {
     ) -> Result<Self, RenderError> {
         reject_if!(!matches!(sample_count, 1 | 4) =>
             RenderError::Upload(format!("LineRenderer sample_count must be 1 or 4, got {sample_count}")));
-        // Load shader
         let shader = device.registered_shader("line_aa.wgsl", include_str!("../shaders/line_aa.wgsl"));
 
-        // Create uniform buffer
         let uniform_buffer =
             tracked_empty_uniform_buffer::<LineUniform>(device, "vf.Vector.Line.Uniform")?;
 
-        // Create bind group layout and bind group
         let bind_group_layout = create_uniform_bind_group_layout(device);
         let bind_group = create_uniform_bind_group(device, &bind_group_layout, &uniform_buffer);
 
-        // Create pipeline layout and render pipeline
         let pipeline_layout = create_pipeline_layout(device, &bind_group_layout);
         let render_pipeline = create_line_pipeline(
             device,
@@ -115,14 +108,12 @@ impl LineRenderer {
         let mut instances = Vec::new();
 
         for polyline in polylines {
-            // Validate path has at least 2 points
             reject_if!(polyline.path.len() < 2 =>
                 RenderError::Upload(format!(
                     "Polyline must have at least 2 points, got {}",
                     polyline.path.len()
                 )));
 
-            // Create line instances for each segment
             for i in 0..polyline.path.len() - 1 {
                 let start = polyline.path[i];
                 let end = polyline.path[i + 1];
@@ -154,7 +145,6 @@ impl LineRenderer {
     ) -> Result<(), RenderError> {
         return_if!(instances.is_empty() => Ok(()));
 
-        // Reallocate buffer if needed
         if instances.len() > self.vertex_capacity {
             let new_capacity = (instances.len() * 2).max(1024);
             let mut initialized = vec![instances[0]; new_capacity];
@@ -184,7 +174,6 @@ impl LineRenderer {
         base_pick_id: u32,
     ) -> Result<(), RenderError> {
         if let Some(vertex_buffer) = &self.vertex_buffer {
-            // Update uniforms
             let uniform = LineUniform {
                 transform: *transform,
                 stroke_color: [1.0, 1.0, 1.0, 1.0],
@@ -198,7 +187,6 @@ impl LineRenderer {
             };
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
 
-            // Write pick uniform
             let pick_data: [u32; 4] = [base_pick_id, 0, 0, 0];
             queue.write_buffer(&self.pick_uniform_buffer, 0, bytemuck::bytes_of(&pick_data));
 
@@ -301,7 +289,6 @@ impl LineRenderer {
 
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
 
-            // Set pipeline and resources
             crate::core::shader_registry::record_shader_use("line_aa.wgsl");
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.bind_group, &[]);

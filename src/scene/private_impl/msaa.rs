@@ -16,16 +16,7 @@ impl Scene {
             depth, depth_view, color, color_view, normal, normal_view, msaa_color, msaa_view,
             msaa_normal, msaa_normal_view,
         );
-        self.ssao
-            .resize(
-                &g.device,
-                &g.queue,
-                self.width,
-                self.height,
-                &self.color,
-                &self.normal,
-            )
-            .map_err(|e| e)?;
+        self.ssao.resize(&g.device, &g.queue, self.width, self.height)?;
 
         let height_filterable = g
             .device
@@ -47,16 +38,6 @@ impl Scene {
             .tp
             .make_bg_lut(&g.device, &self.colormap.view, &self.colormap.sampler);
 
-        self.ssao
-            .resize(
-                &g.device,
-                &g.queue,
-                self.width,
-                self.height,
-                &self.color,
-                &self.normal,
-            )
-            .map_err(|e| e)?;
 
         apply_if!(let Some(ref mut renderer) = self.reflection_renderer =>
             renderer.create_bind_group(&g.device, &self.tp.bgl_reflection));
@@ -94,5 +75,4 @@ impl Scene {
         Ok(())
     }
 
-    // B8: Render clouds
 }

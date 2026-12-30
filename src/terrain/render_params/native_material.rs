@@ -54,8 +54,6 @@ settings_with_defaults! {
 }
 
 settings_with_defaults! {
-    /// M5: Vector overlay settings for depth-correct rendering and halos
-    /// When depth_test = false, output is identical to baseline
     #[derive(Clone)]
     pub struct DetailSettingsNative {
         /// Enable micro-detail enhancement

@@ -5,9 +5,7 @@ use wgpu;
 
 /// Core renderer for point and spot lights
 pub struct PointSpotLightRenderer {
-    // Rendering pipelines
     pub(crate) deferred_pipeline: wgpu::RenderPipeline,
-    pub(crate) _forward_pipeline: wgpu::RenderPipeline,
 
     // Bind group layouts
     pub(crate) main_bind_group_layout: wgpu::BindGroupLayout,
@@ -18,7 +16,6 @@ pub struct PointSpotLightRenderer {
     pub(crate) lights_buffer: TrackedBuffer,
 
     // Shadow mapping resources
-    pub(crate) _shadow_map_array: Option<wgpu::Texture>,
     pub(crate) shadow_map_view: Option<wgpu::TextureView>,
     pub(crate) shadow_sampler: wgpu::Sampler,
 
@@ -34,5 +31,4 @@ pub struct PointSpotLightRenderer {
 
     // Configuration
     pub(crate) uniforms: PointSpotLightUniforms,
-    pub(crate) _shadow_map_size: u32,
 }
