@@ -389,7 +389,15 @@ class WaterSettings:
 
 @dataclass
 class CloudSettings:
-    """Terrain cloud-shadow settings for MapScene/TerrainRenderer."""
+    """Clouds over the terrain for MapScene and ``TerrainRenderer.render_interactive``.
+
+    By default only a flat shadow pattern exists, and only with
+    ``shadows_enabled``. Give the layer a ``base_height`` and a ``thickness``,
+    both in the units of the DEM heights, and the clouds are drawn as a lit
+    volume above the terrain; ``shadows_enabled`` then casts the shadow of that
+    same volume along the sun. The layer needs a z-up camera (``mesh:zup`` or
+    ``screen``), covers the terrain and fades out at its edges.
+    """
 
     enabled: bool = False
     shadows_enabled: bool = False
@@ -399,6 +407,8 @@ class CloudSettings:
     quality: str = "medium"
     shadow_offset_x: float = 0.0
     shadow_offset_y: float = 0.0
+    base_height: Optional[float] = None
+    thickness: Optional[float] = None
 
     def __post_init__(self) -> None:
         for name in ("coverage", "density", "shadow_strength"):
@@ -409,6 +419,12 @@ class CloudSettings:
         for name in ("shadow_offset_x", "shadow_offset_y"):
             if not math.isfinite(float(getattr(self,name))):
                 raise ValueError(f"{name} must be finite")
+        if (self.base_height is None) != (self.thickness is None):
+            raise ValueError("a cloud layer needs both base_height and thickness")
+        if self.thickness is not None:
+            if not math.isfinite(float(self.base_height)):
+                raise ValueError("base_height must be finite")
+            _positive(self, "thickness")
 
 
 @dataclass

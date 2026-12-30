@@ -149,6 +149,10 @@ impl TerrainScene {
         radiance.update(env_maps.rotation_deg.to_le_bytes());
         radiance.update(bytemuck::bytes_of(&state.cloud.uniforms));
         radiance.update([u8::from(cloud_enabled)]);
+        apply_if!(let Some(slab) = state.cloud_slab => {
+            radiance.update(slab.base_height.to_le_bytes());
+            radiance.update(slab.thickness.to_le_bytes());
+        });
         let history_reset = state.prepare(
             self,
             params,
@@ -156,6 +160,11 @@ impl TerrainScene {
             height_inputs.terrain_data_hash,
             radiance.finalize().into(),
         )?;
+        state.prepare_cloud_layer(self, params, super::clouds::CloudLight {
+            direction: glam::Vec3::from_array(decoded.light.direction),
+            irradiance: glam::Vec3::from_array(decoded.light.color) * decoded.light.intensity,
+            sky_radiance: glam::Vec3::from_array(media::ibl_mean_radiance(env_maps)),
+        })?;
         let mut uniforms = Self::build_uniforms_with_matrices(
             params,
             decoded,
@@ -237,12 +246,15 @@ impl TerrainScene {
         )?;
         if cloud_enabled {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.cloud_shadows");
-            targets
+            let state = targets
                 .concordia
                 .as_ref()
-                .or_failure("CONCORDIA frame state is unavailable")?
-                .cloud
-                .generate_shadows(&mut encoder);
+                .or_failure("CONCORDIA frame state is unavailable")?;
+            if state.cloud_slab.is_some() {
+                state.encode_cloud_shadow(self, &mut encoder, &height_inputs.heightmap_view)?;
+            } else {
+                state.cloud.generate_shadows(&mut encoder);
+            }
             stages.end(&mut timing, &mut encoder, scope, 0);
         }
         stages.end(&mut timing, &mut encoder, resources_scope, 0);
@@ -458,6 +470,13 @@ impl TerrainScene {
             source = state.scratch[state.current_scratch].create_view(&Default::default());
             stages.end(&mut timing, &mut encoder, scope, 0);
         }
+        if state.cloud_slab.is_some() {
+            let scope = stages.begin(&mut timing, &mut encoder, "concordia.clouds");
+            source = state.encode_clouds(
+                self, &mut encoder, &source, &height_inputs.heightmap_view,
+            )?;
+            stages.end(&mut timing, &mut encoder, scope, 0);
+        }
         if settings.taa_enabled {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.temporal");
             state.taa.execute(
@@ -607,9 +626,13 @@ impl TerrainScene {
         // beauty validation. The routine frame allocates no coverage targets.
         state.label_batches = labels;
         state.vector_batches = vectors;
-        let cloud_parameters = serde_json::json!({"coverage":state.cloud.uniforms.cloud_coverage,
+        let mut cloud_parameters = serde_json::json!({"coverage":state.cloud.uniforms.cloud_coverage,
             "density":state.cloud.uniforms.cloud_density,"shadow_strength":state.cloud.uniforms.shadow_intensity,
             "offset":state.cloud.uniforms._padding,"time_seconds":state.cloud.uniforms.time});
+        apply_if!(let Some(slab) = state.cloud_slab => {
+            cloud_parameters["base_height"] = slab.base_height.into();
+            cloud_parameters["thickness"] = slab.thickness.into();
+        });
         let cloud_size = [
             state.cloud.shadow_texture().width(),
             state.cloud.shadow_texture().height(),

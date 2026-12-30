@@ -8,6 +8,7 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- `CloudSettings(base_height=, thickness=)` draws the clouds of a MapScene as a lit volume above the terrain. Until now `clouds.enabled` drew nothing on this path; only `shadows_enabled` had an effect, as a flat pattern that ignored the sun. With a layer, the shadow is marched through the drawn volume along the sun, and ground above the layer stays lit. Both heights use the units of the DEM. Scenes that do not set them render as before.
 - SPLAT-FUSED adds `splat_color=` to `render_fused` and `render_fused_sequence`. 3DGS splat colours are display-referred sRGB, but the fused kernel used them as linear albedo without a decode, so splats shaded brighter than LiDAR returns of the same sRGB colour (sRGB 0.5 as 0.5 instead of 0.214, 0.2 as 0.2 instead of 0.033). `"albedo"` decodes the colour before lighting, which makes splats and LiDAR agree. `"captured"` shows the captured appearance as an unlit emitter through the inverse of the fused display transform, blended with the lit albedo by `splat_captured_strength` (0-1). Captured splats need an `exposure` in `CAPTURED_EXPOSURE_RANGE` (1e-11 to 1e30), where their radiance stays a finite, normal f32; other exposures raise `ValueError`. `"legacy"` keeps the former undecoded behaviour. Render certificates record `fused.splat_color` and `fused.splat_captured_strength`.
 - `GaussianSplatCloud.with_appearance(opacity_scale=, point_scale=)` returns a copy of a splat cloud with its opacities and per-splat extents scaled.
 
