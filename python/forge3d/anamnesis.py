@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, is_dataclass
 from functools import wraps
 import argparse
@@ -50,7 +50,7 @@ __all__ = [
 _DOMAIN = b"forge3d.anamnesis/1"
 _LEAF_DOMAIN = b"forge3d.anamnesis/1/leaf"
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024 * 1024
-_COLD_WRITE_BATCH_SIZE = 128
+_WRITE_BATCH_SIZE = 128
 # Like native GC, open for maintenance with the full u64 range. An implicit
 # render budget would evict records before inspection or GC accounting.
 _MAINTENANCE_MAX_BYTES = (1 << 64) - 1
@@ -312,9 +312,12 @@ class _PackedSignature(NamedTuple):
     index: _FileSignature
 
 
-def _file_signature(path):
-    stat = path.stat()
+def _stat_signature(stat):
     return _FileSignature(stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+
+
+def _file_signature(path):
+    return _stat_signature(path.stat())
 
 
 def _packed_signature(root):
@@ -555,6 +558,50 @@ def _serialized(operation):
         with self._transaction():
             return operation(self, *args, **kwargs)
     return run
+
+
+class _ReferenceFiles:
+    """Keep handles only within one short, exclusive store transaction."""
+
+    def __init__(self, store, window):
+        self.store, self.window = store, window
+        self.files = {}
+        window.callback(self.finish)
+
+    @contextmanager
+    def open(self, name, mode):
+        if name not in self.files:
+            path = self.store.root / name
+            self.files[name] = self.window.enter_context(path.open(mode))
+        stream = self.files[name]
+        yield stream
+        stream.flush()
+
+    def signature(self):
+        if not self.files:
+            return self.store._packed_signature()
+        return _PackedSignature(*(
+            _stat_signature(os.fstat(self.files[name].fileno()))
+            for name in (self.store.DATA, self.store.INDEX)
+        ))
+
+    def finish(self):
+        # Check the directory entries after closing the handles, before
+        # releasing the lock. On Windows fstat and stat can report different
+        # ctime fields for the same file. Resume using path signatures.
+        expected = self.store._signature
+        if not self.files or expected is None:
+            return
+        live = self.store._packed_signature()
+        if live is None or any(
+            (a.size, a.modified, a.device, a.inode) != (b.size, b.modified, b.device, b.inode)
+            for a, b in zip(expected, live)
+        ):
+            self.store._signature = None
+            self.store._memory_entries.clear()
+            self.store._invalidate_manifest()
+            raise RuntimeError("ANAMNESIS packed store changed during reference append")
+        self.store._signature = live
 
 
 class _Store:
@@ -995,7 +1042,7 @@ class _Store:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=measured_wall_ms)
                 return
             pending.append((key, blob, material, frame, measured_wall_ms))
-            if cold and len(pending) == _COLD_WRITE_BATCH_SIZE:
+            if cold and len(pending) == _WRITE_BATCH_SIZE:
                 # Detach before publication so a failed append is never retried.
                 batch, pending = pending, []
                 self.put_pass_batch(batch)
@@ -1010,8 +1057,32 @@ class _Store:
             if pending and (cold or completed):
                 self.put_pass_batch(pending)
 
+    @contextmanager
+    def reference_updates(self):
+        """Reuse the locked file pair, publishing each incremental digest immediately."""
+        with ExitStack() as window:
+            files = None
+            count = 0
+
+            def write(key, blob, material, *, frame, measured_wall_ms):
+                nonlocal count, files
+                if not count:
+                    window.enter_context(self._transaction())
+                    files = _ReferenceFiles(self, window)
+                item = (key, blob, material, frame, measured_wall_ms)
+                appended = self.put_pass_batch([item], files=files)
+                count += 1
+                if not appended or count == _WRITE_BATCH_SIZE:
+                    window.close()
+                    count = 0
+                if not appended:
+                    # Release both handles before possible repairs or eviction.
+                    self.put_pass(key, blob, material, frame=frame, measured_wall_ms=measured_wall_ms)
+
+            yield write
+
     @_serialized
-    def put_pass_batch(self, writes):
+    def put_pass_batch(self, writes, *, files=None):
         """Append a verified pass write set with one file pair open.
 
         Pressure, existing keys and non-appendable indexes retain the ordinary
@@ -1054,31 +1125,37 @@ class _Store:
             data_growth = offset - len(self._data)
             growth = data_growth + index_growth
             appendable = self._current_bytes + growth <= self.max_bytes
+        signature_now = files.signature if files is not None else self._packed_signature
         if appendable:
             # A change inside the lock implies an uncoordinated writer.
-            if self._packed_signature() != self._signature:
+            if signature_now() != self._signature:
                 raise RuntimeError("ANAMNESIS packed store changed during batched append")
             before_reservation = self._signature
             self._reserve_growth(growth)
             # Admission/GC may relocate offsets. Replan against the new snapshot.
             appendable = self._signature == before_reservation
         if not appendable:
+            if files is not None:
+                return False
             for key, blob, material, frame, elapsed in writes:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=elapsed)
             return
         old_index_size = self._signature.index.size
         try:
-            with (self.root / self.DATA).open("ab") as stream:
+            def open_file(name, mode):
+                return files.open(name, mode) if files else (self.root / name).open(mode)
+
+            with open_file(self.DATA, "ab") as stream:
                 stream.writelines(blob for _, blob, _ in prepared)
             self._current_bytes += data_growth
-            with (self.root / self.INDEX).open("r+b") as stream:
+            with open_file(self.INDEX, "r+b") as stream:
                 stream.seek(old_index_size - 2)
                 for index, fragment in enumerate(fragments):
                     if self._records or index:
                         stream.write(b",")
                     stream.write(fragment)
                 stream.write(b"}}")
-            signature = self._packed_signature()
+            signature = signature_now()
             if (signature is None or signature.data.size != offset
                     or signature.index.size != old_index_size + index_growth):
                 raise OSError("ANAMNESIS packed batch was not fully published")
@@ -1097,6 +1174,7 @@ class _Store:
         for key, blob, meta in prepared:
             self._memory_entries[key] = (blob, meta, signature)
         self._check_footprint(self._current_bytes)
+        return True
 
     @_serialized
     def _put(self, key, blob, *, pass_label, input_keys, derivation, frame, measured_wall_ms):
@@ -2109,12 +2187,18 @@ def render_sequence(
         # Only owned passes consume inputs without observing intermediate
         # store writes. Keep external callbacks on the synchronous path.
         cold_store = store._signature is None
-        owned = cold_store and reference_only and render_frame is None and not executors
+        reference = scene_adapter is None and reference_only and render_frame is None and not executors
+        owned = reference and cold_store
         if scene_adapter is not None:
             from ._anamnesis_scene import _SceneExecution
             owned = type(scene_adapter) is _SceneExecution and scene_adapter.fast_uniforms
         if owned and (cold_store or store._appendable_index):
             writer = store.batched_pass_writes(cold=cold_store)
+        elif (reference and store._appendable_index
+              and type(reference_work_factor) is int and reference_work_factor == 0):
+            # Hold the directory lock across a bounded run of built-in digests
+            # only. User code and expensive calculations must run unlocked.
+            writer = store.reference_updates()
     with (prepare_executors(predicted_plans) if store is not None and not dry_run and prepare_executors is not None else nullcontext(),
           store.protect_reads(protected_keys, frozen=True) if store is not None and not dry_run else nullcontext(),
           store.prefetch_reads(restore_keys, subset=sparse_reads) if store is not None and not dry_run else nullcontext(),

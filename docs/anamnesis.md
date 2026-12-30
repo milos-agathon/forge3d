@@ -529,5 +529,14 @@ either file opens for writing. It opens the file pair once, closes data before
 publishing index records, then records residency and the final manifest. The
 work remains inside `SequenceResult.elapsed_seconds`. Capacity pressure,
 existing keys and non-appendable indexes retain the ordinary per-pass path,
-including LRU and protected reads. New stores, reference execution and external
-callbacks retain their existing write order. No GPU profile or timer changes.
+including LRU and protected reads.
+
+New reference stores publish completed passes in batches of up to 128.
+When extending an appendable store with the default `reference_work_factor=0`,
+the built-in reference executor reuses the locked files for up to 128 passes.
+It flushes each payload and its index entry before computing the next digest.
+This keeps completed work visible after a process exit. It does not guarantee
+durability after power loss. Cache pressure, existing keys and incremental
+reference runs with extra work retain the ordinary per-pass writer.
+External callbacks and custom executors also keep synchronous writes so they
+can observe earlier results in the same sequence.
