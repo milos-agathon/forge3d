@@ -208,6 +208,23 @@ def test_identical_replies_can_reactivate_either_format(tmp_path: Path):
     assert len(list(tmp_path.glob(".*.generation"))) == 2
 
 
+def test_same_format_keeps_one_prior_active_record_for_readers(tmp_path: Path):
+    url = "https://example.test/service"
+    _publish(tmp_path, url, b"{}")
+    _publish(tmp_path, url, b"{}", "application/json")
+    _publish(tmp_path, url, b'{"revision":"superseded"}')
+    for i in range(8):
+        body = json.dumps({"revision": i}).encode()
+        current = _publish(tmp_path, url, body, "application/json")
+        records = sorted(tmp_path.glob(".*.json.*.generation"))
+        assert len(records) == min(i + 1, 2)
+
+    # A reader partway through a directory listing can miss the newest
+    # record while the writer retires older ones. Model that partial view.
+    records[-1].unlink()
+    assert gis.cache_geodata(url, tmp_path)["checksum"] == current["checksum"]
+
+
 def test_tied_format_generations_choose_consistently_then_accept_next_write(tmp_path: Path):
     url = "https://example.test/service"
     first = Path(_publish(tmp_path, url, b'{"a":1}')["cache_path"])

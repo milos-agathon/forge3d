@@ -888,9 +888,12 @@ def cache_geodata(
     """Look up a key, or fetch a URL on a miss or explicit refresh.
 
     A failed HTTP refresh can return an intact entry marked ``stale``.
+    If the cache lookup itself fails during recovery, the original HTTP
+    error is raised. Direct lookups still report cache errors.
     For URLs without a file extension, the cache records completed format
     switches with empty ``.<key>.<extension>.<number>.generation`` files.
-    Keep those files when copying the cache. For multiple formats the cache
+    A refresh can retain the preceding record for readers already scanning
+    the directory. Copy these records with the cache. For multiple formats it
     needs permission to list the directory. It compares consecutive listings
     to detect concurrent updates. If they keep changing for 32 scans, the
     operation raises an I/O error and the caller can retry. Avoid sharing

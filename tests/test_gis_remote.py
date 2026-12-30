@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import ast
 import json
+import os
 import socketserver
 import threading
 from pathlib import Path
@@ -188,6 +189,36 @@ def test_fetch_remote_geodata_validates_checksum_on_cache_hit(tmp_path: Path):
 
     with pytest.raises(RuntimeError, match="checksum_mismatch"):
         gis.fetch_remote_geodata(url, cache={"cache_dir": tmp_path}, checksum="0" * 64)
+
+
+def test_failed_refresh_preserves_the_network_error_without_a_usable_fallback(tmp_path: Path):
+    server, named = _serve(b"", status=429)
+    url = named.removesuffix(".geojson")
+    try:
+        with pytest.raises(RuntimeError) as error:
+            gis.cache_geodata(url, tmp_path, refresh=True)
+        if _backend_unavailable(error.value):
+            pytest.skip("gis-remote feature is unavailable in this extension build")
+        assert "rate_limited" in str(error.value)
+
+        key = hashlib.sha256(url.encode()).hexdigest()
+        for suffix in ("json", "geojson"):
+            (tmp_path / f"{key}.{suffix}").write_bytes(b"{}")
+        assert gis.cache_geodata(url, tmp_path, refresh=True)["status"] == "stale"
+        if os.name == "posix":
+            permissions = tmp_path.stat().st_mode
+            try:
+                tmp_path.chmod(0o300)
+                if not os.access(tmp_path, os.R_OK):
+                    with pytest.raises(OSError):
+                        gis.cache_geodata(url, tmp_path)
+                    with pytest.raises(RuntimeError, match="rate_limited"):
+                        gis.cache_geodata(url, tmp_path, refresh=True)
+            finally:
+                tmp_path.chmod(permissions)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_cache_geodata_url_refresh_replaces_cached_file(tmp_path: Path):

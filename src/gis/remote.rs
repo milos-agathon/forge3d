@@ -90,7 +90,9 @@ fn fetch_remote_geodata_inner(
         Err(err) if !allow_cache_hit => {
             // A concurrent refresh may have changed the active format while
             // this request was in flight. Resolve it at the point of use.
-            let Some(path) = lookup()? else {
+            // Stale data is optional. If the directory is inaccessible or
+            // unsettled, preserve the original error for HTTP retry policies.
+            let Ok(Some(path)) = lookup() else {
                 return Err(err);
             };
             let warning = RasterWarning::new(

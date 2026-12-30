@@ -66,7 +66,7 @@ fn scan(dir: &Path, key: &str) -> io::Result<Vec<Generation>> {
 
 // Directory enumeration is not a snapshot. Retirement can race metadata()
 // or fall between two directory buffers without producing a NotFound.
-// Never silently turn a failed or unstable selection into an HTTP miss.
+// Retry a changing selection and surface persistent errors to the caller.
 fn generations(
     mut read: impl FnMut() -> io::Result<Vec<Generation>>,
 ) -> io::Result<Vec<Generation>> {
@@ -117,12 +117,14 @@ fn activate(
             _ => return Err(error),
         }
     }
-    // Only retire earlier records we observed for this format. A record
-    // held open or owned by another user is safe to leave behind.
+    // Keep the preceding generation when refreshing the active format.
+    // A reader may already have passed the new name in a buffered listing
+    // but not reached the old one. Only retire names we actually observed.
+    let keep = next.saturating_sub(1);
     for record in previous
         .into_iter()
         .flatten()
-        .filter(|r| r.suffix == suffix)
+        .filter(|r| r.suffix == suffix && r.sequence != keep)
     {
         let _ = fs::remove_file(record.path);
     }
