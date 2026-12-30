@@ -340,9 +340,7 @@ def test_256_gib_store_settles_within_eight_frames_under_host_budget(tmp_path, s
     # demand in this exact 256-GiB fixture. Subsequent production-budget frames
     # may legitimately omit already-resident keys, so preserve the union while
     # validating the first snapshot independently.
-    assert feedback_probe_keys
     assert {entry[0] for entry in feedback_probe_keys} == {0, 1, 2}
-    assert shader_feedback_keys
     assert {entry[0] for entry in shader_feedback_keys} == {0, 1, 2}
     for family_slot in range(3):
         family_feedback = {
@@ -367,7 +365,6 @@ def test_256_gib_store_settles_within_eight_frames_under_host_budget(tmp_path, s
         )
         contributing_by_key[key] = tile
     tiles = list(contributing_by_key.values())
-    assert tiles
     assert {tile["family_slot"] for tile in tiles} == {0, 1, 2}
     for family_slot in range(3):
         family_tiles = [tile for tile in tiles if tile["family_slot"] == family_slot]

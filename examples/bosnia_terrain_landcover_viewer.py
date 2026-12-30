@@ -436,7 +436,6 @@ def _clean_landcover_classes(classes: np.ndarray) -> np.ndarray:
             & (same_count <= DESPECKLE["max_support"])
             & (best_count >= DESPECKLE["min_majority"])
             & (best_class != cleaned)
-            & (best_class != 0)
         )
         if not np.any(replace):
             break
@@ -726,6 +725,11 @@ def _render(snapshot_path: Path, dem_path: Path, overlay_path: Path, present_cla
     hdr = HDR.resolve()
     if not hdr.is_file():
         raise FileNotFoundError(f"HDRI not found: {hdr}")
+    snapshot_path = snapshot_path.resolve()
+    if snapshot_path.exists() and any(
+        snapshot_path.samefile(source) for source in (hdr, dem_path, overlay_path)
+    ):
+        raise ValueError("Snapshot output must differ from the render inputs")
     with rasterio.open(dem_path) as dem_src:
         terrain_width = float(max(dem_src.width, dem_src.height))
     terrain_xy = terrain_width / CAMERA["ref"]
@@ -735,10 +739,8 @@ def _render(snapshot_path: Path, dem_path: Path, overlay_path: Path, present_cla
     relief_terrain = {**terrain_cmd, **RELIEF_TERRAIN}
     color_pbr = {**PBR, "hdr_path": str(hdr), "height_ao": dict(PBR["height_ao"]), "sun_visibility": dict(PBR["sun_visibility"]), "tonemap": dict(PBR["tonemap"])}
     relief_pbr = {**color_pbr, **RELIEF_PBR, "height_ao": dict(RELIEF_PBR["height_ao"]), "sun_visibility": dict(RELIEF_PBR["sun_visibility"]), "tonemap": dict(color_pbr["tonemap"])}
-    snapshot_path = snapshot_path.resolve()
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-    snapshot_path.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix="forge3d_bih_render_") as tmp:
+    with tempfile.TemporaryDirectory(dir=snapshot_path.parent, prefix="forge3d_bih_render_") as tmp:
         color_raw = Path(tmp) / "color_raw.png"
         relief_raw = Path(tmp) / "relief_raw.png"
         with f3d.open_viewer_async(terrain_path=dem_path, width=VIEWER_SIZE[0], height=VIEWER_SIZE[1], timeout=45.0) as viewer:
@@ -756,7 +758,9 @@ def _render(snapshot_path: Path, dem_path: Path, overlay_path: Path, present_cla
             time.sleep(PASS_SETTLE_SECONDS)
             viewer.snapshot(relief_raw, width=SNAPSHOT_SIZE[0], height=SNAPSHOT_SIZE[1])
         raw = _combine_render_passes(color_raw, relief_raw)
-    _compose_snapshot(raw, snapshot_path, present_classes, sun_azimuth=float(terrain_cmd["sun_azimuth"]), sun_elevation=float(terrain_cmd["sun_elevation"]))
+        staged = Path(tmp) / ("snapshot" + snapshot_path.suffix)
+        _compose_snapshot(raw, staged, present_classes, sun_azimuth=float(terrain_cmd["sun_azimuth"]), sun_elevation=float(terrain_cmd["sun_elevation"]))
+        staged.replace(snapshot_path)
 
 
 def main() -> int:

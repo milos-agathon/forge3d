@@ -7,7 +7,6 @@ impl OptionalSceneRenderer for crate::core::ltc_area_lights::LTCRectAreaLightRen
 
 scene_effect_methods! {
     ltc_area_lights_renderer;
-    // B14: Rect Area Lights (LTC) API
     #[pyo3(text_signature = "($self, max_lights=16)")]
     pub fn enable_ltc_rect_area_lights(&mut self, max_lights: Option<usize>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();

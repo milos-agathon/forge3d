@@ -1,4 +1,3 @@
-// src/shaders/splat/gaussian_intersect.wgsl
 // SPLAT-FUSED: analytic ray / anisotropic-Gaussian intersection.
 //
 // For a ray o + t d and a Gaussian with centre mu and inverse covariance

@@ -1,4 +1,3 @@
-// src/path_tracing/adjudication.rs
 // AEQUITAS path-traced ground truth: drives the existing WavefrontScheduler
 // over the analytic ReferenceSceneDesc at high accumulated spp. This is a
 // genuine multi-bounce wavefront path trace (NEE at every hit, BSDF-sampled
@@ -119,9 +118,6 @@ pub fn render_pt_reference(
     scheduler
         .init_restir_scene_spatial_bind_group(&area_lights_buffer, &dir_lights_buffer)
         .map_err(|e| RenderError::Render(format!("restir scene-spatial bind group: {e}")))?;
-    debug_assert!(scheduler.restir_scene_bound());
-    reject_if!(!scheduler.restir_scene_bound() =>
-        RenderError::render("restir scene-spatial bind group not bound"));
 
     let scene_bind_group = scheduler
         .create_scene_bind_group(

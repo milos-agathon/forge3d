@@ -1,4 +1,3 @@
-# tests/test_hybrid_terrain_pt.py
 # PROMETHEUS DoD gates: converged path-traced reference of a real DEM under
 # sun + IBL through the GPU-backed hybrid terrain path
 # (forge3d.path_tracing.hybrid_render_terrain_reference).
@@ -1121,7 +1120,6 @@ UPDATE_GOLDENS = os.environ.get("FORGE3D_UPDATE_HYBRID_TERRAIN_GOLDENS") == "1"
 
 
 def test_terrain_reference_golden(reference):
-    import json
 
     from _ssim import ssim
 

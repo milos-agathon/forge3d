@@ -1,7 +1,3 @@
-// src/viewer/viewer_image_utils.rs
-// Image processing utilities for the interactive viewer
-// RELEVANT FILES: src/viewer/mod.rs
-
 /// Downscale RGBA8 image using bilinear interpolation
 pub fn downscale_rgba8_bilinear(
     src: &[u8],
@@ -74,43 +70,4 @@ pub fn luma_std_rgba8(buf: &[u8], w: u32, h: u32) -> f32 {
     let mean = sum / n;
     let var = (sum2 / n) - mean * mean;
     var.max(0.0).sqrt() as f32 / 255.0
-}
-
-/// Add debug noise to RGBA8 buffer for testing
-pub fn add_debug_noise_rgba8(buf: &mut [u8], w: u32, h: u32, seed: u32) {
-    let w_us = w as usize;
-    let h_us = h as usize;
-    return_if!(w_us == 0 || h_us == 0);
-    for (y, x) in crate::util::grid_indices(0..h_us, 0..w_us) {
-        let idx = (y * w_us + x) * 4;
-        let mut s =
-            seed ^ (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663);
-        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-        let jitter = ((s >> 24) as i8) as i32;
-        let amp = 12i32;
-        let delta = (jitter % (amp * 2 + 1)) - amp;
-        for c in 0..3 {
-            let v = buf[idx + c] as i32 + delta;
-            buf[idx + c] = v.clamp(0, 255) as u8;
-        }
-    }
-}
-
-/// Flatten RGBA8 to mean luminance (grayscale)
-pub fn flatten_rgba8_to_mean_luma(src: &[u8], w: u32, h: u32) -> Vec<u8> {
-    let w_us = w as usize;
-    let h_us = h as usize;
-    let mut out = vec![0u8; w_us * h_us * 4];
-    return_if!(w_us == 0 || h_us == 0 => out);
-    let sum: f64 = rgba8_luminances(src, w_us, h_us).sum();
-    let count = u64::from(w) * u64::from(h);
-    let mean = (sum / count as f64).round().clamp(0.0, 255.0) as u8;
-    for (y, x) in crate::util::grid_indices(0..h_us, 0..w_us) {
-        let idx = (y * w_us + x) * 4;
-        out[idx] = mean;
-        out[idx + 1] = mean;
-        out[idx + 2] = mean;
-        out[idx + 3] = src[idx + 3];
-    }
-    out
 }

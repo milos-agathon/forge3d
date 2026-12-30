@@ -175,7 +175,6 @@ impl GpuLodDrawResources {
             .selection_readback
             .lock()
             .expect("LOD selection readback mutex poisoned");
-        return_if!(runtime.receivers[ticket.slot].is_some() => false);
         runtime.tickets.cancel(ticket)
     }
 

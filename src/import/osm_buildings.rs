@@ -1,10 +1,7 @@
-// src/import/osm_buildings.rs
 // OSM buildings ingest helper with extended support for roof types, materials, and LOD.
 // Accepts a Python list of features or GeoJSON FeatureCollection.
 // Each feature: {"coords": np.ndarray (N,2) float32 in XY, "height": float}
 // Returns a merged MeshBuffers extruded with given or default height.
-//
-// P4.1: Added RoofType inference from OSM tags
 
 use std::collections::HashMap;
 
@@ -13,7 +10,6 @@ use crate::geometry::{extrude_polygon_with_options, ExtrudeOptions, MeshBuffers}
 use serde_json::Value as JsonValue;
 
 // ============================================================================
-// P4.1: Roof Type Inference
 // ============================================================================
 
 /// Roof shape categories supported by the building pipeline.
@@ -91,7 +87,6 @@ impl RoofType {
 /// assert_eq!(infer_roof_type(&tags), RoofType::Gabled);
 /// ```
 pub fn infer_roof_type(tags: &HashMap<String, String>) -> RoofType {
-    // Priority 1: Explicit roof shape tags
     apply_if! {
         let Some(shape) = tags
             .get("building:roof:shape")
@@ -99,7 +94,6 @@ pub fn infer_roof_type(tags: &HashMap<String, String>) -> RoofType {
             .or_else(|| tags.get("roof_shape")) => return RoofType::from_osm_tag(shape),
     }
 
-    // Priority 2: Infer from building type
     if let Some(building_type) = tags.get("building") {
         return match building_type.to_lowercase().as_str() {
             // Typically flat roofs
@@ -131,7 +125,6 @@ pub fn infer_roof_type(tags: &HashMap<String, String>) -> RoofType {
             "temple" | "shrine" => RoofType::Hipped,
             "greenhouse" | "shed" | "carport" => RoofType::Shed,
 
-            // Default to flat for unknown
             _ => RoofType::Flat,
         };
     }
@@ -225,7 +218,6 @@ cfg_items! { feature = "extension-module";
         default_height: f32,
         height_key: Option<&str>,
     ) -> PyResult<PyObject> {
-        // Parse GeoJSON FeatureCollection
         let root: JsonValue = serde_json::from_str(geojson)
             .map_err(|e| PyValueError::new_err(format!("invalid JSON: {e}")))?;
         let t = root.get("type").and_then(|v| v.as_str()).unwrap_or("");

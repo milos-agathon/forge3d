@@ -1,4 +1,3 @@
-// src/lighting/shadow_map.rs
 // P0-S3: Shadow mapping infrastructure (Hard + PCF)
 
 use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
@@ -37,7 +36,6 @@ impl ShadowMap {
 
         let sampled_view = texture.create_view(&descriptor::depth_view("Shadow Map Sampled View"));
 
-        // Create sampler based on shadow technique
         let sampler = if settings.tech == ShadowTechnique::Hard as u32 {
             // Comparison sampler for hard shadows (hardware PCF at 1 sample)
             device.create_sampler(
@@ -96,7 +94,6 @@ impl ShadowMatrixCalculator {
         let light_dir = glam::Vec3::from_slice(&light.dir_ws).normalize();
         let light_pos = scene_bounds.center - light_dir * scene_bounds.radius * 2.0;
 
-        // Build view matrix (light looking at scene center)
         let view = glam::Mat4::look_at_rh(
             light_pos,
             scene_bounds.center,
@@ -112,23 +109,18 @@ impl ShadowMatrixCalculator {
         let projection =
             glam::Mat4::orthographic_rh(-half_size, half_size, -half_size, half_size, near, far);
 
-        // Combine view and projection
         let view_proj = projection * view;
 
-        // Convert to column-major array for GPU upload
         view_proj.to_cols_array_2d()
     }
 
     /// Calculate view-projection matrix for spot light shadow map
     pub fn spot_light_matrix(light: &Light, aspect: f32) -> [[f32; 4]; 4] {
-        // Spot light position
         let light_pos = glam::Vec3::from_slice(&light.pos_ws);
 
-        // Spot direction from light struct
         let spot_dir = glam::Vec3::from_slice(&light.dir_ws).normalize();
         let target = light_pos + spot_dir;
 
-        // Build view matrix
         let view = glam::Mat4::look_at_rh(light_pos, target, glam::Vec3::Z);
 
         // Perspective projection based on outer cone angle (stored as cosine)
@@ -140,7 +132,6 @@ impl ShadowMatrixCalculator {
 
         let projection = glam::Mat4::perspective_rh(fov_rad, aspect, near, far);
 
-        // Combine
         let view_proj = projection * view;
         view_proj.to_cols_array_2d()
     }
@@ -188,7 +179,6 @@ mod tests {
         let bounds = SceneBounds::new([0.0, 0.0, 0.0], 50.0);
         let matrix = ShadowMatrixCalculator::directional_light_matrix(&light, &bounds);
 
-        // Matrix should be valid (no NaNs)
         for row in &matrix {
             for &val in row {
                 assert!(val.is_finite());

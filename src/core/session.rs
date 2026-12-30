@@ -1,7 +1,3 @@
-// src/session.rs
-// PyO3 session wrapper managing shared GPU context
-// Exists to expose a simple GPU session object to Python callers
-// RELEVANT FILES: src/gpu.rs, python/forge3d/__init__.py, tests/test_session.py, python/forge3d/terrain_params.py
 cfg_items! { feature = "extension-module";
     use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError};
     use pyo3::prelude::*;

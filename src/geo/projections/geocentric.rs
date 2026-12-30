@@ -1,6 +1,4 @@
-// src/geo/projections/geocentric.rs
 // Geographic ⇄ Geocentric (ECEF) conversion (EPSG method 9602), full f64.
-// This is what replaces the `as f32` truncation formerly in src/tiles3d/bounds.rs.
 // RELEVANT FILES: src/geo/projections/mod.rs, src/tiles3d/bounds.rs, src/camera/anchor.rs
 
 use glam::DVec3;

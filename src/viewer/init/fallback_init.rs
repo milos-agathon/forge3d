@@ -1,6 +1,3 @@
-// src/viewer/init/fallback_init.rs
-// Fallback pipeline initialization for the Viewer
-
 use crate::core::gpu_types::DeviceSetup as _;
 use std::sync::Arc;
 use wgpu::{Device, RenderPipeline, TextureFormat};

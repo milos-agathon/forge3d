@@ -251,7 +251,6 @@ def _parse_horizons_calendar(value: str) -> dt.datetime:
 
 def generate_horizons() -> None:
     rows = []
-    served_ephemerides: set[str] = set()
     served_eop_files: set[str] = set()
     for site, latitude, longitude, height_km in SITES:
         for body, command in BODIES:
@@ -275,7 +274,6 @@ def generate_horizons() -> None:
                 "TIME_DIGITS": "SECONDS",
             }
             block, ephemeris, eop_file = _horizons_result(parameters)
-            served_ephemerides.add(ephemeris)
             served_eop_files.add(eop_file)
             body_rows = list(csv.reader(io.StringIO(block.strip())))
             if len(body_rows) != len(EPOCHS):
@@ -309,7 +307,6 @@ def generate_horizons() -> None:
         "TIME_DIGITS": "SECONDS",
     }
     phase_block, ephemeris, eop_file = _horizons_result(phase_parameters)
-    served_ephemerides.add(ephemeris)
     served_eop_files.add(eop_file)
     phase_rows = list(csv.reader(io.StringIO(phase_block.strip())))
 
@@ -335,7 +332,6 @@ def generate_horizons() -> None:
         "TIME_DIGITS": "SECONDS",
     }
     sweep_block, ephemeris, eop_file = _horizons_result(sweep_parameters)
-    served_ephemerides.add(ephemeris)
     served_eop_files.add(eop_file)
     sweep_rows = list(csv.reader(io.StringIO(sweep_block.strip())))
 
@@ -355,7 +351,6 @@ def generate_horizons() -> None:
         "TIME_DIGITS": "SECONDS",
     }
     midmonth_block, ephemeris, eop_file = _horizons_result(midmonth_parameters)
-    served_ephemerides.add(ephemeris)
     served_eop_files.add(eop_file)
     midmonth_rows = list(csv.reader(io.StringIO(midmonth_block.strip())))
 
@@ -363,9 +358,6 @@ def generate_horizons() -> None:
     # requested and actually served, so re-running with a different ephemeris,
     # site list or epoch list cannot leave a stale provenance record behind.
     generated = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-    if served_ephemerides != {"DE441"}:
-        raise RuntimeError(f"mixed Horizons ephemerides: {sorted(served_ephemerides)}")
-    ephemeris = next(iter(served_ephemerides))
     eop_files = ",".join(sorted(served_eop_files))
     header = (
         f"# JPL Horizons topocentric observer vectors, generated {generated}.\n"

@@ -621,7 +621,6 @@ def test_raster_overlay_requires_native_drape_or_blocks(tmp_path, monkeypatch):
 
 
 def test_load_bundle_rejects_future_bundle_version(tmp_path):
-    from forge3d.bundle import BUNDLE_VERSION
 
     scene = build_scene("terrain_raster_labels_buildings", tmp_path)
     scene.save_bundle(tmp_path / "bundle_future")

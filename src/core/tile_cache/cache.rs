@@ -18,7 +18,6 @@ pub struct TileCache {
     resident_tiles: HashMap<TileId, CacheEntry>,
     lru_queue: VecDeque<TileId>,
     atlas_allocator: AtlasAllocator,
-    access_counter: u64,
     stats: CacheStats,
 }
 
@@ -29,7 +28,6 @@ impl TileCache {
             resident_tiles: HashMap::new(),
             lru_queue: VecDeque::new(),
             atlas_allocator: AtlasAllocator::new(),
-            access_counter: 0,
             stats: CacheStats {
                 capacity,
                 ..Default::default()
@@ -54,8 +52,6 @@ impl TileCache {
 
     pub fn access_tile(&mut self, tile_id: &TileId) -> Option<AtlasSlot> {
         if let Some(entry) = self.resident_tiles.get_mut(tile_id) {
-            self.access_counter += 1;
-            entry.last_access = self.access_counter;
 
             apply_if!(let Some(pos) = self.lru_queue.iter().position(|&id| id == *tile_id) =>
                 self.lru_queue.remove(pos));
@@ -88,13 +84,11 @@ impl TileCache {
         }
 
         if let Some(atlas_slot) = self.atlas_allocator.allocate() {
-            self.access_counter += 1;
 
             self.resident_tiles.insert(
                 tile_id,
                 CacheEntry {
                     atlas_slot,
-                    last_access: self.access_counter,
                     ref_count: 0,
                 },
             );

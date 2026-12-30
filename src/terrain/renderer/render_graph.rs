@@ -7,7 +7,6 @@ pub(super) struct TerrainGraphHandles {
     pub(super) prepared: ResourceHandle,
     pub(super) shadow: ResourceHandle,
     pub(super) beauty: ResourceHandle,
-    #[allow(dead_code)] // consumed when the additive media attachment enables this graph
     pub(super) media: Option<TerrainMediaGraphHandles>,
     pub(super) resolved: ResourceHandle,
 }

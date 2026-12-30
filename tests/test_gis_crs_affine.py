@@ -39,7 +39,6 @@ def test_inspect_valid_epsg_crs():
 
     assert result["missing"] is False
     assert result["authority"] == {"name": "EPSG", "code": "4326"}
-    assert "authority" not in result["authority"]
     assert result["axis_order_policy"] == "traditional_gis_xy"
     assert result["source_kind"] == "crs"
 

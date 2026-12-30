@@ -1,4 +1,3 @@
-# tests/test_device_init_failure.py
 # CENSOR Task 3: device-init failures surface as catchable Python exceptions,
 # never a process abort/panic. A bad WGPU_BACKENDS pin must reach the strict
 # env parser in try_ctx() and raise a RuntimeError-derived exception.

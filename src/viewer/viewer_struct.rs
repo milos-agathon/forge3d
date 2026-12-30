@@ -1,7 +1,3 @@
-// src/viewer/viewer_struct.rs
-// Viewer struct definition with pub(crate) fields to allow method extraction
-// RELEVANT FILES: src/viewer/mod.rs
-
 use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 use wgpu::{
     Adapter, BindGroup, Device, Queue, RenderPipeline, Sampler, Surface, SurfaceConfiguration,
@@ -225,9 +221,6 @@ pub struct Viewer {
     pub(crate) taa_renderer: Option<crate::core::taa::TaaRenderer>,
     // P5: Point cloud state
     pub(crate) point_cloud: Option<super::pointcloud::PointCloudState>,
-    // Scene bundle save/load requests (handled by Python-side)
-    pub(crate) pending_bundle_save: Option<(String, Option<String>)>,
-    pub(crate) pending_bundle_load: Option<String>,
     // TV16 review-state registry
     pub(crate) scene_review_registry: ViewerSceneReviewRegistry,
     /// Per-command execution outcome consumed by the dispatcher and correlated

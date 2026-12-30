@@ -18,7 +18,6 @@ pub struct SsaoRenderer {
     pub(super) targets: SsaoViewportTextures,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) frame_index: u32,
     pub(crate) temporal_enabled: bool,
     pub(crate) temporal_alpha: f32,
     pub(super) blur_enabled: bool,
@@ -63,7 +62,6 @@ impl SsaoRenderer {
             targets: viewport,
             width,
             height,
-            frame_index: 0,
             temporal_enabled: true,
             temporal_alpha: 0.2,
             blur_enabled: true,
@@ -144,7 +142,7 @@ impl SsaoRenderer {
 
 impl SsaoRenderer {
     pub(crate) fn concordia_gtao_source() -> RenderResult<String> {
-        let mut source = GTAO_SHADER_SRC.replace("\r\n", "\n");
+        let mut source = ao_shader(GTAO_ENTRY).replace("\r\n", "\n");
         for (anchor, replacement) in [
             (
                 r###"        let angle = (f32(d) / f32(direction_count)) * PI + angle_offset;
@@ -229,8 +227,7 @@ impl SsaoRenderer {
     }
 
     pub(crate) fn configure_concordia_gtao(&mut self, device: &Device) -> RenderResult<()> {
-        let filter_source =
-            include_str!("../../../shaders/filters/bilateral_separable.wgsl").replace("\r\n", "\n");
+        let filter_source = bilateral_shader();
         let anchor = "let result = sum / weight_sum;";
         reject_if!(filter_source.matches(anchor).count() != 2 =>
             crate::core::error::RenderError::render("CONCORDIA bilateral anchors changed"));

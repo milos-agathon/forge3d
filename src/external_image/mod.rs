@@ -62,11 +62,6 @@ pub fn import_image_to_texture(
     }
     let (rgba_data, width, height, source_format) = decode_image_file(path, &config)?;
 
-    reject_if!(width > config.max_dimension || height > config.max_dimension =>
-        RenderError::Upload(format!(
-            "Image dimensions {}x{} exceed maximum allowed {}x{}",
-            width, height, config.max_dimension, config.max_dimension
-        )));
 
     let texture_size = (width as u64) * (height as u64) * 4;
     let _metrics = global_tracker().get_metrics();

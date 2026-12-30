@@ -1,4 +1,3 @@
-// src/core/reflections_types.rs
 // Type definitions for planar reflections (B5)
 // RELEVANT FILES: shaders/planar_reflections.wgsl, python/forge3d/lighting.py
 

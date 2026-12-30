@@ -225,7 +225,6 @@ impl LabelLayer {
         self.labels.clear();
 
         for feature in &self.features {
-            // Get label text from properties
             let text = feature
                 .properties
                 .get(&self.config.label_field)
@@ -234,7 +233,6 @@ impl LabelLayer {
 
             continue_if!(text.is_empty());
 
-            // Determine placement type
             let placement_type = match self.config.placement {
                 PlacementStrategy::Auto => match feature.feature_type {
                     FeatureType::Point => LabelPlacementType::Point,
@@ -249,21 +247,17 @@ impl LabelLayer {
                 PlacementStrategy::Curved => LabelPlacementType::Curved,
             };
 
-            // Get position
             let position = feature.geometry.centroid();
 
-            // Get line geometry if needed
             let line_geometry = match &feature.geometry {
                 FeatureGeometry::Line(pts) => Some(pts.clone()),
                 FeatureGeometry::Polygon(pts) => Some(pts.clone()),
                 _ => None,
             };
 
-            // Apply style with priority based on feature properties
             let mut style = self.config.base_style.clone();
             assign_fields!(style; from self.config => min_zoom, max_zoom);
 
-            // Priority from properties if available
             if let Some(pop_str) = feature.properties.get("population") {
                 if let Ok(pop) = pop_str.parse::<i32>() {
                     style.priority = pop / 1000; // Higher population = higher priority
@@ -389,7 +383,6 @@ impl MapboxSymbolLayer {
         config.base_style.halo_color = self.text_halo_color;
         config.base_style.halo_width = self.text_halo_width;
 
-        // Set placement based on symbol_placement
         config.placement = match self.symbol_placement.as_str() {
             "line" | "line-center" => PlacementStrategy::AlongLine,
             _ => PlacementStrategy::Centroid,

@@ -525,9 +525,6 @@ def test_public_label_vector_render_is_deterministic_and_not_placeholder(tmp_pat
         "repeated MapScene renders must not expose Metal's timestamp-corruption marker"
     )
 
-    # SUTURA: the CPU placeholder renderer no longer exists at all.
-    assert not hasattr(map_scene, "_render_source_derived_rgba")
-
 
 def test_gpu_backend_uses_native_msdf_text_for_labels(tmp_path, monkeypatch):
     scene = f3d.MapScene(
@@ -1886,11 +1883,6 @@ def test_render_records_offline_samples_and_writes_aovs(tmp_path, monkeypatch):
     monkeypatch.setattr(f3d, "TerrainRenderParams", FakeParams)
     monkeypatch.setattr(f3d, "TerrainRenderer", FakeTerrainRenderer)
     monkeypatch.setattr(offline_mod, "render_offline", fake_render_offline)
-    monkeypatch.setattr(
-        map_scene,
-        "_aov_arrays_for_rgba",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("synthetic AOV arrays used")),
-    )
     monkeypatch.setattr(map_scene, "_write_exr_array", fake_exr_writer)
 
     report = scene.render()

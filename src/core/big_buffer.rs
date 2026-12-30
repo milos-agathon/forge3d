@@ -45,8 +45,6 @@ struct BigBufferAllocator {
     free_blocks: Vec<(u32, u32)>, // (offset, size)
     /// Allocated blocks
     allocated_blocks: HashMap<u32, u32>, // offset -> size
-    /// Total buffer size
-    _total_size: u32,
 }
 
 impl BigBufferAllocator {
@@ -54,7 +52,6 @@ impl BigBufferAllocator {
         Self {
             free_blocks: vec![(0, size)],
             allocated_blocks: HashMap::new(),
-            _total_size: size,
         }
     }
 

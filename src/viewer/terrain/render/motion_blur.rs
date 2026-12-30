@@ -40,7 +40,6 @@ impl ViewerTerrainScene {
         let base_target = terrain.cam_target;
         let _ = terrain;
 
-        // Create accumulation texture (Rgba32Float for HDR)
         let Ok(accum_tex) = super::report_snapshot_target(
             self.device.tracked_sampled_readback_target(
                 "terrain_viewer.motion_blur_accum", [width, height], wgpu::TextureFormat::Rgba16Float,
@@ -97,8 +96,6 @@ impl ViewerTerrainScene {
             let sample_t = config.shutter_open + shutter_range * relative_t;
 
             // Interpolate camera position across the shutter interval
-            // cam_*_delta represents motion per full frame (frame time = 1.0)
-            // The shutter timing naturally scales the effective motion captured
             let phi = base_phi + config.cam_phi_delta * sample_t;
             let theta = base_theta + config.cam_theta_delta * sample_t;
             let radius = base_radius + config.cam_radius_delta * sample_t;
@@ -225,8 +222,6 @@ impl ViewerTerrainScene {
         _height: u32,
     ) {
         use crate::core::gpu_types::{descriptor, color_attachment, binding, layout};
-        // Create a simple additive blit pipeline if needed
-        // Use a simple additive pass until a dedicated accumulation pipeline is wired.
         let shader = self.device.registered_shader("motion_blur.accumulate_shader", ACCUMULATE_SHADER);
 
         let bind_group_layout = self.device.bind_group_layout(

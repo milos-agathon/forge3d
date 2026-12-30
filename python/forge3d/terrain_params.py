@@ -1,7 +1,4 @@
-# python/forge3d/terrain_params.py
 # Typed dataclasses describing terrain renderer configuration
-# Exists to gather all tunable terrain parameters in one validated place
-# RELEVANT FILES: python/forge3d/__init__.py, tests/test_terrain_params.py, src/session.rs, src/colormap1d.rs
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields as _fields
@@ -137,7 +134,6 @@ class ShadowSettings:
     # Shadow technique constants matching Rust ShadowTechnique enum
     # ALL_TECHNIQUES: Full set recognized by config layer
     ALL_TECHNIQUES = {"NONE", "HARD", "PCF", "PCSS", "VSM", "EVSM", "MSM"}
-    # P0.2/M3: TERRAIN_SUPPORTED_TECHNIQUES now includes VSM/EVSM/MSM
     # Note: CSM is the pipeline, not a filter - use HARD/PCF/PCSS/VSM/EVSM/MSM as the technique
     TERRAIN_SUPPORTED_TECHNIQUES = {"NONE", "HARD", "PCF", "PCSS", "VSM", "EVSM", "MSM"}
     # Alias for backwards compatibility
@@ -852,7 +848,6 @@ class AovSettings:
     - normal: World-space normals remapped to [0,1] (Rgba8Unorm)
     - depth: Linear depth normalized to [near, far] (R32Float or Rgba8Unorm)
     
-    Future milestones will add: roughness, metallic, AO, sun_vis, mask/ID
     """
     
     enabled: bool = False  # Disabled by default (backward compatibility)
@@ -947,13 +942,11 @@ class DofSettings:
     @property
     def tilt_pitch_rad(self) -> float:
         """Tilt pitch in radians."""
-        import math
         return math.radians(self.tilt_pitch)
     
     @property
     def tilt_yaw_rad(self) -> float:
         """Tilt yaw in radians."""
-        import math
         return math.radians(self.tilt_yaw)
     
     @property
@@ -1488,25 +1481,21 @@ class VTLayerFamily:
     @property
     def pages_x0(self) -> int:
         """Finest-level page count X."""
-        import math
         return math.ceil(self.virtual_size_px[0] / self.tile_size)
 
     @property
     def pages_y0(self) -> int:
         """Finest-level page count Y."""
-        import math
         return math.ceil(self.virtual_size_px[1] / self.tile_size)
 
     @property
     def full_pyramid_levels(self) -> int:
         """Maximum mip levels the virtual extent can support.
         Derived from finest page counts, not raw pixel ratio."""
-        import math
         return int(math.floor(math.log2(max(self.pages_x0, self.pages_y0)))) + 1
 
     def pages_at_mip(self, mip: int) -> Tuple[int, int]:
         """Page count at a given mip level (ceil-div, min 1)."""
-        import math
         return (
             max(1, math.ceil(self.pages_x0 / (2 ** mip))),
             max(1, math.ceil(self.pages_y0 / (2 ** mip))),
@@ -2127,7 +2116,6 @@ class TerrainRenderParams:
     volumetrics: Optional[VolumetricsSettings] = None
     # M6: Sky settings
     sky: Optional[SkySettings] = None
-    # TV20: Terrain material virtual texturing (defaults to disabled for backward compatibility)
     # Terrain material virtual texturing (defaults to disabled for backward compatibility)
     vt: Optional[TerrainVTSettings] = None
     # Overlay system settings (lit texture overlays draped on terrain)
@@ -2248,13 +2236,10 @@ class TerrainRenderParams:
             if np.any(lut < 0.0) or np.any(lut > 1.0):
                 raise ValueError("height_curve_lut values must be within [0, 1]")
 
-            # Store normalized LUT back on the instance for downstream consumption
             self.height_curve_lut = lut
 
-        # P5: Validate ao_weight
         _reject_if(not 0.0 <= self.ao_weight <= 1.0, "ao_weight must be 0.0-1.0")
 
-        # M1: Validate aa_samples (must be >= 1)
         _at_least(self, "aa_samples", 1)
         if self.aa_samples > 4096:
             raise ValueError("aa_samples must be <= 4096 (practical limit for offline rendering)")

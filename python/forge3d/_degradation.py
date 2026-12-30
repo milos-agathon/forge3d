@@ -1,8 +1,3 @@
-# python/forge3d/_degradation.py
-# CENSOR Task 10: pure-Python degradation sink, mirroring the Rust one in
-# src/core/degradation.rs. Every Python-side fallback / placeholder /
-# absent-capability path records a structured entry here; the RenderCertificate
-# captures it with the native render's records.
 # RELEVANT FILES: src/core/degradation.rs, python/forge3d/diagnostics.py,
 # python/forge3d/certificate.py
 

@@ -1,4 +1,3 @@
-# tests/test_terrain_clipmap_streaming.py
 # BOP-P2-02: clipmap geometry provider + runtime height-tile streaming.
 #
 # Covers the TerrainRenderer runtime path directly:
@@ -280,7 +279,6 @@ class TestClipmapGeometryProvider:
         params = _make_params()
         first = _render_rgba(renderer, params, dem, terrain_ibl)
         second = _render_rgba(renderer, params, dem, terrain_ibl)
-        assert first.shape == second.shape
         np.testing.assert_array_equal(first, second)
 
     def test_clipmap_render_fills_frame_without_cracks(self, terrain_ibl):
@@ -373,7 +371,6 @@ class TestHeightStreamingFlyThrough:
         # request completes on the bounded worker path.
         assert stats["coarse_prefilled"] == 0
         assert stats["resident_height_bytes"] == 0
-        assert stats["resident_height_bytes"] <= 8 * 1024 * 1024
 
         coarse_frame = _render_rgba(renderer, params, overview, terrain_ibl)
         assert np.array_equal(coarse_frame, disabled_frame), (
@@ -384,7 +381,6 @@ class TestHeightStreamingFlyThrough:
 
         # Fly across the region: tiles load asynchronously while frames render.
         waypoints = np.linspace(-TERRAIN_SPAN_M * 0.35, TERRAIN_SPAN_M * 0.35, 8)
-        last_stats = stats
         for step, wx in enumerate(waypoints):
             last_stats = renderer.stream_height_tiles(
                 # One upload per step exercises every pending/partially-ready

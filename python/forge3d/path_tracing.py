@@ -691,7 +691,6 @@ def save_aovs(
             out_paths[k] = str(path)
         else:
             # HDR paths: prefer EXR, but skip if toolchain not present.
-            # We still record the intended path for clarity.
             filename = f"{basename}_aov-{k}.exr"
             path = out_dir / filename
             data = np.ascontiguousarray(arr, dtype=np.float32)
@@ -870,10 +869,6 @@ class TracerEngine:
     WAVEFRONT = "wavefront"
 
 
-# BSDF utility functions
-def _fresnel_schlick(cos_theta: float, f0: float) -> float:
-    """Fresnel-Schlick approximation."""
-    return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0)
 
 def hybrid_render_terrain_reference(
     heightmap: "np.ndarray",

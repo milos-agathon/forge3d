@@ -6,11 +6,9 @@ impl VectorOverlayStack {
     /// Initialize the vector overlay render pipelines
     pub fn init_pipelines(&mut self, surface_format: wgpu::TextureFormat) -> anyhow::Result<()> {
         use crate::core::gpu_types::{descriptor, layout};
-        // Create bind group layout with texture/sampler for shadow integration
         let bind_group_layout = self.device.bind_group_layout(
             "vector_overlay_bind_group_layout",
             &[
-                // Uniforms
                 layout::uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
                 // Sun visibility texture (non-filterable for R32Float compatibility)
                 layout::unfilterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
@@ -19,16 +17,13 @@ impl VectorOverlayStack {
             ],
         );
 
-        // Create uniform buffer
         let uniform_buffer = tracked_empty_uniform_buffer::<VectorOverlayUniforms>(
             &self.device,
             "vector_overlay_uniforms",
         )?;
 
-        // Compile shader
         let shader = self.device.registered_shader("vector_overlay_shader", VECTOR_OVERLAY_SHADER);
 
-        // Create pipeline layout
         let pipeline_layout =
             self.device.layout_for("vector_overlay_pipeline_layout", &bind_group_layout);
 
@@ -100,7 +95,6 @@ impl VectorOverlayStack {
         let layer = visible_layers[params.layer_index];
         return_if!(layer.index_count == 0 => false);
 
-        // Update uniforms
         let uniforms = VectorOverlayUniforms {
             view_proj: params.view_proj,
             sun_dir: [params.sun_dir[0], params.sun_dir[1], params.sun_dir[2], 0.0],
@@ -114,14 +108,12 @@ impl VectorOverlayStack {
 
         apply_if!(let Some(ref buf) = self.uniform_buffer => self.queue.write_value(buf, &uniforms));
 
-        // Set bind group
         if let Some(ref bg) = self.bind_group {
             pass.set_bind_group(0, bg, &[]);
         } else {
             return false;
         }
 
-        // Select OIT pipeline based on primitive type
         let pipeline = match layer.config.primitive {
             OverlayPrimitive::Triangles | OverlayPrimitive::TriangleStrip => {
                 self.oit_pipeline_triangles.as_ref()
@@ -158,7 +150,6 @@ impl VectorOverlayStack {
 
         let sampler = self.sampler.as_ref().unwrap();
 
-        // Create bind group with uniforms, sun visibility texture, and sampler
         self.bind_group = Some(self.device.bind_buffer_texture(
             "vector_overlay_bind_group", bind_group_layout,
             &uniform_buffer, sun_vis_view, sampler,

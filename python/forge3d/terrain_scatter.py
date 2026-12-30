@@ -154,7 +154,6 @@ class ScatterWindSettings:
         for _field_name in _WIND_FLOAT_FIELDS:
             object.__setattr__(self, _field_name, float(getattr(self, _field_name)))
 
-        # Finite checks for all float fields
         for _field_name in _WIND_FLOAT_FIELDS:
             if not np.isfinite(getattr(self, _field_name)):
                 raise ValueError(f"{_field_name} must be finite")
@@ -844,11 +843,9 @@ def auto_lod_levels(
     if len(ratios) != lod_count:
         raise ValueError(f"ratios length ({len(ratios)}) must equal lod_count ({lod_count})")
 
-    # Generate LOD chain
     chain = generate_lod_chain(mesh, ratios, min_triangles=min_triangles)
     actual_count = len(chain)
 
-    # Resolve distances
     if lod_distances is not None:
         if len(lod_distances) != lod_count:
             raise ValueError(
@@ -875,11 +872,9 @@ def auto_lod_levels(
             else:
                 distances.append(None)
 
-    # Ensure final is open-ended
     if distances and distances[-1] is not None:
         distances[-1] = None
 
-    # Build levels
     levels = []
     for i, lod_mesh in enumerate(chain):
         max_dist = distances[i] if i < len(distances) else None

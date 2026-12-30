@@ -1,6 +1,4 @@
-// src/core/ltc_types.rs
 // Type definitions for LTC rectangular area lights (B14)
-// RELEVANT FILES: shaders/ltc_area_lights.wgsl
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;

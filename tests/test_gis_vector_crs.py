@@ -326,8 +326,6 @@ def test_reproject_vector_bounds_order_is_left_bottom_right_top():
         payload, "EPSG:3857", src_crs="EPSG:4326"
     )["bounds"]
 
-    assert left < right
-    assert bottom < top
     assert (left, bottom, right, top) == pytest.approx(
         (-WEB_MERCATOR_X_1, -WEB_MERCATOR_Y_1, WEB_MERCATOR_X_1, WEB_MERCATOR_Y_1)
     )

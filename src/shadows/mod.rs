@@ -33,6 +33,8 @@ pub(crate) const CSM_SHADER_SOURCE: &str = concat!(
     "\n",
     include_str!("../shaders/includes/shadow_moments.wgsl"),
     "\n",
+    include_str!("../shaders/includes/shadow_poisson.wgsl"),
+    "\n",
     include_str!("../shaders/shadows.wgsl")
 );
 

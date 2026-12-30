@@ -78,7 +78,6 @@ class StoryMesh:
     def __init__(self, heights, span):
         self.heights = heights
         self.span = span
-        self.step = span / (_GRID - 1)
 
     def grid(self, xy):
         return (xy / self.span + 0.5) * (_GRID - 1)

@@ -282,11 +282,9 @@ def replay_case(seed: int, index: int) -> dict[str, Any]:
     if index < 0:
         raise ValueError("replay index must be non-negative")
     rng = np.random.default_rng(seed)
-    case: dict[str, Any] | None = None
     for current in range(index + 1):
         generator = GENERATORS[int(rng.integers(0, len(GENERATORS)))]
         case = generator(rng, current)
-    assert case is not None
     return case
 
 

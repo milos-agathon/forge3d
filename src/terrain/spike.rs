@@ -13,7 +13,6 @@ const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub struct TerrainSpike {
     width: u32,
     height: u32,
-    _grid: u32,
 
     // Arc so per-render helpers that need shared device ownership (e.g. the
     // certificate timing manager) can clone handles to this spike's own
@@ -46,9 +45,6 @@ pub struct TerrainSpike {
     globals: Globals,
     last_uniforms: TerrainUniforms,
 
-    // T33: optional height texture state
-    height_view: Option<wgpu::TextureView>,
-    height_sampler: Option<wgpu::Sampler>,
     // E6: whether the current pipeline expects a filterable height sampler
     height_filterable: bool,
 

@@ -215,7 +215,6 @@ fn compute_normal(uv: vec2<f32>) -> vec3<f32> {
         return compute_normal_smooth(uv);
     }
     let dims_u = textureDimensions(heightmap);
-    let dims = vec2<f32>(f32(dims_u.x), f32(dims_u.y));
     let max_texel = vec2<i32>(i32(dims_u.x) - 1, i32(dims_u.y) - 1);
     let texel = clamp(
         vec2<i32>(
@@ -243,13 +242,6 @@ fn compute_normal(uv: vec2<f32>) -> vec3<f32> {
     n.x *= strength;
     n.z *= strength;
     return normalize(n);
-}
-
-// Blinn-Phong specular
-fn blinn_phong_specular(normal: vec3<f32>, light_dir: vec3<f32>, view_dir: vec3<f32>, shininess: f32) -> f32 {
-    let half_dir = normalize(light_dir + view_dir);
-    let spec = pow(max(dot(normal, half_dir), 0.0), shininess);
-    return spec;
 }
 
 // Soft shadow approximation based on normal and light direction
@@ -504,20 +496,7 @@ fn pcss_blocker_search(
     cascade_idx: u32,
     search_radius: f32,
 ) -> f32 {
-    var poisson_disk = array<vec2<f32>, 12>(
-        vec2<f32>(-0.94201624, -0.39906216),
-        vec2<f32>(0.94558609, -0.76890725),
-        vec2<f32>(-0.094184101, -0.92938870),
-        vec2<f32>(0.34495938, 0.29387760),
-        vec2<f32>(-0.91588581, 0.45771432),
-        vec2<f32>(-0.81544232, -0.87912464),
-        vec2<f32>(-0.38277543, 0.27676845),
-        vec2<f32>(0.97484398, 0.75648379),
-        vec2<f32>(0.44323325, -0.97511554),
-        vec2<f32>(0.53742981, -0.47373420),
-        vec2<f32>(-0.26496911, -0.41893023),
-        vec2<f32>(0.79197514, 0.19090188)
-    );
+    var poisson_disk = SHADOW_POISSON_DISK;
     let texel_size = 1.0 / max(csm_uniforms.shadow_map_size, 1.0);
     let scaled_search_radius = search_radius * texel_size;
     let dimensions = textureDimensions(shadow_maps);
@@ -560,11 +539,6 @@ fn pcss_penumbra_size(
 
 // Main CSM shadow sampling with technique dispatch
 fn sample_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: u32) -> f32 {
-    // Early out: no cascades means fully lit
-    if (csm_uniforms.cascade_count == 0u) {
-        return 1.0;
-    }
-    
     let cascade = csm_uniforms.cascades[cascade_idx];
     
     // Transform to light space
@@ -633,24 +607,7 @@ fn sample_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: u32) 
             max(penumbra, min(max_filter_radius, 1.0)),
             max_filter_radius
         );
-        var poisson_disk = array<vec2<f32>, 16>(
-            vec2<f32>(-0.94201624, -0.39906216),
-            vec2<f32>(0.94558609, -0.76890725),
-            vec2<f32>(-0.094184101, -0.92938870),
-            vec2<f32>(0.34495938, 0.29387760),
-            vec2<f32>(-0.91588581, 0.45771432),
-            vec2<f32>(-0.81544232, -0.87912464),
-            vec2<f32>(-0.38277543, 0.27676845),
-            vec2<f32>(0.97484398, 0.75648379),
-            vec2<f32>(0.44323325, -0.97511554),
-            vec2<f32>(0.53742981, -0.47373420),
-            vec2<f32>(-0.26496911, -0.41893023),
-            vec2<f32>(0.79197514, 0.19090188),
-            vec2<f32>(-0.24188840, 0.99706507),
-            vec2<f32>(-0.81409955, 0.91437590),
-            vec2<f32>(0.19984126, 0.78641367),
-            vec2<f32>(0.14383161, -0.14100790)
-        );
+        var poisson_disk = SHADOW_POISSON_DISK;
         let scaled_filter_radius =
             filter_radius / max(csm_uniforms.shadow_map_size, 1.0);
         var shadow_sum = 0.0;

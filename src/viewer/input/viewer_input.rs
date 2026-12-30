@@ -1,6 +1,4 @@
-// src/viewer/input/viewer_input.rs
 // Viewer input handling methods
-// Extracted from mod.rs as part of the viewer refactoring
 
 use winit::event::*;
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -87,7 +85,6 @@ impl Viewer {
                     let pressed = *state == ElementState::Pressed;
                     self.camera.mouse_pressed = pressed;
 
-                    // On release (click), perform picking if config enables it
                     if !pressed {
                         if let Some((x, y)) = self.camera.last_mouse_pos {
                             let _ =

@@ -56,7 +56,6 @@ fn render_test_tile(
         0.0,             // sheen_tint
         0.0,             // specular_tint
         false,           // debug_dot_products
-        // M2 defaults
         false, // debug_lambert_only
         false, // debug_diffuse_only
         false, // debug_d
@@ -115,15 +114,12 @@ fn test_brdf_tile_readback_png_compatible() {
     );
     let buffer = result.unwrap();
 
-    // P7-04 Exit Criteria: Verify buffer is PNG-compatible
-    // 1. Tight layout: H × W × 4 bytes (no padding)
     assert_eq!(
         buffer.len(),
         (height * width * 4) as usize,
         "buffer must be tight row-major RGBA8"
     );
 
-    // 2. Non-trivial content: should have some variation (not all black or all white)
     let unique_pixels = buffer
         .chunks_exact(4)
         .map(|rgba| (rgba[0], rgba[1], rgba[2], rgba[3]))
@@ -134,7 +130,6 @@ fn test_brdf_tile_readback_png_compatible() {
         unique_pixels.len()
     );
 
-    // 3. Valid RGBA range: all bytes in [0, 255] (automatically true for u8)
     // 4. Alpha channel: should be 255 (opaque)
     let all_opaque = buffer.chunks_exact(4).all(|rgba| rgba[3] == 255);
     assert!(all_opaque, "all pixels should be opaque (alpha=255)");

@@ -54,19 +54,6 @@ def find_viewer_binary() -> Path:
     pytest.skip("interactive_viewer binary not found - run: cargo build --release --bin interactive_viewer")
 
 
-def find_test_dem() -> Path:
-    """Find a test DEM file."""
-    candidates = [
-        PROJECT_ROOT / "assets" / "Gore_Range_Albers_1m.tif",
-        PROJECT_ROOT / "assets" / "dem_rainier.tif",
-        PROJECT_ROOT / "assets" / "tif" / "switzerland_dem.tif",
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    pytest.skip("No test DEM found in assets/")
-
-
 def find_test_hdri() -> Path:
     """Find an HDRI fixture for terrain PBR tests."""
     candidate = PROJECT_ROOT / "assets" / "hdri" / "brown_photostudio_02_4k.hdr"
@@ -428,7 +415,6 @@ class TestTerrainViewerPbr:
                 abs(np.mean(luminance(hdri_rgb)[mask]) - np.mean(luminance(fallback_rgb)[mask]))
             )
 
-            assert image_hash(fallback_path) != image_hash(hdri_snapshot_path)
             assert mean_abs_delta > 0.005, f"HDRI delta too small: {mean_abs_delta:.4f}"
             assert mean_luma_delta > 0.005, f"HDRI luminance delta too small: {mean_luma_delta:.4f}"
 
@@ -512,7 +498,6 @@ class TestTerrainViewerPbr:
 
                 mean_abs_delta = float(np.mean(np.abs(rotation_90_rgb[mask] - rotation_0_rgb[mask])))
 
-                assert image_hash(rotation_0_path) != image_hash(rotation_90_path)
                 assert mean_abs_delta > 0.005, f"HDR rotation delta too small: {mean_abs_delta:.4f}"
         finally:
             try:
@@ -554,8 +539,6 @@ class TestTerrainViewerPbr:
             })
             assert wait_for_snapshot(snap_path), "DoF snapshot not created (viewer crash?)"
 
-            assert snap_path.exists(), "DoF snapshot not created (viewer crash?)"
-            assert snap_path.stat().st_size > 1000, "DoF snapshot too small"
             print(f"[test] DoF snapshot: {snap_path.stat().st_size} bytes")
 
     def test_height_ao_compute_pipeline_metal_compat(self, viewer_context):
@@ -599,8 +582,6 @@ class TestTerrainViewerPbr:
             })
             assert wait_for_snapshot(snap_path), "Height AO snapshot not created (compute pipeline crash?)"
 
-            assert snap_path.exists(), "Height AO snapshot not created (compute pipeline crash?)"
-            assert snap_path.stat().st_size > 1000, "Height AO snapshot too small"
             print(f"[test] Height AO snapshot: {snap_path.stat().st_size} bytes - Metal/R32Float compat OK")
 
     def test_sun_visibility_compute_pipeline_metal_compat(self, viewer_context):
@@ -641,8 +622,6 @@ class TestTerrainViewerPbr:
             })
             assert wait_for_snapshot(snap_path), "Sun vis snapshot not created (compute pipeline crash?)"
 
-            assert snap_path.exists(), "Sun vis snapshot not created (compute pipeline crash?)"
-            assert snap_path.stat().st_size > 1000, "Sun vis snapshot too small"
             print(f"[test] Sun visibility snapshot: {snap_path.stat().st_size} bytes - Metal/R32Float compat OK")
 
     def test_both_heightfield_effects_combined(self, viewer_context):
@@ -678,8 +657,6 @@ class TestTerrainViewerPbr:
             })
             assert wait_for_snapshot(snap_path), "Combined effects snapshot not created"
 
-            assert snap_path.exists(), "Combined effects snapshot not created"
-            assert snap_path.stat().st_size > 1000, "Combined effects snapshot too small"
             print(f"[test] Combined effects snapshot: {snap_path.stat().st_size} bytes")
 
     @pytest.mark.skipif(not HAS_PIL, reason="Requires Pillow")

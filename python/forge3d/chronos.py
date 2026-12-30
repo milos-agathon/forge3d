@@ -114,7 +114,7 @@ def _label_timeline_events(
     for keys in per_frame_keys.values():
         all_keys.update(keys)
     events: dict[tuple[str, str], dict[int, tuple[Any, Any]]] = {}
-    for key in all_keys:
+    for key in sorted(all_keys):
         visible = [key in per_frame_keys[index] for index in sorted_indices]
         by_frame: dict[int, tuple[Any, Any]] = {}
         i = 0
@@ -355,7 +355,6 @@ def _frame_certificate_name(frame_index: int) -> str:
 
 def _render_frames(
     frame_scenes: Mapping[int, MapScene],
-    compiled_frames: Mapping[int, Any],
     png_paths: Mapping[int, Path],
     *,
     certificate_paths: Mapping[int, Path] | None,
@@ -677,7 +676,6 @@ def render_flythrough(
         per_frame_keys[index] = set(_accepted_labels(frame_scene))
 
     events = _label_timeline_events(per_frame_keys, sorted_indices)
-    all_keys = sorted({key for keys in per_frame_keys.values() for key in keys})
 
     compiled_by_index: dict[int, Any] = {}
     for index in sorted_indices:
@@ -687,7 +685,7 @@ def render_flythrough(
         # static map labels independent of the selected render subset.
         label_events = (
             dict.fromkeys(per_frame_keys[index], (None, None)) if observation else
-            {key: events[key].get(index, (None, None)) for key in all_keys}
+            {key: events[key].get(index, (None, None)) for key in events}
         )
         compiled_by_index[index] = _prepare_frozen_frame(
             frame_scenes[index],
@@ -702,7 +700,6 @@ def render_flythrough(
     with _shared_terrain_render_context():
         _render_frames(
             frame_scenes,
-            compiled_by_index,
             png_paths,
             certificate_paths=(
                 {index: out_dir / _frame_certificate_name(index) for index in sorted_indices}

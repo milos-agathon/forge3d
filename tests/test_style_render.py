@@ -1,4 +1,3 @@
-# tests/test_style_render.py
 """Tests for style-driven rendering integration."""
 
 from __future__ import annotations

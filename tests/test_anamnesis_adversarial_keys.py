@@ -1,7 +1,6 @@
 from __future__ import annotations
 from anamnesis_packed_store import metadata_entries, metadata, write_metadata, read_blob, write_blob
 
-import json
 
 import forge3d
 import pytest

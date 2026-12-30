@@ -12,38 +12,30 @@ fn apply_color(target: &mut [f32; 4], color: &Option<ColorValue>) {
 pub fn paint_to_vector_style(paint: &PaintProps) -> VectorStyle {
     let mut style = VectorStyle::default();
 
-    // Fill color
     apply_color(&mut style.fill_color, &paint.fill_color);
 
-    // Fill opacity modifies alpha
     apply_if!(let Some(opacity) = paint.fill_opacity => style.fill_color[3] *= opacity);
 
-    // Fill outline color -> stroke color
     apply_color(&mut style.stroke_color, &paint.fill_outline_color);
 
-    // Line color
     if let Some(rgba) = paint.line_color.as_ref().and_then(ColorValue::to_rgba) {
         style.stroke_color = rgba;
         // For lines, stroke is primary, use same for fill
         style.fill_color = rgba;
     }
 
-    // Line opacity modifies stroke alpha
     apply_if!(let Some(opacity) = paint.line_opacity => style.stroke_color[3] *= opacity);
 
-    // Line width
     apply_if!(let Some(w) = paint.line_width.as_ref().and_then(NumberValue::as_f32) =>
         style.stroke_width = w);
 
     // Circle color -> fill color (for points)
     apply_color(&mut style.fill_color, &paint.circle_color);
 
-    // Circle radius -> point size
     if let Some(radius) = paint.circle_radius {
         style.point_size = radius * 2.0; // diameter
     }
 
-    // Circle opacity
     apply_if!(let Some(opacity) = paint.circle_opacity => style.fill_color[3] *= opacity);
 
     style
@@ -53,22 +45,16 @@ pub fn paint_to_vector_style(paint: &PaintProps) -> VectorStyle {
 pub fn layout_to_label_style(layout: &LayoutProps, paint: &PaintProps) -> LabelStyle {
     let mut style = LabelStyle::default();
 
-    // Text size
     apply_if!(let Some(s) = layout.text_size.as_ref().and_then(NumberValue::as_f32) => style.size = s);
 
-    // Text color
     apply_color(&mut style.color, &paint.text_color);
 
-    // Text opacity modifies alpha
     apply_if!(let Some(opacity) = paint.text_opacity => style.color[3] *= opacity);
 
-    // Halo color
     apply_color(&mut style.halo_color, &paint.text_halo_color);
 
-    // Halo width
     apply_if!(let Some(width) = paint.text_halo_width => style.halo_width = width);
 
-    // Text offset
     if let Some(ref offset) = layout.text_offset {
         if offset.len() >= 2 {
             // Mapbox uses ems; approximate to pixels (1em ≈ text size)

@@ -21,8 +21,6 @@ pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
 pub fn run_interactive_viewer_cli_with_args(
     all_args: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Collect all CLI arguments (excluding argv[0]) so we can validate
-    // GI-related flags using the central schema in src/cli/args.rs.
     let gi_cfg = GiCliConfig::parse(&all_args).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -30,7 +28,6 @@ pub fn run_interactive_viewer_cli_with_args(
         )
     })?;
 
-    // Seed initial commands with GI configuration derived from GiCliConfig.
     let mut cmds: Vec<String> = gi_cli_config_to_commands(&gi_cfg);
     let mut initial_width = 1280;
     let mut initial_height = 720;
@@ -139,7 +136,6 @@ pub fn run_interactive_viewer_cli_with_args(
 
     apply_if!(!cmds.is_empty() => set_initial_commands(cmds));
 
-    // Check for IPC mode
     let mut ipc_host: Option<String> = None;
     let mut ipc_port: Option<u16> = None;
 
@@ -156,8 +152,6 @@ pub fn run_interactive_viewer_cli_with_args(
         }
     }
 
-    // Use a sensible default viewer configuration; size and FOV can be
-    // overridden via initial commands derived from the CLI.
     let config = ViewerConfig {
         width: initial_width,
         height: initial_height,
@@ -170,7 +164,6 @@ pub fn run_interactive_viewer_cli_with_args(
         snapshot_height: None,
     };
 
-    // If IPC mode is requested, run with IPC server
     if ipc_host.is_some() || ipc_port.is_some() {
         let ipc_config = IpcServerConfig {
             host: ipc_host.unwrap_or_else(|| "127.0.0.1".to_string()),

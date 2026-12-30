@@ -91,7 +91,6 @@ fn color_edges_with_phase(contour: &Contour, phase: usize) -> Vec<Edge> {
     let count = contour.points.len().saturating_sub(1);
     return_if!(count == 0 => Vec::new());
     let winding = contour_orientation(contour).signum();
-    let winding = if winding == 0.0 { 1.0 } else { winding };
     return_if!(corners.is_empty() =>
         crate::util::map_collect(contour.points.windows(2), |points| Edge {
             from: points[0],

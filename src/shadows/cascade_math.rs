@@ -1,4 +1,3 @@
-// src/shadows/cascade_math.rs
 // Mathematical utilities for cascade shadow map calculations
 // RELEVANT FILES: shaders/shadows.wgsl
 

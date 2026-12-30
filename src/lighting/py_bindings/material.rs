@@ -2,7 +2,6 @@ use crate::lighting::types::{BrdfModel, MaterialShading};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-#[cfg(feature = "extension-module")]
 #[pyclass(
     get_all,
     set_all,

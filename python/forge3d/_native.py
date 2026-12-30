@@ -1,4 +1,3 @@
-# python/forge3d/_native.py
 # Provide shared access to the compiled _forge3d extension module.
 # Ensures other modules can query native availability without import cycles.
 # RELEVANT FILES:python/forge3d/__init__.py,python/forge3d/_gpu.py,python/forge3d/_memory.py

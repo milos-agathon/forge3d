@@ -35,8 +35,6 @@ struct StagingBuffer {
     offset: u64,
     /// Size of this buffer
     size: u64,
-    /// Whether this buffer is currently in use
-    in_use: bool,
 }
 
 impl StagingBuffer {
@@ -55,13 +53,11 @@ impl StagingBuffer {
             buffer,
             offset: 0,
             size,
-            in_use: false,
         })
     }
 
     fn reset(&mut self) {
         self.offset = 0;
-        self.in_use = false;
     }
 
     fn can_allocate(&self, requested_size: u64) -> bool {
@@ -72,7 +68,6 @@ impl StagingBuffer {
         if self.can_allocate(size) {
             let current_offset = self.offset;
             self.offset += size;
-            self.in_use = true;
             Some(current_offset)
         } else {
             None

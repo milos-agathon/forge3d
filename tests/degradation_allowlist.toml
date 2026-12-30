@@ -5,6 +5,5 @@
 # degradation, list it here so test_no_silent_degradation.py gate (a) tolerates
 # exactly that (kind, name) until `expires` -- expired entries FAIL the gate.
 # Every entry needs: kind, name, reason, owner, expires (YYYY-MM-DD).
-# All 22 committed certificates are currently clean, so this list is empty.
 # This list may only shrink toward empty.
 entries = []

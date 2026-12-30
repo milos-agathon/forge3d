@@ -1,4 +1,3 @@
-# python/forge3d/provenance.py
 # VERITAS: pure-Python per-pixel provenance — canonical leaf encodings, the
 # SHA256 Merkle commitment, and Ed25519 seal/verify on top of the offline
 # fallback in _ed25519.py. Byte-for-byte mirror of src/core/provenance.rs;

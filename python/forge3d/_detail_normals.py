@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -80,7 +79,6 @@ def detail_to_normal_map(
     missing = ~np.isfinite(dx) | ~np.isfinite(dy)
     dx[missing] = dy[missing] = 0
 
-    # Scale gradients
     dx *= scale
     dy *= scale
 
@@ -90,9 +88,7 @@ def detail_to_normal_map(
     ny = -dy
     nz = np.ones_like(detail)
 
-    # Normalize
     length = np.sqrt(nx*nx + ny*ny + nz*nz)
-    length = np.maximum(length, 1e-8)
     nx /= length
     ny /= length
     nz /= length
@@ -176,7 +172,6 @@ def main(argv: list[str] | None = None, *, base_dir: Path | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    # Resolve paths
     dem_path = args.dem
     if not dem_path.is_absolute():
         dem_path = base_path / dem_path
@@ -185,7 +180,6 @@ def main(argv: list[str] | None = None, *, base_dir: Path | None = None) -> int:
         print(f"ERROR: DEM file not found: {dem_path}")
         return 1
 
-    # Determine output path
     out_name = f"detail_normal_sigma{args.sigma_px:.1f}.png"
     if args.output is not None:
         output_path = args.output
@@ -195,18 +189,15 @@ def main(argv: list[str] | None = None, *, base_dir: Path | None = None) -> int:
         outdir = args.outdir
         if not outdir.is_absolute():
             outdir = base_path / outdir
-        outdir.mkdir(parents=True, exist_ok=True)
         output_path = outdir / out_name
     else:
         output_path = base_path / "assets" / "generated" / out_name
 
-    # Check overwrite
     if output_path.exists() and not args.overwrite:
         print(f"ERROR: Output file exists: {output_path}")
         print("Use --overwrite to replace it.")
         return 1
 
-    # Ensure parent directory exists
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"Loading DEM: {dem_path}")
@@ -226,7 +217,6 @@ def main(argv: list[str] | None = None, *, base_dir: Path | None = None) -> int:
     print(f"Saving: {output_path}")
     save_normal_map(normal_map, output_path)
 
-    # Save metadata
     meta = {
         "dem_path": str(dem_path),
         "dem_hash": compute_file_hash(dem_path),

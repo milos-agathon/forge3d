@@ -203,7 +203,6 @@ def handle_map_plate_command(
     plate.add_title(title, font_size=28)
     
     # Extract terrain colors from the snapshot, excluding background
-    h, w = snap_rgba.shape[:2]
     img_float = snap_rgba[:, :, :3].astype(np.float32) / 255.0
     
     # Detect background color from top corners (sky)
@@ -229,9 +228,6 @@ def handle_map_plate_command(
         is_terrain = dist_sq > 0.04  # 0.2^2
     else:
         # If sky is not clearly blue (e.g. white/grey), it's harder.
-        # Use position heuristic: terrain is usually not at the very top
-        # and has different texture/variance.
-        # For now, use a tighter threshold
         is_terrain = dist_sq > 0.01
         
     # Explicitly preserve SNOW: High brightness, low saturation
@@ -288,15 +284,12 @@ def handle_map_plate_command(
     target_lums = np.linspace(l_min, l_max, n_stops)
     stops_colors = []
     
-    # For each target luminance, find the index in sorted array using binary search
-    # This is fast and accurate
     import bisect
     for t in target_lums:
         idx = bisect.bisect_left(sorted_lum, t)
         idx = min(idx, n_pix - 1)
         
         # Smooth: take average of a small window around the found index
-        # Window size inversely proportional to slope? Just use fixed small window.
         w_size = max(1, n_pix // 1000) # e.g. 1000 pixels -> window 1
         s = max(0, idx - w_size)
         e = min(n_pix, idx + w_size + 1)

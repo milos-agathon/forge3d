@@ -1,4 +1,3 @@
-# tests/_splat_fusion.py
 # Shared helpers for the SPLAT-FUSED tests: the committed three-representation
 # fixture (mini DEM, Gaussian splat cloud, COPC LiDAR swath) and the GPU
 # availability convention.

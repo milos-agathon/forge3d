@@ -1,4 +1,3 @@
-// src/geo/projections/stere.rs
 // Polar Stereographic Variant A (EPSG method 9810).
 // RELEVANT FILES: src/geo/projections/mod.rs, src/gis/crs.rs
 

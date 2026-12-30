@@ -1,4 +1,3 @@
-# python/forge3d/viewer.py
 # Viewer control utilities including non-blocking IPC-based viewer workflow.
 # Supports Journey 1 (open populated -> interact -> Python updates -> snapshot)
 # and Journey 2 (open blank -> build from Python -> snapshot).
@@ -1567,7 +1566,6 @@ def open_viewer(
                 width=snapshot_width or width,
                 height=snapshot_height or height,
             )
-            handle.close()
             return 0
         return handle._process.wait()
     finally:

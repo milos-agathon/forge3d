@@ -82,14 +82,6 @@ def _fake_native(reference_result: dict[str, Any] | None = None) -> Any:
         def homogeneous(*_args: Any, version: int = 0, **_kwargs: Any) -> _NativeMedium:
             return _NativeMedium(version)
 
-        @staticmethod
-        def grid3d(*_args: Any, version: int = 0, **_kwargs: Any) -> _NativeMedium:
-            return _NativeMedium(version)
-
-        @staticmethod
-        def perlin_worley(*_args: Any, version: int = 0, **_kwargs: Any) -> _NativeMedium:
-            return _NativeMedium(version)
-
     def _render(*args: Any, **kwargs: Any) -> dict[str, Any]:
         if reference_result is not None:
             reference_result["args"] = args

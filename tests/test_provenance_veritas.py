@@ -1,4 +1,3 @@
-# tests/test_provenance_veritas.py
 # VERITAS DoD gate: per-pixel source attribution through the streaming VT
 # path, sealed with a SHA256 Merkle root + Ed25519 signature. CPU sections
 # pin the canonical encoding/Merkle rules (cross-checked against the Rust

@@ -1,4 +1,3 @@
-// src/core/text_overlay.rs
 // Native text overlay pass for SDF/MSDF glyph quads.
 // Renders screen-space quads (pixel coords) with alpha blending on top of the scene color target.
 

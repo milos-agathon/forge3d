@@ -3,7 +3,6 @@
 //! - Embedded 256x1 PNG bytes via `include_bytes!`
 //! - Small helpers (enum mapping + PyO3 error)
 
-// PyO3 colormap wrapper for height-based 1D lookup tables
 #[cfg(feature = "extension-module")]
 pub mod colormap1d;
 #[cfg(feature = "extension-module")]
@@ -123,7 +122,6 @@ pub(crate) fn interpolate_color_stops<Stop, Color>(
     color(last)
 }
 
-/// O3: Compressed texture integration for colormaps
 use crate::core::compressed_textures::{CompressedImage, CompressionOptions};
 use crate::core::texture_format::{CompressionQuality, TextureUseCase};
 
@@ -133,13 +131,11 @@ pub fn create_compressed_colormap(
     device: &wgpu::Device,
     quality: CompressionQuality,
 ) -> Result<CompressedImage, String> {
-    // Get raw RGBA data
     let rgba_data = decode_png_rgba8(name)?;
 
     // Colormaps are 256x1, so let's create a larger texture for better compression
     let expanded_data = expand_colormap_for_compression(&rgba_data, 256, 256)?;
 
-    // Configure compression options for colormap use case
     let options = CompressionOptions {
         target_format: None, // Auto-select
         quality,
@@ -149,7 +145,6 @@ pub fn create_compressed_colormap(
         force_power_of_2: true,
     };
 
-    // Create compressed image
     CompressedImage::from_rgba_data(&expanded_data, 256, 256, device, &options)
 }
 
@@ -212,13 +207,11 @@ pub fn check_compressed_colormap_support(device: &wgpu::Device) -> Vec<String> {
 
     let mut supported_formats = Vec::new();
 
-    // Check BC formats
     apply_if!(registry.is_format_supported(wgpu::TextureFormat::Bc1RgbaUnorm, &features) =>
         supported_formats.push("BC1 (4:1 compression)".to_string()));
     apply_if!(registry.is_format_supported(wgpu::TextureFormat::Bc7RgbaUnorm, &features) =>
         supported_formats.push("BC7 (high quality)".to_string()));
 
-    // Check ETC2 formats
     apply_if!(registry.is_format_supported(wgpu::TextureFormat::Etc2Rgba8Unorm, &features) =>
         supported_formats.push("ETC2 (mobile optimized)".to_string()));
 

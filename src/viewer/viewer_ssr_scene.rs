@@ -1,5 +1,3 @@
-// src/viewer/viewer_ssr_scene.rs
-// SSR scene building utilities for the interactive viewer
 // RELEVANT FILES: src/p5/ssr.rs
 
 use crate::{geometry::{generate_plane, generate_sphere}, p5::ssr::SsrScenePreset};
@@ -75,7 +73,6 @@ pub fn build_ssr_albedo_texture(preset: &SsrScenePreset, size: u32) -> Vec<u8> {
 pub fn build_ssr_scene_mesh(preset: &SsrScenePreset) -> SceneMesh {
     let mut scene = SceneMesh::new();
 
-    // Floor plane
     const FLOOR_WIDTH: f32 = 8.0;
     const FLOOR_DEPTH: f32 = 6.0;
     const FLOOR_Y: f32 = -1.0;
@@ -86,7 +83,6 @@ pub fn build_ssr_scene_mesh(preset: &SsrScenePreset) -> SceneMesh {
 
     // No extra back wall geometry; only floor + spheres per M2 visual acceptance
 
-    // Glossy spheres
     const SPHERE_RINGS: u32 = 48;
     const SPHERE_SEGMENTS: u32 = 64;
     for (i, sphere) in preset.spheres.iter().enumerate() {

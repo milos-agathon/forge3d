@@ -1,4 +1,3 @@
-// src/path_tracing/inverse/pipeline.rs
 // DIFFERENTIA: bind-group layouts and compute pipelines for the inverse pass.
 //
 // The inverse re-dispatches the REAL forward entry points — `main_terrain`,

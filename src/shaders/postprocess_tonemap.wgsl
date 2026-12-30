@@ -53,10 +53,8 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 }
 
 // M6: White balance adjustment using temperature and tint
-// Based on Bradford chromatic adaptation
 fn apply_white_balance(color: vec3<f32>, temperature: f32, tint: f32) -> vec3<f32> {
     // Convert temperature to approximate RGB multipliers
-    // Based on Kelvin to RGB approximation (simplified Planckian locus)
     let temp_normalized = det_div(temperature - 6500.0, 5500.0); // Normalize around D65
     
     // Temperature: negative = warmer (more red), positive = cooler (more blue)

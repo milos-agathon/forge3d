@@ -223,7 +223,6 @@ fn cs_gi_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Load baseline lighting and separated diffuse/spec components.
     let base_sample = textureLoad(baseline_lighting, pixel, 0);
-    let L_baseline = base_sample.rgb;
     let diffuse_sample = textureLoad(diffuse_base_texture, pixel, 0);
     let spec_sample = textureLoad(spec_base_texture, pixel, 0);
     var L_diffuse_base = diffuse_sample.rgb;
@@ -248,8 +247,6 @@ fn cs_gi_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gi_params.ssgi_enable != 0u) {
         L_ssgi_masked = L_ssgi_scaled;
     }
-
-    let L_diffuse_gi_raw = L_diffuse_ao + L_ssgi_masked;
 
     // Energy budget relative to baseline+IBL.
     let energy_cap = max(gi_params.energy_cap, 1.0);

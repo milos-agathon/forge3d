@@ -29,5 +29,4 @@ settings_with_defaults! {
     }
 }
 
-// [methods moved into impl TerrainSpike]
 // B16-END: Light data structures

@@ -16,7 +16,6 @@ use wgpu::{
     TextureViewDescriptor,
 };
 
-// P2-06: Use centralized MaterialShading from lighting::types instead of duplicate definition
 // MaterialShading is GPU-aligned and matches WGSL ShadingParamsGPU exactly
 
 mod bindings;

@@ -1,6 +1,3 @@
-// src/viewer/cmd/handler.rs
-// Thin command dispatcher for the interactive viewer.
-
 use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 impl Viewer {

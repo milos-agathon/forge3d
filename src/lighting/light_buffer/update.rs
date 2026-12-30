@@ -20,11 +20,9 @@ impl LightBuffer {
         reject_if!(lights.len() > MAX_LIGHTS =>
             format!("Too many lights: {} (max {})", lights.len(), MAX_LIGHTS));
 
-        // Get current buffer
         let buffer = &self.buffers[self.frame_index];
         let count_buffer = &self.count_buffers[self.frame_index];
 
-        // Upload light data
         if !lights.is_empty() {
             let light_bytes = bytemuck::cast_slice(lights);
             queue.write_buffer(buffer, 0, light_bytes);
@@ -43,7 +41,6 @@ impl LightBuffer {
 
         self.light_count = lights.len() as u32;
 
-        // P1-07: Store copy for debug inspection
         self.last_uploaded_lights = lights.to_vec();
 
         self.bind_current_frame(device, &format!("Light Bind Group Frame {}", self.frame_index));

@@ -22,7 +22,7 @@ from tests._golden_variants import (
     nvidia_vulkan_golden_selected,
     selected_golden_path,
 )
-from tests._ssim import ssim
+from tests._terrain_golden import assert_terrain_golden
 
 
 if os.environ.get("FORGE3D_RUN_TERRAIN_GOLDENS") != "1":
@@ -151,67 +151,6 @@ def _render_scene(
         water_mask=water_mask,
     )
     return frame.to_numpy()
-
-
-def _save_png(path: Path, image: np.ndarray) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    f3d.numpy_to_png(path, image)
-
-
-def _golden_path(scene_name: str) -> Path:
-    """Select an explicitly bound physical backend baseline.
-
-    The required NVIDIA lane and optional Metal diagnostic use separate
-    references because backend output differs measurably. There is no
-    cross-backend reference fallback.
-    """
-    return selected_golden_path(
-        GOLDEN_DIR,
-        scene_name,
-        "FORGE3D_TERRAIN_GOLDEN_VARIANT",
-        implicit_metal=True,
-    )
-
-
-def _write_failure_artifacts(scene_name: str, actual: np.ndarray, expected: np.ndarray) -> None:
-    if ARTIFACT_DIR is None:
-        return
-    ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
-    diff = np.abs(actual[..., :3].astype(np.int16) - expected[..., :3].astype(np.int16)).astype(
-        np.uint8
-    )
-    diff_rgba = np.concatenate(
-        [diff, np.full(diff.shape[:2] + (1,), 255, dtype=np.uint8)], axis=-1
-    )
-    _save_png(ARTIFACT_DIR / f"{scene_name}_actual.png", actual)
-    _save_png(ARTIFACT_DIR / f"{scene_name}_expected.png", expected)
-    _save_png(ARTIFACT_DIR / f"{scene_name}_diff.png", diff_rgba)
-
-
-def _assert_matches_golden(scene_name: str, actual: np.ndarray) -> None:
-    golden_path = _golden_path(scene_name)
-    if UPDATE_GOLDENS:
-        _save_png(golden_path, actual)
-        return
-
-    assert golden_path.exists(), (
-        f"Missing terrain golden {golden_path}. "
-        "Regenerate with FORGE3D_UPDATE_TERRAIN_GOLDENS=1."
-    )
-
-    expected = f3d.png_to_numpy(golden_path)
-    assert actual.shape == expected.shape
-
-    mean_abs = float(
-        np.mean(np.abs(actual[..., :3].astype(np.float32) - expected[..., :3].astype(np.float32)))
-    )
-    score = ssim(actual[..., :3], expected[..., :3], data_range=255.0)
-
-    if score < 0.995 or mean_abs > 2.0:
-        _write_failure_artifacts(scene_name, actual, expected)
-
-    assert score >= 0.995, f"{scene_name} SSIM too low: {score:.6f}"
-    assert mean_abs <= 2.0, f"{scene_name} mean absolute difference too high: {mean_abs:.4f}"
 
 
 def _assert_sky_scene_is_meaningful(scene_name: str, actual: np.ndarray) -> None:
@@ -363,7 +302,16 @@ def test_terrain_visual_goldens(terrain_golden_env, scene_name: str, scene_kwarg
 
     actual = _render_scene(renderer, material_set, ibl, heightmap, overlay, **kwargs)
     _assert_sky_scene_is_meaningful(scene_name, actual)
-    _assert_matches_golden(scene_name, actual)
+    assert_terrain_golden(
+        scene_name,
+        actual,
+        selected_golden_path(
+            GOLDEN_DIR, scene_name, "FORGE3D_TERRAIN_GOLDEN_VARIANT", implicit_metal=True
+        ),
+        suite="terrain",
+        update=UPDATE_GOLDENS,
+        artifact_dir=ARTIFACT_DIR,
+    )
 
 
 def test_physical_constant_albedo_preserves_linear_units_and_isolates_cache(terrain_golden_env):

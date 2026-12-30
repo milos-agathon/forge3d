@@ -35,8 +35,6 @@ struct VsOut {
     @location(1) uv: vec2<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) view_distance: f32,           // Distance to camera
-    @location(4) wave_offset: vec2<f32>,       // Animated wave offset
-    @location(5) wave_height: f32,             // Current wave height (for foam)
 };
 
 // ---------- Utility Functions ----------
@@ -92,16 +90,6 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 // ---------- Debug Helpers ----------
 fn saturate(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
-fn saturate3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    // Use ONLY for debug visibility (not physically correct display pipeline).
-    let a = vec3<f32>(0.055);
-    let lo = c * 12.92;
-    let hi = (1.0 + a) * pow(c, vec3<f32>(1.0 / 2.4)) - a;
-    let cutoff = vec3<f32>(0.0031308);
-    return select(hi, lo, c <= cutoff);
-}
 
 // Very visible 0..1 ramp that isn't subtle.
 fn ramp_falsecolor(t: f32) -> vec3<f32> {
@@ -168,19 +156,12 @@ fn vs_main(in: VsIn) -> VsOut {
     // Calculate view distance for effects
     let view_distance = length(world_pos);
 
-    // Calculate animated wave offset for texture sampling
-    let flow_dir = water_uniforms.animation_params.zw;
-    let ripple_speed = water_uniforms.animation_params.y;
-    let wave_offset = flow_dir * time * ripple_speed;
-
     var out: VsOut;
     out.clip_pos = clip_pos;
     out.world_pos = world_pos;
     out.uv = in.uv;
     out.normal = water_normal(in.uv, time, amplitude, frequency, speed);
     out.view_distance = view_distance;
-    out.wave_offset = wave_offset;
-    out.wave_height = wave_height;
 
     return out;
 }
@@ -287,7 +268,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (dims.x > 1u && dims.y > 1u) {
             let inv_dims = 1.0 / vec2<f32>(vec2<i32>(dims));
             let off = inv_dims; // ~1 texel
-            let c  = textureSampleLevel(water_mask_tex, water_mask_samp, in.uv, 0.0).r;
             let rx = textureSampleLevel(water_mask_tex, water_mask_samp, in.uv + vec2<f32>(off.x, 0.0), 0.0).r;
             let lx = textureSampleLevel(water_mask_tex, water_mask_samp, in.uv - vec2<f32>(off.x, 0.0), 0.0).r;
             let uy = textureSampleLevel(water_mask_tex, water_mask_samp, in.uv + vec2<f32>(0.0, off.y), 0.0).r;
@@ -306,36 +286,4 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(final_color, final_alpha);
-}
-
-// ---------- Utility Functions for Animation ----------
-fn calculate_flow_offset(uv: vec2<f32>, time: f32, flow_speed: f32, flow_dir: vec2<f32>) -> vec2<f32> {
-    return uv + flow_dir * time * flow_speed;
-}
-
-fn water_depth_color(depth: f32, shallow_color: vec3<f32>, deep_color: vec3<f32>) -> vec3<f32> {
-    let depth_factor = clamp(depth / 10.0, 0.0, 1.0); // Normalize depth
-    return mix(shallow_color, deep_color, depth_factor);
-}
-
-// ---------- Alternative Water Effects ----------
-fn caustics_pattern(uv: vec2<f32>, time: f32) -> f32 {
-    let scale = 4.0;
-    let speed = 2.0;
-    let uv_scaled = uv * scale;
-
-    let caustic1 = sin(uv_scaled.x + time * speed) * sin(uv_scaled.y + time * speed * 0.7);
-    let caustic2 = sin(uv_scaled.x * 1.3 + time * speed * 1.1) * sin(uv_scaled.y * 0.8 + time * speed * 0.9);
-
-    return (caustic1 + caustic2) * 0.5 + 0.5;
-}
-
-fn foam_pattern(uv: vec2<f32>, wave_height: f32, threshold: f32) -> f32 {
-    // Simple foam generation based on wave height
-    let foam_intensity = smoothstep(threshold, threshold + 0.1, wave_height);
-
-    // Add noise-like foam texture
-    let foam_noise = fract(sin(dot(uv * 20.0, vec2<f32>(12.9898, 78.233))) * 43758.5453);
-
-    return foam_intensity * foam_noise;
 }

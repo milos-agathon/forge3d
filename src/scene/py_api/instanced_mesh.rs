@@ -4,9 +4,6 @@ use super::*;
 
 #[pymethods]
 impl Scene {
-    // -----------------------------
-    // F16: GPU Instanced Meshes API
-    // -----------------------------
     #[cfg(feature = "enable-gpu-instancing")]
     #[pyo3(
         text_signature = "($self, positions, indices, transforms, normals=None, color=(0.85,0.85,0.9,1.0), light_dir=(0.3,0.7,0.2), light_intensity=1.2)"
@@ -34,7 +31,6 @@ impl Scene {
 
         let g = self.gpu_generation.checked_lease()?;
 
-        // Build vertices (position, normal)
         #[cfg(feature = "enable-gpu-instancing")]
         use crate::render::mesh_instanced::VertexPN as Vpn;
         let nv = pos.shape()[0];
@@ -54,13 +50,11 @@ impl Scene {
             });
         }
 
-        // Upload vertex/index buffers
         let vsize = (verts.len() * std::mem::size_of::<Vpn>()) as u64;
         let isize = (idx.len() * std::mem::size_of::<u32>()) as u64;
         let vbuf = g.device.tracked_vertex_upload("scene-instanced-vbuf", vsize)?;
         let ibuf = g.device.tracked_index_upload("scene-instanced-ibuf", isize)?;
         g.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&verts));
-        // Flatten indices to u32
         let mut inds: Vec<u32> = Vec::with_capacity(idx.len());
         for t in idx.rows() {
             inds.push(t[0]);
@@ -85,20 +79,6 @@ impl Scene {
         )?;
         g.queue.write_slice(&instbuf, &packed);
 
-        // Ensure renderer exists (defensive)
-        if self.mesh_instanced_renderer.is_none() {
-            let depth_format = option_if!(
-                self.sample_count > 1 => wgpu::TextureFormat::Depth32Float,
-            );
-            self.mesh_instanced_renderer = Some(
-                crate::render::mesh_instanced::MeshInstancedRenderer::new(
-                    &g.device,
-                    TEXTURE_FORMAT,
-                    depth_format,
-                )
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
-            );
-        }
 
         let batch = InstancedBatch {
             vbuf,
@@ -149,7 +129,6 @@ impl Scene {
             ]);
         }
         let b = &mut self.instanced_batches[batch_index];
-        // Recreate buffer if needed (simplified: recreate always to match size)
         b.instbuf = g.device.tracked_vertex_upload(
             "scene-instanced-instbuf", (packed.len() * std::mem::size_of::<f32>()) as u64,
         )?;

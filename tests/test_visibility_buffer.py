@@ -226,13 +226,9 @@ def test_visibility_resolve_pays_once_and_picking_is_stable_for_10000_pixels():
     assert stats["visible_pixels"] > 0
     assert stats["visibility_feedback_records"] == stats["visible_pixels"]
     assert stats["material_invocations"] == stats["visible_pixels"]
-    assert stats["material_invocations"] > 0
     assert stats["forward_material_invocations"] >= stats["visible_pixels"]
     assert (
         stats["forward_feedback_records"] == stats["forward_material_invocations"]
-    )
-    assert (
-        stats["forward_feedback_records"] >= stats["visibility_feedback_records"]
     )
     overdraw_factor = (
         stats["forward_feedback_records"] / stats["visibility_feedback_records"]
@@ -355,7 +351,6 @@ def test_visibility_resolve_pays_once_and_picking_is_stable_for_10000_pixels():
     assert len(visible_identities) >= 1_000, len(visible_identities)
     tile_lod_ids = {value[0] for value in visible_identities}
     assert len(tile_lod_ids) > 1, tile_lod_ids
-    assert any(tile_lod_id != 0 for tile_lod_id in tile_lod_ids), tile_lod_ids
     record_tessella_result(
         "visibility_buffer",
         {

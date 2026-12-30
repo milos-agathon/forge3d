@@ -79,12 +79,10 @@ def test_recipe_surface_channels_execute_existing_native_maps(tmp_path):
         f3d.OrbitCamera(distance=150, azimuth_deg=140, elevation_deg=35),
         f3d.LightingPreset("custom", sun_direction=(1., .3, 0.), settings={"cli_params": {"camera_mode": "mesh:zup:north"}}),
         output=f3d.OutputSpec(width=256, height=256))
-    records = {}
     def render(recipe, name):
         scene = f3d.MapScene(recipe=recipe)
         scene.render(tmp_path / (name + ".png"))
         assert scene.last_render_backend == "gpu_terrain"
-        records[name] = scene.last_render_metadata
         return np.asarray(Image.open(tmp_path / (name + ".png")))
     bound = material.bind(base, grid)
     with _shared_terrain_render_context():

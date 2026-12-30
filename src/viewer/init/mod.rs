@@ -1,7 +1,3 @@
-// src/viewer/init/mod.rs
-// Initialization module for Viewer::new() decomposition
-// Split from mod.rs as part of the viewer refactoring
-
 mod composite_init;
 mod device_init;
 mod fallback_init;
@@ -24,4 +20,3 @@ pub(super) use gbuffer_init::GBufferResources;
 pub(super) use gi_baseline_init::GiBaselineResources;
 pub(super) use sky_init::SkyResources;
 pub(super) use lit_init::LitResources;
-// viewer_new exports Viewer::new() impl directly

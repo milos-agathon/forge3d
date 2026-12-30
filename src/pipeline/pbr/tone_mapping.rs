@@ -125,15 +125,6 @@ pub fn tone_map_shader_source() -> &'static str {
 mod tests {
     use super::*;
 
-    fn linear_to_srgb_scalar(value: f32) -> f32 {
-        let clamped = value.clamp(0.0, 1.0);
-        if clamped <= 0.003_130_8 {
-            clamped * 12.92
-        } else {
-            1.055 * clamped.powf(1.0 / 2.4) - 0.055
-        }
-    }
-
     #[test]
     fn tone_map_reinhard_midpoint_matches_shared_operator_contract() {
         let mapped = tone_map_color(
@@ -148,7 +139,7 @@ mod tests {
 
     #[test]
     fn single_srgb_encode_for_linear_half_gray_is_188() {
-        let encoded = linear_to_srgb_scalar(0.5);
+        let encoded = crate::core::tonemap::linear_to_srgb(0.5);
         let byte = (encoded * 255.0).round() as u8;
 
         assert!((encoded - 0.735_356_9).abs() <= 1.0e-6);
@@ -159,7 +150,6 @@ mod tests {
     fn shader_source_contains_shared_tonemap_once_before_entry_shader() {
         let source = tone_map_shader_source();
 
-        assert!(source.contains("fn tonemap_apply_operator"));
         assert!(source.contains("fn tone_map_color"));
         assert_eq!(source.matches("fn tonemap_apply_operator").count(), 1);
     }

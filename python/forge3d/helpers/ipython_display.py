@@ -1,5 +1,3 @@
-# python/forge3d/helpers/ipython_display.py
-# Workstream I2: Offscreen + Jupyter helpers (IPython half)
 # Provides simple display functions for use in notebooks without
 # requiring matplotlib.
 

@@ -1,4 +1,3 @@
-// src/shaders/ssr/temporal.wgsl
 // Simple exponential moving average for SSR output
 
 @group(0) @binding(0) var current_ssr: texture_2d<f32>;

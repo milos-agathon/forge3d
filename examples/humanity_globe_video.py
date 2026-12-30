@@ -376,7 +376,6 @@ def render_frame_density(
     _paint_exaggerated_population_layer(
         rgb,
         sampled_classes=sampled_classes,
-        sampled_density=sampled_density,
         visible=visible,
         normals=normals,
         palette=palette,
@@ -392,7 +391,6 @@ def _paint_exaggerated_population_layer(
     rgb: np.ndarray,
     *,
     sampled_classes: np.ndarray,
-    sampled_density: np.ndarray,
     visible: np.ndarray,
     normals: np.ndarray,
     palette: np.ndarray,

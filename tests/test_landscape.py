@@ -110,7 +110,6 @@ def test_wrong_dimensions_rotated_geographic_and_unmapped_classes_refuse(tmp_pat
     with pytest.raises(PreparationError, match="landscape_dimensions"):
         export(prepared, tmp_path / "bad")
     prepared.layers["dem"].data = np.ones((8, 8))
-    from dataclasses import replace
     original = prepared.layers["dem"].grid
     prepared.layers["dem"].grid = replace(original, geotransform=(100000, 2, 1, 440000, 0, -2))
     with pytest.raises(PreparationError, match="landscape_grid_orientation"):

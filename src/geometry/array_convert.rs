@@ -1,4 +1,3 @@
-// src/geometry/array_convert.rs
 // Python array conversion helpers for geometry module
 // RELEVANT FILES: python/forge3d/geometry.py
 

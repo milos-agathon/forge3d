@@ -115,7 +115,6 @@ _SKIP_REASON = "wind integration tests require GPU-backed native runtime with sc
 _CAN_RUN = (
     _TERRAIN_RUNTIME_AVAILABLE
     and hasattr(f3d, "Session")
-    and hasattr(f3d, "TerrainRenderer")
     and hasattr(f3d.TerrainRenderer, "set_scatter_batches")
     and hasattr(f3d.geometry, "primitive_mesh")
 )

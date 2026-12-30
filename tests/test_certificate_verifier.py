@@ -218,5 +218,4 @@ def test_cli_verify_without_native_module(tmp_path):
         cwd=tmp_path,
         env=env,
     )
-    assert not (package / "_forge3d.pyd").exists()
     assert result.returncode == 0 and "VALID" in result.stdout, result.stderr

@@ -1,4 +1,3 @@
-# tests/test_reproject_no_silent_suppression.py
 # MENSURA M-05 source gate: no coordinate-transform error may be silently
 # suppressed with `.ok()` / `.unwrap_or*` in the raster or vector reprojection
 # paths. The historical "single most dangerous line in the geo stack" was

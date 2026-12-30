@@ -39,8 +39,6 @@ pub fn extrude_polygon_gpu_py<'py>(
     let vertex_count = output.vertex_count as usize;
     let index_count = output.index_count as usize;
 
-    reject_if!(vertex_count == 0 || index_count == 0 =>
-        pyo3::exceptions::PyRuntimeError::new_err("Extrusion produced empty mesh"));
 
     let vertex_bytes = vertex_count * 16;
     let normal_bytes = vertex_count * 16;

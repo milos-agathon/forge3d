@@ -109,7 +109,6 @@ pub fn project_3d_to_2d(point: Vec3, view_proj: &Mat4, viewport: (u32, u32)) -> 
     // NDC range is [-1, 1] for x and y
     let ndc = clip.truncate() / clip.w;
 
-    // Check if outside NDC bounds (optional - could allow for extrapolation)
     // For SVG export, we often want to include off-screen geometry
     // so we don't clip here
 

@@ -14,7 +14,6 @@ impl CompressedImage {
         device: &Device,
         options: &CompressionOptions,
     ) -> Result<Self, String> {
-        let start_time = std::time::Instant::now();
 
         reject_if!(data.len() != (width * height * 4) as usize =>
             format!("Data size {} doesn't match dimensions {}x{}x4", data.len(), width, height));
@@ -38,7 +37,6 @@ impl CompressedImage {
         let compressed_data = compress_rgba_to_format(data, width, height, format)?;
         let mip_levels = select_value!(options.generate_mipmaps =>
             calculate_mip_levels(width, height); otherwise 1);
-        let _compression_time = start_time.elapsed().as_secs_f64() * 1000.0;
 
         Ok(Self {
             data: compressed_data,

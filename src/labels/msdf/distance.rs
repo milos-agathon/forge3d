@@ -36,8 +36,6 @@ pub fn edge_distance(point: Point, edge: Edge) -> EdgeDistance {
     let true_distance = (point.x - nearest.x).hypot(point.y - nearest.y);
     let perpendicular = cross(direction, relative);
     let directional_sign = (perpendicular * edge.winding).signum();
-    let directional_sign = select_value!(directional_sign == 0.0 =>
-        1.0; otherwise directional_sign);
 
     // Chlumsky-style endpoint pseudo-distance: nearest-edge selection still uses
     // the finite-segment Euclidean distance, but reconstruction extends the edge

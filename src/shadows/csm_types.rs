@@ -1,4 +1,3 @@
-// src/shadows/csm_types.rs
 // Type definitions for Cascaded Shadow Maps
 // RELEVANT FILES: shaders/shadows.wgsl, python/forge3d/lighting.py
 

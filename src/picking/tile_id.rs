@@ -1,6 +1,4 @@
-// src/picking/tile_id.rs
 // Small-tile ID buffer rendering for efficient hover/pick operations
-// Part of Plan 2: Standard GPU Ray Picking + Hover Support
 
 use super::id_buffer::{IdPassKind, IdPassResources};
 use crate::core::error::RenderResult;

@@ -1,6 +1,5 @@
 use super::super::*;
 
-// Plan 2: Selection style Python bindings
 #[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "SelectionStyle")]
 #[derive(Clone)]
 pub struct PySelectionStyle {
@@ -61,7 +60,6 @@ impl From<&crate::picking::SelectionStyle> for PySelectionStyle {
     }
 }
 
-// Plan 3: Highlight style Python bindings
 #[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "HighlightStyle")]
 #[derive(Clone)]
 pub struct PyHighlightStyle {

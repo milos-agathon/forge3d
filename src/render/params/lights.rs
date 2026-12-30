@@ -8,11 +8,8 @@ render_parameter_enum! {
         Point => "point" | "pointlight",
         #[serde(alias = "spot-light")]
         Spot => "spot" | "spotlight",
-        #[serde(alias = "area-rect")]
         AreaRect => "area-rect" | "arearect" | "rectlight" | "rect",
-        #[serde(alias = "area-disk")]
         AreaDisk => "area-disk" | "areadisk" | "disklight" | "disk",
-        #[serde(alias = "area-sphere")]
         AreaSphere => "area-sphere" | "areasphere" | "spherelight" | "sphere",
         #[serde(alias = "environment-map")]
         Environment => "environment" | "env" | "hdri",

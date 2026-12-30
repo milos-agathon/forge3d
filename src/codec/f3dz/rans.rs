@@ -77,8 +77,6 @@ impl RansEncoded {
             let slot = states[lane] & (SCALE - 1);
             let symbol = lookup[slot as usize] as usize;
             let frequency = u32::from(self.frequencies[symbol]);
-            reject_if!(frequency == 0 =>
-                F3dzError::argument("rANS state selected a zero-frequency symbol"));
             states[lane] = frequency
                 .checked_mul(states[lane] >> SCALE_BITS)
                 .and_then(|value| value.checked_add(slot))

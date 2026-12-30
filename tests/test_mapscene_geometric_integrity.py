@@ -26,7 +26,6 @@ from _sutura_recipes import _write_raster_overlay
 from _terrain_runtime import terrain_rendering_available
 
 N = 256
-_ZUP = {"camera_mode": "mesh:zup"}
 
 
 @pytest.mark.parametrize("mixed", (True, False))
@@ -514,9 +513,6 @@ def test_projection_preserves_distinct_f64_positions_until_screen_space():
 def test_projection_surface_registration_and_finite_contract():
     scene = _scene(np.zeros((N, N), dtype=np.float32))
     params = map_scene._build_mapscene_terrain_params(scene.recipe, scene.recipe.terrain.data, (N, N))
-    assert callable(params.project_terrain_points)
-    assert callable(params.project_terrain_depth)
-    assert callable(params.unproject_terrain_depth)
     assert params.project_terrain_points([[0.5, 0.5, 0.0, 0.0]])[0] is not None
     with pytest.raises(ValueError, match="finite"):
         params.project_terrain_points([[float("nan"), 0.5, 0.0, 0.0]])

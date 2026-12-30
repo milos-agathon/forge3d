@@ -197,7 +197,6 @@ impl Viewer {
             }
         }
 
-        // Composite debug: after GI/geometry, show GBuffer material on swapchain
 
         Ok((output, view, _snapshot_dimensions, encoder))
     }

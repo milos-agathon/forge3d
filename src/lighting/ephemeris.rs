@@ -1,5 +1,3 @@
-// src/lighting/ephemeris.rs
-// P0.3/M2: Deterministic sun ephemeris calculation
 // Computes solar azimuth and elevation from geographic coordinates and UTC datetime
 // Algorithm based on NOAA Solar Calculator (pure math, no external dependencies)
 

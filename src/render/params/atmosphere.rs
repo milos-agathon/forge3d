@@ -34,7 +34,6 @@ impl FromStr for VolumetricMode {
 render_parameter_enum! {
     pub enum VolumetricPhase {
         Isotropic => "isotropic",
-        #[serde(rename = "henyey-greenstein")]
         HenyeyGreenstein => "henyey-greenstein" | "henyeygreenstein" | "hg",
     }
     error "unknown volumetric phase"

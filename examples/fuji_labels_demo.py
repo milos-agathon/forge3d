@@ -97,7 +97,6 @@ def main() -> int:
 
     payload = run_example(args.snapshot.parent)
     rendered = Path(str(payload["png_path"]))
-    args.snapshot.parent.mkdir(parents=True, exist_ok=True)
     if rendered != args.snapshot:
         args.snapshot.write_bytes(rendered.read_bytes())
     print(args.snapshot)

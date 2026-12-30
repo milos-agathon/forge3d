@@ -164,7 +164,6 @@ impl HybridPathTracer {
         );
 
         queue.submit([enc.finish()]);
-        crate::core::gpu::wait_for_device_idle(&device);
 
         let slice = map_readback(device, &read_buf)?;
 

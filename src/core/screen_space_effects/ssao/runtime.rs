@@ -14,7 +14,6 @@ impl SsaoRenderer {
 
     pub fn set_seed(&mut self, queue: &Queue, seed: u32) {
         self.settings.frame_index = seed;
-        self.frame_index = seed;
         queue.write_buffer(&self.buffers.settings_buffer, 0, bytemuck::bytes_of(&self.settings));
         self.invalidate_history();
     }

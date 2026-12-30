@@ -398,7 +398,6 @@ def _optional_bypass_controls(config, root, heights, mask, ibl, material):
     controls = []
     for name, changed, reason in cases:
         print(f"ANAMNESIS optional control: {name}", flush=True)
-        f3d.TerrainRenderParams(changed)  # Exercise the real boundary validator.
         outputs = []
         destination = root / ("optional-bypass-" + name)
         for cache in (None, destination):

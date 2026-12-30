@@ -1,4 +1,3 @@
-# python/dask/__init__.py
 # Minimal dask shim for environments where the real dependency is absent.
 # RELEVANT FILES:python/dask/base.py,python/dask/array/__init__.py,examples/belgium_bivariate_climate_map.py
 

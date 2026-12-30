@@ -97,18 +97,15 @@ pub(in crate::viewer::terrain) fn render_scatter_batches(
         accumulate_frame_stats(&mut frame_stats, &stats);
     }
 
-    drop(pass);
     Ok(frame_stats)
 }
 
 impl ViewerTerrainScene {
     pub(in crate::viewer::terrain) fn finish_scatter_frame(
         &mut self,
-        batches: Vec<TerrainScatterBatch>,
         result: Result<TerrainScatterFrameStats>,
         label: &str,
     ) {
-        self.scatter_batches = batches;
         match result {
             Ok(stats) => self.scatter_last_frame_stats = stats,
             Err(err) => {

@@ -1,4 +1,3 @@
-# tests/test_lighting_preset.py
 # Regression test for lighting preset functionality
 # Exists to guard against flat lighting due to camera-sun alignment
 # RELEVANT FILES: examples/presets/rainier_showcase.json, python/forge3d/terrain_demo.py

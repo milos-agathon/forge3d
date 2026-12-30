@@ -98,12 +98,6 @@ fn main_nephele_realtime_terrain_trace(@builtin(global_invocation_id) id: vec3<u
     if (!(canonical.a > 0.0)) {
         var miss: HybridHitResult;
         miss.t = nephele.depth.y;
-        miss.point = vec3<f32>(0.0);
-        miss.normal = vec3<f32>(0.0);
-        miss.material_id = 0u;
-        miss.hit_type = 3u;
-        miss.hit = 0u;
-        miss._pad = vec2<u32>(0u);
         nephele_store_hit(index, true, miss);
         nephele_store_hit(index, false, miss);
         return;

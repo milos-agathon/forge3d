@@ -100,7 +100,6 @@ mod tests {
         let proj = LabelProjector::new(800, 600);
         // Identity matrix should map (0,0,0) to center of screen
         let result = proj.project(Vec3::ZERO, Mat4::IDENTITY);
-        assert!(result.is_some());
         let (pos, _depth) = result.unwrap();
         assert!((pos[0] - 400.0).abs() < 1.0);
         assert!((pos[1] - 300.0).abs() < 1.0);

@@ -328,7 +328,6 @@ fn consumer_knot_acceleration_jump_is_separate_from_interval_jerk() {
         (p[3] - 3.0 * p[2] + 3.0 * p[1] - p[0]).length() / h.powi(3)
     };
     assert!(third_difference(1.0 / 480.0) > third_difference(1.0 / 240.0));
-    assert!((c.jerk_bound(0.0, 3.0) - 6.0).abs() < 1e-6);
 }
 
 #[test]

@@ -1,4 +1,3 @@
-// src/geo/mod.rs
 // Geographic utilities including CRS reprojection
 // RELEVANT FILES: src/geo/reproject.rs, python/forge3d/crs.py
 

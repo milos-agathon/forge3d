@@ -57,34 +57,31 @@ endif()
 
 # Set build type for Cargo
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(CARGO_BUILD_TYPE "debug")
     set(CARGO_BUILD_FLAG "")
     set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/target/debug")
 else()
-    set(CARGO_BUILD_TYPE "release")
     set(CARGO_BUILD_FLAG "--release")
     set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/target/release")
 endif()
 
 # Rust library target
-set(RUST_LIB_NAME "${RUST_LIB_PREFIX}forge3d${PYTHON_EXT_SUFFIX}")
+set(RUST_LIB_NAME "${RUST_LIB_PREFIX}forge3d.${RUST_LIB_EXT}")
 set(RUST_LIB_PATH "${RUST_TARGET_DIR}/${RUST_LIB_NAME}")
 
-# Custom command to build Rust library
-add_custom_command(
-    OUTPUT ${RUST_LIB_PATH}
-    COMMAND ${CMAKE_COMMAND} -E env 
+if(FORGE3D_BUILD_PYTHON)
+    set(CARGO_PYTHON_ARGS --lib --features extension-module)
+endif()
+
+# Cargo tracks Rust sources, included assets and build-script inputs.
+add_custom_target(forge3d_rust_build ALL
+    BYPRODUCTS ${RUST_LIB_PATH}
+    COMMAND ${CMAKE_COMMAND} -E env
             "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/target"
-            ${CARGO_EXECUTABLE} build ${CARGO_BUILD_FLAG}
+            ${CARGO_EXECUTABLE} build ${CARGO_BUILD_FLAG} ${CARGO_PYTHON_ARGS}
             --target-dir ${CMAKE_CURRENT_BINARY_DIR}/target
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Building Rust library with Cargo"
     VERBATIM
-)
-
-# Custom target for Rust build
-add_custom_target(forge3d_rust_build ALL
-    DEPENDS ${RUST_LIB_PATH}
 )
 
 # Python bindings target (if enabled)

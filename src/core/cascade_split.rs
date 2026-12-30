@@ -56,18 +56,15 @@ pub fn calculate_cascade_splits(config: &CascadeSplitConfig) -> Vec<f32> {
     let cascade_count = config.cascade_count.clamp(3, 8) as usize;
     let mut splits = Vec::with_capacity(cascade_count + 1);
 
-    // Start with near distance
     splits.push(config.near_distance);
 
     let near = config.near_distance;
     let far = config.far_distance;
     let lambda = config.lambda.clamp(0.0, 1.0);
 
-    // Calculate intermediate splits
     for i in 1..cascade_count {
         let i_norm = i as f32 / cascade_count as f32;
 
-        // Uniform split
         let uniform_split = near + (far - near) * i_norm;
 
         // Logarithmic splits are undefined for a non-positive near plane.
@@ -75,13 +72,11 @@ pub fn calculate_cascade_splits(config: &CascadeSplitConfig) -> Vec<f32> {
         let log_split = select_value!(lambda > 0.0 && near > 0.0 && far > near =>
             near * (far / near).powf(i_norm); otherwise uniform_split);
 
-        // Mix uniform and logarithmic
         let mixed_split = lambda * log_split + (1.0 - lambda) * uniform_split;
 
         splits.push(mixed_split);
     }
 
-    // End with far distance
     splits.push(far);
 
     // Apply boundary padding to intermediate splits
@@ -90,7 +85,6 @@ pub fn calculate_cascade_splits(config: &CascadeSplitConfig) -> Vec<f32> {
             let padding_factor = config.boundary_padding;
             let center = (splits[i + 1] + splits[i - 1]) * 0.5;
 
-            // Extend the split boundary
             splits[i] = center + (splits[i] - center) * padding_factor;
         }
     }
@@ -115,15 +109,12 @@ pub fn generate_cascades(
         let near_dist = splits[i];
         let far_dist = splits[i + 1];
 
-        // Create frustum corners for this cascade
         let frustum_corners =
             extract_frustum_corners(camera_view, camera_projection, near_dist, far_dist);
 
-        // Calculate optimal light space projection for this cascade
         let light_projection =
             calculate_light_projection(&frustum_corners, light_dir, shadow_map_size);
 
-        // Calculate texel size in world space
         let texel_size = calculate_texel_size(&frustum_corners, shadow_map_size);
 
         cascades.push(ShadowCascade {
@@ -180,12 +171,10 @@ fn extract_frustum_corners(
         let near_t = (near_dist - original_near) / original_range;
         let far_t = (far_dist - original_near) / original_range;
 
-        // Update near corners
         for i in 0..4 {
             world_corners[i] = world_corners[i].lerp(world_corners[i + 4], near_t);
         }
 
-        // Update far corners
         for i in 4..8 {
             world_corners[i] = world_corners[i - 4].lerp(world_corners[i], far_t);
         }
@@ -242,7 +231,6 @@ fn calculate_light_projection(
         max_bounds.y = (max_bounds.y / texel_size).ceil() * texel_size;
     }
 
-    // Create orthographic projection matrix
     let light_view = Mat4::look_at_rh(Vec3::ZERO, light_direction, light_up);
 
     let light_projection = Mat4::orthographic_rh(
@@ -259,7 +247,6 @@ fn calculate_light_projection(
 
 /// Calculate texel size in world space for a cascade
 fn calculate_texel_size(frustum_corners: &[Vec3; 8], shadow_map_size: f32) -> f32 {
-    // Find the maximum extent of the frustum
     let mut min_pos = frustum_corners[0];
     let mut max_pos = frustum_corners[0];
 
@@ -313,7 +300,6 @@ mod tests {
 
         let splits = calculate_cascade_splits(&config);
 
-        // Should have cascade_count + 1 splits
         assert_eq!(splits.len(), 5);
 
         // First should be near, last should be far
@@ -337,7 +323,6 @@ mod tests {
 
         let splits = calculate_cascade_splits(&config);
 
-        // Should be uniformly spaced
         assert_eq!(splits, vec![0.0, 10.0, 20.0, 30.0]);
     }
 
@@ -345,7 +330,6 @@ mod tests {
     fn test_config_validation() {
         let mut config = CascadeSplitConfig::default();
 
-        // Valid config should pass
         assert!(validate_config(&config).is_ok());
 
         // Invalid cascade count

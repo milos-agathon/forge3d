@@ -1,6 +1,3 @@
-// src/viewer/init/composite_init.rs
-// Composite pipeline initialization for the Viewer
-
 use crate::core::gpu_types::DeviceSetup as _;
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, Device, RenderPipeline};

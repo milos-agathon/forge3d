@@ -36,7 +36,6 @@ fn test_crs_validation() {
     };
 
     let result = api.add_polygons(vec![polygon], CrsType::WebMercator);
-    assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("planar CRS"));
 }
 
@@ -51,7 +50,6 @@ fn test_polygon_validation() {
     };
 
     let result = api.add_polygons(vec![invalid_polygon], CrsType::Planar);
-    assert!(result.is_err());
     assert!(result
         .unwrap_err()
         .to_string()
@@ -80,7 +78,6 @@ fn test_graph_validation() {
     };
 
     let result = api.add_graph(invalid_graph, CrsType::Planar);
-    assert!(result.is_err());
     assert!(result
         .unwrap_err()
         .to_string()

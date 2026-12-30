@@ -1,6 +1,3 @@
-// src/viewer/init/sky_init.rs
-// Sky pipeline initialization for the Viewer
-
 use crate::{core::gpu_types::DeviceSetup as _, viewer::render_targets::{Target, TargetKind}};
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, ComputePipeline, Device};
@@ -97,7 +94,6 @@ pub fn create_sky_resources(
         bytemuck::cast_slice(&sky_camera_data),
     )?;
 
-    // Sky output texture
     let sky = TargetKind::Sky.create(device, width, height)?;
     let sky_present_bind_group_layout =
         device.bind_group_layout("viewer.sky.present.bgl", &layout::fragment_texture_sampler());

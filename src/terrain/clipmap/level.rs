@@ -1260,7 +1260,6 @@ mod tests {
                 .floor().clamp(0.0, f64::from(count - 1)) as u32,
         );
         assert_eq!(ordered[0], center_tile);
-        assert!(ordered.contains(&center_tile));
         assert!(level.globe_target_lod_footprints(32).is_err());
     }
 }

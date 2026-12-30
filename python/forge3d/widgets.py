@@ -306,7 +306,6 @@ else:
             self._height = int(height)
             self._render_kwargs = dict(render_kwargs)
             self._last_image: Optional[np.ndarray] = None
-            self._last_error: Optional[Exception] = None
             self._render_inflight = False
             self._suspend_observers = False
 
@@ -381,10 +380,8 @@ else:
                 image = self._render_fn(self._src, **self.get_params())
                 self._last_image = np.asarray(image, dtype=np.uint8)
                 self._image.value = rgba_to_png_bytes(self._last_image)
-                self._last_error = None
                 self._status.value = "<b>Render:</b> ready"
             except Exception as exc:
-                self._last_error = exc
                 self._status.value = f"<b>Render:</b> failed ({exc})"
                 raise
             finally:

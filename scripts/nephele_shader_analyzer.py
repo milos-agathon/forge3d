@@ -295,6 +295,25 @@ def _locally_assembled_variants(path:Path,text:str,assignment:str,constants:dict
     if determinism is None or shader is None or barrier is None or entry is None or not selected: return []
     return [f"{determinism}\n{shader.replace('__DD_TWO_PROD_CALL__',choice).replace('__DD_BARRIER_BODY__',barrier)}\n{entry}" for choice in selected]
 
+def _include_variants(expression, path, text, before, constants):
+    # A conditional can select two assemblies, each with several shader parts.
+    conditional = re.match(r"if\s+[A-Za-z_]\w*\s*\{", expression)
+    if conditional:
+        left, cursor = _balanced(expression, conditional.end() - 1, "{", "}")
+        alternate = re.match(r"\s*else\s*\{", expression[cursor:])
+        if not alternate:
+            return []
+        right, end = _balanced(expression, cursor + alternate.end() - 1, "{", "}")
+        sources = [_resolve(branch, path, text, before, constants, set()) for branch in (left, right)]
+        return sources if end == len(expression) and all(source is not None for source in sources) else []
+    variants = []
+    for included in re.finditer(r'include_str!\(\s*"([^"]+\.wgsl)"\s*\)', expression):
+        variant = _resolve(included.group(0), path, text, before, constants, set())
+        if variant is not None:
+            variants.append(variant)
+    return variants
+
+
 # ---------------------------------------------------------------------------
 # Callable wrappers. A shader constructor may receive its WGSL through a
 # function or method parameter, a `let NAME = |...|` closure parameter or a
@@ -565,15 +584,48 @@ def _naga_analyze(assemblies:dict[str,str])->tuple[int,list[str]]:
         (src/"main.rs").write_text(r'''use naga::{Expression,ShaderStage,Statement}; use std::{collections::HashSet,env,fs};
 fn calls(block:&naga::Block,out:&mut Vec<naga::Handle<naga::Function>>){for statement in block{match statement{Statement::Block(v)=>calls(v,out),Statement::If{accept,reject,..}=>{calls(accept,out);calls(reject,out)},Statement::Switch{cases,..}=>for case in cases{calls(&case.body,out)},Statement::Loop{body,continuing,..}=>{calls(body,out);calls(continuing,out)},Statement::Call{function,..}=>out.push(*function),_=>{}}}}
 fn main(){std::thread::spawn(validate_sources).join().unwrap();}
-fn validate_sources(){for file in env::args().skip(1){eprintln!("NEPHELE_NAGA_FILE={}",file);let source=fs::read_to_string(&file).unwrap();let module=naga::front::wgsl::parse_str(&source).unwrap_or_else(|e|panic!("{}: {}",file,e.emit_to_string(&source)));naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e|panic!("{}: {:?}",file,e));for entry in &module.entry_points{if entry.stage!=ShaderStage::Compute{continue}if entry.function.expressions.iter().any(|(_,e)|matches!(e,Expression::ImageSample{depth_ref:Some(_),..})){panic!("{}: compute {} compare",file,entry.name)}let mut pending=Vec::new();calls(&entry.function.body,&mut pending);let mut seen=HashSet::new();while let Some(handle)=pending.pop(){if !seen.insert(handle){continue}let function=&module.functions[handle];if function.expressions.iter().any(|(_,e)|matches!(e,Expression::ImageSample{depth_ref:Some(_),..})){panic!("{}: compute {} compare",file,entry.name)}calls(&function.body,&mut pending)}}}}''',encoding="utf-8")
-        ordered=sorted(assemblies.items()); paths=[]
-        for index,(_,source) in enumerate(ordered):
-            target=root/f"assembly-{index}.wgsl"; target.write_text(source,encoding="utf-8"); paths.append(str(target))
-        completed=subprocess.run(["cargo","run","--offline","--quiet","--manifest-path",str(root/"Cargo.toml"),"--",*paths],cwd=root,capture_output=True,text=True)
+fn validate_sources() {
+    let count: usize = env::args().nth(1).unwrap().parse().unwrap();
+    for index in 0..count {
+        let file = format!("assembly-{index}.wgsl");
+        eprintln!("NEPHELE_NAGA_FILE={file}");
+        let source = fs::read_to_string(&file).unwrap();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|err| panic!("{file}: {}", err.emit_to_string(&source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module).unwrap_or_else(|err| panic!("{file}: {err:?}"));
+        for entry in &module.entry_points {
+            if entry.stage != ShaderStage::Compute {
+                continue;
+            }
+            if entry.function.expressions.iter().any(|(_, expr)| matches!(expr, Expression::ImageSample { depth_ref: Some(_), .. })) {
+                panic!("{file}: compute {} compare", entry.name);
+            }
+            let mut pending = Vec::new();
+            calls(&entry.function.body, &mut pending);
+            let mut seen = HashSet::new();
+            while let Some(handle) = pending.pop() {
+                if !seen.insert(handle) {
+                    continue;
+                }
+                let function = &module.functions[handle];
+                if function.expressions.iter().any(|(_, expr)| matches!(expr, Expression::ImageSample { depth_ref: Some(_), .. })) {
+                    panic!("{file}: compute {} compare", entry.name);
+                }
+                calls(&function.body, &mut pending);
+            }
+        }
+    }
+}''',encoding="utf-8")
+        ordered = sorted(assemblies.items())
+        for index, (_, source) in enumerate(ordered):
+            (root / f"assembly-{index}.wgsl").write_text(source, encoding="utf-8")
+        # A fixed-size argument list keeps the complete inventory below the Windows command-line limit.
+        completed=subprocess.run(["cargo","run","--offline","--quiet","--manifest-path",str(root/"Cargo.toml"),"--",str(len(ordered))],cwd=root,capture_output=True,text=True)
         if completed.returncode:
             output=(completed.stderr or completed.stdout)[-4000:]; matches=re.findall(r"assembly-(\d+)\.wgsl",output); index=int(matches[-1]) if matches else None; label=ordered[index][0] if index is not None and index<len(ordered) else "unknown"
             raise ValueError(f"Naga assembly parse/call-graph failure for {label}: {output}")
-    return len(paths),sorted(assemblies)
+    return len(ordered),sorted(assemblies)
 
 def analyze_shaders(repo_root:Path)->dict[str,Any]:
     repo_root=repo_root.resolve(); wgsl_paths=sorted(_tracked(repo_root,("src/*.wgsl","src/**/*.wgsl"))); rust_paths=sorted(_tracked(repo_root,("src/*.rs","src/**/*.rs")))
@@ -644,10 +696,7 @@ def analyze_shaders(repo_root:Path)->dict[str,Any]:
                 resolved=_resolve(expression,path,text,match.start(),constants,set())
                 assignment=_assignment(text,bare,match.start()) if re.fullmatch(r"[A-Za-z_]\w*",bare) else None
                 if resolved is None and assignment and "include_str!" in assignment:
-                    variants=[]
-                    for included in re.finditer(r'include_str!\(\s*"([^"]+\.wgsl)"\s*\)',assignment):
-                        variant=_resolve(included.group(0),path,text,match.start(),constants,set())
-                        if variant is not None: variants.append(variant)
+                    variants = _include_variants(assignment, path, text, match.start(), constants)
                     if variants:
                         for index,variant in enumerate(variants): assemblies[f"{label}#variant-{index}"]=variant
                         continue
@@ -681,11 +730,10 @@ def analyze_shaders(repo_root:Path)->dict[str,Any]:
                 if resolved is not None:
                     assemblies[f"{wrapper_label}<-{use_label}"]=resolved; wrapper_calls.add(f"{wrapper_label}<-{use_label}"); continue
                 bare=expression.strip().lstrip("&").removesuffix(".into()"); assignment=_assignment(caller_text,bare,position) if re.fullmatch(r"[A-Za-z_]\w*",bare) else None
-                variants=[]
-                if assignment and "include_str!" in assignment:
-                    for included in re.finditer(r'include_str!\(\s*"([^"]+\.wgsl)"\s*\)',assignment):
-                        variant=_resolve(included.group(0),caller_path,caller_text,position,constants,set())
-                        if variant is not None: variants.append(variant)
+                variants = (
+                    _include_variants(assignment, caller_path, caller_text, position, constants)
+                    if assignment and "include_str!" in assignment else []
+                )
                 if variants:
                     for variant_index,variant in enumerate(variants):
                         assemblies[f"{wrapper_label}<-{use_label}#variant-{variant_index}"]=variant; wrapper_calls.add(f"{wrapper_label}<-{use_label}")

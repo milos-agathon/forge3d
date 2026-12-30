@@ -1,40 +1,8 @@
-// src/shaders/ssr/fallback_env.wgsl
 // Fill SSR misses with environment reflections and output final specular buffer.
 // final_ssr is Rgba16Float where:
 //   rgb = specular reflection (SSR where available, otherwise env-only),
 //   a   = >0 for SSR surface hits, 0.0 for pure environment misses. The composite
 //         pass uses alpha to avoid double-counting IBL when SSR falls back to env.
-
-struct SsrSettings {
-    max_steps: u32,
-    thickness: f32,
-    max_distance: f32,
-    intensity: f32,
-    inv_resolution: vec2<f32>,
-    _pad: vec2<f32>,
-}
-
-struct CameraParams {
-    view_matrix: mat4x4<f32>,
-    inv_view_matrix: mat4x4<f32>,
-    proj_matrix: mat4x4<f32>,
-    inv_proj_matrix: mat4x4<f32>,
-    // P1.1: Previous frame view-projection for motion vectors
-    prev_view_proj_matrix: mat4x4<f32>,
-    camera_pos: vec3<f32>,
-    frame_index: u32,
-    // P1.2: Sub-pixel jitter offset for TAA (pixel units, [-0.5, 0.5])
-    jitter_offset: vec2<f32>,
-    _pad_jitter: vec2<f32>,
-}
-
-struct SsrCounters {
-    rays: atomic<u32>,
-    hits: atomic<u32>,
-    total_steps: atomic<u32>,
-    misses: atomic<u32>,
-    miss_ibl_samples: atomic<u32>,
-}
 
 @group(0) @binding(0) var ssr_spec: texture_2d<f32>;
 @group(0) @binding(1) var hit_texture: texture_2d<f32>;
@@ -46,18 +14,6 @@ struct SsrCounters {
 @group(0) @binding(7) var<uniform> settings: SsrSettings;
 @group(0) @binding(8) var<uniform> camera: CameraParams;
 @group(0) @binding(9) var<storage, read_write> counters: SsrCounters;
-
-fn decode_normal(encoded: vec4<f32>) -> vec3<f32> {
-    return normalize(encoded.xyz * 2.0 - 1.0);
-}
-
-fn reconstruct_view_position(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
-    let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
-    let focal = vec2<f32>(camera.inv_proj_matrix[0][0], camera.inv_proj_matrix[1][1]);
-    let center = vec2<f32>(camera.inv_proj_matrix[2][0], camera.inv_proj_matrix[2][1]);
-    let view_xy = (ndc_xy - center) / focal;
-    return vec3<f32>(view_xy * linear_depth, -linear_depth);
-}
 
 fn to_world(dir_vs: vec3<f32>) -> vec3<f32> {
     return normalize((camera.inv_view_matrix * vec4<f32>(dir_vs, 0.0)).xyz);

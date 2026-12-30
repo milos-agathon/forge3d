@@ -1,6 +1,3 @@
-// src/import/building_materials.rs
-// P4.2: Building material presets for PBR rendering
-//
 // Maps OSM building material tags to physically-based rendering parameters.
 // Provides realistic defaults for common building materials.
 
@@ -161,7 +158,6 @@ pub const MATERIAL_ROOF_SLATE: BuildingMaterial =
 /// assert_eq!(mat.albedo, MATERIAL_BRICK.albedo);
 /// ```
 pub fn material_from_tags(tags: &HashMap<String, String>) -> BuildingMaterial {
-    // Priority 1: Explicit material tags
     apply_if! {
         let Some(mat_str) = tags
             .get("building:material")
@@ -169,13 +165,11 @@ pub fn material_from_tags(tags: &HashMap<String, String>) -> BuildingMaterial {
             .or_else(|| tags.get("material")) => return material_from_name(mat_str),
     }
 
-    // Priority 2: Color-based override
     if let Some(color) = tags
         .get("building:colour")
         .or_else(|| tags.get("building:color"))
     {
         if let Some(rgb) = parse_css_color(color) {
-            // Return default material with custom color
             return BuildingMaterial {
                 albedo: rgb,
                 ..BuildingMaterial::default()
@@ -183,7 +177,6 @@ pub fn material_from_tags(tags: &HashMap<String, String>) -> BuildingMaterial {
         }
     }
 
-    // Priority 3: Infer from building type
     if let Some(building_type) = tags.get("building") {
         return match building_type.to_lowercase().as_str() {
             // Glass facades common in commercial
@@ -251,17 +244,14 @@ pub fn roof_material_from_tags(tags: &HashMap<String, String>) -> BuildingMateri
             .or_else(|| tags.get("building:roof:material")) => return material_from_name(mat_str),
     }
 
-    // Infer from roof color
     if let Some(color) = tags.get("roof:colour").or_else(|| tags.get("roof:color")) {
         apply_if!(let Some(rgb) = parse_css_color(color) =>
             return BuildingMaterial {
                 albedo: rgb,
-                roughness: 0.6,
                 ..BuildingMaterial::default()
             });
     }
 
-    // Default based on building type
     apply_if!(let Some(building_type) = tags.get("building") =>
         return match building_type.to_lowercase().as_str() {
             "house" | "detached" | "residential" => MATERIAL_ROOF_TILES,
@@ -282,7 +272,6 @@ pub fn roof_material_from_tags(tags: &HashMap<String, String>) -> BuildingMateri
 pub fn parse_css_color(color: &str) -> Option<[f32; 3]> {
     let c = color.trim().to_lowercase();
 
-    // Named colors
     match c.as_str() {
         "white" => return Some([1.0, 1.0, 1.0]),
         "black" => return Some([0.0, 0.0, 0.0]),
@@ -300,7 +289,6 @@ pub fn parse_css_color(color: &str) -> Option<[f32; 3]> {
         _ => {}
     }
 
-    // Hex colors
     if c.starts_with('#') {
         let hex = &c[1..];
         return parse_hex_rgb(hex);

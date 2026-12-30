@@ -99,7 +99,6 @@ class ScaleBar:
             endpoints = ((float(bbox.west), float(bbox.center_lat)), (float(bbox.east), float(bbox.center_lat)))
             if str(getattr(bbox, "crs", "EPSG:4326")).upper() not in {"EPSG:4326", "WGS84", "WGS 84"}:
                 try:
-                    import numpy as np
 
                     from .crs import transform_coords
 

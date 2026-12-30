@@ -1,4 +1,3 @@
-# python/forge3d/inverse.py
 """DIFFERENTIA: differentiable inverse path tracing.
 
 Recovers terrain material albedo, sun direction/intensity, and atmospheric

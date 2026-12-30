@@ -706,7 +706,6 @@ def test_browser_job_executes_real_webgpu_leg():
     assert re.search(r"^\s+browser:\s*$", workflow, re.MULTILINE)
     assert "scripts/run_browser_probe.py" in workflow
     assert "determinism-hash-browser" in workflow
-    assert "--require browser" in workflow
     browser = workflow.split("  browser:\n", 1)[1].split("\n  wasm-policy:\n", 1)[0]
     assert "set -o pipefail" in browser
     assert "status=$?" in browser

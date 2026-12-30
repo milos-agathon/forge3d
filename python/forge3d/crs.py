@@ -1,4 +1,3 @@
-# python/forge3d/crs.py
 # CRS reprojection utilities on the built-in pure-Rust MENSURA engine
 # RELEVANT FILES: src/gis/crs.rs, src/geo/projections/mod.rs, python/forge3d/render.py
 

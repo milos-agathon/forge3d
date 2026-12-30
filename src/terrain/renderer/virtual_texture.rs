@@ -1804,8 +1804,13 @@ impl TerrainMaterialVTRuntime {
             self.stats.upload_budget_bytes = params.vt_upload_budget_bytes;
             return (requests, HashSet::new());
         }
-        let desired_mip = self.target_mip_level(params, render_width, render_height);
-        let (uv_min, uv_max) = self.visible_uv_rect(params);
+        let visible_rect = |target| crate::terrain::camera_mode::visible_uv_rect(
+            &params.camera_mode, target, params.terrain_span, params.cam_radius, params.fov_y_deg, params.size_px,
+        );
+        let (uv_min, uv_max) = visible_rect(params.cam_target);
+        let desired_mip = crate::terrain::camera_mode::target_mip_level(
+            (uv_min, uv_max), self.virtual_size, (render_width, render_height), self.max_mip_levels,
+        );
         let current_target = [params.cam_target[0], params.cam_target[1]];
         let velocity = self
             .last_camera_target
@@ -1814,11 +1819,6 @@ impl TerrainMaterialVTRuntime {
             })
             .unwrap_or([0.0, 0.0]);
         self.last_camera_target = Some(current_target);
-        let prediction_scale = params.prefetch_horizon_ms / (1000.0 / 60.0);
-        let mut predicted_params = params.clone();
-        predicted_params.cam_target[0] += velocity[0] * prediction_scale;
-        predicted_params.cam_target[1] += velocity[1] * prediction_scale;
-        let predicted_rect = self.visible_uv_rect(&predicted_params);
         let (pages_x, pages_y) = self.pages_at_mip(desired_mip);
         let start_x = ((uv_min[0] * pages_x as f32).floor() as i32).clamp(0, pages_x as i32 - 1);
         let start_y = ((uv_min[1] * pages_y as f32).floor() as i32).clamp(0, pages_y as i32 - 1);
@@ -1848,6 +1848,11 @@ impl TerrainMaterialVTRuntime {
         }
 
         if params.prefetch_horizon_ms > 0.0 && velocity != [0.0, 0.0] {
+            let prediction_scale = params.prefetch_horizon_ms / (1000.0 / 60.0);
+            let mut predicted_params = params.clone();
+            predicted_params.cam_target[0] += velocity[0] * prediction_scale;
+            predicted_params.cam_target[1] += velocity[1] * prediction_scale;
+            let predicted_rect = visible_rect(predicted_params.cam_target);
             let requests_before_prefetch = priorities.len();
             let predicted_pages =
                 self.predicted_lod_pages(&predicted_params, desired_mip, predicted_rect);
@@ -2397,7 +2402,6 @@ impl TerrainMaterialVTRuntime {
         if let Some(entry) = self.page_tables[layer_index].get_mut(page_index) {
             assign_fields!(entry; from atlas_slot => atlas_u, atlas_v);
             entry.is_resident = 1.0;
-            entry.mip_bias = 0.0;
             self.dirty_page_table_layers.insert(layer_index);
         }
     }
@@ -2581,52 +2585,6 @@ impl TerrainMaterialVTRuntime {
             key = key.parent();
             score = score.saturating_add(10_000_000);
         }
-    }
-
-    fn visible_uv_rect(
-        &self,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-    ) -> ([f32; 2], [f32; 2]) {
-        if super::core::is_mesh_camera_mode(&params.camera_mode) {
-            let aspect = params.size_px.0 as f32 / params.size_px.1.max(1) as f32;
-            let target = select_value!(super::core::is_north_up_camera_mode(&params.camera_mode) =>
-                super::core::north_up_to_world(params.cam_target); otherwise params.cam_target);
-            let center = [0, 1].map(|i| (target[i] / params.terrain_span.max(1e-3)) + 0.5);
-            let half_height =
-                params.cam_radius.max(1.0) * (params.fov_y_deg.to_radians() * 0.5).tan();
-            let half_width = half_height * aspect;
-            let span_u = ((half_width * 2.5) / params.terrain_span.max(1e-3)).clamp(0.05, 1.0);
-            let span_v = ((half_height * 2.5) / params.terrain_span.max(1e-3)).clamp(0.05, 1.0);
-            let min = [
-                (center[0] - span_u * 0.5).clamp(0.0, 1.0),
-                (center[1] - span_v * 0.5).clamp(0.0, 1.0),
-            ];
-            let max = [
-                (center[0] + span_u * 0.5).clamp(0.0, 1.0),
-                (center[1] + span_v * 0.5).clamp(0.0, 1.0),
-            ];
-            (min, max)
-        } else {
-            ([0.0, 0.0], [1.0, 1.0])
-        }
-    }
-
-    fn target_mip_level(
-        &self,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-        render_width: u32,
-        render_height: u32,
-    ) -> u32 {
-        let (uv_min, uv_max) = self.visible_uv_rect(params);
-        let uv_span_x = (uv_max[0] - uv_min[0]).max(1.0 / render_width.max(1) as f32);
-        let uv_span_y = (uv_max[1] - uv_min[1]).max(1.0 / render_height.max(1) as f32);
-        let texels_per_pixel_x =
-            self.virtual_size.0 as f32 * uv_span_x / render_width.max(1) as f32;
-        let texels_per_pixel_y =
-            self.virtual_size.1 as f32 * uv_span_y / render_height.max(1) as f32;
-        let texels_per_pixel = texels_per_pixel_x.max(texels_per_pixel_y).max(1.0);
-        let desired = texels_per_pixel.log2().floor().max(0.0) as u32;
-        desired.min(self.max_mip_levels.saturating_sub(1))
     }
 
     fn pages_at_mip(&self, mip_level: u32) -> (u32, u32) {
@@ -2905,16 +2863,6 @@ impl TerrainScene {
     }
 }
 
-#[cfg(not(feature = "extension-module"))]
-pub(super) struct TerrainMaterialVT;
-
-#[cfg(not(feature = "extension-module"))]
-impl TerrainMaterialVT {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 #[cfg(all(test, feature = "extension-module"))]
 mod bounded_feedback_tests {
     use super::*;
@@ -2989,10 +2937,6 @@ mod bounded_feedback_tests {
         assert_eq!(std::mem::size_of::<TerrainVtFamilyInfoGpu>(), 32);
         assert_eq!(std::mem::align_of::<TerrainVtFamilyInfoGpu>(), 16);
         assert_eq!(VT_UNIFORM_BUFFER_BYTES, 160);
-        assert_eq!(
-            VT_UNIFORM_BUFFER_BYTES as usize,
-            std::mem::size_of::<TerrainVTUniformsGpu>()
-        );
     }
 
     #[test]

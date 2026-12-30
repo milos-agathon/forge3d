@@ -1208,7 +1208,6 @@ def _emit_or_verify_certificate(spec: RecipeGolden) -> None:
 def test_recipe_golden_manifest_catalog_has_required_coverage() -> None:
     families = {spec.family for spec in RECIPE_GOLDENS}
     assert len(RECIPE_GOLDENS) >= 8
-    assert len(families) >= 5
     assert {"terrain_raster", "labels_vectors", "offline_accumulation", "buildings", "map_furniture"} <= families
 
 
@@ -1331,7 +1330,6 @@ def test_depth_recipe_fixtures_have_authoritative_visibility(tmp_path: Path, sce
 
 def _render_recipe_golden_pixels(tmp_path: Path, spec: RecipeGolden) -> None:
     if not terrain_rendering_available():
-        import pytest
 
         pytest.skip("Recipe goldens require a terrain-capable hardware-backed forge3d runtime")
 

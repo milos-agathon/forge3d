@@ -25,7 +25,6 @@ impl GpuBvhBuilder {
         let aabb_buffer = StorageBufferUsage::NO_COPY
             .initialize(&self.device, "Updated Primitive AABBs", aabb_data)?;
 
-        // Execute refit passes; GPU kernels are pending.
         self.execute_refit(
             &aabb_buffer,
             &gpu_data.nodes_buffer,
@@ -66,7 +65,6 @@ impl GpuBvhBuilder {
             .allocate(&self.device, "bvh-refit-node-flags", (node_count * 4) as u64)?;
 
         let bg0 = self.bind_buffers("bvh-refit-bg0", &bgl0, [(0, &ubuf)]);
-        // refit_iterative ignores sorted_indices; bind a small buffer to satisfy the layout.
         let bg1 = self.bind_buffers(
             "bvh-refit-bg1",
             &bgl1,

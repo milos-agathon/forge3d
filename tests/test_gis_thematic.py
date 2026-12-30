@@ -155,7 +155,6 @@ def test_classify_explicit_bins_boundary_semantics_and_counts():
     assert left_closed["method"] == "explicit_bins"
     assert left_closed["array"].dtype == np.uint16
     assert [row["count"] for row in left_closed["class_table"]] == [0, 1, 1, 2]
-    assert sum(row["count"] for row in left_closed["class_table"]) == source.size
 
 
 def test_classify_accepts_numpy_bins_array():

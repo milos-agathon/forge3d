@@ -1,4 +1,3 @@
-# tests/test_bundle_cli.py
 """CLI smoke tests for --save-bundle and --load-bundle flags."""
 
 from __future__ import annotations

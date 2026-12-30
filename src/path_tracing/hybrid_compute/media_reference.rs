@@ -130,7 +130,7 @@ impl TerrainTraceReferenceScene {
         ));
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
-        let metal_backend = gpu.adapter.get_info().backend == wgpu::Backend::Metal;
+        let backend = gpu.adapter.get_info().backend;
         let terrain_scene = TerrainPtScene::new(
             &device,
             &queue,
@@ -180,10 +180,12 @@ impl TerrainTraceReferenceScene {
 
         let source = format!("{}\n{QUERY_SHADER}", crate::shader_sources::hybrid_kernel());
         let shader = device.registered_shader(TERRAIN_TRACE_SHADER_LABEL, &source);
+        use crate::core::gpu_types::layout::compute::storage;
+        let layout = super::layouts::terrain_trace_layout(&device, backend, [storage(8, true), storage(9, false)]);
         let pipeline = crate::core::shader_registry::try_create_compute_pipeline_for_entry(
             &device,
             "nephele-terrain-trace-adapter",
-            None,
+            layout.as_ref(),
             &shader,
             "main_nephele_terrain_trace_adapter",
         )
@@ -202,7 +204,7 @@ impl TerrainTraceReferenceScene {
         // slots in reverse for the assembled adapter entry. Keep the canonical
         // WGSL bindings on other backends and compensate only for that measured
         // backend behavior here.
-        let (height_binding, minmax_binding) = select_value!(metal_backend =>
+        let (height_binding, minmax_binding) = select_value!(backend == wgpu::Backend::Metal =>
             (&minmax_view, &height_view); otherwise (&height_view, &minmax_view));
         let terrain_group = binding::group!(
             device, "nephele-terrain-trace-terrain", &pipeline.get_bind_group_layout(2);
@@ -879,7 +881,6 @@ mod tests {
                 end: 5.0
             }
         );
-        assert!(interval.end < TERRAIN_QUERY_REACH);
     }
 
     #[test]

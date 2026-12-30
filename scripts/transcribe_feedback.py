@@ -4,6 +4,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -101,26 +102,29 @@ def ensure_ffmpeg(ffmpeg: str) -> str:
 
 def download_file(url: str, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = destination.with_suffix(destination.suffix + ".part")
-    with urllib.request.urlopen(url) as response, temp_path.open("wb") as handle:
-        total = response.headers.get("Content-Length")
-        total_bytes = int(total) if total else None
-        downloaded = 0
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            handle.write(chunk)
-            downloaded += len(chunk)
-            if total_bytes:
-                percent = downloaded / total_bytes * 100
-                print(
-                    f"\rDownloading model: {percent:5.1f}% "
-                    f"({downloaded / 1024 / 1024:.1f} / {total_bytes / 1024 / 1024:.1f} MB)",
-                    end="",
-                    flush=True,
-                )
-    temp_path.replace(destination)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        temp_path = Path(tmp) / destination.name
+        with urllib.request.urlopen(url) as response, temp_path.open("wb") as handle:
+            total = response.headers.get("Content-Length")
+            total_bytes = int(total) if total else None
+            downloaded = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                downloaded += len(chunk)
+                if total_bytes:
+                    percent = downloaded / total_bytes * 100
+                    print(
+                        f"\rDownloading model: {percent:5.1f}% "
+                        f"({downloaded / 1024 / 1024:.1f} / {total_bytes / 1024 / 1024:.1f} MB)",
+                        end="",
+                        flush=True,
+                    )
+        if total_bytes and downloaded != total_bytes:
+            raise OSError(f"Incomplete model download ({downloaded} of {total_bytes} bytes)")
+        temp_path.replace(destination)
     if total_bytes:
         print()
 
@@ -192,9 +196,8 @@ def run_transcription(
     filter_spec: str,
     ffmpeg_cwd: Path,
 ) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
-        output_path.unlink()
+        raise FileExistsError(output_path)
 
     command = [
         ffmpeg_bin,
@@ -225,26 +228,23 @@ def main() -> None:
 
     if not audio_path.is_file():
         raise SystemExit(f"Audio file does not exist: {audio_path}")
+    if output_path.exists() and output_path.samefile(audio_path):
+        raise SystemExit("Transcript output must differ from the input audio")
     if args.queue_seconds <= 0:
         raise SystemExit("--queue-seconds must be greater than 0")
 
     ffmpeg_bin = ensure_ffmpeg(args.ffmpeg)
     model_path = ensure_model(args.model_size, args.model_path)
-    filter_spec = build_whisper_filter(
-        model_path=model_path,
-        language=args.language,
-        queue_seconds=args.queue_seconds,
-        output_path=output_path,
-        use_gpu=args.use_gpu,
-        ffmpeg_cwd=REPO_ROOT,
-    )
-    run_transcription(
-        ffmpeg_bin=ffmpeg_bin,
-        audio_path=audio_path,
-        output_path=output_path,
-        filter_spec=filter_spec,
-        ffmpeg_cwd=REPO_ROOT,
-    )
+    if output_path.exists() and output_path.samefile(model_path):
+        raise SystemExit("Transcript output must differ from the model")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        staged = Path(tmp) / "transcript.txt"
+        filter_spec = build_whisper_filter(
+            model_path, args.language, args.queue_seconds, staged, args.use_gpu, REPO_ROOT
+        )
+        run_transcription(ffmpeg_bin, audio_path, staged, filter_spec, REPO_ROOT)
+        staged.replace(output_path)
     print(f"Transcript written to {output_path}")
 
 

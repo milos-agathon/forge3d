@@ -202,12 +202,6 @@ impl TerrainScene {
             bytemuck::cast_slice(&reflection_probe_fallback_zeroes),
             8, crate::core::texture_layout::extent_3d(1, 1, 6),
         );
-        let reflection_probe_fallback_view =
-            reflection_probe_fallback_texture.create_view(&crate::core::gpu_types::descriptor::single_mip_array_view(
-                "terrain.reflection_probes.fallback_view",
-                wgpu::TextureFormat::Rgba16Float,
-                6,
-            ));
         let reflection_probe_view =
             reflection_probe_fallback_texture.create_view(&crate::core::gpu_types::descriptor::single_mip_array_view(
                 "terrain.reflection_probes.active_view",
@@ -487,7 +481,6 @@ impl TerrainScene {
             reflection_probe_grid_uniform_buffer,
             reflection_probe_sampler,
             reflection_probe_fallback_texture,
-            _reflection_probe_fallback_view: reflection_probe_fallback_view,
             reflection_probe_texture: None,
             reflection_probe_view,
             reflection_probe_grid_uniform_alloc_bytes,
@@ -520,7 +513,6 @@ impl TerrainScene {
             orbis_earth_textured: false,
             #[cfg(feature = "enable-globe")]
             orbis_globe_background_pipeline: Mutex::new(None),
-            _dof_renderer: Mutex::new(None),
             offline_state: Mutex::new(None),
             #[cfg(feature = "enable-gpu-instancing")]
             scatter_renderer,

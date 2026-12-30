@@ -27,7 +27,6 @@ pub struct TbnData {
 
 impl TbnData {
     pub fn new(tangent: Vec3, bitangent: Vec3, normal: Vec3) -> Self {
-        // Calculate handedness using cross product
         let cross = tangent.cross(bitangent);
         let handedness = if cross.dot(normal) >= 0.0 { 1.0 } else { -1.0 };
 
@@ -79,15 +78,12 @@ impl Triangle {
 
     /// Calculate face tangent and bitangent using the MikkTSpace method
     fn calculate_face_tangent(&self) -> (Vec3, Vec3) {
-        // Edge vectors
         let edge1 = self.positions[1] - self.positions[0];
         let edge2 = self.positions[2] - self.positions[0];
 
-        // UV deltas
         let delta_uv1 = self.uvs[1] - self.uvs[0];
         let delta_uv2 = self.uvs[2] - self.uvs[0];
 
-        // Calculate determinant
         let det = delta_uv1.x * delta_uv2.y - delta_uv1.y * delta_uv2.x;
 
         if det.abs() < 1e-6 {
@@ -116,7 +112,6 @@ pub fn generate_tbn(vertices: &[TbnVertex], indices: &[u32]) -> Vec<TbnData> {
     let mut vertex_bitangents = vec![Vec3::ZERO; vertex_count];
     let mut vertex_counts = vec![0u32; vertex_count];
 
-    // Process each triangle
     for triangle_indices in indices.chunks_exact(3) {
         let tri_indices = [
             triangle_indices[0],
@@ -132,7 +127,6 @@ pub fn generate_tbn(vertices: &[TbnVertex], indices: &[u32]) -> Vec<TbnData> {
         let edge2 = triangle.positions[2] - triangle.positions[0];
         let area = edge1.cross(edge2).length() * 0.5;
 
-        // Accumulate weighted tangents and bitangents
         for &vertex_idx in &tri_indices {
             let idx = vertex_idx as usize;
             vertex_tangents[idx] += face_tangent * area;
@@ -141,7 +135,6 @@ pub fn generate_tbn(vertices: &[TbnVertex], indices: &[u32]) -> Vec<TbnData> {
         }
     }
 
-    // Generate final TBN data for each vertex
     let mut result = Vec::with_capacity(vertex_count);
 
     for (i, vertex) in vertices.iter().enumerate() {
@@ -171,7 +164,6 @@ pub fn generate_tbn(vertices: &[TbnVertex], indices: &[u32]) -> Vec<TbnData> {
             orthogonal_tangent
         };
 
-        // Calculate bitangent
         let bitangent = normal.cross(final_tangent);
 
         result.push(TbnData::new(final_tangent, bitangent, normal));
@@ -185,7 +177,6 @@ pub fn generate_plane_tbn(width: u32, height: u32) -> (Vec<TbnVertex>, Vec<u32>,
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    // Generate grid vertices
     for (y, x) in crate::util::grid_indices(0..height, 0..width) {
         let u = x as f32 / (width - 1) as f32;
         let v = y as f32 / (height - 1) as f32;
@@ -197,7 +188,6 @@ pub fn generate_plane_tbn(width: u32, height: u32) -> (Vec<TbnVertex>, Vec<u32>,
         });
     }
 
-    // Generate indices for triangles
     for y in 0..(height - 1) {
         for x in 0..(width - 1) {
             let base = y * width + x;
@@ -247,10 +237,6 @@ pub fn generate_cube_tbn() -> (Vec<TbnVertex>, Vec<u32>, Vec<TbnData>) {
     (vertices, indices, tbn_data)
 }
 
-// ---------------------------------------------------------------------------
-// PyO3 wrappers (P0.4) – exposed when building the Python extension
-// ---------------------------------------------------------------------------
-
 /// Convert TBN generation results to a Python dict matching mesh.py expectations.
 ///
 /// Returns `{"vertices": [...], "indices": [...], "tbn_data": [...]}`.
@@ -263,7 +249,6 @@ fn tbn_result_to_py_dict(
 ) -> PyResult<PyObject> {
     let dict = PyDict::new_bound(py);
 
-    // vertices: list of dicts with position, normal, uv
     let py_verts: Vec<PyObject> =
         crate::util::map_collect::<_, _, PyResult<Vec<_>>>(vertices.iter(), |v| {
             let d = PyDict::new_bound(py);
@@ -280,11 +265,9 @@ fn tbn_result_to_py_dict(
         })?;
     dict.set_item("vertices", py_verts)?;
 
-    // indices: list of ints
     let py_indices: Vec<u32> = indices.to_vec();
     dict.set_item("indices", py_indices)?;
 
-    // tbn_data: list of dicts with tangent, bitangent, normal, handedness
     let py_tbn: Vec<PyObject> =
         crate::util::map_collect::<_, _, PyResult<Vec<_>>>(tbn_data.iter(), |t| {
             let d = PyDict::new_bound(py);
@@ -332,12 +315,10 @@ mod tests {
     fn test_plane_tbn_generation() {
         let (vertices, indices, tbn_data) = generate_plane_tbn(3, 3);
 
-        // Verify we have expected counts
         assert_eq!(vertices.len(), 9);
         assert_eq!(indices.len(), 24); // 4 quads * 2 triangles * 3 vertices
         assert_eq!(tbn_data.len(), 9);
 
-        // Verify TBN validity
         for tbn in &tbn_data {
             assert!(tbn.is_valid(), "TBN data should be valid: {:?}", tbn);
         }
@@ -355,12 +336,10 @@ mod tests {
     fn test_cube_tbn_generation() {
         let (vertices, indices, tbn_data) = generate_cube_tbn();
 
-        // Verify we have expected counts
         assert_eq!(vertices.len(), 24); // 6 faces * 4 vertices
         assert_eq!(indices.len(), 36); // 6 faces * 2 triangles * 3 vertices
         assert_eq!(tbn_data.len(), 24);
 
-        // Verify TBN validity
         for tbn in &tbn_data {
             assert!(tbn.is_valid(), "TBN data should be valid: {:?}", tbn);
             for vector in [tbn.tangent, tbn.bitangent, tbn.normal] {

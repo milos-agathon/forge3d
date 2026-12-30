@@ -1,4 +1,3 @@
-# tests/test_render_certificate.py
 # CENSOR Task 11: end-to-end RenderCertificate coverage over a real native
 # render. Exercises the live-pass ledger, the merged degradation list, the
 # Ed25519 seal, and the determinism guarantee of the signed payload.

@@ -1,4 +1,3 @@
-// src/path_tracing/inverse/params.rs
 // DIFFERENTIA: parameter block for the differentiable inverse path tracer.
 // `InverseParams` is the host-side scalar optimization state (the per-texel
 // albedo lives on the GPU texture inside the shared `TerrainPtScene`; sun

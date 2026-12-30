@@ -1,6 +1,4 @@
-// src/viewer/terrain/mod.rs
 // Terrain viewer module - standalone terrain rendering without PyO3 dependencies
-// Split from viewer_terrain.rs as part of the viewer refactoring
 
 pub mod denoise;
 mod dof;

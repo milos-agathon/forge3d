@@ -1,7 +1,3 @@
-// src/viewer/viewer_enums.rs
-// Enum types for the interactive viewer
-// RELEVANT FILES: src/viewer/mod.rs
-
 mod commands;
 mod config;
 mod modes;

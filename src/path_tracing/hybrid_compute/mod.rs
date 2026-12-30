@@ -1,4 +1,3 @@
-// src/path_tracing/hybrid_compute.rs
 // Hybrid path tracer combining SDF raymarching with mesh BVH traversal
 // Extends the existing path tracing compute pipeline with hybrid scene support
 

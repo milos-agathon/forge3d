@@ -155,7 +155,6 @@ def run(args: argparse.Namespace) -> dict:
     repeat = _render_once(args, artifact_dir, "repeat")
     _same_identity(first["adapter"], expected, "first render/probe")
     _same_identity(repeat["adapter"], expected, "repeat render/probe")
-    _same_identity(repeat["adapter"], first["adapter"], "repeat/first render")
     if first["sha256"] != repeat["sha256"]:
         raise AcceptanceError("required NVIDIA repeat hash differs from the first render")
 

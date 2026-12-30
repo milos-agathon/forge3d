@@ -67,10 +67,6 @@ def generate_cube_tbn() -> Tuple[List[Dict[str, Any]], List[int], List[Dict[str,
     ...     n = tbn['normal'] 
     ...     print(f"Vertex {i}: tangent={t}, normal={n}")
     
-    Raises
-    ------
-    RuntimeError
-        If TBN generation feature is not enabled
     """
     native_fn = get_native_symbol("mesh_generate_cube_tbn")
     if native_fn is not None:
@@ -135,8 +131,6 @@ def generate_plane_tbn(width: int, height: int) -> Tuple[List[Dict[str, Any]], L
     ------
     ValueError
         If width or height is less than 2
-    RuntimeError
-        If TBN generation feature is not enabled
     """
     native_fn = get_native_symbol("mesh_generate_plane_tbn")
     if native_fn is not None:
@@ -244,7 +238,6 @@ def validate_tbn_data(tbn_data: List[Dict[str, Any]], tolerance: float = 1e-3) -
     handedness_ok = True
     
     for i, tbn in _tbn_checks(tbn_data, tolerance):
-        # Extract vectors
         t = np.array(tbn['tangent'])
         b = np.array(tbn['bitangent'])
         n = np.array(tbn['normal'])
@@ -256,13 +249,11 @@ def validate_tbn_data(tbn_data: List[Dict[str, Any]], tolerance: float = 1e-3) -
                 errors.append(f"Vertex {i}: {name} length {length:.6f} not unit")
                 unit_length_ok = False
 
-        # Check orthogonality  
         dot_tn = abs(np.dot(t, n))
         if dot_tn > tolerance:
             errors.append(f"Vertex {i}: Tangent-normal dot product {dot_tn:.6f} > tolerance")
             orthogonal_ok = False
             
-        # Check handedness consistency
         cross = np.cross(t, b)
         computed_handedness = 1.0 if np.dot(cross, n) >= 0.0 else -1.0
         if abs(computed_handedness - h) > tolerance:
@@ -308,7 +299,6 @@ def compute_tbn_matrix(tbn: Dict[str, Any]) -> np.ndarray:
     return np.column_stack([t, b, n])
 
 
-# Feature availability check
 def has_tbn_support() -> bool:
     """Check if TBN generation features are available.
 
@@ -343,7 +333,6 @@ def make_mesh(vertices: np.ndarray, indices: np.ndarray) -> Dict[str, Any]:
         ValueError: If input arrays have wrong shape, dtype, or are not C-contiguous
         RuntimeError: If indices reference invalid vertices
     """
-    # Validate vertices
     if not isinstance(vertices, np.ndarray):
         raise ValueError("vertices must be a NumPy array")
 
@@ -364,11 +353,9 @@ def make_mesh(vertices: np.ndarray, indices: np.ndarray) -> Dict[str, Any]:
             "vertices must be C-contiguous; use np.ascontiguousarray(vertices) to fix."
         )
 
-    # Convert to float32 if needed
     if vertices.dtype != np.float32:
         vertices = vertices.astype(np.float32)
 
-    # Validate indices
     if not isinstance(indices, np.ndarray):
         raise ValueError("indices must be a NumPy array")
 
@@ -467,8 +454,6 @@ def _python_build_bvh(
         return low, high
 
     def find_split(first: int, count: int, aabb):
-        if count < 2:
-            return None
         extent = [aabb[1][axis] - aabb[0][axis] for axis in range(3)]
         if extent[0] > extent[1] and extent[0] > extent[2]:
             axis = 0
@@ -700,7 +685,6 @@ def upload_mesh(mesh: Dict[str, Any], bvh: Dict[str, Any]) -> MeshHandle:
     if not isinstance(bvh, dict) or 'triangle_count' not in bvh:
         raise ValueError("bvh must be a dictionary from build_bvh_cpu()")
 
-    # Validate mesh and BVH are compatible
     if mesh['triangle_count'] != bvh['triangle_count']:
         raise ValueError(
             f"Mesh and BVH triangle counts don't match: "
@@ -821,10 +805,8 @@ def validate_mesh_arrays(vertices: np.ndarray, indices: np.ndarray) -> None:
         ValueError: If arrays are invalid for mesh creation
     """
     try:
-        # This will perform all the validation
         make_mesh(vertices, indices)
     except (ValueError, RuntimeError) as e:
-        # Re-raise with more context
         raise ValueError(f"Mesh validation failed: {e}")
 
 

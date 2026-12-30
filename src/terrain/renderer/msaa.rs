@@ -13,9 +13,6 @@ pub(super) fn gather_supported_sample_counts(adapter: &Adapter, format: TextureF
     push_if_supported(TextureFormatFeatureFlags::MULTISAMPLE_X4, 4);
     push_if_supported(TextureFormatFeatureFlags::MULTISAMPLE_X8, 8);
     push_if_supported(TextureFormatFeatureFlags::MULTISAMPLE_X16, 16);
-    counts.sort_unstable();
-    counts.dedup();
-    apply_if!(!counts.contains(&1) => counts.insert(0, 1));
     counts
 }
 

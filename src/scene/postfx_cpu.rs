@@ -48,7 +48,6 @@ impl Scene {
         height: usize,
         settings: &crate::lighting::screen_space::SSRSettings,
     ) {
-        return_if!(width == 0 || height == 0);
         let base_mix = (settings.intensity / 8.0).clamp(0.0, 1.0) * 0.45;
         let roughness_fade = settings.roughness_fade.clamp(0.0, 1.0);
         let edge_fade = settings.edge_fade.clamp(0.0, 1.0);
@@ -99,7 +98,6 @@ impl Scene {
         height: usize,
         config: &crate::core::bloom::BloomConfig,
     ) {
-        return_if!(width == 0 || height == 0);
 
         let threshold = config.threshold.max(0.0);
         let softness = config.softness.clamp(0.0, 1.0);

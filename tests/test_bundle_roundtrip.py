@@ -1,4 +1,3 @@
-# tests/test_bundle_roundtrip.py
 """Tests for scene bundle (.forge3d) save/load roundtrip."""
 
 from __future__ import annotations
@@ -54,11 +53,9 @@ def test_manifest_roundtrip():
     ]
     manifest.preset = {"exposure": 1.5, "z_scale": 2.0}
 
-    # Serialize
     data = manifest.to_dict()
     json_str = json.dumps(data)
 
-    # Deserialize
     loaded_data = json.loads(json_str)
     loaded = BundleManifest.from_dict(loaded_data)
 
@@ -82,7 +79,6 @@ def test_save_load_bundle_minimal():
     with tempfile.TemporaryDirectory() as tmpdir:
         bundle_path = Path(tmpdir) / "test.forge3d"
 
-        # Save minimal bundle
         result_path = save_bundle(
             bundle_path,
             name="minimal_test",
@@ -93,7 +89,6 @@ def test_save_load_bundle_minimal():
         assert is_bundle(result_path)
         assert (result_path / "manifest.json").exists()
 
-        # Load bundle
         loaded = load_bundle(result_path)
 
         assert loaded.manifest.name == "minimal_test"

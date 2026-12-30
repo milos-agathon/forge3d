@@ -1,4 +1,3 @@
-// src/camera/anchor.rs
 // MENSURA: camera-relative anchoring — the f64→f32 cliff, moved on purpose.
 //
 // World coordinates stay f64 until the last possible instant. `Anchor` holds
@@ -8,7 +7,6 @@
 // anchor-relative object origin. Narrowing happens in exactly ONE place —
 // `Anchor::to_render_f32`, which accepts only a typed `Coord` — and that
 // single `as f32` site is grep-gated by tests/test_world_coord_f32_gate.py.
-// RELEVANT FILES: src/geo/units.rs, src/scene/py_api/base.rs, src/camera/mod.rs
 //
 //! An untyped `DVec3` cannot be narrowed: it must first be tagged as a
 //! position (`SceneCoord::scene`) or a displacement (`SceneOffset::scene`).

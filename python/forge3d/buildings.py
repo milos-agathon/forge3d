@@ -1,4 +1,3 @@
-# python/forge3d/buildings.py
 """
 P4: 3D Buildings Pipeline
 

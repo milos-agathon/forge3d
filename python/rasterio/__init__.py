@@ -1,5 +1,3 @@
-# python/rasterio/__init__.py
-# Minimal rasterio shim for environments where the real dependency is absent.
 # RELEVANT FILES:python/rasterio/transform.py,python/forge3d/cog.py,python/forge3d/io.py
 
 """Shim rasterio package.

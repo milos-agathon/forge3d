@@ -1,4 +1,3 @@
-// src/offscreen/forward.rs
 // General-purpose offscreen forward-raster path: depth-tested multi-draw
 // rendering into an HDR color target with tracked host-visible readback.
 // This is the shared offscreen mesh raster harness: consumers supply their

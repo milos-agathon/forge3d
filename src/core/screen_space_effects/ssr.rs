@@ -60,19 +60,19 @@ impl SsrRenderer {
             super::concordia_effect_pipeline(device, name, layout, &source, entry)
         };
         self.pipelines.trace_pipeline = build(
-            include_str!("../../shaders/ssr/trace.wgsl"),
+            SSR_TRACE_SRC,
             "concordia.ssr.trace",
             &self.layouts.trace_bind_group_layout,
             "cs_trace",
         )?;
         self.pipelines.shade_pipeline = build(
-            include_str!("../../shaders/ssr/shade.wgsl"),
+            SSR_SHADE_SRC,
             "concordia.ssr.shade",
             &self.layouts.shade_bind_group_layout,
             "cs_shade",
         )?;
         self.pipelines.fallback_pipeline = build(
-            include_str!("../../shaders/ssr/fallback_env.wgsl"),
+            SSR_FALLBACK_ENV_SRC,
             "concordia.ssr.fallback",
             &self.layouts.fallback_bind_group_layout,
             "cs_fallback",

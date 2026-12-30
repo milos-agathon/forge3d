@@ -106,7 +106,6 @@ fn parse_surface(
     vertices: &[[f64; 3]],
 ) -> CityJsonResult<()> {
     let rings = required_array(surface, "Surface is not an array")?;
-    return_if!(rings.is_empty() => Ok(()));
 
     let mut surface_rings = Vec::with_capacity(rings.len());
     for ring in rings {

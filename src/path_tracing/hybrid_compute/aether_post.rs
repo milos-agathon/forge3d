@@ -1,8 +1,8 @@
-use crate::core::{error::OrError as _, gpu_types::{DeviceSetup as _, layout as gpu_layout}};
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
 use super::*;
 use crate::core::atmosphere::{
-    tracked_lut_upload_bytes, AtmosphereLutHandle, AtmosphereLuts, LutUpload,
-    ACCUMULATED_SCATTERING_LUT_SEMANTICS, AETHER_RADIOMETRIC_SCALE_MAX,
+    tracked_lut_upload_bytes, AtmosphereLutHandle, LutUpload,
+    AETHER_RADIOMETRIC_SCALE_MAX,
 };
 use crate::core::gpu_types::layout::compute::uniform as uniform_entry;
 use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
@@ -58,13 +58,9 @@ impl AetherPostPass {
     ) -> Result<Self, RenderError> {
         use crate::core::gpu_types::binding;
         let config = lut_handle.config();
-        config
-            .validate()
-            .map_err(|error| RenderError::Render(format!("invalid AETHER PT settings: {error}")))?;
         let exposure = exposure.clamp(0.0, AETHER_RADIOMETRIC_SCALE_MAX);
         let sun_intensity = sun_intensity.clamp(0.0, AETHER_RADIOMETRIC_SCALE_MAX);
         let luts = lut_handle.luts();
-        validate_luts(luts)?;
 
         let [transmittance, scattering, aerial] = luts.gpu_uploads();
         let upload = |label, lut| upload_lut(device, queue, label, lut);
@@ -232,34 +228,13 @@ impl AetherPostPass {
     }
 }
 
-fn validate_luts(luts: &AtmosphereLuts) -> Result<(), RenderError> {
-    reject_if!(luts.metadata.storage_format != "rgba16float"
-        || luts.metadata.scattering_lut_semantics != ACCUMULATED_SCATTERING_LUT_SEMANTICS =>
-        RenderError::render("PROMETHEUS AETHER requires rgba16float accumulated-scattering LUTs"));
-    let [transmittance, _, scattering, aerial] = luts.metadata.dimensions.expected_lut_shapes()
-        .or_render_error("AETHER scattering depth overflow")?;
-    reject_if! {
-        luts.transmittance.dimensions != transmittance
-            || luts.multiple_scattering.dimensions != scattering
-            || luts.aerial_perspective.dimensions != aerial =>
-                RenderError::render("PROMETHEUS AETHER LUT dimensions do not match metadata"),
-    }
-    Ok(())
-}
-
 fn upload_lut(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &'static str,
     (data, dimension, view_dimension): LutUpload<'_>,
 ) -> Result<(TrackedTexture, wgpu::TextureView), RenderError> {
-    let [width, height, depth] = data.dimensions;
-    let expected = u64::from(width) * u64::from(height) * u64::from(depth) * 8;
     let bytes = tracked_lut_upload_bytes(data, "hybrid-pt-aether.lut-upload-staging")?;
-    reject_if! {
-        width == 0 || height == 0 || depth == 0 || bytes.as_slice().len() as u64 != expected =>
-            RenderError::Render(format!("{label} has an invalid RGBA16F payload")),
-    }
     bytes.upload(device, queue, label, data.dimensions, dimension, view_dimension)
 }
 

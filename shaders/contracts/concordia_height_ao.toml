@@ -10,4 +10,3 @@ name = "sample_height"
 proof_status = "proven"
 inputs = ["value:uv:0:1", "texture:height_tex:-65536:65536:2:height_tex.width:height_tex.height", "uniform:u_ao.params1:-65536:65536"]
 outputs = ["return:-3.4028235e38:3.4028235e38"]
-invariants = []

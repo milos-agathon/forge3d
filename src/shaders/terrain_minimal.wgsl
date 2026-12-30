@@ -20,56 +20,15 @@ struct TileUniforms {
   world_remap: vec4<f32>,
 };
 @group(3) @binding(0) var<uniform> tile : TileUniforms;
-// E1: Page table binding (read-only), and E1b per-draw uniforms
-struct PageTableEntry { lod: u32, x: u32, y: u32, _pad0: u32, sx: u32, sy: u32, slot: u32, _pad1: u32 };
-@group(3) @binding(1) var<storage, read> PageTable : array<PageTableEntry>;
-struct TileSlot { lod: u32, x: u32, y: u32, slot: u32 };
-struct MosaicParams { inv_tiles_x: f32, inv_tiles_y: f32, tiles_x: u32, tiles_y: u32 };
-@group(3) @binding(2) var<uniform> TileSlotU : TileSlot;
-@group(3) @binding(3) var<uniform> MParams : MosaicParams;
 
 struct VsIn { @location(0) pos_xy: vec2<f32>, @location(1) uv: vec2<f32> };
 struct VsOut { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) height: f32, @location(2) xz: vec2<f32> };
 struct FsOut { @location(0) color: vec4<f32>, @location(1) normal_depth: vec4<f32> };
 
-@group(1) @binding(2) var height_coverage : texture_2d<f32>;
-fn covered_height(uv: vec2<f32>) -> vec2<f32> {
-  let sample = textureSampleLevel(height_tex,height_samp,uv,0.0).rg;
-  var support = 1.0 - sample.g;
-  if ((MParams.tiles_y & 0x80000000u) != 0u) {
-    support = textureSampleLevel(height_coverage,height_samp,uv,0.0).r;
-  }
-  if (support >= 1.0) { return vec2<f32>(sample.r,1.0); }
-  return vec2<f32>(sample.r / max(0.5,support), support);
-}
-
-fn analytic_height(x: f32, z: f32) -> f32 { return sin(x * 1.3) * 0.25 + cos(z * 1.1) * 0.25; }
-
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-  let spacing      = max(globals.spacing_h_exag_pad.x, 1e-8);
   let exaggeration = globals.spacing_h_exag_pad.z;
-  // Compute uv_tile via slot and mosaic params
-  let inv = vec2<f32>(MParams.inv_tiles_x, MParams.inv_tiles_y);
-  let tiles_x = max(MParams.tiles_x, 1u);
-  let sx = f32(TileSlotU.slot % tiles_x);
-  let sy = f32(TileSlotU.slot / tiles_x);
-  let base = vec2<f32>(sx, sy) * inv;
-  let uv_tile = clamp(in.uv * inv + base, vec2<f32>(0.0), vec2<f32>(1.0));
-  let fine = covered_height(uv_tile);
-  var h_tex = fine.x;
-  let morph = clamp(globals._pad_tail.x, 0.0, 1.0);
-  let coarse_factor = max(globals._pad_tail.y, 1.0);
-  if (morph < 1.0) {
-    let tex_dims = vec2<f32>(textureDimensions(height_tex, 0));
-    let step = vec2<f32>(coarse_factor) / max(tex_dims, vec2<f32>(1.0));
-    let uv_q = (floor(uv_tile / step) + 0.5) * step;
-    let uv_qc = clamp(uv_q, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let coarse = covered_height(uv_qc);
-    if (coarse.y >= 0.5) {
-      h_tex = select(coarse.x, mix(coarse.x, h_tex, morph), fine.y >= 0.5);
-    }
-  }
+  let h_tex = morphed_height(tile_uv(in.uv), textureDimensions(height_tex, 0));
   let h_ana = analytic_height(in.pos_xy.x, in.pos_xy.y);
   var h = h_tex + h_ana;
   let skirt_depth = max(globals._pad_tail.z, 0.0);
@@ -92,12 +51,7 @@ fn vs_main(in: VsIn) -> VsOut {
 fn fs_main(in: VsOut) -> FsOut {
   let spacing = max(globals.spacing_h_exag_pad.x, 1e-8);
   let h_range = max(globals.spacing_h_exag_pad.y, 1e-8);
-  let inv = vec2<f32>(MParams.inv_tiles_x, MParams.inv_tiles_y);
-  let tiles_x = max(MParams.tiles_x, 1u);
-  let sx = f32(TileSlotU.slot % tiles_x);
-  let sy = f32(TileSlotU.slot / tiles_x);
-  let base = vec2<f32>(sx, sy) * inv;
-  let uv_tile = clamp(in.uv * inv + base, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_tile = tile_uv(in.uv);
   let tex_dims = vec2<f32>(textureDimensions(height_tex, 0));
   let texel = vec2<f32>(1.0) / tex_dims;
   let center = covered_height(uv_tile);
@@ -106,23 +60,7 @@ fn fs_main(in: VsOut) -> FsOut {
   let h_right = covered_height(clamp(uv_tile + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).x;
   let h_down = covered_height(clamp(uv_tile + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).x;
   let h_up = covered_height(clamp(uv_tile + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).x;
-  let left = covered_height(clamp(uv_tile-vec2<f32>(texel.x,0.0),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  let right = covered_height(clamp(uv_tile+vec2<f32>(texel.x,0.0),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  let down = covered_height(clamp(uv_tile-vec2<f32>(0.0,texel.y),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  let up = covered_height(clamp(uv_tile+vec2<f32>(0.0,texel.y),vec2<f32>(0.0),vec2<f32>(1.0))).y;
-  var dx = h_right - h_left;
-  var dz = h_up - h_down;
-  if (left < 0.5 || right < 0.5) {
-    dx = select(0.0, 2.0*(h_right-center.x), right >= 0.5) + select(0.0,2.0*(center.x-h_left),left >= 0.5);
-  }
-  if (down < 0.5 || up < 0.5) {
-    dz = select(0.0, 2.0*(h_up-center.x), up >= 0.5) + select(0.0,2.0*(center.x-h_down),down >= 0.5);
-  }
-  let spacing_step_x = max(spacing * texel.x, 1e-5);
-  let spacing_step_z = max(spacing * texel.y, 1e-5);
-  let grad_x = (dx * globals.spacing_h_exag_pad.z) / (2.0 * spacing_step_x);
-  let grad_z = (dz * globals.spacing_h_exag_pad.z) / (2.0 * spacing_step_z);
-  let normal_ws = normalize(vec3<f32>(-grad_x, 1.0, -grad_z));
+  let normal_ws = height_normal(uv_tile, texel, center, spacing, h_left, h_right, h_down, h_up);
   let palette_index = globals.spacing_h_exag_pad.w;
   let v_coord = (palette_index + 0.5) / vec2<f32>(textureDimensions(lut_tex, 0)).y;
   let lut_color = textureSampleLevel(lut_tex, lut_samp, vec2<f32>(clamp(0.5 + in.height / (2.0 * h_range), 0.0, 1.0), v_coord), 0.0);
@@ -133,10 +71,5 @@ fn fs_main(in: VsOut) -> FsOut {
   var out: FsOut;
   out.color = vec4<f32>(pow(lit / (1.0 + lit), vec3<f32>(1.0/2.2)), 1.0);
   out.normal_depth = vec4<f32>(normal_ws * 0.5 + vec3<f32>(0.5), linear_depth);
-  // E1: no-op read from PageTable to keep binding live
-  if (arrayLength(&PageTable) > 0u) {
-    let _pt_dbg = f32(PageTable[0u].slot) * 0.0;
-    out.color = out.color + vec4<f32>(0.0) * _pt_dbg;
-  }
   return out;
 }

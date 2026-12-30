@@ -102,7 +102,6 @@ def sample() -> dict[str, int]:
 
 class _Trace:
     def __init__(self, path: Path):
-        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = path.open("a", encoding="utf-8")
 

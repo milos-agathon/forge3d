@@ -30,9 +30,6 @@ pub(crate) fn configure_csm(
     Ok(())
 }
 
-// -------------------------
-// C1: Engine info (context)
-// -------------------------
 #[pyfunction]
 pub(crate) fn set_csm_enabled(enabled: bool) -> PyResult<()> {
     let mut state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");

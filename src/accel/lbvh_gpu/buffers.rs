@@ -13,7 +13,6 @@ pub(super) struct GpuBuffers {
     pub(super) sort_temp_values: TrackedBuffer,
     pub(super) sort_histogram: TrackedBuffer,
     pub(super) sort_prefix_sums: TrackedBuffer,
-    pub(super) _node_flags_buffer: TrackedBuffer,
 }
 
 impl GpuBvhBuilder {
@@ -84,8 +83,6 @@ impl GpuBvhBuilder {
             sort_prefix_sums: StorageBufferUsage::NO_COPY
                 .allocate(&self.device, "Sort Prefix Sums", 1024)?,
 
-            _node_flags_buffer: StorageBufferUsage::NO_COPY
-                .allocate(&self.device, "Node Flags", (node_count * 4) as u64)?,
         };
 
         Ok(buffers)

@@ -17,7 +17,6 @@ pub fn enforce_memory_budget(config: &mut ShadowManagerConfig) -> RenderResult<(
         )?;
 
         if usage <= config.max_memory_bytes {
-            // Log final allocation summary
             if config.csm.shadow_map_size != initial_resolution {
                 log::info!(
                     "Shadow atlas: downscaled from {}px to {}px to fit {:.1} MiB budget (using {:.2} MiB, technique: {:?}, cascades: {})",
@@ -51,7 +50,6 @@ pub fn enforce_memory_budget(config: &mut ShadowManagerConfig) -> RenderResult<(
             config.csm.cascade_count
         )));
 
-        // Single downscaling step
         log::debug!(
             "Shadow budget exceeded ({:.2} MiB > {:.1} MiB); downscaling {}px -> {}px",
             usage as f64 / (1024.0 * 1024.0),

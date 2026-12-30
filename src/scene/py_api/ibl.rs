@@ -14,7 +14,6 @@ impl OptionalSceneRenderer for crate::core::ibl::IBLRenderer {
 
 scene_effect_methods! {
     ibl_renderer;
-    // B15: Image-Based Lighting (IBL) Polish API
     #[pyo3(text_signature = "($self, quality='medium')")]
     pub fn enable_ibl(&mut self, quality: Option<&str>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
@@ -79,17 +78,14 @@ scene_effect_methods! {
         let renderer = require_renderer(self.ibl_renderer.as_mut())?;
         let g = self.gpu_generation.checked_lease()?;
 
-        // Regenerate irradiance map
         renderer
             .generate_irradiance_map(&g.device, &g.queue)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
 
-        // Regenerate specular map
         renderer
             .generate_specular_map(&g.device, &g.queue)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
 
-        // Regenerate BRDF LUT
         renderer
             .generate_brdf_lut(&g.device, &g.queue)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
@@ -159,11 +155,9 @@ scene_effect_methods! {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(IBL_DISABLED));
         }
 
-        // Test material properties for IBL rendering
         let metallic = metallic.clamp(0.0, 1.0);
         let _roughness = roughness.clamp(0.0, 1.0);
 
-        // Calculate F0 for the material
         let dielectric_f0 = 0.04;
         let f0_r = r * metallic + dielectric_f0 * (1.0 - metallic);
         let f0_g = g * metallic + dielectric_f0 * (1.0 - metallic);

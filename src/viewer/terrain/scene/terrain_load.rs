@@ -736,7 +736,6 @@ mod tests {
         assert_eq!(footprint.world_span_xz, glam::DVec2::new(600.0, 200.0));
         assert!(!footprint.fallback);
         assert_eq!(footprint.metres_per_degree, None);
-        assert_eq!(info.crs_wkt, None);
     }
 
     #[test]

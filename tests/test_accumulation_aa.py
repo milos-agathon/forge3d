@@ -1,4 +1,3 @@
-# tests/test_accumulation_aa.py
 # M1: Test suite for Accumulation AA feature
 # Verifies that aa_samples parameter works correctly and produces expected results
 #

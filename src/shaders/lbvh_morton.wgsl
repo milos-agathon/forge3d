@@ -1,4 +1,3 @@
-// src/shaders/lbvh_morton.wgsl
 // WGSL compute kernel for LBVH Morton code generation from primitive centroids.
 // This file exists to implement Morton code computation for LBVH construction: normalizing world coordinates to [0,1]³ and computing 30-bit Morton codes.
 // RELEVANT FILES:src/accel/lbvh_gpu.rs,src/accel/types.rs,src/shaders/lbvh_link.wgsl

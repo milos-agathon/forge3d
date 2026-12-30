@@ -12,25 +12,23 @@ impl TerrainScene {
     ) -> Result<(TrackedTexture, wgpu::TextureView)> {
         use crate::core::gpu_types::extent_2d;
         let optics = &params.water_optics;
-        if optics.physical {
-            reject_if!(for (name, shape) in [
-                (
-                    "height",
-                    optics
-                        .surface_height
-                        .as_ref()
-                        .map(|r| (r.len(), r[0].len())),
-                ),
-                (
-                    "normals",
-                    optics
-                        .surface_normals
-                        .as_ref()
-                        .map(|r| (r.len(), r[0].len())),
-                ),
-            ]; shape.is_some_and(|s| s != (height as usize, width as usize)) =>
-                    anyhow!("water {name} grid must match heightmap ({height}, {width})"));
-        }
+        reject_if!(for (name, shape) in [
+            (
+                "height",
+                optics
+                    .surface_height
+                    .as_ref()
+                    .map(|r| (r.len(), r[0].len())),
+            ),
+            (
+                "normals",
+                optics
+                    .surface_normals
+                    .as_ref()
+                    .map(|r| (r.len(), r[0].len())),
+            ),
+        ]; shape.is_some_and(|s| s != (height as usize, width as usize)) =>
+                anyhow!("water {name} grid must match heightmap ({height}, {width})"));
         let supplied = optics.surface_height.is_some() || optics.surface_normals.is_some();
         let (tex_width, tex_height) = (width, height);
         let mut data = Vec::<[f32; 4]>::with_capacity((tex_width * tex_height) as usize);

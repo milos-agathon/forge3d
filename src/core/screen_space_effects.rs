@@ -13,17 +13,69 @@ use pollster::block_on;
 use std::{mem::size_of, time::Instant};
 use wgpu::*;
 
-const SSAO_SHADER_SRC: &str = concat!(
-    include_str!("../shaders/ssao/common.wgsl"),
-    "\n",
-    include_str!("../shaders/ssao/ssao.wgsl")
-);
-pub(crate) const GTAO_SHADER_SRC: &str = concat!(
-    include_str!("../shaders/ssao/common.wgsl"),
-    "\n",
-    include_str!("../shaders/ssao/gtao.wgsl")
-);
+pub(crate) const SSAO_ENTRY: &str = include_str!("../shaders/ssao/ssao.wgsl");
+pub(crate) const GTAO_ENTRY: &str = include_str!("../shaders/ssao/gtao.wgsl");
+
+pub(crate) fn ao_entry(source: &str) -> String {
+    source.replace(
+        r#"#include "pixel.wgsl""#,
+        include_str!("../shaders/ssao/pixel.wgsl").trim_end(),
+    )
+}
+
+pub(crate) fn ao_shader(entry: &str) -> String {
+    [include_str!("../shaders/ssao/common.wgsl"), &ao_entry(entry)].join("\n")
+}
+
+// Specialize a single gather loop for both axes. Both live entry points and
+// their assembled text are part of the signed Concordia filter.
+pub(crate) fn bilateral_shader() -> String {
+    let source = include_str!("../shaders/filters/bilateral_separable.wgsl").replace("\r\n", "\n");
+    let (_, kernel) = source.split_once("@compute").expect("bilateral compute kernel");
+    let vertical = kernel
+        .replace("cs_blur_h(", "cs_blur_v(")
+        .replace("vec2<i32>(dx, 0)", "vec2<i32>(0, dy)")
+        .replace("dx", "dy")
+        .replace("sample_pixel.x", "sample_pixel.y")
+        .replace("i32(dims.x)", "i32(dims.y)");
+    format!("{source}\n@compute{vertical}")
+}
+
 const SSAO_COMPOSITE_SHADER_SRC: &str = include_str!("../shaders/ssao/composite.wgsl");
+
+pub(crate) const SSGI_TRACE_SRC: &str = concat!(
+    include_str!("../shaders/ssgi/settings.wgsl"),
+    include_str!("../shaders/includes/screen_camera.wgsl"),
+    include_str!("../shaders/ssgi/trace.wgsl"),
+);
+const SSGI_SHADE_SRC: &str = concat!(
+    include_str!("../shaders/ssgi/settings.wgsl"),
+    include_str!("../shaders/includes/screen_camera.wgsl"),
+    include_str!("../shaders/ssgi/shade.wgsl"),
+);
+const SSGI_RESOLVE_TEMPORAL_SRC: &str = concat!(
+    include_str!("../shaders/ssgi/settings.wgsl"),
+    include_str!("../shaders/ssgi/resolve_temporal.wgsl"),
+);
+const FILTERS_EDGE_AWARE_UPSAMPLE_SRC: &str = concat!(
+    include_str!("../shaders/ssgi/settings.wgsl"),
+    include_str!("../shaders/filters/edge_aware_upsample.wgsl"),
+);
+pub(crate) const SSR_TRACE_SRC: &str = concat!(
+    include_str!("../shaders/includes/screen_camera.wgsl"),
+    include_str!("../shaders/ssr/common.wgsl"),
+    include_str!("../shaders/ssr/trace.wgsl"),
+);
+pub(crate) const SSR_SHADE_SRC: &str = concat!(
+    include_str!("../shaders/includes/screen_camera.wgsl"),
+    include_str!("../shaders/ssr/common.wgsl"),
+    include_str!("../shaders/ssr/shade.wgsl"),
+);
+pub(crate) const SSR_FALLBACK_ENV_SRC: &str = concat!(
+    include_str!("../shaders/includes/screen_camera.wgsl"),
+    include_str!("../shaders/ssr/common.wgsl"),
+    include_str!("../shaders/ssr/fallback_env.wgsl"),
+);
 
 /// Screen-space effect type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

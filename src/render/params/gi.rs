@@ -4,10 +4,8 @@ render_parameter_enum! {
     pub enum GiMode {
         None => "none",
         Ibl => "ibl",
-        #[serde(rename = "irradiance-probes")]
         IrradianceProbes => "irradiance-probes" | "irradianceprobes" | "probes",
         Ddgi => "ddgi",
-        #[serde(rename = "voxel-cone-tracing")]
         VoxelConeTracing => "voxel-cone-tracing" | "voxelconetracing" | "vct",
         Ssao => "ssao",
         Gtao => "gtao",
@@ -24,7 +22,6 @@ pub struct GiParams {
     pub modes: Vec<GiMode>,
     pub ambient_occlusion_strength: f32,
 
-    // P5.1: SSAO/GTAO parameters
     pub ssao_radius: f32,
     pub ssao_intensity: f32,
     #[serde(default = "GiParams::default_ssao_technique")]

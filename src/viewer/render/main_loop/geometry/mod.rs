@@ -18,7 +18,6 @@ impl Viewer {
         view: &wgpu::TextureView,
     ) -> RenderAvailability {
         let availability = self.geometry_availability();
-        self.log_snapshot_geometry_gate(availability);
         self.log_missing_geometry_gate(availability);
 
         if self.geometry.geom_bind_group.is_none() {
@@ -50,31 +49,6 @@ impl Viewer {
             have_vb: self.geom_vb.is_some(),
             have_z: self.geometry.z_view.is_some(),
             have_bgl: self.geometry.geom_bind_group_layout.is_some(),
-        }
-    }
-
-    fn log_snapshot_geometry_gate(&self, availability: RenderAvailability) {
-        if self.snapshot_request.is_some() {
-            let msg = format!(
-                "[D1-GATE] frame={} gi={} pipe={} cam={} vb={} z={} bgl={} idx_cnt={} transform_identity={}\n",
-                self.frame_count,
-                availability.have_gi,
-                availability.have_pipe,
-                availability.have_cam,
-                availability.have_vb,
-                availability.have_z,
-                availability.have_bgl,
-                self.geom_index_count,
-                self.object_transform_is_identity()
-            );
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("examples/out/d1_debug.log")
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    f.write_all(msg.as_bytes())
-                });
         }
     }
 

@@ -535,8 +535,6 @@ impl LabelManager {
         let bounds = [x - 2.0, y - 2.0, x + 2.0, y + 2.0];
         let hits = self.collision_rtree.query_intersecting(bounds);
 
-        // Return the first hit
-        // In a real implementation we might want to sort by depth or priority
         hits.first().map(|h| LabelId(h.id))
     }
 
@@ -597,22 +595,18 @@ impl LabelManager {
         let mut staged_labels: HashMap<LabelId, StagedLabelState> = HashMap::new();
         let mut staged_line_labels: HashMap<LabelId, StagedLineState> = HashMap::new();
 
-        // Collect labels and sort by priority (higher priority first)
         let mut sorted_labels: Vec<_> = self.labels.values().collect();
         sorted_labels.sort_by_key(|label| std::cmp::Reverse(label.style.priority));
 
         for label in sorted_labels {
             let render_pos =
                 anchor.to_render_f32(crate::geo::units::SceneCoord::scene(label.world_pos));
-            // Skip if we've reached max visible
             continue_if!(visible_count >= self.max_visible_labels);
 
-            // Scale filtering: check zoom range
             continue_if! {
                 self.current_zoom < label.style.min_zoom || self.current_zoom > label.style.max_zoom,
             }
 
-            // Project world position to screen
             let projected = self.projector.project(render_pos, view_proj);
 
             if let Some((mut screen_pos, depth)) = projected {
@@ -630,7 +624,6 @@ impl LabelManager {
                         .to_degrees();
                     staged_horizon_angle = angle_deg;
 
-                    // Fade based on horizon angle
                     let fade_start = label.style.horizon_fade_angle;
                     select_value!(angle_deg.abs() < fade_start =>
                         (angle_deg.abs() / fade_start).clamp(0.0, 1.0); otherwise 1.0)
@@ -641,7 +634,6 @@ impl LabelManager {
 
                 staged_computed_alpha = horizon_alpha * label.style.color[3];
 
-                // Apply offset
                 let anchor_screen = screen_pos;
                 screen_pos[0] += label.style.offset[0];
                 screen_pos[1] += label.style.offset[1];
@@ -771,11 +763,9 @@ impl LabelManager {
             }
         }
 
-        // Process line labels
         for line_label in self.line_labels.values() {
             continue_if!(visible_count >= self.max_visible_labels);
 
-            // Scale filtering
             continue_if! {
                 self.current_zoom < line_label.style.min_zoom
                     || self.current_zoom > line_label.style.max_zoom,

@@ -413,7 +413,6 @@ def test_only_a_protected_main_full_run_prepares_a_bundle(ci_jobs):
     for name in PREPARE_JOBS:
         condition = " ".join(ci_jobs[name]["if"].split())
         assert condition == PROTECTED_FULL, name
-        assert "pull_request" not in condition
     ready = ci_jobs["release-bundle-ready"]
     assert set(ready["needs"]) == {"full-acceptance-summary", "assemble-release-dist", "release-smoke"}
     assert ready["permissions"] == {"contents": "read", "actions": "read"}

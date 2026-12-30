@@ -1,9 +1,3 @@
-// src/viewer/mod.rs
-// Workstream I1: Interactive windowed viewer for forge3d
-// - Creates window with winit 0.29
-// - Handles input events (mouse, keyboard)
-// - Renders frames at 60 FPS
-// - Orbit and FPS camera modes
 use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _};
 pub mod camera_controller;
 mod cmd;
@@ -48,16 +42,9 @@ use viewer_types::{
     VolumetricUniformsStd140,
 };
 
-// HUD push functions available for future use
 use crate::core::shadows::CameraFrustum;
-#[allow(unused_imports)]
-use hud::{push_number, push_text_3x5};
 #[cfg(feature = "extension-module")]
 use std::sync::Arc;
-
-// Constants moved to viewer_constants.rs
-
-// build_ssr_albedo_texture moved to viewer_ssr_scene.rs
 
 impl Viewer {
     /// Override fog shadow map with a constant depth value.
@@ -108,8 +95,6 @@ impl Viewer {
         // Enable/disable TAA and jitter together
         apply_if!(let Some(ref mut taa) = self.taa_renderer => taa.set_enabled(enabled));
 
-        // P1.2: Enable jitter when TAA is enabled (only for main viewer, not terrain)
-        self.taa_jitter.enabled = enabled;
         if enabled {
             // Use enabled() to get proper initial offset
             self.taa_jitter = crate::core::jitter::JitterState::enabled();
@@ -127,16 +112,7 @@ impl Viewer {
     }
 }
 
-// Types moved to viewer_types.rs (including P51CornellSceneState)
-
-// build_ssr_scene_mesh moved to viewer_ssr_scene.rs
-
-// ViewerConfig and statics moved to viewer_config.rs
 pub use viewer_struct::Viewer;
-
-// FpsCounter moved to viewer_config.rs
-
-// FpsCounter moved to viewer_config.rs
 
 impl Viewer {
     #[cfg(feature = "extension-module")]
@@ -186,15 +162,4 @@ impl Viewer {
     }
 }
 
-// SSR scene helpers, GI methods, and reexecute_gi moved to p5/ssr_scene_impl.rs and other modules
-
-// P5 capture helpers moved to p5/gbuffer_dump.rs
-
-// Enums and ViewerCmd moved to viewer_enums.rs
-// handle_cmd method moved to cmd/handler.rs
-
-// upload_mesh and load_albedo_texture moved to state/mesh_upload.rs
-// Event loop runner functions extracted to event_loop/runner.rs
 pub use event_loop::{run_viewer, run_viewer_with_ipc};
-
-// IPC state functions extracted to event_loop/ipc_state.rs

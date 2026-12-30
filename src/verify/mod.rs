@@ -323,7 +323,7 @@ pub fn shader_report(mode: Option<&str>) -> anyhow::Result<serde_json::Value> {
     let mut verdicts = Vec::new();
     push_each! { verdicts, for target in PROVEN_TARGETS => verify_target(*target, mode)? }
 
-    let registered_modules = registered_wgsl_modules()?;
+    let registered_modules = registered_wgsl_modules();
     let proven_paths: BTreeSet<_> = PROVEN_TARGETS.iter().map(|t| t.path.to_string()).collect();
     let ledger_rows = contract::parse_ledger(embedded_ledger())?;
     let ledger: BTreeSet<_> = ledger_rows.iter().map(|row| row.path.clone()).collect();
@@ -374,9 +374,6 @@ fn verify_target(target: Target, mode: Option<&str>) -> anyhow::Result<Verdict> 
     let source = match mode {
         Some("height_range_div") if target.module == "terrain_pbr_pom" => {
             load_target_source(target)?.replace("max(h_max - h_min, 1e-6)", "(h_max - h_min)")
-        }
-        Some("pt_shade_delete_guard") if target.module == "brdf_tile" => {
-            load_target_source(target)?
         }
         _ => load_target_source(target)?,
     };
@@ -537,10 +534,13 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
     }
 }
 
-fn registered_wgsl_modules() -> anyhow::Result<Vec<String>> {
-    let mut out = crate::util::map_vec(REGISTERED_WGSL_MODULES.iter(), |path| (*path).to_string());
-    out.sort();
-    Ok(out)
+fn registered_wgsl_modules() -> Vec<String> {
+    // The build script sees literal include_str! paths, but not paths constructed by macros.
+    let mut paths: BTreeSet<_> = REGISTERED_WGSL_MODULES.iter().copied().collect();
+    for (_, parts) in crate::shader_sources::deterministic_module_parts() {
+        paths.extend(parts.into_iter().map(|part| part.path));
+    }
+    paths.into_iter().map(str::to_owned).collect()
 }
 
 fn embedded_ledger() -> &'static str {
@@ -979,11 +979,10 @@ mod tests {
             .copied()
             .unwrap();
         assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
-        let source = load_target_source(target).unwrap().replace(
-            "safe_half_vector(view_dir, light_dir, normal)",
-            "normalize(view_dir + light_dir)",
-        );
-        let mutant = target.verify_source(&source);
+        let source = load_target_source(target).unwrap();
+        let guard = "if all(sum == vec3<f32>(0.0))";
+        assert_eq!(source.matches(guard).count(), 1);
+        let mutant = target.verify_source(&source.replace(guard, "if false"));
         assert_eq!(mutant.proof_status, "unproven");
         assert!(has_alarm(&mutant, "possible_nan_or_inf"));
     }

@@ -1,4 +1,3 @@
-# python/forge3d/certificate.py
 # CENSOR Task 10: native signing, pure-Python offline verification, and CLI for the
 # forge3d RenderCertificate. The unsigned execution report is assembled by the
 # native runtime (src/core/certificate.rs, exposed as

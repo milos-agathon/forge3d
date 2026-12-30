@@ -1,4 +1,3 @@
-# tests/test_provenance_offline_verify.py
 # VERITAS: proves the standalone verifier re-verifies a natively-sealed
 # provenance triple WITHOUT the compiled _forge3d extension. Runs the CLI in
 # a subprocess with an import hook that masks forge3d._forge3d, forcing the

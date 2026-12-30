@@ -1,4 +1,3 @@
-// src/core/hdr_tonemapping.rs
 // CPU-side tone mapping implementation
 // RELEVANT FILES: shaders/postprocess_tonemap.wgsl
 

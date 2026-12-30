@@ -264,7 +264,9 @@ fn terrain_roots(p: TerrainPolynomial) -> TerrainRoots {
         for (var k=0i; k<order; k++) {
             q.c = array<f32,5>(q.c[1],2.0*q.c[2],3.0*q.c[3],4.0*q.c[4],0.0);
         }
-        var next: TerrainRoots;
+        // FXC needs a standalone array for dynamically indexed writes.
+        var points: array<f32,5>;
+        var count = 0u;
         var lo = 0.0;
         for (var i=0u; i<=roots.count; i++) {
             var hi = 1.0;
@@ -283,13 +285,13 @@ fn terrain_roots(p: TerrainPolynomial) -> TerrainRoots {
                 }
                 root=(lo+hi)*0.5;
             } else if (b==0.0 && a!=0.0) { root=hi; }
-            if (root>=0.0 && next.count<5u) {
-                next.points[min(next.count,4u)] = root;
-                next.count++;
+            if (root>=0.0 && count<5u) {
+                points[min(count,4u)] = root;
+                count++;
             }
             lo=edge;
         }
-        roots=next;
+        roots=TerrainRoots(points,count);
     }
     return roots;
 }
@@ -375,7 +377,8 @@ fn terrain_leaf_intersect(
         let u = clamp((px - ox) / sx - f32(cx), 0.0, 1.0);
         let v = clamp((pz - oz) / sz - f32(cz), 0.0, 1.0);
         let hh = mix(mix(h.x, h.y, u), mix(h.z, h.w, u), v);
-        d3[i] = terrain_curved_height(ray, t, apply_curvature) - hh;
+        // Shift in the t0, tm and t1 samples in order to avoid a vector-index write on FXC.
+        d3 = vec3<f32>(d3.yz, terrain_curved_height(ray, t, apply_curvature) - hh);
     }
 
     // d(s) = a s^2 + b s + c on s in [0,1] with s = (t - t0)/(t1 - t0).

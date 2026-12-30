@@ -749,7 +749,6 @@ def test_terrain_drape_grouping_survives_premultiplied_upload(tmp_path, monkeypa
     working_rounding = 15 * np.finfo(np.float64).eps / 2
     assert np.max(np.abs(sequential - reference)) <= upload_rounding
     assert np.max(np.abs(grouped - reference)) <= upload_rounding + working_rounding
-    assert np.max(np.abs(sequential - grouped)) <= 2 * upload_rounding + working_rounding
 
 
 @pytest.mark.parametrize("scale", [1, 2], ids=["native-size", "resized"])

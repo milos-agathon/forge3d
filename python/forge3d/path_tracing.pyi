@@ -13,7 +13,6 @@ from . import AtmosphereLutHandle
 from .atmosphere import AtmosphereSettings
 from .preparation import PreparationGrid
 from .raster_style import CategoricalRasterStyle
-import numpy as np
 
 class ExperimentalSyntheticOutput(RuntimeError): ...
 
@@ -61,7 +60,6 @@ class PathTracer:
 
 def create_path_tracer(width: int, height: int, *, max_bounces: int = ..., seed: int = ...) -> PathTracer: ...
 def render_rgba(*args: Any, certificate: bool | str | None = ..., cache: str | None = ..., **kwargs: Any) -> np.ndarray: ...
-def _fresnel_schlick(cos_theta: np.ndarray, F0: np.ndarray) -> np.ndarray: ...
 
 # AOV API (A14)
 def render_aovs(

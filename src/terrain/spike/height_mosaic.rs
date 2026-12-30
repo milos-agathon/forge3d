@@ -78,8 +78,6 @@ impl TerrainSpike {
         };
         self.queue
             .write_buffer(&self.mosaic_params_ubo, 0, bytemuck::bytes_of(&mp));
-        // We no longer mirror handles in height_view/sampler (bind group is authoritative)
-        assign_fields!(self; value None => height_view, height_sampler);
         self.height_mosaic = Some(mosaic);
         Ok(())
     }
@@ -156,14 +154,12 @@ impl TerrainSpike {
                     // Insert into cache (ignore errors, continue)
                     let _ = tiling.insert_tile_data(td);
                     // Upload if visible and not yet present
-                    break_if!(uploaded >= max_uploads);
                     if visible_ids.iter().any(|t| *t == id) && mosaic.slot_of(&id).is_none() {
                         if let Some(td2) = tiling.get_tile_data(&id) {
                             if (td2.width * td2.height) as usize == td2.height_data.len() {
                                 mosaic
                                     .upload_tile(&self.queue, id, &td2.height_data)
                                     .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
-                                uploaded += 1;
                                 mosaic.mark_used(id);
                             }
                         }

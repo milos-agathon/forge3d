@@ -300,7 +300,6 @@ fn shape_span(
     normalize_zwnj_clusters(run_text, &mut glyphs);
 
     let units_per_em = face.units_per_em();
-    reject_if!(units_per_em == 0 => TextError::MalformedOpenType("head unitsPerEm"));
     let has_gpos = face.raw_face().table(Tag::from_bytes(b"GPOS")).is_some();
     let mut positioned: Vec<PositioningGlyph> = glyphs.iter().map(PositioningGlyph::from).collect();
     for glyph in &mut positioned {

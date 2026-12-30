@@ -473,8 +473,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let index = id.y * uniforms.dimensions.x + id.x;
-    let target_pixel = vec2<f32>(id.xy);
-    let delta_pixel = target_pixel - uniforms.observer.xy;
     let direction_m = geodesic_positions_m[index];
     let distance_m = det_length2(direction_m);
     let azimuth = det_atan2(direction_m.x, direction_m.y);

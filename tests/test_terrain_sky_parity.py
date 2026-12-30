@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import tempfile
 
@@ -114,10 +113,6 @@ def _render_scene(
         target=None,
     )
     return frame.to_numpy()
-
-
-def _image_hash(image: np.ndarray) -> str:
-    return hashlib.md5(image.tobytes()).hexdigest()
 
 
 def _mean_abs_diff(lhs: np.ndarray, rhs: np.ndarray) -> float:
@@ -285,7 +280,6 @@ def test_sky_aerial_density_changes_output(terrain_sky_env):
         light_elevation_deg=12.0,
     )
 
-    assert _image_hash(low_haze) != _image_hash(high_haze), "Sky aerial density is still dead plumbing in the terrain renderer"
     assert _mean_abs_diff(low_haze, high_haze) > 0.12
 
 
@@ -324,8 +318,6 @@ def test_clear_hazy_low_sun_regression_scenes(terrain_sky_env):
     hazy_rgb = _full_rgb(hazy)
     low_sun_rgb = _full_rgb(low_sun)
 
-    assert _image_hash(clear) != _image_hash(hazy)
-    assert _image_hash(clear) != _image_hash(low_sun)
     assert _mean_saturation(clear_rgb) > _mean_saturation(hazy_rgb), "Clear scene should retain more saturation than hazy atmosphere"
 
     clear_warmth = float(np.mean(clear_rgb[..., 0] - clear_rgb[..., 2]))

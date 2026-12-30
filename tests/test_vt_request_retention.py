@@ -84,7 +84,6 @@ def test_thirty_not_ready_frames_preserve_requests_and_converge():
             assert len(retained) == int(
                 renderer.get_material_vt_stats()["retained_requests"]
             )
-        convergence_frame = 0
         for convergence_frame in range(1, 9):
             _render_rgba(renderer, params, dem, ibl)
             if renderer.get_material_vt_stats()["retained_requests"] == 0:

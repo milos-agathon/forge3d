@@ -98,12 +98,8 @@ fn calculate_tilted_focus_distance(uv: vec2<f32>) -> f32 {
     return max(dof_params.focus_distance + focus_variation, 0.1);
 }
 
-// Calculate circle of confusion (CoC) from depth with tilt-shift support
-fn calculate_coc_tilt(depth: f32, uv: vec2<f32>) -> f32 {
-    // Get effective focus distance for this pixel (accounts for tilt)
-    let effective_focus = calculate_tilted_focus_distance(uv);
-    
-    let object_distance = depth;
+// Thin-lens circle of confusion in screen pixels.
+fn calculate_coc(object_distance: f32, effective_focus: f32) -> f32 {
     let distance_diff = abs(object_distance - effective_focus);
     let denominator = object_distance * (effective_focus + dof_params.focal_length);
     
@@ -114,31 +110,6 @@ fn calculate_coc_tilt(depth: f32, uv: vec2<f32>) -> f32 {
     let coc = (dof_params.aperture * dof_params.focal_length * distance_diff) / denominator;
     let coc_pixels = coc * dof_params.sensor_size * dof_params.blur_radius_scale;
     
-    return clamp(coc_pixels + dof_params.coc_bias, 0.0, dof_params.max_blur_radius);
-}
-
-// Calculate circle of confusion (CoC) from depth
-fn calculate_coc(depth: f32) -> f32 {
-    // Convert depth to world space distance
-    let object_distance = depth;
-
-    // Calculate CoC using thin lens equation
-    // CoC = (aperture * focal_length * |object_distance - focus_distance|) /
-    //       (object_distance * (focus_distance + focal_length))
-
-    let distance_diff = abs(object_distance - dof_params.focus_distance);
-    let denominator = object_distance * (dof_params.focus_distance + dof_params.focal_length);
-
-    if (denominator < 0.001) {
-        return 0.0;
-    }
-
-    let coc = (dof_params.aperture * dof_params.focal_length * distance_diff) / denominator;
-
-    // Scale by sensor size and convert to screen space
-    let coc_pixels = coc * dof_params.sensor_size * dof_params.blur_radius_scale;
-
-    // Apply bias and clamp to maximum radius
     return clamp(coc_pixels + dof_params.coc_bias, 0.0, dof_params.max_blur_radius);
 }
 
@@ -273,14 +244,12 @@ fn cs_dof(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // Sample depth and calculate CoC
     let depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
     
-    // M3: Use tilt-shift CoC calculation when tilt is enabled
     let has_tilt = abs(dof_params.tilt_pitch) > 0.001 || abs(dof_params.tilt_yaw) > 0.001;
-    var coc: f32;
+    var focus = dof_params.focus_distance;
     if (has_tilt) {
-        coc = calculate_coc_tilt(depth, uv);
-    } else {
-        coc = calculate_coc(depth);
+        focus = calculate_tilted_focus_distance(uv);
     }
+    let coc = calculate_coc(depth, focus);
     let field_type = get_field_type(depth);
 
     var final_color: vec4<f32>;
@@ -334,10 +303,7 @@ fn cs_dof(@builtin(global_invocation_id) global_id: vec3<u32>) {
     textureStore(dof_output, pixel_coord, final_color);
 }
 
-// Separable blur pass for performance optimization (optional)
-@compute @workgroup_size(8, 8)
-fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    // Horizontal pass implementation for separable blur
+fn dof_separable(global_id: vec3<u32>, axis: u32) {
     let pixel_coord = vec2<i32>(global_id.xy);
     let screen_size = vec2<i32>(dof_params.screen_size);
 
@@ -347,7 +313,7 @@ fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let uv = (vec2<f32>(pixel_coord) + 0.5) / dof_params.screen_size;
     let depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
-    let coc = calculate_coc(depth);
+    let coc = calculate_coc(depth, dof_params.focus_distance);
 
     if (coc < 0.5) {
         // No blur needed
@@ -356,7 +322,6 @@ fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    // Horizontal Gaussian blur
     var total_color = vec3<f32>(0.0);
     var total_weight = 0.0;
 
@@ -364,10 +329,10 @@ fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let sample_step = blur_radius / 4.0;
 
     for (var i = -4; i <= 4; i++) {
-        let offset = f32(i) * sample_step * dof_params.inv_screen_size.x;
-        let sample_uv = vec2<f32>(uv.x + offset, uv.y);
-
-        if (sample_uv.x >= 0.0 && sample_uv.x <= 1.0) {
+        let offset = f32(i) * sample_step * dof_params.inv_screen_size[axis];
+        var sample_uv = uv;
+        sample_uv[axis] += offset;
+        if (sample_uv[axis] >= 0.0 && sample_uv[axis] <= 1.0) {
             let weight = exp(-f32(i * i) * 0.25); // Gaussian weight
             let color = textureSampleLevel(color_texture, color_sampler, sample_uv, 0.0);
 
@@ -384,49 +349,11 @@ fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8)
+fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    dof_separable(global_id, 0u);
+}
+
+@compute @workgroup_size(8, 8)
 fn cs_dof_separable_v(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    // Vertical pass implementation for separable blur
-    let pixel_coord = vec2<i32>(global_id.xy);
-    let screen_size = vec2<i32>(dof_params.screen_size);
-
-    if (pixel_coord.x >= screen_size.x || pixel_coord.y >= screen_size.y) {
-        return;
-    }
-
-    let uv = (vec2<f32>(pixel_coord) + 0.5) / dof_params.screen_size;
-    let depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
-    let coc = calculate_coc(depth);
-
-    if (coc < 0.5) {
-        // No blur needed
-        let color = textureSampleLevel(color_texture, color_sampler, uv, 0.0);
-        textureStore(dof_output, pixel_coord, color);
-        return;
-    }
-
-    // Vertical Gaussian blur
-    var total_color = vec3<f32>(0.0);
-    var total_weight = 0.0;
-
-    let blur_radius = min(coc, dof_params.max_blur_radius);
-    let sample_step = blur_radius / 4.0;
-
-    for (var i = -4; i <= 4; i++) {
-        let offset = f32(i) * sample_step * dof_params.inv_screen_size.y;
-        let sample_uv = vec2<f32>(uv.x, uv.y + offset);
-
-        if (sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
-            let weight = exp(-f32(i * i) * 0.25); // Gaussian weight
-            let color = textureSampleLevel(color_texture, color_sampler, sample_uv, 0.0);
-
-            total_color += color.rgb * weight;
-            total_weight += weight;
-        }
-    }
-
-    if (total_weight > 0.0) {
-        total_color /= total_weight;
-    }
-
-    textureStore(dof_output, pixel_coord, vec4<f32>(total_color, 1.0));
+    dof_separable(global_id, 1u);
 }

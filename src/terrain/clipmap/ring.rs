@@ -68,8 +68,6 @@ pub fn make_ring(
     terrain_extent: f32,
     morph_range: f32,
 ) -> (Vec<ClipmapVertex>, Vec<u32>) {
-    assert!(outer_extent > inner_extent);
-    assert!(resolution > 0);
     let ring_width = outer_extent - inner_extent;
     // Ring vertices are intentionally one LOD coarser than the region inside.
     let cell_size = 2.0 * ring_width / resolution as f32;
@@ -394,7 +392,6 @@ mod tests {
         // owned exactly once, unlike the former overlapping four strips.
         assert_eq!(verts.len(), 17 * 17);
         assert_eq!(indices.len(), (16 * 16 - 8 * 8) * 6);
-        assert_eq!(indices.len() % 3, 0);
     }
 
     #[test]
@@ -527,7 +524,6 @@ mod tests {
         // leaks non-finite bounds into globe skirts and culling.
         for configured in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             let depth = curvature_safe_skirt_depth(configured, 6_371_000.0, 0.0, 0.0);
-            assert!(depth.is_finite());
             assert_eq!(depth, 0.0);
         }
     }

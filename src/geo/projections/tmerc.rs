@@ -1,4 +1,3 @@
-// src/geo/projections/tmerc.rs
 // Transverse Mercator (EPSG method 9807) via Krüger series to 8th order in the
 // third flattening n — accurate to well below 1 mm over a full UTM zone
 // (a 4th-order series is not; see Karney, "Transverse Mercator with an

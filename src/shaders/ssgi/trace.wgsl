@@ -1,45 +1,8 @@
-// src/shaders/ssgi/trace.wgsl
 // P5.2: Half-resolution SSGI view-space tracing using HZB sphere tracing.
 // Writes outHit as Rgba16Float where:
 //   xy = hit UV in [0,1],
 //   z  = travelled distance along the ray in view units,
 //   w  = hit mask in {0,1}.
-
-struct SsgiSettings {
-    radius: f32,
-    intensity: f32,
-    num_steps: u32,
-    step_size: f32,
-    inv_resolution: vec2<f32>,
-    temporal_alpha: f32,
-    temporal_enabled: u32,
-    use_half_res: u32,
-    upsample_depth_sigma: f32,
-    upsample_normal_sigma: f32,
-    use_edge_aware: u32,
-    _pad1: u32,
-    frame_index: u32,
-    _pad3: u32,
-    _pad4: u32,
-    _pad5: u32,
-    _pad6: vec4<u32>,
-    _pad7: vec3<u32>,
-    _pad8: vec4<u32>,
-};
-
-struct CameraParams {
-    view_matrix: mat4x4<f32>,
-    inv_view_matrix: mat4x4<f32>,
-    proj_matrix: mat4x4<f32>,
-    inv_proj_matrix: mat4x4<f32>,
-    // P1.1: Previous frame view-projection for motion vectors
-    prev_view_proj_matrix: mat4x4<f32>,
-    camera_pos: vec3<f32>,
-    frame_index: u32,
-    // P1.2: Sub-pixel jitter offset for TAA (pixel units, [-0.5, 0.5])
-    jitter_offset: vec2<f32>,
-    _pad_jitter: vec2<f32>,
-};
 
 @group(0) @binding(0) var tDepth: texture_2d<f32>;
 @group(0) @binding(1) var tNormal: texture_2d<f32>;
@@ -49,10 +12,6 @@ struct CameraParams {
 @group(0) @binding(5) var<uniform> uCam: CameraParams;
 
 const PI: f32 = 3.14159265;
-
-fn decode_normal(encoded: vec4<f32>) -> vec3<f32> {
-    return normalize(encoded.xyz * 2.0 - 1.0);
-}
 
 fn reconstruct_view_position(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv * 2.0 - 1.0, linear_depth, 1.0);

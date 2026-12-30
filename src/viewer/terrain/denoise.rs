@@ -17,6 +17,7 @@ struct DenoiseUniforms {
     padding: [f32; 2],
 }
 
+#[expect(dead_code, reason = "The shader inventory still tracks this standalone pass while viewer denoising is disabled.")]
 pub struct DenoisePass {
     device: Arc<wgpu::Device>,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -32,6 +33,7 @@ pub struct DenoisePass {
     height: u32,
 }
 
+#[expect(dead_code, reason = "The shader inventory still tracks this standalone pass while viewer denoising is disabled.")]
 impl DenoisePass {
     pub fn new(device: Arc<wgpu::Device>) -> Self {
         use crate::core::gpu_types::{descriptor, layout};

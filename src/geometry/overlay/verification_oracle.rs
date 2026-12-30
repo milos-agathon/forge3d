@@ -76,7 +76,6 @@ pub(super) fn run(cases: u64, seed: u64) -> OracleReport {
             assert!(left.is_valid() && right.is_valid());
             let union = left.union(&right);
             assert!(union.is_valid());
-            assert!(left.is_valid() && right.is_valid());
             let intersection = left.intersection(&right);
             assert!(intersection.is_valid());
             (from_geo(&union), from_geo(&intersection))

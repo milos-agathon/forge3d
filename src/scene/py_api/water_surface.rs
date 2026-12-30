@@ -7,7 +7,6 @@ impl OptionalSceneRenderer for crate::core::water_surface::WaterSurfaceRenderer 
 
 scene_effect_methods! {
     water_surface_renderer;
-    // B11: Water Surface Color Toggle API
     #[pyo3(text_signature = "($self)")]
     pub fn enable_water_surface(&mut self) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();

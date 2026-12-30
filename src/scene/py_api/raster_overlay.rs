@@ -91,7 +91,6 @@ impl Scene {
         Ok(())
     }
 
-    // GPU contour overlay using height texture
     #[pyo3(text_signature = "($self, interval, thickness_mul=1.0, r=0.0, g=0.0, b=0.0, a=0.75)")]
     pub fn enable_gpu_contours(
         &mut self,
@@ -171,14 +170,12 @@ impl RasterOverlayTarget<'_> {
         g.queue.write_image_2d(&tex, &padded, padded_bpr, w, h);
         let view = tex.default_view();
 
-        // Update overlay renderer state
         if let Some(ref mut ov) = self.renderer {
             // Keep GPU resources alive
             ov.set_overlay_texture(tex, view);
             // Rebind with current height view for altitude/contours
             ov.recreate_bind_group(&g.device, None, self.height_view, None, None)?;
 
-            // Set params
             ov.set_enabled(true);
             apply_if!(let Some(a) = alpha => ov.set_overlay_alpha(a));
             let (off_x, off_y) = offset_xy.unwrap_or((0, 0));

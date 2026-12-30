@@ -1,4 +1,3 @@
-# tests/test_height_system_safety.py
 # MENSURA win 6 (part): the height-system boundary is explicit and typed.
 # DEM ingestion carries a height-system tag; the orthometric/ellipsoidal
 # bridge goes through the geoid; wgs84_to_ecef only accepts a typed

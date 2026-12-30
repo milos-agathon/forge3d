@@ -95,7 +95,7 @@ impl ViewerTerrainScene {
         let terrain_grid = self.terrain.as_ref().map(|terrain| terrain.raster_info.clone());
         self.ensure_overlay_stack();
         if let Some(id) = self.overlay_stack.as_mut().expect("overlay stack was initialized")
-            .add_categorical_image(path, terrain_grid.as_ref(), extent, opacity, blend_mode, z_order)?
+            .add_categorical_image(path, terrain_grid.as_ref(), extent, opacity, z_order)?
         {
             self.pbr_config.overlay.enabled = true;
             return Ok(id);
@@ -336,5 +336,4 @@ impl ViewerTerrainScene {
             stack.set_global_opacity(opacity));
     }
 
-    // ensure_depth and render moved to terrain/render.rs
 }

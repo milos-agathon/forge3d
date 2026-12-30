@@ -1,6 +1,3 @@
-// src/viewer/init/lit_init.rs
-// Lit compute pipeline initialization for the Viewer
-
 use crate::core::gpu_types::{DeviceSetup as _, descriptor::cube_view_descriptor};
 use crate::viewer::render_targets::{Target, TargetKind};
 use std::sync::Arc;
@@ -23,7 +20,6 @@ struct LitParams {
 };
 @group(0) @binding(0) var normal_tex : texture_2d<f32>;
 @group(0) @binding(1) var albedo_tex : texture_2d<f32>;
-@group(0) @binding(2) var depth_tex  : texture_2d<f32>;
 @group(0) @binding(3) var out_tex    : texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(4) var env_cube   : texture_cube<f32>;
 @group(0) @binding(5) var env_samp   : sampler;
@@ -122,7 +118,6 @@ pub fn create_lit_resources(
     let lit_bgl = device.bind_group_layout("viewer.lit.bgl", &[
         layout::compute::unfilterable_texture_2d(0),
         layout::compute::unfilterable_texture_2d(1),
-        layout::compute::unfilterable_texture_2d(2),
         layout::compute::write_only_texture_2d(3, wgpu::TextureFormat::Rgba8Unorm),
         layout::filterable_cubemap(4, wgpu::ShaderStages::COMPUTE),
         layout::filtering_sampler(5, wgpu::ShaderStages::COMPUTE),

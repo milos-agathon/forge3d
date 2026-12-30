@@ -37,7 +37,6 @@ impl SampledPath {
         for i in 0..vertices.len() {
             let pos = vertices[i];
 
-            // Compute tangent
             let tangent = if i == 0 {
                 (vertices[1] - vertices[0]).normalize_or_zero()
             } else if i == vertices.len() - 1 {
@@ -68,7 +67,6 @@ impl SampledPath {
     pub fn sample_at_distance(&self, distance: f32) -> Option<PathPoint> {
         return_if!(self.points.is_empty() || distance < 0.0 || distance > self.total_length => None);
 
-        // Find the segment containing this distance
         for i in 0..self.points.len() - 1 {
             let p0 = &self.points[i];
             let p1 = &self.points[i + 1];
@@ -154,7 +152,6 @@ pub fn layout_curved_text(
     return_if!(text.is_empty() || path.points.is_empty() || glyph_advances.is_empty() =>
         CurvedTextLayout { glyphs: Vec::new(), total_width: 0.0, success: false });
 
-    // Calculate total text width with tracking
     let chars: Vec<char> = text.chars().collect();
     let mut total_width = 0.0;
     for (i, _) in chars.iter().enumerate() {
@@ -164,11 +161,9 @@ pub fn layout_curved_text(
         }
     }
 
-    // Check if path can fit the text
     return_if!(!path.can_fit_text(total_width) =>
         CurvedTextLayout { glyphs: Vec::new(), total_width, success: false });
 
-    // Calculate starting offset (center text on path if requested)
     let start_offset = select_value!(center_on_path =>
         (path.total_length - total_width) / 2.0; otherwise 0.0);
 
@@ -208,7 +203,6 @@ pub(crate) fn layout_curved_text_at_offset(
             font_size * 0.5 // Fallback
         };
 
-        // Sample path at glyph center
         let glyph_center_offset = current_offset + advance * 0.5;
         if let Some(point) = path.sample_at_distance(glyph_center_offset) {
             // Calculate rotation from tangent (2D rotation in screen space)
@@ -295,7 +289,6 @@ pub fn project_curved_glyphs(
         let screen_x = (ndc.x * 0.5 + 0.5) * screen_width;
         let screen_y = (1.0 - (ndc.y * 0.5 + 0.5)) * screen_height;
 
-        // Project tangent to get screen-space rotation
         // `layout_curved_text` records atan2(tangent.x, tangent.z), so invert
         // that convention exactly when projecting the tangent endpoint.
         let tangent_world = Vec3::new(glyph.rotation.sin(), 0.0, glyph.rotation.cos());

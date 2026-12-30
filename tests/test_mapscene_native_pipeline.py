@@ -403,7 +403,6 @@ def test_post_resolve_gpu_cartography_coverage_is_byte_identical():
     """Compare submitted full-resolution draws, including their shared depth."""
     import hashlib
     import os
-    from pathlib import Path
     from PIL import Image
 
     temporal, with_taa = capture(scene(effects=("taa",), height_ao=True), history=True)

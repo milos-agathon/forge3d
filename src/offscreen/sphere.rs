@@ -1,4 +1,3 @@
-// src/offscreen/sphere.rs
 // P7-02: UV-sphere mesh generator for BRDF tile rendering
 // Generates a parametric UV-sphere with normals, tangents, and texture coordinates
 // RELEVANT FILES: src/mesh/vertex.rs, src/offscreen/brdf_tile.rs
@@ -51,7 +50,6 @@ pub fn generate_uv_sphere(sectors: u32, stacks: u32, radius: f32) -> (Vec<TbnVer
     let sector_step = 2.0 * std::f32::consts::PI / sectors as f32;
     let stack_step = std::f32::consts::PI / stacks as f32;
 
-    // Generate vertices
     for i in 0..=stacks {
         let stack_angle = std::f32::consts::PI / 2.0 - i as f32 * stack_step; // From π/2 to -π/2
         let xz = radius * stack_angle.cos(); // Horizontal radius at this latitude
@@ -68,7 +66,6 @@ pub fn generate_uv_sphere(sectors: u32, stacks: u32, radius: f32) -> (Vec<TbnVer
             // Normal (normalized position for unit sphere)
             let normal = [x / radius, y / radius, z / radius];
 
-            // UV coordinates
             let u = j as f32 / sectors as f32;
             let v = i as f32 / stacks as f32;
             let uv = [u, v];

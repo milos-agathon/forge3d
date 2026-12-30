@@ -1,10 +1,3 @@
-// src/render/pbr_pass.rs
-// PBR render pass orchestration with shadow and IBL wiring
-// Exists to drive PbrPipelineWithShadows inside renderer surfaces
-// RELEVANT FILES: src/pipeline/pbr.rs, src/render/params.rs, python/forge3d/config.py, tests/test_renderer_config.py
-
-#![cfg(all(feature = "enable-pbr", feature = "enable-tbn"))]
-
 use crate::core::{error::RenderResult, material::{PbrLighting, PbrMaterial}};
 use crate::pipeline::pbr::{create_pbr_sampler, PbrPipelineWithShadows, PbrSceneUniforms};
 use crate::render::params::{BrdfModel as CfgBrdfModel, RendererConfig};

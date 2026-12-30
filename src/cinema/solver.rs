@@ -436,8 +436,6 @@ fn route(
                 neighbors.extend([j, j + 1, j + 2]);
             }
         }
-        neighbors.sort_unstable();
-        neighbors.dedup();
         for j in neighbors {
             continue_if!(i == j || !edge(nodes[i], nodes[j], terrain, shot, r));
             let allowed = *admissible[j].get_or_insert_with(|| {

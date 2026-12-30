@@ -77,10 +77,6 @@ def test_native_render_params_decode_material_map_paths(tmp_path: Path) -> None:
     normal_path = tmp_path / "normal.png"
     roughness_path = tmp_path / "roughness.png"
     mask_path = tmp_path / "mask.png"
-    flat = np.full((2, 2, 4), 255, dtype=np.uint8)
-    _write_rgba_png(normal_path, flat)
-    _write_rgba_png(roughness_path, flat)
-    _write_rgba_png(mask_path, flat)
 
     params = _build_params(
         materials=MaterialLayerSettings(
@@ -102,10 +98,6 @@ def test_mapscene_terrain_metadata_wires_material_maps_to_native_params(tmp_path
     normal_path = tmp_path / "normal.png"
     roughness_path = tmp_path / "roughness.png"
     mask_path = tmp_path / "mask.png"
-    flat = np.full((2, 2, 4), 255, dtype=np.uint8)
-    _write_rgba_png(normal_path, flat)
-    _write_rgba_png(roughness_path, flat)
-    _write_rgba_png(mask_path, flat)
 
     heightmap = np.zeros((8, 8), dtype=np.float32)
     scene = f3d.MapScene(

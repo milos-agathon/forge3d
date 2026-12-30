@@ -1,7 +1,4 @@
-// src/accel/mod.rs
 // Acceleration structures module for forge3d - GPU-first BVH construction with CPU fallback.
-// This module provides LBVH GPU construction, SAH CPU fallback, and unified API for path tracing integration.
-// RELEVANT FILES:src/shaders/lbvh_*.wgsl,src/path_tracing/accel.rs,python/forge3d/path_tracing.py
 
 pub mod cpu_bvh;
 pub mod instancing;

@@ -143,22 +143,18 @@ class TestAtrousDenoiser:
 
     def test_atrous_denoise_reduces_variance(self):
         """A-trous denoiser reduces noise variance."""
-        # Create noisy image
         rng = np.random.default_rng(42)
         clean = np.ones((64, 64, 3), dtype=np.float32) * 0.5
         noise = rng.normal(0, 0.15, clean.shape).astype(np.float32)
         noisy = np.clip(clean + noise, 0, 1)
 
-        # Denoise
         denoised = atrous_denoise(noisy, iterations=3, sigma_color=0.15)
         assert denoised.shape == noisy.shape
         assert denoised.dtype == np.float32
 
-        # Calculate variance reduction
         noisy_var = np.var(noisy)
         denoised_var = np.var(denoised)
 
-        # Denoised should have lower variance
         assert denoised_var < noisy_var, f"Variance not reduced: {denoised_var} >= {noisy_var}"
 
     def test_atrous_denoise_with_guidance(self):
@@ -189,16 +185,13 @@ class TestAtrousDenoiser:
 
     def test_atrous_denoise_preserves_edges(self):
         """A-trous denoiser preserves strong edges."""
-        # Create image with strong edge
         image = np.zeros((64, 64, 3), dtype=np.float32)
         image[:, 32:, :] = 1.0  # Right half is white
 
-        # Add noise
         rng = np.random.default_rng(42)
         noisy = image + rng.normal(0, 0.05, image.shape).astype(np.float32)
         noisy = np.clip(noisy, 0, 1)
 
-        # Denoise
         denoised = atrous_denoise(noisy, iterations=3, sigma_color=0.1)
 
         # Check edge is preserved (difference between sides should remain large)
@@ -206,7 +199,6 @@ class TestAtrousDenoiser:
         right_mean = np.mean(denoised[:, 34:, :])
         edge_diff = right_mean - left_mean
 
-        # Edge should still be visible (> 0.5 difference)
         assert edge_diff > 0.5, f"Edge not preserved: diff = {edge_diff}"
 
     def test_atrous_denoise_input_validation(self):

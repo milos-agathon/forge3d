@@ -1,4 +1,3 @@
-// src/geo/projections/lcc.rs
 // Lambert Conic Conformal 2SP (EPSG method 9802).
 // RELEVANT FILES: src/geo/projections/mod.rs, src/gis/crs.rs
 

@@ -303,7 +303,6 @@ def test_styled_vector_layers_route_to_precise_raster_path(monkeypatch, tmp_path
     report = map_scene_obj.render(str(tmp_path / "styled.png"))
 
     assert map_scene_obj.last_render_metadata["vector_backend"] == "python_precise_raster"
-    assert map_scene_obj.last_render_metadata["vector_backend"] != "native_oit"
     assert report.supported_features["mapscene.vector_precise_raster_composite"] == "supported"
 
 
@@ -364,7 +363,6 @@ def test_native_vector_oit_line_and_point_preserve_exact_rgba() -> None:
     assert point_image.shape == (48, 64, 4)
     np.testing.assert_allclose(_center_pixel(point_image), [255, 0, 0, 255], atol=1)
     np.testing.assert_allclose(_center_pixel(translucent), [0, 0, 255, 51], atol=1)
-    assert np.count_nonzero(point_image[..., 3]) > 0
 
 
 def test_native_vector_oit_overlap_is_order_independent_with_exact_alpha() -> None:
@@ -444,4 +442,3 @@ def test_native_vector_oit_edl_output_has_visible_alpha() -> None:
     assert image.shape == (48, 64, 4)
     assert int(np.max(image[..., :3])) > 0
     assert int(np.max(image[..., 3])) > 0
-    assert np.count_nonzero(image[..., 3]) > 0

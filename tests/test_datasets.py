@@ -82,4 +82,3 @@ def test_default_dataset_base_url_uses_github_lfs_media_endpoint():
     assert datasets._DEFAULT_DATASET_BASE_URL == (
         "https://media.githubusercontent.com/media/milos-agathon/forge3d/main/assets/"
     )
-    assert "raw.githubusercontent.com" not in datasets._DEFAULT_DATASET_BASE_URL

@@ -1,7 +1,5 @@
-// src/geometry/weld.rs
 // Vertex welding and normal recomputation for Forge3D meshes
 // Exists to guarantee consistent topology and shading prior to IO/export pipelines
-// RELEVANT FILES:src/geometry/mod.rs,src/geometry/validate.rs,tests/test_f8_weld.py,python/forge3d/geometry.py
 
 use std::collections::BTreeMap;
 

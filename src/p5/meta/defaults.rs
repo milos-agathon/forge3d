@@ -41,7 +41,6 @@ pub fn ensure_ssr_field(ssr: &mut serde_json::Map<String, Value>, key: &str, def
 
 /// Ensure all SSR defaults are present in meta
 pub fn ensure_ssr_defaults(meta: &mut BTreeMap<String, Value>) {
-    apply_if!(!meta.contains_key("ssr") => meta.insert("ssr".to_string(), default_ssr_value()));
 
     // Migrate legacy top-level fields into the ssr object
     let legacy_contrast = meta.remove("ssr_stripe_contrast");

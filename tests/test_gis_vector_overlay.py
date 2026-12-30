@@ -127,28 +127,13 @@ def _feature(geometry, properties=None):
     }
 
 
-def _has_topology_backend() -> bool:
-    try:
-        gis.union_geometries([_unit_square()], crs="EPSG:4326")
-    except RuntimeError as exc:
-        if "backend_unavailable" in str(exc) and "geos-topology" in str(exc):
-            return False
-        raise
-    return True
-
-
-def _require_topology_backend():
-    if not _has_topology_backend():
-        if os.environ.get("FORGE3D_EXPECT_GEOS_TOPOLOGY") == "1":
-            pytest.fail("geos-topology backend was expected but is unavailable")
-        pytest.skip("requires forge3d built with geos-topology")
-
-
 def _has_buffer_backend() -> bool:
     try:
         gis.buffer_geometry(_unit_square(), 0.1, crs=WGS84_CRS)
     except RuntimeError as exc:
         if "backend_unavailable" in str(exc) and "geos-topology" in str(exc):
+            if os.environ.get("FORGE3D_EXPECT_GEOS_TOPOLOGY") == "1":
+                pytest.fail("geos-topology backend was expected but is unavailable")
             return False
         raise
     return True
@@ -340,8 +325,6 @@ def test_load_boundary_where_filter_and_invalid_expression(tmp_path: Path):
 
 
 def test_union_geometries_overlapping_squares_with_topology_backend():
-    _require_topology_backend()
-
     result = gis.union_geometries(
         [_unit_square(), _shifted_square(0.5, 0.0)], crs=WGS84_CRS
     )
@@ -354,8 +337,6 @@ def test_union_geometries_overlapping_squares_with_topology_backend():
 
 
 def test_union_geometries_disjoint_polygons_report_type_change():
-    _require_topology_backend()
-
     result = gis.union_geometries(
         [_unit_square(), _shifted_square(2.0, 0.0)], crs=WGS84_CRS
     )
@@ -367,8 +348,6 @@ def test_union_geometries_disjoint_polygons_report_type_change():
 
 
 def test_union_geometries_feature_inputs_use_geometry_only():
-    _require_topology_backend()
-
     result = gis.union_geometries(
         [
             _feature(_unit_square()),
@@ -382,7 +361,6 @@ def test_union_geometries_feature_inputs_use_geometry_only():
 
 
 def test_union_geometries_feature_collection_shorthand():
-    _require_topology_backend()
     collection = {
         "type": "FeatureCollection",
         "features": [
@@ -398,7 +376,6 @@ def test_union_geometries_feature_collection_shorthand():
 
 
 def test_union_geometries_rejects_invalid_bowtie_with_topology_backend():
-    _require_topology_backend()
     bowtie = {
         "type": "Polygon",
         "coordinates": [
@@ -411,8 +388,6 @@ def test_union_geometries_rejects_invalid_bowtie_with_topology_backend():
 
 
 def test_union_geometries_rejects_unsupported_type_with_topology_backend():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
         gis.union_geometries(
             [{"type": "Point", "coordinates": [0.0, 0.0]}], crs=WGS84_CRS
@@ -522,7 +497,6 @@ def test_buffer_geometry_rejects_malformed_unsupported_and_feature_collection():
 
 
 def test_clip_vector_polygon_source_clipped_by_polygon_recomputes_metadata():
-    _require_topology_backend()
     source = _feature_collection_from([
         _feature(_unit_square(), {"name": "parcel", "value": 7})
     ])
@@ -546,8 +520,6 @@ def test_clip_vector_polygon_source_clipped_by_polygon_recomputes_metadata():
 
 
 def test_clip_vector_no_intersections_returns_empty_output():
-    _require_topology_backend()
-
     result = gis.clip_vector(
         _feature_collection(),
         _shifted_square(3.0, 3.0),
@@ -562,7 +534,6 @@ def test_clip_vector_no_intersections_returns_empty_output():
 
 
 def test_clip_vector_empty_source_returns_empty_feature_set():
-    _require_topology_backend()
     source = _feature_collection_from([])
 
     result = gis.clip_vector(source, _unit_square(), clip_crs="EPSG:4326")
@@ -573,7 +544,6 @@ def test_clip_vector_empty_source_returns_empty_feature_set():
 
 
 def test_clip_vector_path_input_works(tmp_path: Path):
-    _require_topology_backend()
     path = tmp_path / "clip-source.geojson"
     path.write_text(
         json.dumps(_feature_collection_from([_feature(_unit_square(), {"id": 1})])),
@@ -588,7 +558,6 @@ def test_clip_vector_path_input_works(tmp_path: Path):
 
 
 def test_clip_vector_read_vector_result_input_works(tmp_path: Path):
-    _require_topology_backend()
     path = tmp_path / "clip-read-result.geojson"
     path.write_text(
         json.dumps(_feature_collection_from([_feature(_unit_square(), {"id": 2})])),
@@ -603,8 +572,6 @@ def test_clip_vector_read_vector_result_input_works(tmp_path: Path):
 
 
 def test_clip_vector_clip_feature_input_uses_geometry_only():
-    _require_topology_backend()
-
     result = gis.clip_vector(
         _feature_collection(),
         _feature(_shifted_square(0.5, 0.0), {"ignored": True}),
@@ -616,7 +583,6 @@ def test_clip_vector_clip_feature_input_uses_geometry_only():
 
 
 def test_clip_vector_clip_feature_collection_input_is_union_mask():
-    _require_topology_backend()
     mask = _feature_collection_from(
         [
             _feature(_shifted_square(-0.5, 0.0)),
@@ -631,7 +597,6 @@ def test_clip_vector_clip_feature_collection_input_is_union_mask():
 
 
 def test_clip_vector_source_crs_missing_raises_missing_crs():
-    _require_topology_backend()
     source = _feature_collection_from([_feature(_unit_square())], crs=False)
 
     with pytest.raises(ValueError, match="missing_crs"):
@@ -639,21 +604,16 @@ def test_clip_vector_source_crs_missing_raises_missing_crs():
 
 
 def test_clip_vector_clip_crs_missing_raises_missing_crs():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="missing_crs"):
         gis.clip_vector(_feature_collection(), _unit_square())
 
 
 def test_clip_vector_mismatched_crs_raises_crs_mismatch():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="crs_mismatch"):
         gis.clip_vector(_feature_collection(), _unit_square(), clip_crs="EPSG:3857")
 
 
 def test_clip_vector_invalid_source_geometry_raises_invalid_geometry():
-    _require_topology_backend()
     bowtie = {
         "type": "Polygon",
         "coordinates": [
@@ -667,7 +627,6 @@ def test_clip_vector_invalid_source_geometry_raises_invalid_geometry():
 
 
 def test_clip_vector_invalid_clip_geometry_raises_invalid_geometry():
-    _require_topology_backend()
     bowtie = {
         "type": "Polygon",
         "coordinates": [
@@ -680,7 +639,6 @@ def test_clip_vector_invalid_clip_geometry_raises_invalid_geometry():
 
 
 def test_clip_vector_non_polygonal_geometry_raises_unsupported_type():
-    _require_topology_backend()
     source = _feature_collection_from([_feature(_point())])
 
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
@@ -690,7 +648,6 @@ def test_clip_vector_non_polygonal_geometry_raises_unsupported_type():
 
 
 def test_intersect_vectors_one_polygon_overlap_recomputes_metadata():
-    _require_topology_backend()
     left = _feature_collection_from([
         _feature(_unit_square(), {"left_id": 1, "name": "left"})
     ])
@@ -725,8 +682,6 @@ def test_intersect_vectors_one_polygon_overlap_recomputes_metadata():
 
 
 def test_intersect_vectors_no_overlap_returns_empty_output():
-    _require_topology_backend()
-
     result = gis.intersect_vectors(
         _feature_collection(),
         _feature_collection_from([_feature(_shifted_square(3.0, 3.0))]),
@@ -741,7 +696,6 @@ def test_intersect_vectors_no_overlap_returns_empty_output():
 
 @pytest.mark.parametrize("empty_side", ["left", "right"])
 def test_intersect_vectors_empty_input_returns_empty_feature_set(empty_side):
-    _require_topology_backend()
     empty = _feature_collection_from([])
     nonempty = _feature_collection()
     left, right = (empty, nonempty) if empty_side == "left" else (nonempty, empty)
@@ -754,7 +708,6 @@ def test_intersect_vectors_empty_input_returns_empty_feature_set(empty_side):
 
 
 def test_intersect_vectors_path_input_works(tmp_path: Path):
-    _require_topology_backend()
     left_path = tmp_path / "intersect-left.geojson"
     right_path = tmp_path / "intersect-right.geojson"
     left_path.write_text(
@@ -774,7 +727,6 @@ def test_intersect_vectors_path_input_works(tmp_path: Path):
 
 
 def test_intersect_vectors_read_vector_result_input_works(tmp_path: Path):
-    _require_topology_backend()
     left_path = tmp_path / "intersect-read-left.geojson"
     left_path.write_text(
         json.dumps(_feature_collection_from([_feature(_unit_square(), {"id": 3})])),
@@ -792,7 +744,6 @@ def test_intersect_vectors_read_vector_result_input_works(tmp_path: Path):
 
 
 def test_intersect_vectors_property_collision_applies_suffixes():
-    _require_topology_backend()
     left = _feature_collection_from([
         _feature(_unit_square(), {"id": 1, "name": "left", "left_only": True})
     ])
@@ -813,7 +764,6 @@ def test_intersect_vectors_property_collision_applies_suffixes():
 
 
 def test_intersect_vectors_generated_property_collision_raises():
-    _require_topology_backend()
     left = _feature_collection_from([
         _feature(_unit_square(), {"id": 1, "id_left": "existing"})
     ])
@@ -826,8 +776,6 @@ def test_intersect_vectors_generated_property_collision_raises():
 
 
 def test_intersect_vectors_missing_crs_raises_missing_crs():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="missing_crs"):
         gis.intersect_vectors(_feature_collection_from([_feature(_unit_square())], crs=False), _feature_collection())
     with pytest.raises(ValueError, match="missing_crs"):
@@ -835,7 +783,6 @@ def test_intersect_vectors_missing_crs_raises_missing_crs():
 
 
 def test_intersect_vectors_crs_mismatch_raises_crs_mismatch():
-    _require_topology_backend()
     right = _feature_collection_from([_feature(_unit_square())])
     right["crs"] = _geojson_crs(3857)
 
@@ -844,7 +791,6 @@ def test_intersect_vectors_crs_mismatch_raises_crs_mismatch():
 
 
 def test_intersect_vectors_invalid_geometry_raises_invalid_geometry():
-    _require_topology_backend()
     bowtie = {
         "type": "Polygon",
         "coordinates": [
@@ -859,8 +805,6 @@ def test_intersect_vectors_invalid_geometry_raises_invalid_geometry():
 
 
 def test_intersect_vectors_non_polygonal_geometry_raises_unsupported_type():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
         gis.intersect_vectors(_feature_collection_from([_feature(_point())]), _feature_collection())
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
@@ -868,7 +812,6 @@ def test_intersect_vectors_non_polygonal_geometry_raises_unsupported_type():
 
 
 def test_simplify_geometry_linestring_reduces_points_and_preserves_endpoints():
-    _require_topology_backend()
     source = _zigzag_line()
 
     result = gis.simplify_geometry(source, 0.05, preserve_topology=False, crs=WGS84_CRS)
@@ -886,7 +829,6 @@ def test_simplify_geometry_linestring_reduces_points_and_preserves_endpoints():
 
 
 def test_simplify_geometry_polygon_preserve_topology_stays_valid():
-    _require_topology_backend()
     polygon = {
         "type": "Polygon",
         "coordinates": [
@@ -918,17 +860,13 @@ def test_simplify_geometry_polygon_preserve_topology_stays_valid():
     ],
 )
 def test_simplify_geometry_preserve_false_supported_types(geometry):
-    _require_topology_backend()
-
     result = gis.simplify_geometry(geometry, 0.01, preserve_topology=False, crs=WGS84_CRS)
 
-    assert result["geometry"] is not None
     assert result["geometry"]["type"] == geometry["type"]
     assert result["operation"]["output_count"] == 1
 
 
 def test_simplify_geometry_zero_tolerance_is_deterministic():
-    _require_topology_backend()
     source = _zigzag_line()
 
     result = gis.simplify_geometry(source, 0.0, preserve_topology=True, crs=WGS84_CRS)
@@ -939,8 +877,6 @@ def test_simplify_geometry_zero_tolerance_is_deterministic():
 
 
 def test_simplify_geometry_feature_input_uses_geometry_only():
-    _require_topology_backend()
-
     result = gis.simplify_geometry(
         _feature(_zigzag_line(), {"ignored": True}), 0.05, crs=WGS84_CRS
     )
@@ -951,7 +887,6 @@ def test_simplify_geometry_feature_input_uses_geometry_only():
 
 
 def test_simplify_geometry_rejects_invalid_bowtie():
-    _require_topology_backend()
     bowtie = {
         "type": "Polygon",
         "coordinates": [
@@ -964,8 +899,6 @@ def test_simplify_geometry_rejects_invalid_bowtie():
 
 
 def test_simplify_geometry_rejects_unsupported_inputs():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
         gis.simplify_geometry(_point(), 0.1, crs=WGS84_CRS)
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
@@ -973,7 +906,6 @@ def test_simplify_geometry_rejects_unsupported_inputs():
 
 
 def test_dissolve_vector_all_returns_one_feature_with_empty_properties():
-    _require_topology_backend()
     source = _feature_collection_from(
         [
             _feature(_unit_square(), {"group": "a", "value": 1}),
@@ -999,7 +931,6 @@ def test_dissolve_vector_all_returns_one_feature_with_empty_properties():
 
 
 def test_dissolve_vector_by_one_field_returns_group_features():
-    _require_topology_backend()
     source = _feature_collection_from(
         [
             _feature(_unit_square(), {"zone": "a", "drop": 1}),
@@ -1021,7 +952,6 @@ def test_dissolve_vector_by_one_field_returns_group_features():
 
 
 def test_dissolve_vector_by_multiple_fields_groups_exact_values():
-    _require_topology_backend()
     source = _feature_collection_from(
         [
             _feature(_unit_square(), {"zone": "a", "kind": 1, "drop": "x"}),
@@ -1034,12 +964,10 @@ def test_dissolve_vector_by_multiple_fields_groups_exact_values():
 
     properties = [feature["properties"] for feature in result["features"]]
     assert properties == [{"kind": 1, "zone": "a"}, {"kind": 2, "zone": "a"}]
-    assert all(set(props) == {"zone", "kind"} for props in properties)
     assert result["info"]["feature_count"] == 2
 
 
 def test_dissolve_vector_missing_field_raises_missing_field():
-    _require_topology_backend()
     source = _feature_collection_from([_feature(_unit_square(), {"zone": "a"})])
 
     with pytest.raises(ValueError, match="missing_field"):
@@ -1053,8 +981,6 @@ def test_dissolve_vector_invalid_by_values_raise_invalid_argument(by):
 
 
 def test_dissolve_vector_empty_source_returns_empty_feature_set():
-    _require_topology_backend()
-
     result = gis.dissolve_vector(_feature_collection_from([]))
 
     assert result["features"] == []
@@ -1065,7 +991,6 @@ def test_dissolve_vector_empty_source_returns_empty_feature_set():
 
 
 def test_dissolve_vector_invalid_geometry_raises_invalid_geometry():
-    _require_topology_backend()
     bowtie = {
         "type": "Polygon",
         "coordinates": [
@@ -1078,14 +1003,11 @@ def test_dissolve_vector_invalid_geometry_raises_invalid_geometry():
 
 
 def test_dissolve_vector_non_polygonal_geometry_raises_unsupported_type():
-    _require_topology_backend()
-
     with pytest.raises(ValueError, match="unsupported_geometry_type"):
         gis.dissolve_vector(_feature_collection_from([_feature(_point())]))
 
 
 def test_dissolve_vector_path_input_works(tmp_path: Path):
-    _require_topology_backend()
     path = tmp_path / "dissolve-source.geojson"
     path.write_text(
         json.dumps(
@@ -1107,7 +1029,6 @@ def test_dissolve_vector_path_input_works(tmp_path: Path):
 
 
 def test_dissolve_vector_read_vector_result_input_works(tmp_path: Path):
-    _require_topology_backend()
     path = tmp_path / "dissolve-read-result.geojson"
     path.write_text(
         json.dumps(_feature_collection_from([_feature(_unit_square(), {"zone": "read"})])),
@@ -1121,7 +1042,6 @@ def test_dissolve_vector_read_vector_result_input_works(tmp_path: Path):
 
 
 def test_dissolve_vector_missing_crs_preserves_warning_metadata():
-    _require_topology_backend()
     source = _feature_collection_from([_feature(_unit_square(), {"zone": "a"})], crs=False)
 
     result = gis.dissolve_vector(source, by="zone")
@@ -1156,7 +1076,6 @@ def test_load_boundary_single_polygon_returns_boundary_payload(tmp_path: Path):
 
 
 def test_load_boundary_multi_feature_unions_with_topology_backend(tmp_path: Path):
-    _require_topology_backend()
     path = _write_feature_collection(
         tmp_path / "boundary-multi.geojson",
         [

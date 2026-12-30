@@ -8,13 +8,10 @@ from dataclasses import fields, replace
 import hashlib
 import json
 from pathlib import Path
-import sys
 
 import rasterio  # Resolve real Rasterio before the repository import shim.
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _import_shim  # noqa: E402,F401
 from forge3d.map_plate import BBox, MapPlateConfig
 from forge3d.map_scene import OrbitCamera
 from forge3d.publication import PublicationSource, PublicationExtent, PublicationRecipe, PublicationLayout

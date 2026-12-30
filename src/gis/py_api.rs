@@ -677,7 +677,71 @@ pub fn read_raster_window_py(
     boundless: bool,
     masked: bool,
 ) -> PyResult<PyObject> {
-    read_raster_window_impl(py, path, bounds_or_window, boundless, masked)
+    use pyo3::IntoPy;
+    let loaded = raster_read::decode_raster(std::path::Path::new(&path), masked)?;
+    let window = if let Ok(values) = bounds_or_window.extract::<(i64, i64, u32, u32)>() {
+        PixelWindow {
+            col_off: values.0,
+            row_off: values.1,
+            width: values.2,
+            height: values.3,
+        }
+    } else {
+        let (bounds, bounds_crs) = extract_bounds_arg(bounds_or_window)?;
+        if let Some(bounds_crs) = bounds_crs {
+            let raster_crs = crate::gis::crs::require_crs(&loaded.info)?;
+            reject_if!(!crate::gis::crs::crs_equal(&raster_crs, &bounds_crs) =>
+                GisError::crs_mismatch("bounds CRS does not match raster CRS").into());
+        }
+        crate::gis::affine::window_from_bounds(&loaded.info, bounds, boundless)?.window
+    };
+    reject_if! {
+        window.width == 0 || window.height == 0 => GisError::InvalidBounds(
+            "window width and height must be positive".to_string(),
+        )
+        .into(),
+        !boundless
+            && (window.col_off < 0
+                || window.row_off < 0
+                || window.col_off + window.width as i64 > loaded.info.width as i64
+                || window.row_off + window.height as i64 > loaded.info.height as i64) =>
+            GisError::InvalidBounds(
+                "window is outside raster extent; pass boundless=True to allow padding".to_string(),
+            )
+            .into(),
+    }
+    let output_transform = crate::gis::affine::window_transform(&loaded.info, window)?;
+    let array = raster_info::copy_window(&loaded.array, &loaded.info.nodata_per_band, window)?;
+    let info = warp::operation_info(
+        &loaded.info,
+        window.width,
+        window.height,
+        Some(output_transform),
+        None,
+        &array,
+    )?;
+    let dict = PyDict::new_bound(py);
+    dict.set_item("array", raster_array_to_py(py, &array)?)?;
+    dict.set_item(
+        "window",
+        (window.col_off, window.row_off, window.width, window.height),
+    )?;
+    dict.set_item("window_transform", output_transform.tuple())?;
+    dict.set_item("info", raster_info_to_py_dict(py, &info)?)?;
+    if masked {
+        dict.set_item(
+            "mask",
+            bool_array_to_py(
+                py,
+                loaded.selected_validity(&array, &info.nodata_per_band, None, Some(window)),
+                &array,
+            )?,
+        )?;
+        dict.set_item("mask_polarity", "true_valid")?;
+    } else {
+        set_dict_fields!(dict; items "mask" => py.None(), "mask_polarity" => py.None());
+    }
+    Ok(dict.into_py(py))
 }
 
 fn parse_read_bands_py(bands: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u16>>> {
@@ -755,10 +819,6 @@ fn looks_like_dataset_path(value: &str) -> bool {
         || lower.ends_with(".gpkg")
         || lower.ends_with(".geojson")
         || lower.ends_with(".shp")
-        || value
-            .as_bytes()
-            .get(1..3)
-            .is_some_and(|slice| slice[0] == b':' && matches!(slice[1], b'\\' | b'/'))
 }
 
 pub(crate) fn extract_crs(crs: Option<&Bound<'_, PyAny>>) -> PyResult<Option<CrsSpec>> {
@@ -900,17 +960,24 @@ pub(crate) fn extract_required_crs(crs: Option<&Bound<'_, PyAny>>) -> PyResult<C
 macro_rules! numpy_raster_storage {
     ($($data:ident, $sample:ty, $kind:ident, $name:literal, $bits:literal, $format:literal;)+) => {
         pub(super) fn extract_raster_array(array: &Bound<'_, PyAny>) -> PyResult<RasterArray> {
+            extract_numpy_raster(array, "expected a NumPy ndarray", "NumPy")
+        }
+        pub(super) fn extract_numpy_raster(
+            array: &Bound<'_, PyAny>,
+            expected: &str,
+            context: &str,
+        ) -> PyResult<RasterArray> {
             let dtype_name = array
                 .getattr("dtype")
                 .and_then(|dtype| dtype.getattr("name"))
                 .and_then(|name| name.extract::<String>())
-                .map_err(|_| GisError::UnsupportedDType("expected a NumPy ndarray".to_string()))?;
+                .map_err(|_| GisError::unsupported_dtype(expected))?;
 
             match dtype_name.as_str() {
                 $($name => extract_typed_array::<$sample>(array)
                     .map(|(data, shape)| RasterArray::new(RasterData::$data(data), &shape))?,)+
                 other => {
-                    Err(GisError::UnsupportedDType(format!("unsupported NumPy dtype {other:?}")).into())
+                    Err(GisError::unsupported_dtype(format_args!("unsupported {context} dtype {other:?}")).into())
                 }
             }
             .map_err(Into::into)
@@ -1284,82 +1351,6 @@ fn bool_array_to_py_shape(
     shape: (usize, usize, usize),
 ) -> PyResult<PyObject> {
     numpy_array(py, mask, shape)
-}
-
-fn read_raster_window_impl(
-    py: Python<'_>,
-    path: String,
-    bounds_or_window: &Bound<'_, PyAny>,
-    boundless: bool,
-    masked: bool,
-) -> PyResult<PyObject> {
-    use pyo3::IntoPy;
-
-    let loaded = raster_read::decode_raster(std::path::Path::new(&path), masked)?;
-    let window = if let Ok(values) = bounds_or_window.extract::<(i64, i64, u32, u32)>() {
-        PixelWindow {
-            col_off: values.0,
-            row_off: values.1,
-            width: values.2,
-            height: values.3,
-        }
-    } else {
-        let (bounds, bounds_crs) = extract_bounds_arg(bounds_or_window)?;
-        if let Some(bounds_crs) = bounds_crs {
-            let raster_crs = crate::gis::crs::require_crs(&loaded.info)?;
-            reject_if!(!crate::gis::crs::crs_equal(&raster_crs, &bounds_crs) =>
-                GisError::crs_mismatch("bounds CRS does not match raster CRS").into());
-        }
-        crate::gis::affine::window_from_bounds(&loaded.info, bounds, boundless)?.window
-    };
-    reject_if! {
-        window.width == 0 || window.height == 0 => GisError::InvalidBounds(
-            "window width and height must be positive".to_string(),
-        )
-        .into(),
-        !boundless
-            && (window.col_off < 0
-                || window.row_off < 0
-                || window.col_off + window.width as i64 > loaded.info.width as i64
-                || window.row_off + window.height as i64 > loaded.info.height as i64) =>
-            GisError::InvalidBounds(
-                "window is outside raster extent; pass boundless=True to allow padding".to_string(),
-            )
-            .into(),
-    }
-    let output_transform = crate::gis::affine::window_transform(&loaded.info, window)?;
-    let array = raster_info::copy_window(&loaded.array, &loaded.info.nodata_per_band, window)?;
-    let info = warp::operation_info(
-        &loaded.info,
-        window.width,
-        window.height,
-        Some(output_transform),
-        None,
-        &array,
-    )?;
-    let dict = PyDict::new_bound(py);
-    dict.set_item("array", raster_array_to_py(py, &array)?)?;
-    dict.set_item(
-        "window",
-        (window.col_off, window.row_off, window.width, window.height),
-    )?;
-    dict.set_item("window_transform", output_transform.tuple())?;
-    dict.set_item("info", raster_info_to_py_dict(py, &info)?)?;
-    if masked {
-        dict.set_item(
-            "mask",
-            bool_array_to_py(
-                py,
-                loaded.selected_validity(&array, &info.nodata_per_band, None, Some(window)),
-                &array,
-            )?,
-        )?;
-        dict.set_item("mask_polarity", "true_valid")?;
-    } else {
-        dict.set_item("mask", py.None())?;
-        dict.set_item("mask_polarity", py.None())?;
-    }
-    Ok(dict.into_py(py))
 }
 
 pub(super) fn raster_info_to_py_dict(py: Python<'_>, info: &RasterInfo) -> PyResult<PyObject> {

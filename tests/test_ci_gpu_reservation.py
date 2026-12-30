@@ -319,10 +319,6 @@ def test_cancelling_the_holder_frees_the_reserved_window(monkeypatch):
 # Workflow contracts
 # ---------------------------------------------------------------------------
 
-def _wf(name):
-    return yaml.load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"),
-                     Loader=yaml.BaseLoader)
-
 
 def _uses_self_hosted(job, workflows):
     if "self-hosted" in json.dumps(job.get("runs-on", "")):

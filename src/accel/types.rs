@@ -1,7 +1,4 @@
-// src/accel/types.rs
 // Core types for BVH acceleration structures - AABB, nodes, triangles, and build options.
-// This file exists to provide GPU-compatible data structures and packing utilities for LBVH construction.
-// RELEVANT FILES:src/accel/mod.rs,src/shaders/lbvh_link.wgsl,src/shaders/bvh_refit.wgsl
 
 use crate::math::{cross, dot, sub};
 use bytemuck::{Pod, Zeroable};

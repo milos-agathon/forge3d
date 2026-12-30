@@ -56,7 +56,7 @@ pub fn create_terrain_pipeline(
         ],
     );
 
-    // E2/E1: group(3) — Per-tile uniforms (uv/world remap) + PageTable storage buffer
+    // Binding 1 remains part of the public tile layout. Terrain samples the slot at binding 2.
     let bgl_tile = layout::for_stage!(device, "vf.Terrain.bgl.tile", ShaderStages::VERTEX_FRAGMENT;
         0 => uniform,
         1 => buffer(BufferBindingType::Storage { read_only: true }),
@@ -90,12 +90,10 @@ pub fn create_terrain_pipeline(
         )
     };
 
-    // B7: group(3) — Cloud shadow texture + sampler
     let bgl_cloud_shadows = device.bind_group_layout(
         "vf.Terrain.bgl.cloud_shadows",
         &layout::fragment_texture_sampler(),
     );
-    // B5: group(4) - Planar reflection uniforms + textures
     let bgl_reflection = device.bind_group_layout(
         "vf.Terrain.bgl.reflection",
         &[
@@ -124,12 +122,18 @@ pub fn create_terrain_pipeline(
     // Choose shader variant: minimal (<=4 bind groups) or full
     let shader_label = select_value!(use_minimal_layout =>
         "vf.Terrain.shader.minimal"; otherwise "vf.Terrain.shader.full");
-    let shader = if use_minimal_layout {
-        device.registered_shader(shader_label, include_str!("../../shaders/terrain_minimal.wgsl"))
+    let source = if use_minimal_layout {
+        concat!(
+            include_str!("../../shaders/includes/terrain_heightfield.wgsl"),
+            include_str!("../../shaders/terrain_minimal.wgsl"),
+        )
     } else {
-        device.registered_shader(shader_label, include_str!("../../shaders/terrain.wgsl"))
+        concat!(
+            include_str!("../../shaders/includes/terrain_heightfield.wgsl"),
+            include_str!("../../shaders/terrain.wgsl"),
+        )
     };
-
+    let shader = device.registered_shader(shader_label, source);
     // ---- Vertex buffer layout ----------------------------------------------
     // Matches T3.1: location0 = position.xy (Float32x2), location1 = uv (Float32x2)
     const STRIDE: BufferAddress = 4 * 4; // 16 bytes

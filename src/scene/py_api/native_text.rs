@@ -2,9 +2,6 @@ use super::*;
 
 super::super::text_upload::native_text_methods! {
     Scene {
-        // -----------------------------
-        // D: Native text overlay APIs
-        // -----------------------------
         #[pyo3(text_signature = "($self)")]
         pub fn enable_native_text(&mut self) -> PyResult<()> {
             self.set_native_text_enabled(true)

@@ -1,7 +1,5 @@
 use super::super::*;
 
-// P2.1: Point Cloud GPU rendering path – PyO3 bindings
-
 /// Python-visible point buffer with GPU interleaving support.
 #[pyclass(module = "forge3d._forge3d", name = "PointBuffer")]
 pub struct PyPointBuffer {

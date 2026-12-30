@@ -1,6 +1,3 @@
-# tests/test_cam_phi_wiring.py
-# Deterministic test that fails if cam_phi is ignored
-# Exists to guard against camera azimuth parameter wiring regressions
 # RELEVANT FILES: src/terrain/renderer.rs, src/terrain/render_params.rs, python/forge3d/terrain_params.py
 from __future__ import annotations
 
@@ -127,7 +124,6 @@ def test_cam_phi_four_quadrants():
         params = f3d.TerrainRenderParams(config)
         hashes[phi] = _render_and_hash(renderer, material_set, ibl, params, heightmap)
     
-    # All four hashes should be unique
     unique_hashes = set(hashes.values())
     assert len(unique_hashes) == 4, (
         f"cam_phi does not produce 4 unique outputs for 4 quadrants!\n"

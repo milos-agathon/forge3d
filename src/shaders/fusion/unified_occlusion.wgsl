@@ -32,7 +32,6 @@
 //                 src/splat/fusion.rs, src/shader_sources.rs
 
 const FUSION_KIND_SPLAT: u32 = 1u;
-const FUSION_KIND_LIDAR: u32 = 2u;
 const FUSION_KIND_TERRAIN: u32 = 3u;
 const FUSION_LEAF_FLAG: u32 = 0x80000000u;
 const FUSION_COUNT_MASK: u32 = 0x0fffffffu;

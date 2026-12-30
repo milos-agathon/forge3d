@@ -227,7 +227,6 @@ def test_compiled_chronos_frame_changes_context_for_same_recipe(monkeypatch, fak
             plan, frame=SimpleNamespace(to_json=lambda value=frame_json: value)
         )
         contexts.append(_capture_context(monkeypatch, scene, output))
-    assert contexts[0] != contexts[1]
     assert contexts[0]["frame"] == {"frame": 0}
     assert contexts[1]["frame"] == {"frame": 1}
 

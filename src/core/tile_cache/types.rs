@@ -59,6 +59,5 @@ pub struct TileData {
 #[derive(Debug, Clone)]
 pub(super) struct CacheEntry {
     pub(super) atlas_slot: AtlasSlot,
-    pub(super) last_access: u64,
     pub(super) ref_count: u32,
 }

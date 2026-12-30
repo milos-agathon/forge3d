@@ -1,4 +1,3 @@
-// src/core/reflections.rs
 // Planar Reflections implementation with render-to-texture and clip plane support (B5)
 // RELEVANT FILES: shaders/planar_reflections.wgsl, python/forge3d/lighting.py, tests/test_b5_reflections.py
 

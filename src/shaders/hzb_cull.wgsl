@@ -104,7 +104,6 @@ fn tile_occluded(tile: TileInfo) -> bool {
         (uv_max.x - uv_min.x) * params.viewport.x,
         (uv_max.y - uv_min.y) * params.viewport.y,
     );
-    let phase = params.control.x;
     let requested_mip = u32(max(floor(log2(max(pixel_extent, 1.0))) - 4.0, 0.0));
     // Terrain's half-sized pyramid mip 0 represents full-resolution mip 1.
     // Saturating subtraction keeps tiny footprints on that conservative base;

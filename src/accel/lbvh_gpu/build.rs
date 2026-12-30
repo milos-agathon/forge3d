@@ -18,14 +18,7 @@ impl GpuBvhBuilder {
         let prim_count = triangles.len() as u32;
         let node_count = 2 * prim_count - 1; // Complete binary tree
 
-        // Check memory budget (<= 512 MiB host-visible heap).
         let estimated_memory = self.estimate_memory_usage(prim_count)?;
-        if estimated_memory > 512 * 1024 * 1024 {
-            anyhow::bail!(
-                "Estimated GPU memory usage {}MB exceeds 512MB budget",
-                estimated_memory / (1024 * 1024)
-            );
-        }
 
         // Compute scene AABB and centroids
         let world_aabb = crate::accel::types::compute_scene_aabb(triangles);

@@ -67,7 +67,6 @@ impl<'a> Records<'a> {
             if coverage {
                 reject_if!(u32::from(value) != expected => TextError::MalformedOpenType(table));
                 expected += u32::from(end - start) + 1;
-                reject_if!(expected > u32::from(u16::MAX) + 1 => TextError::MalformedOpenType(table));
             }
             previous = Some(end);
         }

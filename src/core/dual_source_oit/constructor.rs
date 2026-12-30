@@ -11,7 +11,6 @@ impl DualSourceOITRenderer {
     ) -> Result<Self, String> {
         use crate::core::gpu_types::{descriptor, layout};
         let dual_source_supported = Self::detect_dual_source_support(device);
-        let max_dual_source_targets = if dual_source_supported { 2 } else { 0 };
 
         let dual_source_shader = device.registered_shader(
             "DualSourceOIT.Shader", include_str!("../../shaders/oit_dual_source.wgsl"),
@@ -64,7 +63,6 @@ impl DualSourceOITRenderer {
             width,
             height,
             dual_source_supported,
-            _max_dual_source_targets: max_dual_source_targets,
             uniforms_buffer,
             compose_uniforms_buffer,
             dual_source_color_texture: None,
@@ -79,7 +77,6 @@ impl DualSourceOITRenderer {
             _compose_bind_group_layout: compose_bind_group_layout,
             dual_source_pipeline: None,
             compose_pipeline,
-            _dual_source_bind_group: None,
             compose_bind_group: None,
             _sampler: sampler,
             frame_stats: DualSourceOITStats::default(),

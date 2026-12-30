@@ -1,6 +1,4 @@
-// src/lighting/shadow.rs
 // Shadow and GI settings with GPU-aligned layouts
-// Split from types.rs for single-responsibility
 
 use bytemuck::{Pod, Zeroable};
 

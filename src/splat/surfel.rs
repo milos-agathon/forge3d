@@ -1,4 +1,3 @@
-// src/splat/surfel.rs
 // LiDAR surfels: per-point normal estimation that turns returns on locally
 // planar surfaces (ground, roofs, walls) into oriented discs, and the octahedral
 // normal packing the GPU record carries. Points without a planar

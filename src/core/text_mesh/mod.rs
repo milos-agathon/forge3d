@@ -1,4 +1,3 @@
-// src/core/text_mesh.rs
 // 3D Text mesh renderer and mesh builder (extruded outlines)
 
 mod builder;

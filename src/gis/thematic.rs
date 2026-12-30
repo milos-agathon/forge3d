@@ -158,20 +158,7 @@ mod py {
     }
 
     fn extract_source_array(value: &Bound<'_, PyAny>) -> PyResult<RasterArray> {
-        let dtype_name = value
-            .getattr("dtype")
-            .and_then(|dtype| dtype.getattr("name"))
-            .and_then(|name| name.extract::<String>())
-            .map_err(|_| GisError::unsupported_dtype("source must be a supported NumPy ndarray"))?;
-        match dtype_name.as_str() {
-            "uint8" | "int16" | "uint16" | "int32" | "uint32" | "float32" | "float64" => {
-                super::super::extract_raster_array(value)
-            }
-            other => Err(GisError::unsupported_dtype(format_args!(
-                "unsupported source dtype {other:?}"
-            ))
-            .into()),
-        }
+        super::super::extract_numpy_raster(value, "source must be a supported NumPy ndarray", "source")
     }
 
     fn info_from_dict(dict: &Bound<'_, PyDict>, width: u32, height: u32) -> PyResult<RasterInfo> {

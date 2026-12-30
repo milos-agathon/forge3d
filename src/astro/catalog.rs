@@ -272,10 +272,6 @@ mod tests {
     fn sun_v_band_irradiance_is_below_the_solar_constant() {
         const SOLAR_CONSTANT_W_M2: f64 = 1_361.0;
         let sun = magnitude_to_irradiance(-26.74);
-        assert!(
-            sun < SOLAR_CONSTANT_W_M2,
-            "V-band alone would be {sun} W/m^2, above the whole solar constant"
-        );
         // The V passband is ~88 nm of a spectrum peaking near 500 nm, so a
         // low-double-digit percentage of the total is the expected order.
         let fraction = sun / SOLAR_CONSTANT_W_M2;

@@ -1,4 +1,3 @@
-# tests/test_sun_visibility.py
 # Integration tests for heightfield ray-traced sun visibility (B.M4)
 # Tests sun_vis on/off delta and verifies measurable shadowing from terrain occlusion
 from __future__ import annotations
@@ -328,7 +327,6 @@ class TestSunVisibility:
         )
         ssim = _compute_ssim_approx(arr_hard[..., :3], arr_soft[..., :3])
 
-        assert np.any(arr_hard != arr_soft), "hard and soft modes should not render identically"
         assert diff > 0.25 or ssim < 0.999, (
             f"hard and soft modes should diverge measurably: diff={diff:.3f}, ssim={ssim:.4f}"
         )

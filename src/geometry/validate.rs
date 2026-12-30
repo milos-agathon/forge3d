@@ -1,7 +1,5 @@
-// src/geometry/validate.rs
 // Mesh validation utilities for Forge3D geometry module
 // Exists to provide diagnostics covering stats, degenerates, and topology issues
-// RELEVANT FILES:src/geometry/mod.rs,src/geometry/weld.rs,tests/test_f15_validate.py,python/forge3d/geometry.py
 
 use std::collections::BTreeMap;
 
@@ -86,7 +84,6 @@ fn compute_stats(mesh: &MeshBuffers) -> MeshStats {
 fn detect_degenerate_triangles(mesh: &MeshBuffers, issues: &mut Vec<MeshValidationIssue>) {
     let mut triangle_index = 0usize;
     for chunk in mesh.indices.chunks_exact(3) {
-        break_if!(chunk.len() < 3);
         let (i0, i1, i2) = (chunk[0], chunk[1], chunk[2]);
         if i0 == i1 || i1 == i2 || i0 == i2 {
             issues.push(MeshValidationIssue::DegenerateTriangle {
@@ -109,7 +106,6 @@ fn detect_degenerate_triangles(mesh: &MeshBuffers, issues: &mut Vec<MeshValidati
 }
 
 fn detect_duplicate_vertices(mesh: &MeshBuffers, issues: &mut Vec<MeshValidationIssue>) {
-    return_if!(mesh.positions.is_empty());
     let mut seen = BTreeMap::new();
     let eps = 1e-6;
     for (idx, pos) in mesh.positions.iter().enumerate() {
@@ -144,7 +140,6 @@ fn detect_non_manifold_edges(
     let mut edge_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
 
     for chunk in mesh.indices.chunks_exact(3) {
-        continue_if!(chunk.len() < 3);
         let tri = (chunk[0], chunk[1], chunk[2]);
         continue_if! {
             tri.0 == tri.1 || tri.1 == tri.2 || tri.0 == tri.2,

@@ -1,4 +1,3 @@
-# tests/test_projection_oracle.py
 # MENSURA M-02 evidence closure: the full external PROJ/pyproj differential
 # oracle over a fixed-seed 10,000-point-per-method corpus.
 #

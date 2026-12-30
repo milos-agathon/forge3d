@@ -1,7 +1,3 @@
-// src/render/mod.rs
-// Shared entry point for renderer utilities and feature gates
-// Exists to group CPU helpers with emerging GPU configuration surfaces
-// RELEVANT FILES: src/render/params.rs, src/render/instancing.rs, src/lib.rs, python/forge3d/__init__.py
 //! Rendering utilities and CPU fallbacks.
 
 pub mod colormap;

@@ -1,4 +1,3 @@
-# tests/test_style_visual.py
 """Visual diff tests for style-driven rendering.
 
 These tests verify that style spec application produces visually

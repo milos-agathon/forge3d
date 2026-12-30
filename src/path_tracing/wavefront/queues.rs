@@ -1,4 +1,3 @@
-// src/path_tracing/wavefront/queues.rs
 // Queue management structures for wavefront path tracing
 // Handles GPU buffers for rays, hits, scatter rays, and miss rays
 

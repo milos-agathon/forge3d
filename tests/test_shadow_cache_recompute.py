@@ -1,6 +1,4 @@
 from anamnesis_packed_store import metadata_entries, remove_entry
-import json
-import shutil
 
 import numpy as np
 import pytest

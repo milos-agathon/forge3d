@@ -1,6 +1,5 @@
 use super::super::*;
 
-// Feature B: Picking system Python bindings
 #[pyclass(get_all, module = "forge3d._forge3d", name = "PickResult")]
 pub struct PyPickResult {
     pub feature_id: u32,
@@ -43,7 +42,6 @@ impl From<crate::picking::PickResult> for PyPickResult {
     }
 }
 
-// Plan 2: Terrain query result Python bindings
 #[pyclass(get_all, module = "forge3d._forge3d", name = "TerrainQueryResult")]
 pub struct PyTerrainQueryResult {
     pub elevation: f32,
@@ -86,7 +84,6 @@ impl From<crate::picking::TerrainQueryResult> for PyTerrainQueryResult {
     }
 }
 
-// Plan 3: Rich pick result with full attributes
 #[pyclass(get_all, module = "forge3d._forge3d", name = "RichPickResult")]
 #[derive(Clone)]
 pub struct PyRichPickResult {
@@ -209,7 +206,6 @@ impl PyLassoState {
     }
 }
 
-// Plan 3: Heightfield hit result
 #[pyclass(get_all, module = "forge3d._forge3d", name = "HeightfieldHit")]
 #[derive(Clone)]
 pub struct PyHeightfieldHit {

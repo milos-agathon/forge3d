@@ -1,7 +1,3 @@
-# python/forge3d/helpers/__init__.py
-# Helper entry points for visualization backends (Matplotlib).
-# This exists to expose optional display utilities with clear fallbacks.
-# RELEVANT FILES:python/forge3d/helpers/mpl_display.py,tests/test_mpl_display.py,examples/mpl_imshow_demo.py
 """
 Display and visualization helpers for forge3d.
 

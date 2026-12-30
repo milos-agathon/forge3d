@@ -245,14 +245,12 @@ def _blend_rect(
     y1 = max(0, min(height, int(y1)))
     if x0 >= x1 or y0 >= y1:
         return
-    import numpy as np
 
     _blend_region(_image_region(image, slice(y0, y1), slice(x0, x1)),
                   np.ones((y1 - y0, x1 - x0), dtype=np.float32), color)
 
 
 def _draw_pixel_block(image: Any, x: int, y: int, color: tuple[int, int, int, float], radius: int = 1) -> None:
-    import numpy as np
 
     height, width = image.shape[:2]
     x0 = max(0, int(x) - radius)
@@ -285,7 +283,6 @@ def _draw_disc(
     image: Any, x: float, y: float, color: tuple[int, int, int, float], radius: float,
     *, clip_to_geometry: bool = False,
 ) -> None:
-    import numpy as np
 
     extent = float(radius) + 0.5
     image, left, top, right, bottom = _geometry_region(
@@ -306,7 +303,6 @@ def _draw_line(
     cap: str = "round",
     clip_to_geometry: bool = False,
 ) -> None:
-    import numpy as np
 
     x0, y0 = start
     x1, y1 = end
@@ -366,8 +362,6 @@ def _dash_pattern(value: Any) -> tuple[float, ...]:
         pattern = tuple(float(item) for item in value if float(item) > 0.0)
     else:
         pattern = ()
-    if len(pattern) == 1:
-        pattern = (pattern[0], pattern[0])
     if len(pattern) % 2 == 1:
         pattern = pattern + pattern
     return pattern
@@ -630,7 +624,6 @@ def _polygon_rings(points_or_rings: Sequence[Any]) -> list[list[tuple[float, flo
 def _ring_contains(
     ring: Sequence[tuple[float, float]], sample_x: Any, sample_y: Any, *, sorted_y: bool = False,
 ) -> Any:
-    import numpy as np
 
     inside = np.zeros_like(sample_x, dtype=bool)
     if sorted_y:
@@ -751,7 +744,6 @@ def _building_features(layer: Any) -> list[Mapping[str, Any]]:
         return []
     try:
         import json
-        from pathlib import Path
 
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception:
@@ -839,27 +831,13 @@ def _label_anchor(label: Any, width: int, height: int) -> tuple[int, int]:
     raise ValueError("accepted labels require a candidate anchor or explicit bounds")
 
 
-def _text_font_chain(font_chain: Sequence[str] | None = None) -> list[str]:
-    root = Path(__file__).resolve().parent / "data" / "fonts"
-    bundled = [
-        root / name
-        for name in (
-            "NotoSansLatin-subset.ttf",
-            "NotoSansArabic-subset.ttf",
-            "NotoSansHebrew-subset.ttf",
-            "NotoSansDevanagari-subset.ttf",
-            "NotoSansSC-subset.ttf",
-        )
-    ]
-    return [*(str(path) for path in font_chain or ()), *(str(path) for path in bundled)]
-
 
 def _text_outline_metrics(
     text: str,
     font_size: float,
     font_chain: Sequence[str] | None = None,
 ) -> tuple[int, int, tuple[float, float, float, float] | None]:
-    from .text import shape
+    from .text import _text_font_chain, shape
 
     shaped = shape(str(text), _text_font_chain(font_chain), float(font_size))
     bounds = shaped.outline_bounds()
@@ -896,7 +874,6 @@ def _composite_text_mask_legacy(image: Any, mask: Any, color: tuple[int, int, in
 
 
 def _expanded_mask(mask: Any, radius: int) -> Any:
-    import numpy as np
 
     source = np.asarray(mask, dtype=np.float32)
     if radius <= 0:
@@ -926,7 +903,7 @@ def _draw_text(
     font_size: float = 12.0,
     font_chain: Sequence[str] | None = None,
 ) -> None:
-    from .text import rasterize_shaped_run, shape
+    from .text import _text_font_chain, rasterize_shaped_run, shape
 
     import math
 
@@ -969,7 +946,6 @@ def _draw_plain_text(
 
 
 def _overlay_rgba(image: Any, overlay: Any, x: int, y: int) -> None:
-    import numpy as np
 
     src = overlay if isinstance(overlay, RgbaLayer) else np.asarray(overlay, dtype=np.uint8)
     if len(src.shape) != 3 or src.shape[2] != 4:
@@ -1111,7 +1087,6 @@ def _transform_bounds(
     if _same_crs_name(source_crs, target_crs):
         return bounds
     try:
-        import numpy as np
 
         from .crs import transform_coords
 

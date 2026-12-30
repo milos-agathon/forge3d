@@ -25,7 +25,6 @@ struct VertexInput {
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) world_position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world_normal: vec3<f32>,
     @location(3) world_tangent: vec3<f32>,
@@ -47,7 +46,6 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     
     // Transform position to world space
     let world_position = uniforms.model_matrix * vec4<f32>(input.position, 1.0);
-    output.world_position = world_position.xyz;
     
     // Transform to clip space
     let view_position = uniforms.view_matrix * world_position;

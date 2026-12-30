@@ -27,7 +27,6 @@ struct SoftLightRadiusUniforms {
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) world_pos: vec3<f32>,
 }
 
 @vertex
@@ -44,7 +43,6 @@ fn vs_main(
 
     out.position = vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
     out.uv = uv;
-    out.world_pos = vec3<f32>(uv * 2.0 - 1.0, 0.0);
 
     return out;
 }
@@ -54,18 +52,12 @@ fn linear_falloff(distance: f32, inner_radius: f32, outer_radius: f32) -> f32 {
     if distance <= inner_radius {
         return 1.0;
     }
-    if distance >= outer_radius {
-        return 0.0;
-    }
     return 1.0 - (distance - inner_radius) / (outer_radius - inner_radius);
 }
 
 fn quadratic_falloff(distance: f32, inner_radius: f32, outer_radius: f32, exponent: f32) -> f32 {
     if distance <= inner_radius {
         return 1.0;
-    }
-    if distance >= outer_radius {
-        return 0.0;
     }
     let t = (distance - inner_radius) / (outer_radius - inner_radius);
     return pow(1.0 - t, exponent);
@@ -75,9 +67,6 @@ fn cubic_falloff(distance: f32, inner_radius: f32, outer_radius: f32) -> f32 {
     if distance <= inner_radius {
         return 1.0;
     }
-    if distance >= outer_radius {
-        return 0.0;
-    }
     let t = (distance - inner_radius) / (outer_radius - inner_radius);
     return 1.0 - t * t * t;
 }
@@ -85,9 +74,6 @@ fn cubic_falloff(distance: f32, inner_radius: f32, outer_radius: f32) -> f32 {
 fn exponential_falloff(distance: f32, inner_radius: f32, outer_radius: f32, falloff_rate: f32) -> f32 {
     if distance <= inner_radius {
         return 1.0;
-    }
-    if distance >= outer_radius {
-        return 0.0;
     }
     let t = (distance - inner_radius) / (outer_radius - inner_radius);
     return exp(-falloff_rate * t);
@@ -120,9 +106,6 @@ fn calculate_soft_light(
     // Calculate base falloff
     var falloff: f32;
     switch uniforms.falloff_mode {
-        case 0u: {
-            falloff = linear_falloff(distance, uniforms.inner_radius, uniforms.outer_radius);
-        }
         case 1u: {
             falloff = quadratic_falloff(distance, uniforms.inner_radius, uniforms.outer_radius, uniforms.falloff_exponent);
         }
@@ -173,82 +156,4 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Output as additive blend
     return vec4<f32>(light_contribution, 1.0);
-}
-
-// Multiple light sources support
-@group(1) @binding(0) var<storage, read> light_array: array<SoftLightRadiusUniforms>;
-
-@fragment
-fn fs_multiple_lights(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Sample depth to reconstruct world position
-    let depth = textureSample(depth_texture, depth_sampler, in.uv).r;
-
-    let world_pos = vec3<f32>(
-        (in.uv.x - 0.5) * 2.0 * 100.0,
-        (in.uv.y - 0.5) * 2.0 * 100.0,
-        depth * 100.0 - 50.0
-    );
-
-    var total_light = vec3<f32>(0.0);
-
-    // Accumulate contributions from all lights
-    for (var i: u32 = 0u; i < arrayLength(&light_array); i = i + 1u) {
-        total_light += calculate_soft_light(world_pos, light_array[i]);
-    }
-
-    return vec4<f32>(total_light, 1.0);
-}
-
-// Shadow-aware version with soft shadows
-@group(2) @binding(0) var shadow_map: texture_2d<f32>;
-@group(2) @binding(1) var shadow_sampler: sampler;
-
-fn sample_soft_shadow(world_pos: vec3<f32>, light_pos: vec3<f32>, softness: f32) -> f32 {
-    // Simplified soft shadow sampling
-    // In practice, this would use proper shadow mapping with PCF
-    let shadow_coord = (world_pos - light_pos) * 0.01 + 0.5;
-
-    if shadow_coord.x < 0.0 || shadow_coord.x > 1.0 ||
-       shadow_coord.y < 0.0 || shadow_coord.y > 1.0 {
-        return 1.0;  // No shadow outside shadow map
-    }
-
-    // Sample shadow map with soft filtering
-    var shadow_factor = 0.0;
-    let samples = 4u;
-    let offset = softness / f32(samples);
-
-    for (var x: u32 = 0u; x < samples; x = x + 1u) {
-        for (var y: u32 = 0u; y < samples; y = y + 1u) {
-            let sample_coord = shadow_coord.xy + vec2<f32>(
-                (f32(x) - f32(samples) * 0.5) * offset,
-                (f32(y) - f32(samples) * 0.5) * offset
-            );
-            let shadow_depth = textureSample(shadow_map, shadow_sampler, sample_coord).r;
-            if shadow_depth > shadow_coord.z - 0.001 {
-                shadow_factor += 1.0;
-            }
-        }
-    }
-
-    return shadow_factor / f32(samples * samples);
-}
-
-@fragment
-fn fs_soft_shadows(in: VertexOutput) -> @location(0) vec4<f32> {
-    let depth = textureSample(depth_texture, depth_sampler, in.uv).r;
-
-    let world_pos = vec3<f32>(
-        (in.uv.x - 0.5) * 2.0 * 100.0,
-        (in.uv.y - 0.5) * 2.0 * 100.0,
-        depth * 100.0 - 50.0
-    );
-
-    // Calculate base light contribution
-    let light_contribution = calculate_soft_light(world_pos, uniforms);
-
-    // Apply soft shadows
-    let shadow_factor = sample_soft_shadow(world_pos, uniforms.light_position, uniforms.shadow_softness);
-
-    return vec4<f32>(light_contribution * shadow_factor, 1.0);
 }

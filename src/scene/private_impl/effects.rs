@@ -21,11 +21,6 @@ impl Scene {
 
         renderer.update_reflection_camera(camera_pos, camera_target, camera_up, projection);
 
-        // Ensure measurable overhead for test timing at small resolutions
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
 
         // Reflection pass: enable clip plane + disable sampling (mode=reflection pass)
         renderer.set_reflection_pass_mode();
@@ -80,7 +75,6 @@ impl Scene {
         Ok(())
     }
 
-    // B6: Render DOF post-processing effect
     pub(super) fn render_dof(&mut self, encoder: &mut wgpu::CommandEncoder) -> Result<(), String> {
         if !self.dof_enabled {
             return Ok(()); // Early return if DOF disabled
@@ -120,7 +114,6 @@ impl Scene {
         Ok(())
     }
 
-    // B7: Generate and render cloud shadows
     pub(super) fn render_cloud_shadows(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -138,10 +131,8 @@ impl Scene {
         // Create bind group for cloud shadow generation if needed
         apply_if!(cloud_renderer.bind_group.is_none() => cloud_renderer.create_bind_group(&g.device));
 
-        // Upload cloud shadow uniforms
         cloud_renderer.upload_uniforms(&g.queue);
 
-        // Generate cloud shadow texture
         crate::core::shader_registry::record_shader_use("cloud_shadow_compute_shader");
         cloud_renderer.generate_shadows(encoder);
 
@@ -156,7 +147,6 @@ impl Scene {
         Ok(())
     }
 
-    // Extract camera position from view matrix
     fn extract_camera_position(&self) -> glam::Vec3 {
         let view_matrix = self.scene.view;
         let inv_view = view_matrix.inverse();

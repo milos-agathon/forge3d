@@ -85,6 +85,48 @@ owner = "precision"
 expiry = "2027-07-18"
 
 [[unproven]]
+path = "src/shaders/includes/screen_camera.wgsl"
+reason = "includes/screen_camera.wgsl: the relation between G-buffer depth and projection coordinates is not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
+path = "src/shaders/includes/terrain_heightfield.wgsl"
+reason = "includes/terrain_heightfield.wgsl: atlas coverage and finite-difference sampling bounds are not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
+path = "src/shaders/ssao/pixel.wgsl"
+reason = "ssao/pixel.wgsl: the relation between the depth extent and projected sample coordinates is not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
+path = "src/shaders/ssgi/settings.wgsl"
+reason = "ssgi/settings.wgsl: host-supplied step and radius bounds are not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
+path = "src/shaders/ssr/common.wgsl"
+reason = "ssr/common.wgsl: the relation between hit coordinates and the inverse projection is not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
+path = "src/shaders/includes/shadow_poisson.wgsl"
+reason = "includes/shadow_poisson.wgsl: table index bounds from the PCF and PCSS loops are not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
+path = "src/shaders/includes/terrain_blit.wgsl"
+reason = "includes/terrain_blit.wgsl: fullscreen vertex index and interpolated texture bounds are not yet modeled"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+[[unproven]]
 path = "src/shaders/includes/shadow_moments.wgsl"
 reason = "includes/shadow_moments.wgsl: EVSM and MSM helper domains, fp16 rounding, and negative-lobe monotonicity are not yet modeled"
 owner = "render-quality"

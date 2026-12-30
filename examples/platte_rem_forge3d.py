@@ -145,28 +145,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _expand_bounds_to_square(
-    bounds: tuple[float, float, float, float],
-    *,
-    pad_fraction: float = 0.02,
-) -> tuple[float, float, float, float]:
-    left, bottom, right, top = map(float, bounds)
-    cx = 0.5 * (left + right)
-    cy = 0.5 * (bottom + top)
-    side = max(right - left, top - bottom) * (1.0 + float(pad_fraction))
-    half = 0.5 * side
-    return (cx - half, cy - half, cx + half, cy + half)
-
-
-def _project_bounds_wgs84_to_3857(
-    bounds_wgs84: tuple[float, float, float, float],
-) -> tuple[float, float, float, float]:
-    return tuple(
-        float(value)
-        for value in transform_bounds("EPSG:4326", RENDER_CRS, *bounds_wgs84, densify_pts=21)
-    )
-
-
 def _project_bounds_3857_to_wgs84(
     bounds_3857: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
@@ -272,19 +250,6 @@ def _sample_bilinear(
         + q11 * tx * ty
     ).astype(np.float32)
     return samples
-
-
-def _aggregate_mean(array: np.ndarray, factor: int) -> np.ndarray:
-    rows, cols = array.shape
-    if rows % factor != 0 or cols % factor != 0:
-        raise ValueError(
-            f"DEM shape {array.shape} must be divisible by aggregate factor {factor}"
-        )
-    return (
-        array.reshape(rows // factor, factor, cols // factor, factor)
-        .mean(axis=(1, 3), dtype=np.float64)
-        .astype(np.float32)
-    )
 
 
 def _align_up(value: int, multiple: int) -> int:

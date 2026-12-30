@@ -46,7 +46,13 @@ class TestTaaJitterIntegration:
             encoding="utf-8"
         )
         setter = source.split("pub fn set_taa_enabled(", 1)[1].split("pub fn is_taa_enabled(", 1)[0]
-        assert "self.taa_jitter.enabled = enabled;" in setter
+        assert re.search(
+            r"if enabled\s*\{\s*(?://[^\n]*\n\s*)?"
+            r"self\.taa_jitter = crate::core::jitter::JitterState::enabled\(\);\s*"
+            r"\}\s*else\s*\{\s*"
+            r"self\.taa_jitter = crate::core::jitter::JitterState::new\(\);",
+            setter,
+        )
 
 
 class TestTaaBindings:

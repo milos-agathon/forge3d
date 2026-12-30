@@ -18,7 +18,6 @@
 
 const PRIMITIVE_LINE: u32 = 0u;
 const FILL_NONZERO: u32 = 0u;
-const MAX_ACTIVE: u32 = 96u;
 const MAX_BREAKS: u32 = 256u;
 const SIMPLE_BREAKS: u32 = 40u;
 const EPSILON: f32 = 1.0e-5;
@@ -418,7 +417,6 @@ fn interval_area(left: u32, right: u32, a: f32, b: f32, mid: f32,
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     det_seed(f32(gid.x));
     let width = params.extent_layers.x;
-    let height = params.extent_layers.y;
     let layer_count = params.extent_layers.z;
     if gid.x >= params.dispatch.x {
         return;

@@ -290,12 +290,24 @@ impl TerrainScene {
 
         Ok(texture)
     }
+    pub(super) fn height_curve_params(params: &render_params::TerrainRenderParams) -> [f32; 3] {
+        let mode_f = match params.height_curve_mode.as_str() {
+            "linear" => 0.0,
+            "pow" => 1.0,
+            "smoothstep" => 2.0,
+            "lut" => 3.0,
+            _ => 0.0,
+        };
+        let strength = params.height_curve_strength.clamp(0.0, 1.0);
+        let power = params.height_curve_power.max(0.01);
+        [mode_f, strength, power]
+    }
 
     pub(super) fn upload_height_curve_lut_internal(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         data: &[f32],
-    ) -> Result<(TrackedTexture, wgpu::TextureView)> {
+    ) -> Result<(TrackedTexture, Arc<wgpu::TextureView>)> {
         use crate::core::gpu_types::extent_2d;
         let width = 256u32;
         let height = 1u32;
@@ -311,14 +323,14 @@ impl TerrainScene {
 
         queue.write_image(&texture, bytemuck::cast_slice(data), width * 4, size);
 
-        let view = texture.default_view();
+        let view = Arc::new(texture.default_view());
         Ok((texture, view))
     }
 
     pub(super) fn prepare_height_curve(
         &self,
         params: &render_params::TerrainRenderParams,
-    ) -> Result<Option<(TrackedTexture, wgpu::TextureView)>> {
+    ) -> Result<Option<(TrackedTexture, Arc<wgpu::TextureView>)>> {
         if params.height_curve_mode == "lut" {
             params
                 .height_curve_lut
@@ -338,18 +350,15 @@ impl TerrainScene {
 
     pub(super) fn height_curve_view(
         &self,
-        uploaded: Option<&(TrackedTexture, wgpu::TextureView)>,
-    ) -> wgpu::TextureView {
-        let texture = uploaded.map_or(&self._height_curve_identity_texture, |(texture, _)| texture);
-        texture.default_view()
+        uploaded: Option<&(TrackedTexture, Arc<wgpu::TextureView>)>,
+    ) -> Arc<wgpu::TextureView> {
+        Arc::clone(uploaded.map_or(&self.height_curve_identity_view, |(_, view)| view))
     }
 
     pub(super) fn build_uniforms(
         &self,
         params: &render_params::TerrainRenderParams,
         decoded: &render_params::DecodedTerrainSettings,
-        _terrain_width: f32,
-        _terrain_height: f32,
     ) -> Result<Vec<f32>> {
         let (_eye, view, proj) = Self::build_camera_matrices(params);
         let mut uniforms = Self::build_uniforms_with_matrices(params, decoded, view, proj);
@@ -565,15 +574,7 @@ impl TerrainScene {
             decoded.sampling.anisotropy as f32,
         ]);
 
-        let mode_f = match params.height_curve_mode.as_str() {
-            "linear" => 0.0,
-            "pow" => 1.0,
-            "smoothstep" => 2.0,
-            "lut" => 3.0,
-            _ => 0.0,
-        };
-        let strength = params.height_curve_strength.clamp(0.0, 1.0);
-        let power = params.height_curve_power.max(0.01);
+        let [mode_f, strength, power] = Self::height_curve_params(params);
         let lambert_k = params.lambert_contrast.clamp(0.0, 1.0);
         uniforms.extend_from_slice(&[mode_f, strength, power, lambert_k]);
 

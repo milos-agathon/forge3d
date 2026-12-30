@@ -192,7 +192,6 @@ fn read_texture_bytes(
         );
         },
     )?;
-    crate::core::gpu::wait_for_device_idle(&g.device);
 
     let slice = map_readback(&g.device, &read_buf)?;
 

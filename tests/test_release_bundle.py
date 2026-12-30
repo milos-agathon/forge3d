@@ -373,11 +373,8 @@ def test_conflicting_runs_are_ambiguous(dist, monkeypatch, tmp_path):
     produce(dist, run_id=505, run_attempt=1)
     second = tmp_path / "attempt2"
     shutil.copytree(dist, second)
-    make_wheel(second / NAMES["linux-arm64"])  # rebuilt bytes differ
-    (second / NAMES["linux-arm64"]).write_bytes((second / NAMES["linux-arm64"]).read_bytes() + b"")
     with zipfile.ZipFile(second / NAMES["linux-arm64"], "a") as archive:
         archive.writestr("forge3d/extra.txt", "rebuilt")
-    (second / rb.MANIFEST).unlink()
     produce(second, run_id=515)
     github = FakeGitHub()
     github.add_run(505, dist)

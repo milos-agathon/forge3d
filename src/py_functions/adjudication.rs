@@ -1,4 +1,3 @@
-// src/py_functions/adjudication.rs
 // AEQUITAS ground-truth capture API: renders the committed adjudication
 // reference scene through BOTH the wavefront path tracer and the raster twin
 // on the same device/queue, resolves both through the single shared tonemap

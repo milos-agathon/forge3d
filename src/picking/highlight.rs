@@ -1,6 +1,4 @@
-// src/picking/highlight.rs
 // Highlight rendering styles (outline, glow, color tint)
-// Part of Plan 3: Premium - Unified Picking with BVH + Python Callbacks
 
 use bytemuck::{Pod, Zeroable};
 
@@ -190,14 +188,15 @@ fn calculate_outline_factor(
     neighbor_ids: array<u32, 4>,  // left, right, up, down
     highlight: HighlightUniforms
 ) -> f32 {
-    if (feature_id != highlight.selected_id && feature_id != highlight.hover_id) {
+    if (!is_highlighted(feature_id, highlight)) {
         return 0.0;
     }
     
+    var neighbors = neighbor_ids;
     var edge_count = 0u;
     for (var i = 0u; i < 4u; i = i + 1u) {
-        if (neighbor_ids[i] != feature_id) {
-            edge_count = edge_count + 1u;
+        if (neighbors[i] != feature_id) {
+            edge_count += 1u;
         }
     }
     
@@ -310,6 +309,11 @@ impl HighlightManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_shader_functions_validate() {
+        crate::shader_sources::assert_valid_wgsl(HIGHLIGHT_SHADER_FUNCTIONS);
+    }
 
     #[test]
     fn test_highlight_style_creation() {

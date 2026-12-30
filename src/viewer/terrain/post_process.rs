@@ -1,4 +1,3 @@
-// src/viewer/terrain/post_process.rs
 // Full-screen post-process pass for lens effects (distortion, CA, vignette)
 
 use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, draw_fullscreen};
@@ -21,7 +20,6 @@ pub struct PostProcessUniforms {
     pub lens_params2: [f32; 4],
 }
 
-/// Full-screen post-process pass manager
 /// Linear-HDR value that the canonical-media resolve
 /// (`pow(aces_tonemap(x), 1/2.2)`) maps to `display`.
 ///
@@ -133,7 +131,6 @@ impl PostProcessPass {
             surface_format,
         );
 
-        // Create uniform buffer
         let uniform_buffer = tracked_updatable_uniform_buffer(
             &device,
             "post_process.uniforms",
@@ -300,7 +297,6 @@ impl PostProcessPass {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
 
-        // Create bind group with intermediate texture as input
         let input_view = self
             .intermediate_view
             .as_ref()
@@ -467,6 +463,7 @@ mod tests {
 
     #[test]
     fn canonical_media_resolve_contains_one_authoritative_tonemap_call() {
+        crate::shader_sources::assert_valid_wgsl(POST_PROCESS_SHADER);
         assert!(POST_PROCESS_SHADER.contains("u.lens_params2.y > 0.5"));
         assert_eq!(
             POST_PROCESS_SHADER

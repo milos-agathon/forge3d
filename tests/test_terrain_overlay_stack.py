@@ -1,4 +1,3 @@
-# tests/test_terrain_overlay_stack.py
 # Unit tests for terrain overlay layer stack and Python API
 # Validates: OverlayLayerConfig, OverlaySettings, blend modes, z-ordering
 
@@ -49,6 +48,18 @@ class TestOverlayLayerConfig:
             OverlayLayerConfig(name="test", source="test.png", blend_mode="invalid")
         with pytest.raises(ValueError, match="blend_mode must be one of"):
             OverlayLayerConfig(name="test", source="test.png", blend_mode="add")
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [
+            (OverlayBlendMode.NORMAL, "normal"),
+            (OverlayBlendMode.MULTIPLY, "multiply"),
+            (OverlayBlendMode.OVERLAY, "overlay"),
+        ],
+    )
+    def test_blend_modes_match_constants(self, mode, expected):
+        layer = OverlayLayerConfig(name="test", source="test.png", blend_mode=mode)
+        assert layer.blend_mode == expected
 
     def test_extent_validation(self):
         """Verify extent validation."""
@@ -176,22 +187,3 @@ class TestTerrainRenderParamsOverlay:
         assert layer.blend_mode == "multiply"
         assert layer.visible is False
         assert layer.z_order == -5
-
-
-class TestOverlayBlendModes:
-    """Tests for blend mode configuration."""
-
-    def test_blend_modes_match_constants(self):
-        """Verify layer blend modes match OverlayBlendMode constants."""
-        layer_normal = OverlayLayerConfig(
-            name="normal", source="n.png", blend_mode=OverlayBlendMode.NORMAL
-        )
-        layer_multiply = OverlayLayerConfig(
-            name="multiply", source="m.png", blend_mode=OverlayBlendMode.MULTIPLY
-        )
-        layer_overlay = OverlayLayerConfig(
-            name="overlay", source="o.png", blend_mode=OverlayBlendMode.OVERLAY
-        )
-        assert layer_normal.blend_mode == "normal"
-        assert layer_multiply.blend_mode == "multiply"
-        assert layer_overlay.blend_mode == "overlay"

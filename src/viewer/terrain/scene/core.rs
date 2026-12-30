@@ -96,7 +96,7 @@ impl ViewerTerrainScene {
                 height_ao_uniform_buffer, sun_vis_pipeline, sun_vis_bind_group_layout,
                 sun_vis_texture, sun_vis_view, sun_vis_uniform_buffer, sampler_nearest,
                 fallback_texture, fallback_texture_view, post_process, dof_pass, motion_blur_pass,
-                motion_blur_depth_pass, volumetrics_pass, denoise_pass,
+                motion_blur_depth_pass, volumetrics_pass,
             )
             (fields
                 surface_format: target_format,
@@ -337,7 +337,6 @@ impl ViewerTerrainScene {
         apply_if! {
             self.pbr_config.lens_effects.enabled => self.init_post_process(),
             self.pbr_config.dof.enabled => self.init_dof_pass(),
-            self.pbr_config.denoise.enabled => self.init_denoise_pass(),
             !self.pbr_config.volumetrics.is_effectively_enabled()
                 || self.pbr_config.volumetrics.density_volumes.is_empty() =>
                 update_terrain_volumetrics_report(TerrainVolumetricsReport::default()),

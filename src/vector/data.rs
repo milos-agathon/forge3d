@@ -116,7 +116,6 @@ pub fn pack_lines(paths: &[Vec<Vec2>]) -> Result<PackedPolyline, RenderError> {
                 path.len()
             )));
 
-        // Check for invalid coordinates (NaN, infinite)
         for (pt_idx, point) in path.iter().enumerate() {
             reject_if!(!point.x.is_finite() || !point.y.is_finite() =>
                 RenderError::Upload(format!(
@@ -128,7 +127,6 @@ pub fn pack_lines(paths: &[Vec<Vec2>]) -> Result<PackedPolyline, RenderError> {
         path_offsets.push(vertices.len() as u32);
         let start_vertex_count = vertices.len();
 
-        // Generate line segments with direction vectors
         for i in 0..path.len() - 1 {
             let p0 = path[i];
             let p1 = path[i + 1];
@@ -143,7 +141,6 @@ pub fn pack_lines(paths: &[Vec<Vec2>]) -> Result<PackedPolyline, RenderError> {
 
             let direction = segment / length;
 
-            // Create line vertex
             vertices.push(LineVertex {
                 position: [p0.x, p0.y],
                 direction: [direction.x, direction.y],
@@ -176,7 +173,6 @@ pub fn validate_polygon_vertices(vertices: &[PolygonVertex], indices: &[u32]) ->
         )),
     }
 
-    // Validate index bounds
     let max_vertex_index = vertices.len() as u32 - 1;
     for (i, &index) in indices.iter().enumerate() {
         return_if!(index > max_vertex_index =>
@@ -188,7 +184,6 @@ pub fn validate_polygon_vertices(vertices: &[PolygonVertex], indices: &[u32]) ->
             )));
     }
 
-    // Validate vertex coordinates are finite
     for (i, vertex) in vertices.iter().enumerate() {
         return_if!(!vertex.position[0].is_finite() || !vertex.position[1].is_finite() =>
             ValidationResult::invalid(format!(
@@ -205,18 +200,15 @@ pub fn validate_point_instances(instances: &[PointInstance]) -> ValidationResult
     return_if!(instances.is_empty() => ValidationResult::invalid("Empty instance array".to_string()));
 
     for (i, instance) in instances.iter().enumerate() {
-        // Validate position
         return_if!(!instance.position[0].is_finite() || !instance.position[1].is_finite() =>
             ValidationResult::invalid(format!(
                 "Instance {} has non-finite position: ({}, {})",
                 i, instance.position[0], instance.position[1]
             )));
 
-        // Validate size
         return_if!(!instance.size.is_finite() || instance.size <= 0.0 =>
             ValidationResult::invalid(format!("Instance {} has invalid size: {}", i, instance.size)));
 
-        // Validate color components [0,1]
         for (c, &color_component) in instance.color.iter().enumerate() {
             return_if!(!color_component.is_finite() || color_component < 0.0 || color_component > 1.0 =>
                 ValidationResult::invalid(format!(
@@ -286,7 +278,6 @@ mod tests {
         ];
 
         let result = pack_lines(&paths);
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("need at least 2"));
     }
 
@@ -295,7 +286,6 @@ mod tests {
         let paths = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(f32::NAN, 1.0)]];
 
         let result = pack_lines(&paths);
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("non-finite"));
     }
 

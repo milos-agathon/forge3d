@@ -1,6 +1,4 @@
-// src/viewer/p5/gbuffer_dump.rs
 // P5 GBuffer dump and capture helpers
-// Extracted from mod.rs as part of the viewer refactoring
 
 use crate::core::error::OrError as _;
 use crate::core::gpu_types::{QueueUpload as _, labeled_encoder, DeviceSetup as _};

@@ -1,6 +1,4 @@
 use super::TerrainRenderState;
-#[cfg(feature = "enable-gpu-instancing")]
-use crate::viewer::terrain::scene::scatter::render_scatter_batches;
 use super::super::vector_layers::{self, OverlayFrame};
 use super::super::{OverlayTarget, WboitAttachment};
 use crate::viewer::terrain::ViewerTerrainScene;
@@ -16,8 +14,6 @@ impl ViewerTerrainScene {
         state: &TerrainRenderState,
         overlays: Option<&OverlayFrame>,
     ) {
-        #[cfg(feature = "enable-gpu-instancing")]
-        let mut scatter_batches = std::mem::take(&mut self.scatter_batches);
 
         self.encode_terrain_mesh_pass(
             encoder,
@@ -29,22 +25,7 @@ impl ViewerTerrainScene {
         );
 
         #[cfg(feature = "enable-gpu-instancing")]
-        let scatter_result = {
-            let terrain = self.terrain.as_ref().unwrap();
-            render_scatter_batches(
-                encoder,
-                color_view,
-                depth_view,
-                &mut scatter_batches,
-                state,
-                terrain,
-                self.scatter_elapsed_time,
-                self.device.as_ref(),
-                self.queue.as_ref(),
-                &mut self.scatter_renderer,
-                &self.scatter_hlod_instance_buffer,
-            )
-        };
+        let scatter_result = encode_scatter!(self, encoder, color_view, depth_view, state);
 
         apply_if!(let Some(overlay) = overlays.filter(|_| !self.oit_enabled) =>
             overlay.draw(
@@ -56,7 +37,7 @@ impl ViewerTerrainScene {
             ));
 
         #[cfg(feature = "enable-gpu-instancing")]
-        self.finish_scatter_frame(scatter_batches, scatter_result, "snapshot");
+        self.finish_scatter_frame(scatter_result, "snapshot");
     }
 
     pub(super) fn render_snapshot_oit_pass(

@@ -1,4 +1,3 @@
-# tests/test_determinism_hash.py
 # TERRA-DETERMINATA: hash-diff harness for the deterministic reference render.
 # Renders the canonical terrain+CSM+IBL scene, asserts intra-backend
 # bit-identity (fast local proxy for the cross-vendor claim) and equality with

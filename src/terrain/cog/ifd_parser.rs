@@ -613,7 +613,6 @@ mod tests {
         let element_size = 2usize;
         assert_eq!(value_count * element_size > inline_capacity, external);
         let entries_offset = ifd_offset + count_size;
-        let next_offset = entries_offset + 2 * entry_size;
         let external_offset = 0x1_0000usize;
         let mut bytes = vec![0u8; external_offset + 2 * value_count * element_size + 16];
         bytes[0..2].copy_from_slice(b"II");
@@ -663,9 +662,6 @@ mod tests {
                 bytes[pos..pos + 2].copy_from_slice(&(value as u16).to_le_bytes());
             }
         }
-        // A valid zero next-IFD pointer completes the full TIFF directory.
-        let next_size = if bigtiff { 8 } else { 4 };
-        bytes[next_offset..next_offset + next_size].fill(0);
         let path = std::env::temp_dir().join(format!(
             "forge3d-full-tiff-array-{}-{}-{}.tif",
             std::process::id(),

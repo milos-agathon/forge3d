@@ -9,8 +9,6 @@ use super::types::{
 use std::collections::BTreeMap;
 use wgpu::{BufferUsages, TextureUsages};
 
-// ToPassHandle trait is defined below
-
 /// Barrier planner for automatic resource state transitions
 #[derive(Debug)]
 pub struct BarrierPlanner {
@@ -45,7 +43,6 @@ impl BarrierPlanner {
     ) -> Vec<ResourceBarrier> {
         let mut barriers = Vec::new();
 
-        // Reset resource states
         self.resource_states.clear();
 
         // Process each pass in execution order
@@ -53,7 +50,6 @@ impl BarrierPlanner {
             let pass_barriers = self.plan_pass_barriers(pass_info, resources);
             barriers.extend(pass_barriers);
 
-            // Update resource states after pass execution
             self.update_resource_states_after_pass(pass_info, resources);
         }
 
@@ -68,7 +64,6 @@ impl BarrierPlanner {
     ) -> Vec<ResourceBarrier> {
         let mut barriers = Vec::new();
 
-        // Check all resources used by this pass
         let mut all_resources = pass_info.desc.reads.clone();
         all_resources.extend(&pass_info.desc.writes);
 
@@ -105,7 +100,6 @@ impl BarrierPlanner {
         let required_usage =
             self.determine_required_usage(resource_handle, resource_info, reads, writes);
 
-        // Check if we need a transition
         match (&current_usage, &required_usage) {
             (ResourceUsage::Texture(old), ResourceUsage::Texture(new)) => {
                 option_if!(
@@ -181,7 +175,6 @@ impl BarrierPlanner {
         pass_info: &PassInfo,
         resources: &BTreeMap<ResourceHandle, ResourceInfo>,
     ) {
-        // Update states for all resources used by this pass
         let mut all_resources = pass_info.desc.reads.clone();
         all_resources.extend(&pass_info.desc.writes);
 

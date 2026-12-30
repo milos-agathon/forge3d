@@ -1,4 +1,3 @@
-# tests/test_heightfield_ao.py
 # Integration tests for heightfield ray-traced ambient occlusion (A.M4)
 # Tests AO on/off delta and verifies measurable darkening in concave regions
 from __future__ import annotations

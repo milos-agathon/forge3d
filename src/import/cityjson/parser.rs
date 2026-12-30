@@ -176,7 +176,6 @@ fn parse_building(
 fn parse_number(value: &JsonValue, message: String) -> CityJsonResult<f64> {
     value
         .as_f64()
-        .or_else(|| value.as_i64().map(|i| i as f64))
         .ok_or_else(|| CityJsonError::new(message))
 }
 

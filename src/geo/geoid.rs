@@ -1,4 +1,3 @@
-// src/geo/geoid.rs
 // MENSURA: EGM96 geoid undulation via spherical-harmonic synthesis to
 // degree/order 120, following NGA's F477 reference program: potential
 // coefficients relative to the WGS84(G873) normal field, the NGA

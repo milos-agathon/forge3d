@@ -1,6 +1,4 @@
-// src/core/cloud_shadows.rs
 // Cloud shadow overlay system for B7 - 2D shadow texture modulation over terrain
-// RELEVANT FILES: shaders/cloud_shadows.wgsl, src/scene/mod.rs, examples/cloud_shadows_demo.py
 
 mod renderer;
 mod types;
