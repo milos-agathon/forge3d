@@ -1,4 +1,3 @@
-// src/terrain_renderer.rs
 //! TerrainRenderer - GPU pipeline for PBR+POM terrain rendering
 #![allow(deprecated)] // PyO3 GilRefs API deprecation - to be migrated to Bound API
 //!
@@ -11,8 +10,6 @@
 //!
 //! Memory budget: <= 512 MiB host-visible allocations
 //!
-//! RELEVANT FILES: src/session.rs, src/material_set.rs, src/ibl_wrapper.rs,
-//! src/terrain_render_params.rs, src/shaders/terrain_pbr_pom.wgsl
 
 use anyhow::{anyhow, Result};
 use bytemuck::{Pod, Zeroable};

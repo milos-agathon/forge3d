@@ -1,4 +1,3 @@
-// src/path_tracing/hybrid_compute/terrain_heightfield.rs
 // PROMETHEUS: 2.5D min-max acceleration structure over a DEM heightfield for
 // the hybrid path tracer. Each texel of mip L stores (min_height, max_height)
 // over its 2x2 children in mip L-1; mip 0 stores the min/max of the four
@@ -84,7 +83,6 @@ pub(crate) fn f16_ceil(v: f32) -> half::f16 {
 fn f16_step_up(h: half::f16) -> half::f16 {
     let b = h.to_bits();
     return_if! {
-        h == half::f16::INFINITY => h,
         b == 0x8000 => half::f16::from_bits(0x0001),
     }
     half::f16::from_bits(if b & 0x8000 == 0 { b + 1 } else { b - 1 })
@@ -93,7 +91,6 @@ fn f16_step_up(h: half::f16) -> half::f16 {
 fn f16_step_down(h: half::f16) -> half::f16 {
     let b = h.to_bits();
     return_if! {
-        h == half::f16::NEG_INFINITY => h,
         b == 0x0000 => half::f16::from_bits(0x8001),
     }
     half::f16::from_bits(if b & 0x8000 == 0 { b - 1 } else { b + 1 })
@@ -2193,11 +2190,15 @@ fn main_helios_production_terrain_trace_proof(@builtin(global_invocation_id) gid
             label: Some("helios-production-terrain-trace-proof"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
+        use crate::core::gpu_types::layout::compute::storage;
+        let layout = super::super::layouts::terrain_trace_layout(
+            device, adapter_info.backend, [storage(8, false), storage(9, true)],
+        );
         let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
             device,
             &wgpu::ComputePipelineDescriptor {
                 label: Some("helios-production-terrain-trace-proof"),
-                layout: None,
+                layout: layout.as_ref(),
                 module: &shader,
                 entry_point: "main_helios_production_terrain_trace_proof",
             },

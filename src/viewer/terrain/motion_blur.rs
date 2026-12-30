@@ -1,4 +1,3 @@
-// src/viewer/terrain/motion_blur.rs
 // Motion blur via temporal accumulation across shutter interval
 
 use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, draw_fullscreen};

@@ -24,8 +24,6 @@ import numpy as np
 import pyogrio
 from pyproj import Transformer, Geod
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _import_shim  # noqa: E402,F401
 import forge3d as f3d  # noqa: E402
 from forge3d.publication import PublicationSource, PublicationExtent, PublicationRecipe
 from forge3d.map_plate import BBox

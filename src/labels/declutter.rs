@@ -227,7 +227,6 @@ pub fn declutter_annealing(
     let mut temperature = config.initial_temperature;
 
     for _iteration in 0..config.max_iterations {
-        // Pick a random candidate to toggle
         let idx = rng.next_usize(candidates.len());
 
         let previous_selection: Vec<bool> = candidates.iter().map(|c| c.selected).collect();
@@ -245,7 +244,6 @@ pub fn declutter_annealing(
         let new_energy = compute_energy(&candidates, config);
         let delta = new_energy - current_energy;
 
-        // Accept or reject the change
         let accept = if delta < 0.0 {
             true
         } else {
@@ -265,16 +263,13 @@ pub fn declutter_annealing(
             }
         }
 
-        // Cool down
         temperature *= config.cooling_rate;
 
-        // Early termination if temperature is very low
         if temperature < 0.001 {
             break;
         }
     }
 
-    // Apply best solution
     for (i, &selected) in best_selection.iter().enumerate() {
         candidates[i].selected = selected;
     }

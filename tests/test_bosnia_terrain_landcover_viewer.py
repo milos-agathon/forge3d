@@ -44,6 +44,53 @@ def load_module():
     return module
 
 
+@pytest.mark.parametrize("fail", ["open", "compose", None])
+def test_render_publishes_only_a_complete_snapshot(tmp_path, monkeypatch, fail):
+    from unittest.mock import MagicMock
+
+    module = load_module()
+    output = tmp_path / "previous.png"
+    output.write_bytes(b"previous")
+    hdr = tmp_path / "source.hdr"
+    hdr.write_bytes(b"sky")
+    monkeypatch.setattr(module, "HDR", hdr)
+    raster = MagicMock()
+    raster.return_value.__enter__.return_value.width = 8
+    raster.return_value.__enter__.return_value.height = 8
+    monkeypatch.setattr(module.rasterio, "open", raster)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    viewer = MagicMock(side_effect=RuntimeError("open") if fail == "open" else None)
+    monkeypatch.setattr(module.f3d, "open_viewer_async", viewer, raising=False)
+    monkeypatch.setattr(module, "_combine_render_passes", lambda *_: None)
+
+    def compose(_raw, path, *_args, **_kwargs):
+        path.write_bytes(b"new")
+        if fail:
+            raise RuntimeError("compose")
+
+    monkeypatch.setattr(module, "_compose_snapshot", compose)
+    if fail:
+        with pytest.raises(RuntimeError, match=fail):
+            module._render(output, tmp_path, tmp_path, [])
+        assert output.read_bytes() == b"previous"
+    else:
+        module._render(output, tmp_path, tmp_path, [])
+        assert output.read_bytes() == b"new"
+    assert set(tmp_path.iterdir()) == {hdr, output}
+
+
+@pytest.mark.parametrize("destination", ["terrain.tif", "overlay.png", "lighting.hdr"])
+def test_render_rejects_input_as_snapshot(tmp_path, monkeypatch, destination):
+    module = load_module()
+    dem, overlay, hdr = (tmp_path / name for name in ("terrain.tif", "overlay.png", "lighting.hdr"))
+    for source in (dem, overlay, hdr):
+        source.write_bytes(b"input")
+    monkeypatch.setattr(module, "HDR", hdr)
+    with pytest.raises(ValueError, match="Snapshot output must differ"):
+        module._render(tmp_path / destination, dem, overlay, [])
+    assert (tmp_path / destination).read_bytes() == b"input"
+
+
 def test_overlay_cache_path_tracks_landcover_opacity(tmp_path: Path, monkeypatch) -> None:
     module = load_module()
     original = module._overlay_cache_path(tmp_path)

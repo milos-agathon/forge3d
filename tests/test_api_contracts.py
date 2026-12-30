@@ -854,8 +854,6 @@ class TestPackageLevelApiContracts:
         assert f3d.precision.dd_selftest is f3d.dd_selftest
         assert f3d.precision.dd_harness is f3d.dd_harness
         assert f3d.precision.dd_jitter_demo is f3d.dd_jitter_demo
-        for name in ("dd_selftest", "dd_harness", "dd_jitter_demo"):
-            assert callable(getattr(_native, name))
 
 class TestCartographerPrimeNativeContract:
     """Generic/compatibility declutter surfaces share strict typed inputs."""
@@ -1065,7 +1063,6 @@ class TestIoFunctionContracts:
         "io_export_obj_py",
         "io_export_stl_py",
         "io_import_gltf_py",
-        "io_import_gltf_with_materials_py",
     ]
 
     def test_io_functions_exist(self):
@@ -1184,10 +1181,9 @@ class TestMsaaSetterRouting:
     def test_viewer_set_msaa_validates_samples(self):
         """viewer.set_msaa rejects invalid sample counts."""
         from forge3d.viewer import set_msaa
-        import pytest as _pt
-        with _pt.raises(ValueError, match="Unsupported MSAA"):
+        with pytest.raises(ValueError, match="Unsupported MSAA"):
             set_msaa(3)
-        with _pt.raises(ValueError, match="Unsupported MSAA"):
+        with pytest.raises(ValueError, match="Unsupported MSAA"):
             set_msaa(16)
 
     def test_viewer_set_msaa_accepts_valid_samples(self):
@@ -1389,6 +1385,7 @@ class TestSsgiSsrSettingsWiring:
 
         assert forge3d.TerrainRenderParams is _native.TerrainRenderParams
         assert callable(_native.TerrainRenderParams.project_terrain_points)
+        assert callable(_native.TerrainRenderParams._project_terrain_point_array)
         assert callable(_native.TerrainRenderParams.project_terrain_depth)
         assert callable(_native.TerrainRenderParams.unproject_terrain_depth)
         stub = Path(forge3d.__file__).with_name("__init__.pyi")
@@ -1397,6 +1394,7 @@ class TestSsgiSsrSettingsWiring:
                       if isinstance(node, ast.ClassDef) and node.name == "TerrainRenderParams")
         methods={node.name for node in params.body if isinstance(node,ast.FunctionDef)}
         assert {"project_terrain_points","project_terrain_depth","unproject_terrain_depth"}<=methods
+        assert "_project_terrain_point_array" in methods
 
 
 

@@ -2,7 +2,6 @@
 # Sphinx configuration for forge3d documentation build
 # Exists so docs match current release metadata and extensions
 # RELEVANT FILES:docs/index.rst,pyproject.toml,CMakeLists.txt,CHANGELOG.md
-# Configuration file for the Sphinx documentation builder.
 
 import os
 import re

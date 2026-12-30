@@ -26,7 +26,7 @@ impl Scene {
         } else {
             0
         };
-        let ssao_bytes = (self.ssao.width * self.ssao.height * 4) as usize * 2;
+        let ssao_bytes = self.ssao.texture_bytes();
         let grid_verts = (self.grid * self.grid * 4 * 4) as usize;
         let grid_indices = ((self.grid - 1) * (self.grid - 1) * 6 * 4) as usize;
 

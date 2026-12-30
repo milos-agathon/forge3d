@@ -60,7 +60,6 @@ def _linspace(start: float, end: float, steps: int) -> list[float]:
 
 
 def _format_coord(value: float, axis: str, precision: int) -> str:
-    suffix = ""
     if axis == "lon":
         suffix = "E" if value > 0.0 else "W" if value < 0.0 else ""
     else:

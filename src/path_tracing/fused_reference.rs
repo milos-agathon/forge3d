@@ -1,4 +1,3 @@
-// src/path_tracing/fused_reference.rs
 // SPLAT-FUSED occlusion reference: the fused scene re-rendered by the
 // AEQUITAS wavefront path tracer (src/path_tracing/adjudication.rs drives the
 // same scheduler) with every soft primitive replaced by the HARD surface the
@@ -263,7 +262,6 @@ fn terrain_mesh(terrain: &FusedTerrainDesc) -> MeshCPU {
     MeshCPU::new(vertices, indices)
 }
 
-/// Render the hard-proxy reference with the wavefront path tracer.
 /// Certificate pass label of the reference path trace.
 const REFERENCE_PASS_LABEL: &str = "fused_reference.path_trace";
 

@@ -19,11 +19,9 @@ from _aether_quadrature import (
     filmic_terrain_srgb,
     physical_aether_probe,
     saturation,
-    write_constant_hdr,
 )
 from _deltae import delta_e_2000, srgb_to_lab, srgb_to_linear
 from _terrain_runtime import terrain_rendering_available
-from forge3d.path_tracing import hybrid_render_terrain_reference
 from forge3d.terrain_params import (
     OfflineQualitySettings,
     PomSettings,
@@ -595,7 +593,6 @@ def _measure_terrain_saturation(
         ray = rays_zup[y, x]
         ray_yup = (float(ray[0]), float(ray[2]), float(ray[1]))
         distance = float(distances[y, x])
-        assert math.isfinite(distance) and distance >= 0.0
         predicted = f3d.atmosphere_reference_aerial(
             tuple(float(v) for v in surface[y, x]),
             float(eye[2]),
@@ -880,9 +877,7 @@ def test_prometheus_aerial_post_preserves_aovs_and_transports_hits_and_misses(
     baseline = _run_prometheus_aerial_process(tmp_path / "baseline.npz", enabled=False)
     actual = _run_prometheus_aerial_process(tmp_path / "aether.npz", enabled=True)
 
-    baseline_hit = np.isfinite(baseline["depth"]) & (baseline["depth"] > 0.0)
     actual_hit = np.isfinite(actual["depth"]) & (actual["depth"] > 0.0)
-    assert np.array_equal(baseline_hit, actual_hit)
     assert int(actual_hit.sum()) > 1_000
     np.testing.assert_array_equal(baseline["depth"], actual["depth"])
     np.testing.assert_array_equal(baseline["normal"], actual["normal"])

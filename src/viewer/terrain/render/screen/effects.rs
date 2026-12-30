@@ -1,6 +1,5 @@
 use crate::core::error::OrError as _;
 use super::{ScreenRenderFlags, TerrainRenderState};
-use crate::viewer::terrain::{pbr_renderer::LensEffectsConfig, post_process::PostProcessPass};
 use crate::viewer::terrain::ViewerTerrainScene;
 
 impl ViewerTerrainScene {
@@ -54,79 +53,6 @@ impl ViewerTerrainScene {
     ) -> anyhow::Result<()> {
         return_if!(flags.needs_canonical_media =>
             self.execute_canonical_screen_media(encoder, view, width, height, state));
-        if flags.needs_denoise {
-            let (iterations, sigma_color) = {
-                let config = &self.pbr_config.denoise;
-                (config.iterations, config.sigma_color)
-            };
-
-            let ViewerTerrainScene {
-                denoise_pass,
-                post_process,
-                dof_pass,
-                depth_view,
-                queue,
-                device,
-                surface_format,
-                ..
-            } = self;
-
-            if let Some(denoise) = denoise_pass.as_mut() {
-                let depth_view = depth_view.as_ref().unwrap();
-                exit_if!(let Err(e) = denoise.apply(encoder, depth_view, iterations, sigma_color) =>
-                    eprintln!("[terrain] denoise apply failed: {e}"); return Ok(()));
-
-                let denoise_result = denoise
-                    .get_last_result_view(iterations)
-                    .unwrap_or(denoise.view_a.as_ref().unwrap());
-
-                if post_process.is_none() {
-                    match PostProcessPass::new(device.clone(), *surface_format) {
-                        Ok(pass) => *post_process = Some(pass),
-                        Err(e) => {
-                            eprintln!(
-                                "[terrain] failed to initialize post-process pass for denoise: {e}"
-                            );
-                            return Ok(());
-                        }
-                    }
-                }
-
-                let post_process = post_process.as_mut().unwrap();
-                let mut intermediate_view = None;
-                let next_target = if flags.needs_volumetrics {
-                    intermediate_view = post_process.intermediate_view.take();
-                    intermediate_view.as_ref().unwrap()
-                } else if flags.needs_dof {
-                    dof_pass.as_ref().unwrap().input_view.as_ref().unwrap()
-                } else if flags.needs_post_process {
-                    intermediate_view = post_process.intermediate_view.take();
-                    intermediate_view.as_ref().unwrap()
-                } else {
-                    view
-                };
-
-                post_process.apply_from_input(
-                    encoder,
-                    queue,
-                    denoise_result,
-                    next_target,
-                    (width, height),
-                    &LensEffectsConfig {
-                        enabled: false,
-                        distortion: 0.0,
-                        chromatic_aberration: 0.0,
-                        vignette_strength: 0.0,
-                        vignette_radius: 0.0,
-                        vignette_softness: 0.0,
-                    },
-                );
-
-                apply_if!(let Some(view) = intermediate_view =>
-                    post_process.intermediate_view = Some(view));
-            }
-        }
-
         if flags.needs_volumetrics {
             if let Some(ref mut vol_pass) = self.volumetrics_pass {
                 let terrain = self.terrain.as_ref().unwrap();

@@ -393,14 +393,9 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
-      terrain_goldens: ${{ steps.filter.outputs.terrain_goldens }}
       m06: ${{ steps.filter.outputs.m06 }}
-      f3dz: ${{ steps.filter.outputs.f3dz }}
       helios: ${{ steps.filter.outputs.helios }}
       anamnesis: ${{ steps.filter.outputs.anamnesis }}
-      determinism_render: ${{ steps.filter.outputs.determinism_render }}
-      determinism_f3dz: ${{ steps.filter.outputs.determinism_f3dz }}
-      determinism_anamnesis: ${{ steps.filter.outputs.determinism_anamnesis }}
       tessella: ${{ steps.filter.outputs.tessella }}
 
     steps:
@@ -418,10 +413,6 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'src/**'
               - 'python/**'
-              - 'src/shaders/**/*.wgsl'
-              - 'src/terrain/**'
-              - 'src/viewer/terrain/**'
-              - 'python/forge3d/terrain*.py'
               - 'examples/terrain*.py'
               - 'tests/test_terrain_visual_goldens.py'
               - 'tests/test_terrain_tv10_goldens.py'
@@ -583,7 +574,7 @@ jobs:
               - 'python/forge3d/terrain_params.py'
               - 'python/forge3d/_native.py'
               - 'python/forge3d/_gpu.py'
-              - 'src/shaders/adjudication_raster.wgsl'
+              - 'src/shaders/mesh_instanced.wgsl'
               - 'src/shaders/ao_from_aovs.wgsl'
               - 'src/shaders/pt_*.wgsl'
               - 'src/shaders/terrain_*.wgsl'
@@ -594,6 +585,7 @@ jobs:
               - 'src/shaders/brdf/**'
               - 'src/shaders/includes/determinism.wgsl'
               - 'src/shaders/includes/shadow_moments.wgsl'
+              - 'src/shaders/includes/shadow_poisson.wgsl'
               - 'src/shaders/includes/tonemap_common.wgsl'
               - 'src/shaders/shadows.wgsl'
               - 'src/shaders/moment_generation.wgsl'
@@ -613,6 +605,7 @@ jobs:
               - '.github/workflows/determinism-matrix.yml'
               - 'src/shaders/includes/determinism.wgsl'
               - 'src/shaders/includes/shadow_moments.wgsl'
+              - 'src/shaders/includes/shadow_poisson.wgsl'
               - 'src/shaders/includes/tonemap_common.wgsl'
               - 'src/shaders/shadows.wgsl'
               - 'src/shaders/lighting_ibl.wgsl'
@@ -826,8 +819,6 @@ jobs:
         # below.  The generic matrix must not silently substitute WARP, Mesa,
         # or Metal for their hardware assertions.
         run: cargo test --workspace --features default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,enable-inverse-pt,shader-contract-asserts,enable-globe,splat-fusion --config profile.test.package.forge3d.opt-level=1 --tests -- --test-threads=1 --skip gpu_extrusion --skip brdf_tile --skip gpu_timing_double_buffered_measures_copy --skip raster_capture_executes_production_shader --skip adjudication_shadow_map_dump --skip pt_reference_renders_multibounce_frames --skip curvature_descent_production_gpu_is_conservative --skip production_shadow_ray_uses_later_bilinear_root_after_tmin --skip inverse_checkpointed_replay_matches_untiled --skip inverse_edge_term_exercises_boundary_classes_on_gpu --skip inverse_edge_term_replays_nonuniform_environment_map_on_gpu --skip inverse_gaussian_smooth_and_crease_gpu_probe --skip inverse_gradient_matches_fd_nonflat_all_terms --skip inverse_gradient_matches_finite_difference --skip inverse_reservoir_boundary_selection_probe --skip inverse_score_correction_is_exercised --skip pbr_pipeline_initializes_real_ibl_and_shader --skip draw_batch_params_renders_pixels --skip live_shared_msm_sampler_treats_front_of_mean_as_lit --skip live_shared_msm_sampler_consumes_third_and_fourth_moments --skip generation_and_blur_cover_a_1024_moment_atlas --skip execute_rejects_unbound_and_mismatched_allocations --skip legacy_view_prepare_and_execute_sequence_remains_compatible --skip separable_blur_filters_both_axes --skip execute_rejects_invalid_or_mismatched_atlas_dimensions --skip execute_rejects_invalid_texture_contracts_before_view_creation --skip execute_rejects_invalid_evsm_exponents --skip bind_groups_follow_atlas_resource_identity --skip shared_evsm_visibility_helpers_execute_lit_front_of_mean --skip shared_evsm_minimum_variance_scales_each_warp_derivative --skip shared_evsm_moment_leak_control_preserves_a_soft_penumbra --skip shared_evsm_uniform_distribution_does_not_widen --skip shared_evsm_uniform_rgba16float_moments_remain_lit_at_the_receiver --skip shared_evsm_chebyshev_is_conservative_for_uniform_half_moments --skip shared_evsm_uniform_half_uncertainty_has_a_bounded_transition --skip shared_evsm_uniform_rgba16float_dense_sweep_has_no_false_shadows --skip shared_evsm_helpers_fail_open_for_non_finite_inputs --skip shared_pcss_penumbra_grows_with_light_size_and_receiver_separation --skip shared_msm_visibility_is_bounded_for_degenerate_and_non_finite_inputs --skip viewer::terrain::render::offscreen::registration_tests::viewer_registered_checkerboard_coincidence --skip path_tracing::hybrid_compute::terrain_heightfield::tests::vacuum_production_ray_obeys_masked_coverage --skip viewer::terrain::render::offscreen::registration_tests::vacuum_viewer_masked_geometry_depth --skip viewer::terrain::shader_pbr::tests::viewer_shared_rgba_over_on_gpu --skip viewer::terrain::render::offscreen::registration_tests::viewer_categorical_uses_minified_source_class_for_colour_and_id
-        env:
-          RUST_TEST_THREADS: 1
 
       - name: Run AETHER offline-bake acceptance tests
         # The core::atmosphere tests all live in the library. Avoid relinking
@@ -836,8 +827,6 @@ jobs:
         # unrelated failure cannot hide AETHER's own bake/convergence gates.
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: cargo test --workspace --lib --config profile.test.package.forge3d.opt-level=1 --features atmosphere-bake core::atmosphere -- --test-threads=1
-        env:
-          RUST_TEST_THREADS: 1
 
       - name: Run doctests (proves the MENSURA compile_fail contracts)
         # Keep the compile_fail proofs in src/geo/units.rs. Each example
@@ -1324,14 +1313,11 @@ jobs:
       - name: Verify exact AETHER wheel custom-bake provenance
         if: ${{ !cancelled() && steps.aether-metal-probe.outputs.probe == 'positive' }}
         id: aether_custom_bake
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
         run: python -c 'from forge3d._native import get_native_module; h=get_native_module().atmosphere_bake_luts(ozone_du=321.0, mie_g=0.71, ground_albedo=0.42, scattering_orders=2); assert h.precomputed is False'
       - name: Run AETHER Metal closure and golden gates
         if: ${{ !cancelled() && steps.aether-metal-probe.outputs.probe == 'positive' && steps.aether_custom_bake.outcome == 'success' }}
         id: aether-ran
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
           FORGE3D_AETHER_PHYSICAL_METAL: '1'
           FORGE3D_AETHER_METRICS_PATH: tests/artifacts/aether/metrics.json
         run: |
@@ -1672,7 +1658,6 @@ jobs:
       - name: Run AEQUITAS adjudication gate
         shell: pwsh
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
           FORGE3D_ADJUDICATION_ARTIFACT_DIR: tests/artifacts/adjudication
         run: |
           New-Item -ItemType Directory -Force -Path $env:FORGE3D_ADJUDICATION_ARTIFACT_DIR | Out-Null
@@ -1683,8 +1668,6 @@ jobs:
 
       - name: Run PROMETHEUS terrain reference gate
         shell: pwsh
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
         run: |
           New-Item -ItemType Directory -Force -Path tests/artifacts/prometheus | Out-Null
           python -m pytest tests/test_hybrid_terrain_pt.py tests/test_prometheus_dem_reference.py tests/test_continua.py -v --tb=short --junitxml="tests/artifacts/prometheus/junit.xml"
@@ -1711,8 +1694,6 @@ jobs:
       - name: Run AUTOCHIRON physical terrain cinematography gate
         shell: pwsh
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
-          WGPU_BACKEND: vulkan
           WGPU_BACKENDS: vulkan
         run: |
           $dir = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "autochiron"
@@ -1726,8 +1707,6 @@ jobs:
 
       - name: Run physical NVIDIA Vulkan Python GPU checks
         shell: pwsh
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
         run: |
           $gpuChecksDir = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "physical-python-gpu-checks"
           New-Item -ItemType Directory -Force -Path $gpuChecksDir | Out-Null
@@ -1743,8 +1722,6 @@ jobs:
 
       - name: Run DIFFERENTIA inverse solver gate
         shell: pwsh
-        env:
-          FORGE3D_NO_BOOTSTRAP: '1'
         run: |
           New-Item -ItemType Directory -Force -Path $env:FORGE3D_INVERSE_ARTIFACT_DIR | Out-Null
           python -m pytest tests/test_inverse_scoring.py tests/test_inverse_pt.py -v --tb=short --junitxml="$env:FORGE3D_INVERSE_ARTIFACT_DIR/junit.xml"
@@ -1759,7 +1736,6 @@ jobs:
         # self-skip these GPU assertions; this physical lane forbids the skip.
         shell: pwsh
         env:
-          FORGE3D_NO_BOOTSTRAP: '1'
           FORGE3D_SPLAT_FUSION_REQUIRED_GPU: '1'
         run: |
           $fusionDir = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR 'splat-fusion'
@@ -1858,10 +1834,6 @@ jobs:
 
       - name: Run strict OBLIQUA NVIDIA Vulkan gates
         shell: pwsh
-        env:
-          WGPU_BACKEND: vulkan
-          FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN: '1'
-          FORGE3D_RUN_OBLIQUA_GPU: '1'
         run: |
           python -m pytest tests/test_obliqua_camera.py tests/test_obliqua_albedo.py tests/test_obliqua_poster.py tests/test_api_contracts.py tests/test_render_certificate_contract.py -v --tb=short
           exit $LASTEXITCODE
@@ -2145,9 +2117,6 @@ jobs:
           "FORGE3D_M06_SCRATCH_DIR=$scratchDir" | Add-Content $env:GITHUB_ENV
           "CARGO_TARGET_DIR=$targetDir" | Add-Content $env:GITHUB_ENV
           "FORGE3D_VIEWER_BINARY=$viewerBinary" | Add-Content $env:GITHUB_ENV
-          $env:FORGE3D_M06_SCRATCH_DIR = $scratchDir
-          $env:CARGO_TARGET_DIR = $targetDir
-          $env:FORGE3D_VIEWER_BINARY = $viewerBinary
           "initialized=$(Get-Date -Format o)" | Set-Content "$env:FORGE3D_M06_ARTIFACT_DIR/sentinel.txt"
           @{
             repository = $env:GITHUB_REPOSITORY
@@ -2239,7 +2208,6 @@ jobs:
       - name: Prove transactional viewer resize on physical Direct3D12
         shell: pwsh
         run: |
-          $savedBackends = $env:WGPU_BACKENDS
           $env:WGPU_BACKENDS = 'dx12'
           $env:WGPU_BACKEND = 'dx12'
           $env:RUN_M06_VIEWER_CI = '0'
@@ -2247,20 +2215,12 @@ jobs:
           $env:FORGE3D_VIEWPORT_EVIDENCE_DIR = Join-Path $env:FORGE3D_M06_ARTIFACT_DIR 'viewport-resize'
           $command = 'cargo test --lib --features async_readback,cog_streaming,copc_laz,default,enable-globe,enable-hdr-offscreen,enable-inverse-pt,enable-normal-mapping,enable-pbr,enable-renderer-config,enable-staging-rings,enable-tbn,geos-topology,gis-remote,shader-contract-asserts,splat-fusion,weighted-oit,wsI_bigbuf,wsI_double_buf viewer::render_targets::tests -- --test-threads=1 --nocapture'
           $command | Set-Content "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize-command.txt"
-          try {
-            cargo test --lib --features async_readback,cog_streaming,copc_laz,default,enable-globe,enable-hdr-offscreen,enable-inverse-pt,enable-normal-mapping,enable-pbr,enable-renderer-config,enable-staging-rings,enable-tbn,geos-topology,gis-remote,shader-contract-asserts,splat-fusion,weighted-oit,wsI_bigbuf,wsI_double_buf viewer::render_targets::tests -- --test-threads=1 --nocapture *>&1 | Tee-Object "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize.log"
-            $code = $LASTEXITCODE
-            "viewport_resize=$code" | Set-Content "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize-exit-code.txt"
-            if ($code -ne 0) { exit $code }
-            if (-not (Select-String -Path "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize.log" -Pattern '2 passed; 0 failed; 0 ignored')) {
-              throw 'Viewport descriptor and physical resize tests did not both execute'
-            }
-          } finally {
-            if ($null -eq $savedBackends) { Remove-Item Env:WGPU_BACKENDS } else { $env:WGPU_BACKENDS = $savedBackends }
-            $env:WGPU_BACKEND = 'vulkan'
-            $env:RUN_M06_VIEWER_CI = '1'
-            Remove-Item Env:FORGE3D_VIEWPORT_REQUIRE_PHYSICAL
-            Remove-Item Env:FORGE3D_VIEWPORT_EVIDENCE_DIR
+          cargo test --lib --features async_readback,cog_streaming,copc_laz,default,enable-globe,enable-hdr-offscreen,enable-inverse-pt,enable-normal-mapping,enable-pbr,enable-renderer-config,enable-staging-rings,enable-tbn,geos-topology,gis-remote,shader-contract-asserts,splat-fusion,weighted-oit,wsI_bigbuf,wsI_double_buf viewer::render_targets::tests -- --test-threads=1 --nocapture *>&1 | Tee-Object "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize.log"
+          $code = $LASTEXITCODE
+          "viewport_resize=$code" | Set-Content "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize-exit-code.txt"
+          if ($code -ne 0) { exit $code }
+          if (-not (Select-String -Path "$env:FORGE3D_M06_ARTIFACT_DIR/viewport-resize.log" -Pattern '2 passed; 0 failed; 0 ignored')) {
+            throw 'Viewport descriptor and physical resize tests did not both execute'
           }
 
       - name: Require the exact NVIDIA Vulkan adapter
@@ -2410,8 +2370,6 @@ jobs:
           New-Item -ItemType Directory -Force $targetDir | Out-Null
           "FORGE3D_F3DZ_SCRATCH_DIR=$scratchDir" | Add-Content $env:GITHUB_ENV
           "CARGO_TARGET_DIR=$targetDir" | Add-Content $env:GITHUB_ENV
-          $env:FORGE3D_F3DZ_SCRATCH_DIR = $scratchDir
-          $env:CARGO_TARGET_DIR = $targetDir
           git rev-parse HEAD | Set-Content "$artifactDir/checked-out-head.txt"
           @{
             repository = $env:GITHUB_REPOSITORY
@@ -2689,7 +2647,8 @@ jobs:
       FORGE3D_RUN_GPU_ANAMNESIS: '1'
 
     steps:
-      - name: Select acceptance Python
+      - &anamnesis-python
+        name: Select acceptance Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.13.17'
@@ -2707,7 +2666,8 @@ jobs:
           New-Item -ItemType Directory -Force $baseTemp | Out-Null
           "FORGE3D_ANAMNESIS_SCRATCH_DIR=$scratchDir" | Add-Content $env:GITHUB_ENV
           "FORGE3D_ANAMNESIS_BASE_TEMP=$baseTemp" | Add-Content $env:GITHUB_ENV
-      - uses: actions/checkout@v4
+      - &anamnesis-checkout
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Prove exact-head checkout
@@ -2719,7 +2679,8 @@ jobs:
             throw "ANAMNESIS checkout mismatch: expected=$expected actual=$actual"
           }
           $actual | Set-Content "$env:RUNNER_TEMP/anamnesis-checked-out-head.txt"
-      - uses: actions/download-artifact@v4
+      - &anamnesis-wheel
+        uses: actions/download-artifact@v4
         with:
           name: wheels-windows
           path: dist/
@@ -2805,10 +2766,7 @@ jobs:
       FORGE3D_RUN_GPU_ANAMNESIS: '1'
 
     steps:
-      - name: Select acceptance Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.13.17'
+      - *anamnesis-python
       - name: Initialize isolated ANAMNESIS scratch
         shell: pwsh
         run: |
@@ -2823,9 +2781,7 @@ jobs:
           New-Item -ItemType Directory -Force $baseTemp | Out-Null
           "FORGE3D_ANAMNESIS_SCRATCH_DIR=$scratchDir" | Add-Content $env:GITHUB_ENV
           "FORGE3D_ANAMNESIS_BASE_TEMP=$baseTemp" | Add-Content $env:GITHUB_ENV
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - *anamnesis-checkout
       - name: Prove exact-head checkout
         shell: pwsh
         run: |
@@ -2835,10 +2791,7 @@ jobs:
             throw "ANAMNESIS checkout mismatch: expected=$expected actual=$actual"
           }
           $actual | Set-Content "$env:RUNNER_TEMP/anamnesis-checked-out-head.txt"
-      - uses: actions/download-artifact@v4
-        with:
-          name: wheels-windows
-          path: dist/
+      - *anamnesis-wheel
       - name: Install exact-head wheel and tests
         shell: pwsh
         run: |

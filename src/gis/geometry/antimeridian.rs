@@ -1,4 +1,3 @@
-// src/gis/geometry/antimeridian.rs
 // MENSURA M-04: canonical antimeridian (±180°) splitter for geographic geometry.
 //
 // The pre-MENSURA topology path unwrapped a dateline-crossing geometry onto a
@@ -14,7 +13,6 @@
 // A ring whose unwrapped span exceeds 360° (physically a >half-globe polygon) is
 // left to the caller's wrapping path; `split_at_antimeridian` never fabricates
 // geometry it cannot cut cleanly.
-// RELEVANT FILES: src/gis/geometry.rs, src/gis/geometry/math.rs
 
 use super::model::{Coord, Geometry};
 

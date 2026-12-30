@@ -1,6 +1,4 @@
-// src/viewer/p5/ssr_scene_impl.rs
 // SSR scene helpers for the Viewer
-// Extracted from mod.rs as part of the viewer refactoring
 
 use crate::core::gpu_types::{QueueUpload as _, texture_usage, DeviceSetup as _};
 use crate::core::resource_tracker::{tracked_create_buffer_from_bytes, tracked_single_level_texture};

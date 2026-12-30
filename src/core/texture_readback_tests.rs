@@ -405,7 +405,6 @@ fn mapping_failure_and_discarded_callback_release_tracked_staging() {
         .by_label
         .contains_key("hdr_readback.ldr_staging"));
     context.assert_clean();
-    assert_eq!(ledger_snapshot().by_label.get(label).copied(), before);
 
     let transfer = StagingLease::allocate(device, request.layout.transfer_bytes, label)
         .unwrap()

@@ -1,4 +1,3 @@
-# tests/test_vector_overlay_rendering.py
 # Integration tests for vector overlay rendering
 # Tests vector overlay commands over viewer IPC
 

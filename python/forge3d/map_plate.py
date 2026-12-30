@@ -144,7 +144,6 @@ class MapPlate:
         _check_pro_access("Map plate composition")
         self.config = config or MapPlateConfig()
         self._map_image: np.ndarray | None = None
-        self._map_bbox: BBox | None = None
         self._title: TitleElement | None = None
         self._legend: LegendElement | None = None
         self._scale_bar: ScaleBarElement | None = None
@@ -160,7 +159,6 @@ class MapPlate:
             alpha = np.full((*image.shape[:2], 1), 255, dtype=image.dtype)
             image = np.concatenate([image, alpha], axis=-1)
         self._map_image = image.astype(np.uint8)
-        self._map_bbox = bbox
 
     def add_title(
         self,
@@ -261,8 +259,8 @@ class MapPlate:
         """Render title text through the packaged native shaping pipeline."""
         if self._title is None:
             return None
-        from ._map_scene_render import _draw_plain_text, _text_font_chain
-        from .text import shape
+        from ._map_scene_render import _draw_plain_text
+        from .text import _text_font_chain, shape
 
         font_size = self._title.font_size
         padding = 10

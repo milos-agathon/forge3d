@@ -290,7 +290,6 @@ def test_unchanged_inputs_reuse_frames_and_each_revision_misses(recipe, tmp_path
 
 def test_lit_and_unlit_frames_never_share_a_cache_entry(recipe, tmp_path):
     cache = tmp_path / "cache"
-    recipe.render_series([PAGE], tmp_path / "first", cache=cache)
     values, valid, grid, _, description = recipe._read()
     classes, style, _, _ = recipe._classify(values, valid)
     lit = recipe._scene(classes, style, grid, (300, 200), description)

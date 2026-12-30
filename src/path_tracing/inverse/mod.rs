@@ -1,4 +1,3 @@
-// src/path_tracing/inverse/mod.rs
 // DIFFERENTIA: differentiable inverse path tracing — host orchestration.
 //
 // The solver is a genuine GPU reverse-mode pass over the REAL forward
@@ -1099,23 +1098,14 @@ fn prepare_edge_chunks(
 /// full-evaluation GPU gate runs, so they construct the same UBO operands
 /// locally and deliberately mark the synthetic history as a fresh sample.
 #[cfg(test)]
+type EdgeProbe = (u32, geometry_cert::TrackedVec<geometry_cert::ProjectedEvent>, Vec<EdgeChunk>);
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn prepare_edge_chunks_for_test(
-    device: &wgpu::Device,
-    desc: &InverseSolveDesc,
-    pipes: &InversePipelines,
-    scene: &InverseSceneGpu,
-    bufs: &InverseBuffers,
-    params: &InverseParams,
-    reps: u32,
-) -> Result<
-    (
-        u32,
-        geometry_cert::TrackedVec<geometry_cert::ProjectedEvent>,
-        Vec<EdgeChunk>,
-    ),
-    RenderError,
-> {
+    device: &wgpu::Device, desc: &InverseSolveDesc, pipes: &InversePipelines, scene: &InverseSceneGpu,
+    bufs: &InverseBuffers, params: &InverseParams, reps: u32,
+) -> Result<EdgeProbe, RenderError> {
     let terrain = scene.terrain.uniforms(desc.spp, 32);
     let draw = select_edge_draw(desc, params, reps, scene.frames, terrain.origin_spacing)?;
     let ubo = frame_uniforms(desc, draw.frame, desc.seed);

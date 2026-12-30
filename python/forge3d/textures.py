@@ -1,8 +1,3 @@
-# python/forge3d/textures.py
-# Minimal texture utilities for building PBR texture sets from numpy arrays.
-# Exists to satisfy tests for channel mapping and material texturing without GPU.
-# RELEVANT FILES:python/forge3d/materials.py,python/forge3d/path_tracing.py,tests/test_gltf_mr_channels.py
-
 """Lightweight texture descriptors for PBR material tests.
 
 This module does not upload textures to GPU pipelines. File paths are retained
@@ -86,7 +81,6 @@ def build_pbr_textures(
     - metallic_roughness and normal are linear by default.
 
     """
-    _ = srgb_defaults
     bc = load_texture(base_color, srgb=True) if base_color is not None else None
     mr = (
         load_texture(metallic_roughness, srgb=False)

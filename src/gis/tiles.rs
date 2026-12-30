@@ -65,7 +65,6 @@ pub(crate) fn slippy_tiles(
         vec![(bounds_wgs84.left, bounds_wgs84.right)]
     };
 
-    let n = 1u32 << zoom;
     let y_min = lat_to_tile_y(bounds_wgs84.top, zoom);
     let y_max = lat_to_tile_y(bounds_wgs84.bottom, zoom);
     let mut tiles = Vec::new();
@@ -73,8 +72,6 @@ pub(crate) fn slippy_tiles(
         let x_min = lon_to_tile_x(left, zoom);
         let x_max = lon_to_tile_x(right, zoom);
         for (x, y) in crate::util::grid_indices(x_min..=x_max, y_min..=y_max) {
-            let x = x % n;
-            let y = y.min(n - 1);
             let bounds_wgs84 = tile_bounds_wgs84(x, y, zoom);
             let bounds_web_mercator = tile_bounds_web_mercator(bounds_wgs84);
             apply_if!(!tiles.iter().any(|tile: &SlippyTile| tile.x == x && tile.y == y) =>

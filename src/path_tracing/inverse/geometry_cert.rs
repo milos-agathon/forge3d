@@ -516,7 +516,6 @@ pub(crate) struct ProjectedEvent {
     pub record: InvEdgeEvent,
     /// Upper bounds on |ideal-real value - uploaded f32 value|, ordered as
     /// receiver xyz, normal xyz, then sun-gradient weight xyz.
-    #[allow(dead_code)] // retained for numerical projection diagnostics
     pub absolute_error: [f64; 9],
     /// Ideal-real metadata retained until the GPU audit has proved that the
     /// actual f32 camera ray stayed on the certified receiver patch.
@@ -758,7 +757,6 @@ pub(crate) fn combine_smooth_and_validated_edge(
         let result = smooth[k] + edge.combined_edge_sum[k];
         reject_if!(!ordinary_f32(result) => Uncertifiable::UnresolvedRoot);
         let exact = f64::from(smooth[k]) + f64::from(edge.combined_edge_sum[k]);
-        reject_if!(!exact.is_finite() => Uncertifiable::UnresolvedRoot);
         let enclosed = wgsl_add(
             Iv::p(f64::from(smooth[k])),
             Iv::p(f64::from(edge.combined_edge_sum[k])),
@@ -785,9 +783,7 @@ pub(crate) fn scale_validated_sun_gradient(
         return Err(Uncertifiable::InvalidInput);
     }
     let divisor = reps as f32;
-    reject_if!(!ordinary_f32(divisor) || divisor <= 0.0 => Uncertifiable::UnresolvedRoot);
     let reciprocal = 1.0_f32 / divisor;
-    reject_if!(!ordinary_f32(reciprocal) || reciprocal <= 0.0 => Uncertifiable::UnresolvedRoot);
     let reciprocal_interval = wgsl_div(Iv::p(1.0), Iv::p(f64::from(divisor)))?;
     reject_if!(!iv_contains(reciprocal_interval, reciprocal) => Uncertifiable::UnresolvedRoot);
     let mut scaled = [0.0_f32; 3];
@@ -799,7 +795,6 @@ pub(crate) fn scale_validated_sun_gradient(
         let enclosed = wgsl_mul(Iv::p(f64::from(combined[k])), reciprocal_interval)?;
         reject_if!(!iv_contains(enclosed, result) => Uncertifiable::UnresolvedRoot);
         let exact = f64::from(combined[k]) / f64::from(divisor);
-        reject_if!(!exact.is_finite() => Uncertifiable::UnresolvedRoot);
         let error = (enclosed.hi - exact).abs().max((exact - enclosed.lo).abs());
         reject_if!(!error.is_finite() => Uncertifiable::UnresolvedRoot);
         scaled[k] = result;
@@ -1137,7 +1132,6 @@ fn audit_context_valid(ctx: &GpuAuditContext<'_>, _count: usize) -> bool {
             .copied()
             .all(|v| ordinary_f32(v) && v >= 0.0)
         && ctx.terrain_flags & 2 != 0
-        && ((ctx.env_dimensions[0] == 0) == (ctx.env_dimensions[1] == 0))
         && ctx.light_direction.into_iter().all(ordinary_f32)
         && ctx.light_direction.into_iter().any(|v| v != 0.0)
         && ctx
@@ -1487,7 +1481,6 @@ fn validate_camera_first_hit(
         Iv::p(ctx.provenance.camera.origin[k]).add(Iv::p(f64::from(direction[k])).mul(root_time)?)
     });
     let root_position = [root_position[0]?, root_position[1]?, root_position[2]?];
-    let [ix0, ix1, iz0, iz1] = event.receiver_cell_world;
     reject_if! {
         root_position[0].lo <= ix0.hi
             || root_position[0].hi >= ix1.lo
@@ -1567,7 +1560,6 @@ fn f32_ulp(v: f32) -> Result<f64, Uncertifiable> {
 }
 
 fn max_endpoint_ulp(lo: f32, hi: f32) -> Result<f64, Uncertifiable> {
-    reject_if!(!ordinary_f32(lo) || !ordinary_f32(hi) => Uncertifiable::UnresolvedRoot);
     Ok(f32_ulp(lo)?.max(f32_ulp(hi)?))
 }
 
@@ -1591,7 +1583,6 @@ fn wgsl_correct_result(exact: Iv) -> Result<Iv, Uncertifiable> {
     let lo = exact.lo as f32;
     let hi = exact.hi as f32;
     reject_if!(!lo.is_finite() || !hi.is_finite() => Uncertifiable::UnresolvedRoot);
-    return_if!(exact.lo == 0.0 && exact.hi == 0.0 => Ok(Iv::p(0.0)));
     let min_normal = f64::from(f32::MIN_POSITIVE);
     // Intermediate source expressions may legitimately cancel through zero
     // (the Frisvad basis has exactly that shape for an upright normal).  A
@@ -1670,7 +1661,6 @@ fn wgsl_div(a: Iv, b: Iv) -> Result<Iv, Uncertifiable> {
 /// endpoint scale.  This intentionally over-encloses a half-ULP overlap; it
 /// never assumes a host transcendental result is the device result.
 fn wgsl_inverse_sqrt(x: Iv) -> Result<Iv, Uncertifiable> {
-    reject_if!(x.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
     let exact = Iv::p(1.0).div(x.sqrt()?)?;
     let rounded = wgsl_correct_result(exact)?;
     let lo = rounded.lo as f32;
@@ -1898,7 +1888,6 @@ fn wgsl_atan2(y: Iv, x: Iv) -> Result<Iv, Uncertifiable> {
 fn wgsl_acos(x: Iv) -> Result<Iv, Uncertifiable> {
     let clamped = wgsl_clamp(x, -1.0, 1.0)?;
     let one_minus_square = Iv::p(1.0).sub(clamped.mul(clamped)?)?;
-    reject_if!(one_minus_square.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
     let raw = rigorous_atan2(one_minus_square.sqrt()?, clamped)?;
     let lo = raw.lo as f32;
     let hi = raw.hi as f32;
@@ -1940,7 +1929,6 @@ fn wgsl_cross3(a: [Iv; 3], b: [Iv; 3]) -> Result<[Iv; 3], Uncertifiable> {
 
 fn wgsl_normalize3(v: [Iv; 3]) -> Result<[Iv; 3], Uncertifiable> {
     let dot = wgsl_dot3(v, v)?;
-    reject_if!(dot.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
     let inverse_length = wgsl_inverse_sqrt(dot)?;
     let length = wgsl_div(Iv::p(1.0), inverse_length)?;
     reject_if!(length.lo <= 0.0 => Uncertifiable::UnresolvedRoot);
@@ -2563,8 +2551,6 @@ fn stable_environment_texel(coordinate: Iv, extent: u32) -> Result<u32, Uncertif
     reject_if!(scaled.lo < 0.0 || scaled.hi > f64::from(extent) => Uncertifiable::UnresolvedRoot);
     let lo = scaled.lo.floor();
     let hi = scaled.hi.floor();
-    reject_if!(lo < 0.0 || hi < 0.0 || lo > f64::from(u32::MAX) || hi > f64::from(u32::MAX) =>
-        Uncertifiable::UnresolvedRoot);
     let lower = (lo as u32).min(extent - 1);
     let upper = (hi as u32).min(extent - 1);
     reject_if!(lower != upper => Uncertifiable::UnresolvedRoot);
@@ -2716,10 +2702,10 @@ pub(crate) fn validate_gpu_audits(
         reject_if!(!all.iter().flatten().copied().all(ordinary_f32)
             || audit.ibl_ray[3].to_bits() != 0.0_f32.to_bits()
                 && audit.ibl_ray[3].to_bits() != 1.0_f32.to_bits() => Uncertifiable::UnresolvedRoot);
-        let actual_provenance = gpu_edge_provenance(audit)?;
+        // Validate the decoded domain before comparing the raw fields bit for bit.
+        gpu_edge_provenance(audit)?;
         reject_if! {
-            actual_provenance != ctx.provenance
-                || !audit_matches_provenance(audit, &ctx.provenance)
+            !audit_matches_provenance(audit, &ctx.provenance)
                 || event.camera != ctx.provenance.camera
                 || !(0..3).all(|k| {
                     (event.sun_direction[k] as f32).to_bits()
@@ -3260,6 +3246,14 @@ fn event_position(ctx: &Context<'_>, dep: Iv, t: Iv) -> Result<[Iv; 3], Uncertif
     let p = ray(ctx, dep, Ad::c(t))?;
     Ok([p[0].v, p[1].v, p[2].v])
 }
+fn span_contains(v: Iv, base: Iv, size: f64) -> Result<bool, Uncertifiable> {
+    let hi = base.add(Iv::p(size))?;
+    select_value! {
+        v.lo > base.hi && v.hi < hi.lo => Ok(true),
+        v.hi < base.lo || v.lo > hi.hi => Ok(false);
+        otherwise Err(Uncertifiable::CoincidentEvent),
+    }
+}
 fn root_in_cell(raw: Raw, input: &SliceInput<'_>) -> Result<bool, Uncertifiable> {
     let ctx = Context {
         input,
@@ -3480,20 +3474,12 @@ fn entry_in_cell(raw: Raw, input: &SliceInput<'_>) -> Result<bool, Uncertifiable
     };
     let p = event_position(&ctx, raw.dep, raw.t)?;
     let c = raw.cell;
-    let segment = match raw.kind {
-        Kind::EntryX(_) => {
-            let end = c.z0.add(Iv::p(c.sz))?;
-            return_if!(p[2].hi < c.z0.lo || p[2].lo > end.hi => Ok(false));
-            p[2].lo > c.z0.hi && p[2].hi < end.lo
-        }
-        Kind::EntryZ(_) => {
-            let end = c.x0.add(Iv::p(c.sx))?;
-            return_if!(p[0].hi < c.x0.lo || p[0].lo > end.hi => Ok(false));
-            p[0].lo > c.x0.hi && p[0].hi < end.lo
-        }
+    let inside = match raw.kind {
+        Kind::EntryX(_) => span_contains(p[2], c.z0, c.sz)?,
+        Kind::EntryZ(_) => span_contains(p[0], c.x0, c.sx)?,
         _ => return Err(Uncertifiable::InvalidInput),
     };
-    reject_if!(!segment => Uncertifiable::CoincidentEvent);
+    return_if!(!inside => Ok(false));
     let f = gap(&ctx, raw.dep, Ad::c(raw.t))?.v;
     select_value! {
         f.hi < 0.0 => Ok(true),

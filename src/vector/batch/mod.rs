@@ -162,7 +162,6 @@ impl BatchManager {
         primitive_type: PrimitiveType,
         layer: Layer,
     ) -> Vec<Batch> {
-        return_if!(primitives.is_empty() => Vec::new());
 
         let mut batches = Vec::new();
         let mut current_batch_ids = Vec::new();

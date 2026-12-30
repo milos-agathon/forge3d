@@ -1,40 +1,8 @@
-// src/shaders/ssr/trace.wgsl
 // Screen-space reflection tracing: outputs hit UV + metadata per pixel.
 // hit_output is Rgba16Float with layout:
 //   xy = hit UV in [0,1] (scene color sample location),
 //   z  = normalized step count in [0,1],
 //   w  = hit mask in {0,1}.
-
-struct SsrSettings {
-    max_steps: u32,
-    thickness: f32,
-    max_distance: f32,
-    intensity: f32,
-    inv_resolution: vec2<f32>,
-    _pad: vec2<f32>,
-}
-
-struct CameraParams {
-    view_matrix: mat4x4<f32>,
-    inv_view_matrix: mat4x4<f32>,
-    proj_matrix: mat4x4<f32>,
-    inv_proj_matrix: mat4x4<f32>,
-    // P1.1: Previous frame view-projection for motion vectors
-    prev_view_proj_matrix: mat4x4<f32>,
-    camera_pos: vec3<f32>,
-    frame_index: u32,
-    // P1.2: Sub-pixel jitter offset for TAA (pixel units, [-0.5, 0.5])
-    jitter_offset: vec2<f32>,
-    _pad_jitter: vec2<f32>,
-}
-
-struct SsrCounters {
-    rays: atomic<u32>,
-    hits: atomic<u32>,
-    total_steps: atomic<u32>,
-    misses: atomic<u32>,
-    miss_ibl_samples: atomic<u32>,
-}
 
 @group(0) @binding(0) var depth_texture: texture_2d<f32>;
 @group(0) @binding(1) var normal_texture: texture_2d<f32>;
@@ -42,18 +10,6 @@ struct SsrCounters {
 @group(0) @binding(3) var<uniform> settings: SsrSettings;
 @group(0) @binding(4) var<uniform> camera: CameraParams;
 @group(0) @binding(5) var<storage, read_write> counters: SsrCounters;
-
-fn decode_normal(encoded: vec4<f32>) -> vec3<f32> {
-    return normalize(encoded.xyz * 2.0 - 1.0);
-}
-
-fn reconstruct_view_position(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
-    let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
-    let focal = vec2<f32>(camera.inv_proj_matrix[0][0], camera.inv_proj_matrix[1][1]);
-    let center = vec2<f32>(camera.inv_proj_matrix[2][0], camera.inv_proj_matrix[2][1]);
-    let view_xy = (ndc_xy - center) / focal;
-    return vec3<f32>(view_xy * linear_depth, -linear_depth);
-}
 
 fn project_to_screen(view_pos: vec3<f32>) -> vec3<f32> {
     let clip = camera.proj_matrix * vec4<f32>(view_pos, 1.0);

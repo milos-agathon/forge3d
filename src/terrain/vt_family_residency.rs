@@ -287,7 +287,6 @@ mod tests {
         assert_eq!(three.family(0).budget_bytes, total / 3);
         assert_eq!(three.family(1).budget_bytes, total / 3);
         assert_eq!(three.family(2).budget_bytes, total / 3);
-        assert!(three.family(0).budget_bytes * 3 <= total);
 
         let two = FamilyResidencyTracker::new(total, 0b011, TILE);
         assert_eq!(two.family(0).budget_bytes, total / 2);

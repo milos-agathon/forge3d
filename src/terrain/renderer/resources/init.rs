@@ -5,7 +5,7 @@ pub(in crate::terrain::renderer) struct BaseInitResources {
     pub(in crate::terrain::renderer) sampler_linear: wgpu::Sampler,
     pub(in crate::terrain::renderer) height_curve_lut_sampler: wgpu::Sampler,
     pub(in crate::terrain::renderer) height_curve_identity_texture: TrackedTexture,
-    pub(in crate::terrain::renderer) height_curve_identity_view: wgpu::TextureView,
+    pub(in crate::terrain::renderer) height_curve_identity_view: std::sync::Arc<wgpu::TextureView>,
     pub(in crate::terrain::renderer) water_mask_fallback_texture: TrackedTexture,
     pub(in crate::terrain::renderer) water_mask_fallback_view: wgpu::TextureView,
     pub(in crate::terrain::renderer) detail_normal_fallback_view: wgpu::TextureView,

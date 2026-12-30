@@ -11,6 +11,19 @@ from typing import Mapping, Sequence, TYPE_CHECKING, Any
 
 from ._native import get_native_module, get_native_symbol
 
+def _text_font_chain(font_chain: Sequence[str] | None = None) -> list[str]:
+    root = Path(__file__).resolve().parent / "data" / "fonts"
+    bundled = [
+        root / name
+        for name in (
+            "NotoSansLatin-subset.ttf",
+            "NotoSansArabic-subset.ttf",
+            "NotoSansHebrew-subset.ttf",
+            "NotoSansDevanagari-subset.ttf",
+            "NotoSansSC-subset.ttf",
+        )
+    ]
+    return [*(str(path) for path in font_chain or ()), *(str(path) for path in bundled)]
 
 class TextShapingError(ValueError):
     def __init__(self, message: str, diagnostics: list[dict[str, Any]]) -> None:
@@ -160,7 +173,6 @@ def bake_msdf_atlas(
             hashlib.sha256(Path(font).read_bytes()).hexdigest() for font in fonts
         ]
     if channels == 4:
-        import numpy as np
         rgb = baked["image"]
         image = np.empty(rgb.shape[:2] + (4,), dtype=np.uint8)
         image[..., :3] = rgb

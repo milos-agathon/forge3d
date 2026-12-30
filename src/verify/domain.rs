@@ -1,6 +1,5 @@
 //! Conservative scalar intervals used component-wise for WGSL values.
 #![cfg_attr(not(test), allow(dead_code))]
-// ponytail: the follow-on verifier interpreter will consume this module; remove the allowance then.
 
 use crate::util::{outward_down_f32 as next_down, outward_up_f32 as next_up};
 
@@ -159,7 +158,7 @@ impl Interval {
         ))
     }
 
-    fn with_input_ftz(mut self) -> Self {
+    fn with_ftz(mut self) -> Self {
         return_if!(!self.has_finite() => self);
         if self.lo > 0.0 && self.lo < f32::MIN_POSITIVE {
             self.lo = 0.0;
@@ -188,8 +187,8 @@ impl Interval {
     }
 
     pub(crate) fn add(self, rhs: Self) -> Self {
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
+        let self_ = self.with_ftz();
+        let rhs = rhs.with_ftz();
         return_if!(self_.has_infinity() || rhs.has_infinity() => Self::top(true));
         bounds(
             self_.lo as f64 + rhs.lo as f64,
@@ -199,8 +198,8 @@ impl Interval {
     }
 
     pub(crate) fn sub(self, rhs: Self) -> Self {
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
+        let self_ = self.with_ftz();
+        let rhs = rhs.with_ftz();
         return_if!(self_.has_infinity() || rhs.has_infinity() => Self::top(true));
         bounds(
             self_.lo as f64 - rhs.hi as f64,
@@ -210,15 +209,15 @@ impl Interval {
     }
 
     pub(crate) fn mul(self, rhs: Self) -> Self {
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
+        let self_ = self.with_ftz();
+        let rhs = rhs.with_ftz();
         return_if!(self_.has_infinity() || rhs.has_infinity() => Self::top(true));
         self_.binary_endpoint_hull(rhs, self_.may_nan || rhs.may_nan, std::ops::Mul::mul)
     }
 
     pub(crate) fn div(self, rhs: Self) -> Self {
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
+        let self_ = self.with_ftz();
+        let rhs = rhs.with_ftz();
         return_if! {
             self_.may_nan
                 || rhs.may_nan
@@ -275,7 +274,7 @@ impl Interval {
                 || self.lo < 0.0
                 || residual.lo < 0.0 => Self::top(true),
         }
-        let denominator = denominator.with_input_ftz();
+        let denominator = denominator.with_ftz();
         return_if! {
             !denominator.is_finite_only()
                 || denominator.lo < f32::MIN_POSITIVE
@@ -285,7 +284,7 @@ impl Interval {
     }
 
     pub(crate) fn sqrt(self) -> Self {
-        let input = self.with_input_ftz();
+        let input = self.with_ftz();
         return_if!(input.may_nan || input.has_infinity() || !input.has_finite() || input.lo < 0.0 =>
             Self::top(true));
         let direct = input.nonnegative_sqrt();
@@ -303,7 +302,7 @@ impl Interval {
     }
 
     pub(crate) fn inverse_sqrt(self) -> Self {
-        let input = self.with_input_ftz();
+        let input = self.with_ftz();
         return_if! {
             input.may_nan
                 || input.has_infinity()
@@ -331,8 +330,8 @@ impl Interval {
 
     fn select_extrema(self, rhs: Self, select: impl Fn(f32, f32) -> f32) -> Self {
         let may_choose_either_subnormal = self.may_subnormal() && rhs.may_subnormal();
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
+        let self_ = self.with_ftz();
+        let rhs = rhs.with_ftz();
         return_if! {
             self_.may_nan || rhs.may_nan || self_.has_infinity() || rhs.has_infinity() =>
                 Self::top(true),
@@ -377,9 +376,9 @@ impl Interval {
     }
 
     pub(crate) fn fma(self, multiplier: Self, addend: Self) -> Self {
-        let self_ = self.with_input_ftz();
-        let multiplier = multiplier.with_input_ftz();
-        let addend = addend.with_input_ftz();
+        let self_ = self.with_ftz();
+        let multiplier = multiplier.with_ftz();
+        let addend = addend.with_ftz();
         return_if!(self_.has_infinity() || multiplier.has_infinity() || addend.has_infinity() =>
             Self::top(true));
         let mut candidates = [0.0; 8];
@@ -454,8 +453,8 @@ impl Interval {
         comparison: Comparison,
         truth: bool,
     ) -> Option<(Self, Self)> {
-        let self_ = self.with_input_ftz();
-        let rhs = rhs.with_input_ftz();
+        let self_ = self.with_ftz();
+        let rhs = rhs.with_ftz();
         let left_ftz = self
             .ftz_subnormal_hull()
             .filter(|&ftz| comparison_branch_feasible(ftz, rhs, comparison, truth));
@@ -529,14 +528,14 @@ fn bounds(lo: f64, hi: f64, may_nan: bool) -> Interval {
     }
     let lo = lower_f32(lo);
     let hi = upper_f32(hi);
-    include_result_ftz(Interval {
+    Interval {
         lo,
         hi,
         may_nan: false,
         may_pos_inf: false,
         may_neg_inf: false,
         may_neg_zero: lo <= 0.0 && hi >= 0.0,
-    })
+    }.with_ftz()
 }
 
 fn from_candidates(values: &[f64], may_nan: bool) -> Interval {
@@ -559,20 +558,6 @@ fn upper_f32(value: f64) -> f32 {
     select_value!((rounded as f64) < value => next_up(rounded); otherwise rounded)
 }
 
-fn include_result_ftz(mut interval: Interval) -> Interval {
-    return_if!(!interval.has_finite() => interval);
-    if interval.lo > 0.0 && interval.lo < f32::MIN_POSITIVE {
-        interval.lo = 0.0;
-        interval.may_neg_zero = true;
-    }
-    if interval.hi < 0.0 && interval.hi > -f32::MIN_POSITIVE {
-        interval.hi = -0.0;
-        interval.may_neg_zero = true;
-    }
-    interval.may_neg_zero |= interval.lo <= 0.0 && interval.hi >= 0.0;
-    interval
-}
-
 fn expand_ulps(mut interval: Interval, count: usize) -> Interval {
     return_if!(!interval.has_finite() => interval);
     for _ in 0..count {
@@ -593,7 +578,7 @@ fn expand_ulps(mut interval: Interval, count: usize) -> Interval {
             }
         }
     }
-    include_result_ftz(interval)
+    interval.with_ftz()
 }
 
 fn denominator_has_defined_accuracy(denominator: Interval) -> bool {

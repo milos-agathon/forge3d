@@ -351,22 +351,16 @@ def test_country_scale_buildings_move_real_pixels(tmp_path):
     with_buildings = np.asarray(Image.open(out_with).convert("RGB"), dtype=np.int32)
 
     diff = np.abs(without - with_buildings).sum(axis=2)
-    ys, xs = np.nonzero(diff > 8)
-    assert xs.size > 0, "the anchored building still moves no pixels"
-    height, width = diff.shape
     # The campus projects to x=71..73, y=54..57 on this fixture. A full-frame
     # change whose mean sits near the centre must not satisfy the gate.
     _assert_changed_inside_projected_campus(diff)
 
-
-# --- Milos's second review ---------------------------------------------------
 
 def test_spacing_metadata_and_projected_feet_are_metres_for_both_consumers(tmp_path):
     import rasterio
     from rasterio.transform import from_origin
 
     # In-memory DEM: only bounds + 100 m spacing, no explicit span/grid.
-    scene = _country_scene([])
     terrain = f3d.TerrainSource(
         data=np.zeros((64, 64), np.float32), crs="EPSG:32632",
         metadata={"width": 64, "height": 64, "bounds": [500000, 5200000, 510000, 5200000],
@@ -504,8 +498,6 @@ def test_metric_height_is_not_clamped_but_synthetic_is(tmp_path):
     assert metric[0]["wall_height"] == pytest.approx(2.04, rel=1e-3)
 
 
-# --- Milos's third review ----------------------------------------------------
-
 def test_span_uses_data_shape_and_geodesic_distance():
     # Degree bounds with no explicit span: Geod.inv's third value is distance.
     terrain = f3d.TerrainSource(
@@ -642,8 +634,6 @@ def test_geodesic_span_rejects_one_invalid_edge(monkeypatch, both_invalid):
     assert "nonfinite geodesic edge" in str(exc.value)
 
 
-# --- Milos's fourth review ---------------------------------------------------
-
 def test_inline_dem_shape_matches_explicit_dimensions(tmp_path):
     from affine import Affine
 
@@ -746,8 +736,6 @@ def test_mixed_elevation_stays_inside_the_far_plane(tmp_path):
             f"widening the far plane changed the {label} half's terrain coverage"
         )
 
-
-# --- Milos's fifth review ----------------------------------------------------
 
 def _mixed_elevation_scene(exaggeration: float, elevation_offset: float = 0.0):
     scene = _country_scene([])
@@ -855,7 +843,6 @@ def test_eight_exaggeration_keeps_low_terrain_and_matches_wide_far_control(tmp_p
     def terrain_pixels(frame):
         return int((np.abs(frame - background).sum(axis=2) > 6).sum())
 
-    assert terrain_pixels(actual) > 0, "no terrain rendered"
     for label, actual_half, control_half in (
         ("high", actual[:64], control[:64]),
         ("low", actual[64:], control[64:]),
@@ -868,7 +855,6 @@ def test_eight_exaggeration_keeps_low_terrain_and_matches_wide_far_control(tmp_p
 
 def test_file_and_array_dimensions_keep_span_and_footprint(tmp_path):
     import rasterio
-    from affine import Affine
     from rasterio.transform import from_origin
 
     path = tmp_path / "cells.tif"

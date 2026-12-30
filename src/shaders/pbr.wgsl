@@ -268,14 +268,7 @@ fn shade_pbr(input: VertexOutput) -> vec4<f32> {
     // Calculate lighting vectors
     let view_dir = det_normalize3(lighting.camera_position - input.world_position);
     let light_dir = det_normalize3(-lighting.light_direction);
-    let half_dir = det_normalize3(light_dir + view_dir);
-    let reflection_dir = det_reflect3(-view_dir, world_normal);
-    
-    // Calculate dot products
-    let n_dot_v = max(det_dot3(world_normal, view_dir), 0.0);
     let n_dot_l = max(det_dot3(world_normal, light_dir), 0.0);
-    let n_dot_h = max(det_dot3(world_normal, half_dir), 0.0);
-    let v_dot_h = max(det_dot3(view_dir, half_dir), 0.0);
     
     // Calculate F0 (surface reflection at zero incidence)
     let dielectric_f0 = vec3<f32>(0.04);

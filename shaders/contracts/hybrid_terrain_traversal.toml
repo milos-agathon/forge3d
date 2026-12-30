@@ -24,4 +24,3 @@ name = "terrain_patch_coeff"
 proof_status = "proven"
 inputs = ["value:taps:-65536:65536", "value:start:0:1", "value:delta:-1:1"]
 outputs = ["return:-786432:786432"]
-invariants = []

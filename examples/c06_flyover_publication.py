@@ -8,14 +8,11 @@ from dataclasses import fields, replace
 import hashlib
 import json
 from pathlib import Path
-import sys
 import time
 
 import rasterio  # Resolve the real package before the repository import shim.
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _import_shim  # noqa: E402,F401
 from forge3d.animation import CameraAnimation
 from forge3d.map_plate import BBox, MapPlateConfig
 from forge3d.map_scene import OrbitCamera

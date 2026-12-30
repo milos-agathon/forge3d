@@ -146,7 +146,6 @@ impl MsdfAtlas {
         )
         .map_err(|e| e.to_string())?;
 
-        // Upload image data
         queue.write_image_2d(&texture, &upload_data, 4 * atlas_width, atlas_width, atlas_height);
 
         let view = texture.default_view();
@@ -172,13 +171,11 @@ impl MsdfAtlas {
         atlas_png_path: &str,
         metrics_json_path: &str,
     ) -> Result<Self, String> {
-        // Load PNG using the image crate
         let img =
             image::open(atlas_png_path).map_err(|e| format!("Failed to load atlas PNG: {}", e))?;
 
         let width = img.width();
         let height = img.height();
-        // Load JSON metrics
         let metrics_json = std::fs::read_to_string(metrics_json_path)
             .map_err(|e| format!("Failed to read metrics JSON: {}", e))?;
         let channels = serde_json::from_str::<AtlasMetricsJson>(&metrics_json)

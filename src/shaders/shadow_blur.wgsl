@@ -1,4 +1,3 @@
-// shaders/shadow_blur.wgsl
 // P0.2/M3: Separable Gaussian blur for VSM/EVSM/MSM moment maps
 // Applied after moment generation to produce soft shadow edges
 

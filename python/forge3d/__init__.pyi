@@ -1,4 +1,3 @@
-# python/forge3d/__init__.pyi
 # Type stubs for forge3d public Python API and fallbacks
 # Exists to mirror runtime signatures for IDEs and keep tooling aligned
 # RELEVANT FILES: python/forge3d/__init__.py, python/forge3d/config.py, src/render/params.rs, examples/terrain_demo.py
@@ -86,7 +85,6 @@ from .terrain_params import (
     validate_terrain_vt_support,
     SkySettings,
 )
-from . import terrain as terrain
 from .terrain import VTStore as VTStore, open_vt_store as open_vt_store
 from .diagnostics import (
     Diagnostic,
@@ -689,6 +687,7 @@ class TerrainRenderParams:
     media: media.Medium | None
     def __init__(self, params: Any) -> None: ...
     def project_terrain_points(self, points: Sequence[Sequence[float]], shared_frame: bool = False) -> list[Optional[list[float]]]: ...
+    def _project_terrain_point_array(self, points: np.ndarray, shared_frame: bool = False) -> np.ndarray: ...
     def project_terrain_depth(self, heightmap: np.ndarray, size_px: Tuple[int, int], nodata_height_below: Optional[float] = None, occluders: Optional[Sequence[Sequence[Sequence[float]]]] = None, shared_frame: bool = False) -> np.ndarray: ...
     def unproject_terrain_depth(self, depth: np.ndarray, shared_frame: bool = False) -> np.ndarray: ...
     @property
@@ -1253,7 +1252,6 @@ def vector_render_oit_and_pick_py(
 
 def composite_rgba_over(bottom: np.ndarray, top: np.ndarray, *, premultiplied: bool = ...) -> np.ndarray: ...  # (H,W,4) uint8
 
-# Optional export if compiled with --features terrain_spike
 class TerrainSpike:
     def __init__(self, width: int, height: int) -> None: ...
     def render_png(

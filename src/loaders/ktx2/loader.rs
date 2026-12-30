@@ -27,27 +27,21 @@ impl Ktx2Loader {
     pub fn load_from_memory(&self, data: &[u8]) -> Result<CompressedImage, String> {
         let mut reader = Cursor::new(data);
 
-        // Parse header
         let header = parser::parse_header(&mut reader)?;
 
-        // Parse level indices
         let level_indices = parser::parse_level_indices(&mut reader, &header)?;
 
-        // Parse data format descriptor
         let _dfd = option_if!(
             header.dfd_byte_length > 0 =>
                 parser::parse_data_format_descriptor(&mut reader, &header)?,
         );
 
-        // Parse key-value data
         let _kvd = option_if!(
             header.kvd_byte_length > 0 => parser::parse_key_value_data(&mut reader, &header)?,
         );
 
-        // Extract texture data
         let texture_data = self.extract_texture_data(&mut reader, &header, &level_indices)?;
 
-        // Convert to WGPU format
         let wgpu_format = vk_format_to_wgpu(header.vk_format)?;
 
         Ok(CompressedImage {
@@ -69,20 +63,16 @@ impl Ktx2Loader {
         level_indices: &[Ktx2LevelIndex],
     ) -> Result<Vec<u8>, String> {
         // Extract only the base level until mip handling is wired.
-        reject_if!(level_indices.is_empty() => "No texture data found".to_string());
 
         let base_level = &level_indices[0];
 
-        // Seek to texture data
         reader.seek(SeekFrom::Start(base_level.byte_offset))
             .map_err(string_context("Failed to seek to texture data"))?;
 
-        // Read texture data
         let mut texture_data = vec![0u8; base_level.byte_length as usize];
         reader.read_exact(&mut texture_data)
             .map_err(string_context("Failed to read texture data"))?;
 
-        // Handle supercompression
         let supercompression = SuperCompressionScheme::from(header.supercompression_scheme);
         match supercompression {
             SuperCompressionScheme::None => Ok(texture_data),

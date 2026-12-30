@@ -75,14 +75,12 @@ out/
 diag_out/
 cover/
 tmp/
-.worktrees/
 .codex/
 codex-review/
 codex-gis-g002*-review.zip
 g-002*-review-*.zip
 logs/*-audit.json
 logs/mcp-puppeteer-*.log.gz
-specs/
 !specs/
 specs/*
 !specs/001-diagnostics-support-matrices/
@@ -255,8 +253,6 @@ cython_debug/
 #  Cursor is an AI-powered code editor. `.cursorignore` specifies files/directories to
 #  exclude from AI features like autocomplete and code analysis. Recommended for sensitive data
 .forge3d-local/
-out/
-diag_out/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
@@ -271,7 +267,6 @@ __marimo__/
 /dist
 /build
 *.egg-info
-__pycache__/
 /.venv
 *.pyd
 
@@ -312,12 +307,10 @@ __pycache__/
 !docs/gallery/thumbs/*.jpg
 !docs/tutorials/images/*.png
 !docs/tutorials/images/*.jpg
-tests/golden/adjudication/
 !tests/golden/adjudication/
 tests/golden/adjudication/*
 !tests/golden/adjudication/pt_reference.png
 !tests/golden/adjudication/raster_reference.png
-tests/golden/hybrid_terrain/
 !tests/golden/hybrid_terrain/
 tests/golden/hybrid_terrain/*
 !tests/golden/hybrid_terrain/mini_dem_reference.png
@@ -331,8 +324,6 @@ tests/goldens/*
 tests/goldens/determinism/*
 !tests/goldens/determinism/*.sha256
 !tests/goldens/determinism/autochiron_viewer_v1.png
-/out/
-/diag_out/
 /artifacts/
 /.benchmarks/
 build.log
@@ -340,7 +331,6 @@ test_output.json
 *.log
 
 # Rust/Cargo specific
-Cargo.lock  # Keep for applications, ignore for libraries - this is an app so keep it
 .cargo/
 !.cargo/
 !.cargo/config.toml
@@ -358,14 +348,9 @@ Cargo.lock  # Keep for applications, ignore for libraries - this is an app so ke
 *~
 
 # OS specific
-.DS_Store
 Thumbs.db
 
 # Temporary files
-tmp/
-out/
-diag_out/
-*.exr
 temp/
 *.tmp
 *.temp
@@ -389,17 +374,7 @@ mesh_test_*.png
 bvh_test_*.png
 mesh_render_*.png
 
-out/
-
-diag_out/
-# ./ .gitignore
-# Ignore generated outputs for examples and tests.
-# Exists to keep artifacts out of version control per task instructions.
-# RELEVANT FILES:examples/textured_sphere.py,examples/textured_quad_gltf_like.py,README.md
-
-out/
 reports/
-examples/output/
 examples/*
 examples/.cache/
 examples/out/
@@ -427,6 +402,9 @@ examples/**/*.py
 !examples/measured_sections/
 !examples/measured_sections/*.py
 !examples/measured_sections/*.json
+!examples/population_ghsl/
+examples/population_ghsl/*
+!examples/population_ghsl/_raster.py
 !examples/_chronos_video.py
 !examples/c07_grindelwald_eiger.py
 !examples/c07_swiss_sources.py
@@ -464,15 +442,10 @@ scripts/*
 
 # forge3d outputs (A13) 
 /.repair-evidence/
-out/
-diag_out/
 
 # Generated outputs and diagnostics
-out/
-diag_out/
 
 # R9 audit: ensure docs and pytest artifacts ignored
-docs/_build/
 .pytest_cache/
 .pytest-temp-root/
 .pytest-tmp/

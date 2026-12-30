@@ -1,6 +1,4 @@
-// src/cli/gi_params.rs
 // GI CLI parameter structs
-// Extracted from args.rs for maintainability (<300 lines)
 
 use super::gi_types::{GiEntry, GiVizMode};
 

@@ -1,4 +1,3 @@
-// src/shaders/pt_inverse_loss.wgsl
 // DIFFERENTIA: shared inverse declarations + per-eval state clear + the
 // reservoir weight snapshot + the Reinhard-space loss adjoint.
 //
@@ -89,11 +88,6 @@ const INV_DISPATCH_X: u32 = 16776960u; // 65535 * 256
 @group(2) @binding(12) var<storage, read_write> inv_u32: array<atomic<u32>>;
 
 @group(3) @binding(8) var inv_target_tex: texture_2d<f32>;
-// Sampled views of the Depth/Normal AOVs the primal writes on frame 0 — read
-// only by main_inverse_edge, which binds its own group 3 so the AOV textures
-// never appear as both storage and sampled in one dispatch.
-@group(3) @binding(9) var inv_aov_normal: texture_2d<f32>;
-@group(3) @binding(10) var inv_aov_depth: texture_2d<f32>;
 
 // Scalar gradient slots inside inv_u32 (order must match params.rs/mod.rs).
 const INV_GRAD_SUN_X: u32 = 0u;
@@ -148,18 +142,6 @@ fn inv_cam_ray(gx: u32, gy: u32, jx: f32, jy: f32) -> Ray {
     rd = normalize(rd.x * uniforms.cam_right + rd.y * uniforms.cam_up
         + rd.z * (-uniforms.cam_forward));
     return Ray(uniforms.cam_origin, 1e-3, rd, 1e30);
-}
-
-// Unjittered center-ray direction for a pixel (AOV depth -> world position).
-fn inv_center_dir(gx: u32, gy: u32) -> vec3<f32> {
-    let half_h = tan(0.5 * uniforms.cam_fov_y);
-    let half_w = uniforms.cam_aspect * half_h;
-    let ndc_x = ((f32(gx) + 0.5) / f32(uniforms.width)) * 2.0 - 1.0;
-    let ndc_y = (1.0 - (f32(gy) + 0.5) / f32(uniforms.height)) * 2.0 - 1.0;
-    var rd = normalize(vec3<f32>(ndc_x * half_w, ndc_y * half_h, -1.0));
-    rd = normalize(rd.x * uniforms.cam_right + rd.y * uniforms.cam_up
-        + rd.z * (-uniforms.cam_forward));
-    return rd;
 }
 
 // sRGB OETF and its derivative (IEC 61966-2-1 piecewise curve). The loss

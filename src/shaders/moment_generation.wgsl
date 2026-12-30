@@ -1,4 +1,3 @@
-// shaders/moment_generation.wgsl
 // Generate moment maps (VSM/EVSM/MSM) from shadow depth maps
 // This compute shader populates the moment atlas used by variance-based shadow techniques
 

@@ -1,4 +1,3 @@
-// src/path_tracing/lighting.rs
 // Area light GPU types and helpers for wavefront path tracing (P3: A4/A20/A25 wiring)
 // RELEVANT FILES: src/shaders/pt_shade.wgsl, src/path_tracing/wavefront/pipeline.rs
 

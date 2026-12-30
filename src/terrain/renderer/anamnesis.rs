@@ -302,10 +302,6 @@ mod tests {
                 cache_capability_bytes(&changed, Some(PORTABLE_PROFILE), true).unwrap()
             );
         }
-        assert_ne!(
-            bytes,
-            format!("forge3d.anamnesis.compatibility-profile/v1\0{PORTABLE_PROFILE}").into_bytes()
-        );
         assert_eq!(
             cache_capability_bytes(&base, None, false).unwrap(),
             base.canonical_bytes()

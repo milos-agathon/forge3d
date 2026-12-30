@@ -152,17 +152,14 @@ jobs:
           WGPU_BACKENDS: ${{ matrix.backend }}
         run: |
           mkdir -p hash-out
-          # pipefail: without it $? is tee's exit code and a failed render
-          # (e.g. the deterministic-mode software-adapter refusal) would be
-          # misread as success instead of taking the ABSENT path below.
-          set +e
+          # Keep the renderer status through tee so failures take the diagnostic path.
           set -o pipefail
+          set +e
           python -m forge3d.determinism \
             --scene "$SCENE" --width 512 --height 512 \
             --out-png "hash-out/${SCENE}.png" 2>render.err | tee render.log
           status=$?
           set -e
-          set +o pipefail
           cat render.err
           if [ $status -eq 0 ]; then
             python - <<'EOF'
@@ -428,15 +425,13 @@ jobs:
           # runners Chrome uses the SwiftShader software adapter — truthful
           # adapter metadata, still a real execution. Exit non-zero -> a
           # FAILED marker is written so the required leg fails loudly.
-          set +e
-          set -o pipefail
+          set -o pipefail +e
           python scripts/run_browser_probe.py \
             --output hash-out/browser.json \
             --hash-dir hash-out \
             --scene "$SCENE" 2>browser.err | tee browser.log
           status=$?
           set -e
-          set +o pipefail
           cat browser.err || true
           if [ $status -ne 0 ]; then
             {
@@ -556,7 +551,6 @@ jobs:
               --scene terra_determinata_v1 --width 512 --height 512 \
               --out-png anamnesis-golden.png \
               | tee anamnesis-render.jsonl
-            set +o pipefail
             FORGE3D_RUN_GPU_ANAMNESIS=1 \
             FORGE3D_ANAMNESIS_RESULT_PATH=anamnesis-gpu-result.json \
               python -m pytest \
@@ -637,7 +631,6 @@ jobs:
               --scene terra_determinata_v1 --width 512 --height 512 \
               --out-png anamnesis-consumer.png \
               | tee anamnesis-consumer.jsonl
-            set +o pipefail
             python scripts/check_anamnesis_portability.py check \
               --cache seeded/anamnesis-store --record seeded/anamnesis-record.json \
               --consumer-frame-blob anamnesis-consumer.png \

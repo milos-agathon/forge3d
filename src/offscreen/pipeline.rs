@@ -1,4 +1,3 @@
-// src/offscreen/pipeline.rs
 // P7-03: PBR pipeline for offscreen BRDF tile rendering
 // Simple pipeline with BRDF dispatch and NDF-only debug mode
 // RELEVANT FILES: src/offscreen/brdf_tile.rs, src/shaders/brdf_tile.wgsl
@@ -25,7 +24,6 @@ pub struct BrdfTileParams {
     pub _pad0: f32,
     pub light_color: [f32; 3],
     pub light_intensity: f32,
-    // M0: carry exposure via shading params (binding 2); kept here for future-proofing if needed
     pub camera_pos: [f32; 3],
     pub _pad1: f32,
     pub base_color: [f32; 3],
@@ -147,7 +145,6 @@ impl BrdfTilePipeline {
             push_constant_ranges: &[], // M7: Keep as uniform for compatibility
         });
 
-        // Create render pipeline
         let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
             device,
             &wgpu::RenderPipelineDescriptor {

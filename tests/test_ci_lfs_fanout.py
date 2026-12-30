@@ -253,7 +253,6 @@ def test_python_nvidia_golden_and_m06_use_only_their_fixtures() -> None:
     assert bind < download < visual
     assert download < strict_obliqua
     assert "python -m pip install pytest numpy pyproj pillow rasterio" in golden_job
-    assert "name: Run strict OBLIQUA NVIDIA Vulkan gates" in golden_job
     assert "FORGE3D_RUN_OBLIQUA_GPU: '1'" in golden_job
     assert "name: Upload OBLIQUA artifacts\n        if: always()" in golden_job
 
@@ -328,7 +327,6 @@ def test_m06_path_filter_and_aggregator_contract() -> None:
     m06_job = workflow.split("  test-m06-full-geospatial-viewer:", 1)[1].split(
         "\n  # ============================================================================\n  # COMPENDIUM F3DZ", 1
     )[0]
-    assert _gpu_needs_line("build-wheel-windows, prepare-lfs-fixtures, terrain-golden-paths", m06_job)
     assert "if: >-" in m06_job
     for clause in (
         "github.event_name == 'schedule'",

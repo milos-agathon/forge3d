@@ -61,9 +61,6 @@ struct LightArray {
 // Vertex output structure
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) view_pos: vec3<f32>,
     @location(3) uv: vec2<f32>,
 }
 
@@ -82,9 +79,6 @@ fn vs_main(
 
     out.position = vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
     out.uv = uv;
-    out.world_pos = vec3<f32>(uv * 2.0 - 1.0, 0.0);
-    out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
-    out.view_pos = out.world_pos;
 
     return out;
 }
@@ -317,93 +311,4 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(final_color, albedo.a);
-}
-
-// Forward rendering version for immediate mode
-struct ForwardVertexInput {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-}
-
-struct ForwardVertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-}
-
-@vertex
-fn vs_forward(input: ForwardVertexInput) -> ForwardVertexOutput {
-    var out: ForwardVertexOutput;
-
-    let world_pos = vec4<f32>(input.position, 1.0);
-    out.world_pos = world_pos.xyz;
-    out.world_normal = input.normal;
-    out.uv = input.uv;
-
-    let view_pos = uniforms.view_matrix * world_pos;
-    out.position = uniforms.proj_matrix * view_pos;
-
-    return out;
-}
-
-@fragment
-fn fs_forward(in: ForwardVertexOutput) -> @location(0) vec4<f32> {
-    let world_normal = normalize(in.world_normal);
-    let camera_pos = (uniforms.view_matrix * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xyz;
-    let view_dir = normalize(camera_pos - in.world_pos);
-
-    // Base material color (could be textured)
-    let albedo = vec3<f32>(0.8, 0.8, 0.8);
-
-    // Start with ambient
-    var final_color = uniforms.ambient_color * uniforms.ambient_intensity * albedo;
-
-    // Process each light
-    for (var i: u32 = 0u; i < uniforms.active_light_count; i = i + 1u) {
-        let light = lights.lights[i];
-
-        // Simplified shadow coord (would need proper calculation)
-        var shadow_coord = vec3<f32>(0.5, 0.5, 0.5);
-
-        let light_contribution = calculate_light_contribution(
-            light,
-            in.world_pos,
-            world_normal,
-            view_dir,
-            shadow_coord,
-            shadow_map_array,
-            shadow_sampler,
-            uniforms.shadow_quality
-        );
-
-        final_color += light_contribution * albedo;
-    }
-
-    return vec4<f32>(final_color, 1.0);
-}
-
-// Shadow map generation vertex shader
-struct ShadowVertexInput {
-    @location(0) position: vec3<f32>,
-}
-
-struct ShadowVertexOutput {
-    @builtin(position) position: vec4<f32>,
-}
-
-@group(2) @binding(0) var<uniform> light_view_proj: mat4x4<f32>;
-
-@vertex
-fn vs_shadow(input: ShadowVertexInput) -> ShadowVertexOutput {
-    var out: ShadowVertexOutput;
-    out.position = light_view_proj * vec4<f32>(input.position, 1.0);
-    return out;
-}
-
-@fragment
-fn fs_shadow() -> @location(0) f32 {
-    // Depth is automatically written to depth buffer
-    return 0.0;
 }

@@ -100,25 +100,6 @@ def build_natural_relief_colormap(domain: tuple[float, float]):
     return from_stops("forge3d:natural_relief", normalized_stops, n=256)
 
 
-def wait_for_file(path: Path, timeout_s: float = 120.0) -> None:
-    deadline = time.time() + timeout_s
-    last_size = -1
-    stable_hits = 0
-    while time.time() < deadline:
-        if path.exists():
-            size = path.stat().st_size
-            if size > 0:
-                if size == last_size:
-                    stable_hits += 1
-                else:
-                    stable_hits = 0
-                last_size = size
-                if stable_hits >= 3:
-                    return
-        time.sleep(0.3)
-    raise RuntimeError(f"Timed out waiting for output: {path}")
-
-
 def _step_log_path(name: str) -> Path:
     safe = "".join(ch.lower() if ch.isalnum() else "-" for ch in name).strip("-")
     return WORK_DIR / f"{safe or 'render'}.log"
@@ -344,7 +325,6 @@ def render_cityjson_building_preview(
     *,
     width: int = 1600,
     height: int = 912,
-    focus_subset: bool = True,
     zoom: float = 1.0,
 ) -> None:
     """Render a deterministic axonometric preview from CityJSON triangles."""
@@ -364,48 +344,16 @@ def render_cityjson_building_preview(
         if height_span <= 1.0:
             continue
 
-        mins = positions.min(axis=0)
-        maxs = positions.max(axis=0)
-        footprint_span = maxs[:2] - mins[:2]
-        footprint_area = float(max(footprint_span[0], 1.0) * max(footprint_span[1], 1.0))
         source_buildings.append(
             {
                 "building": building,
                 "positions": positions,
                 "indices": indices,
-                "center_xy": positions[:, :2].mean(axis=0),
-                "footprint_span": footprint_span,
-                "footprint_area": footprint_area,
-                "height_span": height_span,
             }
         )
 
     if not source_buildings:
         raise RuntimeError("CityJSON layer buildings did not contain any volumetric geometry")
-
-    if focus_subset and len(source_buildings) > 80:
-        anchor_index = max(
-            range(len(source_buildings)),
-            key=lambda i: source_buildings[i]["footprint_area"] * max(source_buildings[i]["height_span"], 6.0),
-        )
-        anchor_center = np.asarray(source_buildings[anchor_index]["center_xy"], dtype=np.float32)
-        anchor_span = np.asarray(source_buildings[anchor_index]["footprint_span"], dtype=np.float32)
-        focus_radius = float(np.clip(max(anchor_span) * 1.35, 90.0, 180.0))
-
-        distances = [
-            (
-                float(np.linalg.norm(np.asarray(item["center_xy"], dtype=np.float32) - anchor_center)),
-                item,
-            )
-            for item in source_buildings
-        ]
-        distances.sort(key=lambda entry: entry[0])
-        selected = [item for distance, item in distances if distance <= focus_radius]
-        if len(selected) < 8:
-            selected = [item for _, item in distances[:8]]
-        elif len(selected) > 24:
-            selected = selected[:24]
-        source_buildings = selected
 
     building_records: list[dict[str, np.ndarray | tuple[int, int, int, int]]] = []
     geo_points: list[np.ndarray] = []
@@ -442,9 +390,6 @@ def render_cityjson_building_preview(
                 "roof_rgba": tuple(int(channel * 255) for channel in (*roof_rgb, 1.0)),
             }
         )
-
-    if not building_records:
-        raise RuntimeError("CityJSON layer buildings did not contain any triangles")
 
     all_geo = np.vstack(geo_points)
     is_geographic = bool(
@@ -655,13 +600,11 @@ def compose_titled(
     canvas = Image.new("RGBA", (width, height), bg)
     draw = ImageDraw.Draw(canvas)
 
-    # Title bar
     title_font = font(max(16, int(round(bar_height * 0.42))), bold=True)
     label = f"{title} \u00b7 {subtitle}"
     draw.text((max(14, int(round(bar_height * 0.35))), bar_height // 2), label, font=title_font,
               fill=(230, 232, 236, 255), anchor="lm")
 
-    # Paste terrain render below title bar
     canvas.paste(base, (0, bar_height))
 
     out_path.unlink(missing_ok=True)
@@ -807,7 +750,6 @@ def render_05_buildings() -> None:
         tmp,
         width=canvas_size,
         height=scene_height,
-        focus_subset=False,
         zoom=1.18,
     )
     compose_titled(
@@ -881,7 +823,6 @@ def render_07_flyover() -> None:
     canvas = Image.new("RGBA", (W, H), (24, 26, 30, 255))
     draw = ImageDraw.Draw(canvas)
 
-    # Title bar
     title_font = font(16, bold=True)
     draw.text((14, bar_h // 2),
               "Camera flyover \u00b7 orbit animation frames",
@@ -905,7 +846,6 @@ def render_07_flyover() -> None:
 
     out.unlink(missing_ok=True)
     canvas.save(out, optimize=True)
-    wait_for_file(out)
 
 
 def render_08_vector_export() -> None:
@@ -1071,7 +1011,6 @@ def render_08_vector_export() -> None:
 
     out.unlink(missing_ok=True)
     image.save(out, optimize=True)
-    wait_for_file(out)
 
 
 def render_09_shadow_comparison() -> None:
@@ -1134,7 +1073,6 @@ def render_09_shadow_comparison() -> None:
     canvas = Image.new("RGBA", (W, H), (24, 26, 30, 255))
     draw = ImageDraw.Draw(canvas)
 
-    # Title bar
     title_font = font(16, bold=True)
     draw.text((14, bar_h // 2),
               "Shadow comparison \u00b7 sun position effect",
@@ -1161,7 +1099,6 @@ def render_09_shadow_comparison() -> None:
 
     out.unlink(missing_ok=True)
     canvas.save(out, optimize=True)
-    wait_for_file(out)
 
 
 def render_10_map_plate() -> None:
@@ -1243,7 +1180,6 @@ def render_10_map_plate() -> None:
 
     out.unlink(missing_ok=True)
     plate.export_png(out)
-    wait_for_file(out)
 
 
 # ---------------------------------------------------------------------------

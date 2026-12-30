@@ -1,6 +1,24 @@
 use crate::core::error::{OrError as _, value_error};
 use super::*;
 
+// Keep one row per input so a rejected point cannot shift the colors of
+// subsequent points. The caller clips on the depth column before drawing.
+fn projected_rows(values: &[Option<[f64; 3]>]) -> ndarray::Array2<f64> {
+    ndarray::Array2::from_shape_fn((values.len(), 3), |(i, j)| {
+        values[i].map_or(f64::NAN, |point| point[j])
+    })
+}
+
+#[test]
+fn projected_rows_keep_clipped_slots_and_screen_precision() {
+    let x = 1.0 + f64::EPSILON;
+    let rows = projected_rows(&[None, Some([x, 7.0, 0.25])]);
+    assert_eq!(rows.dim(), (2, 3));
+    assert!(rows.row(0).iter().all(|v| v.is_nan()));
+    assert_eq!(rows.row(1).to_vec(), [x, 7.0, 0.25]);
+    assert_eq!(projected_rows(&[]).dim(), (0, 3));
+}
+
 #[pymethods]
 impl TerrainRenderParams {
     #[new]
@@ -32,6 +50,26 @@ impl TerrainRenderParams {
                 }))
             })
             .collect()
+    }
+
+    /// Internal NumPy transport for the same projection, including f32 depth.
+    #[pyo3(signature = (points, shared_frame=false))]
+    fn _project_terrain_point_array<'py>(
+        &self,
+        py: Python<'py>,
+        points: numpy::PyReadonlyArray2<'py, f64>,
+        shared_frame: bool,
+    ) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
+        use numpy::IntoPyArray;
+        let rows = points.as_array();
+        reject_if!(rows.ncols() != 4 =>
+            PyValueError::new_err("terrain projection requires an Nx4 array"));
+        let batch = rows
+            .outer_iter()
+            .map(|r| [r[0], r[1], r[2], r[3]])
+            .collect();
+        let values = self.project_terrain_points(batch, shared_frame)?;
+        Ok(projected_rows(&values).into_pyarray_bound(py))
     }
 
     /// Rasterize the DEM triangles once without crossing Python for every cell.

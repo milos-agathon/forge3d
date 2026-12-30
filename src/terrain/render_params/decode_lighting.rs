@@ -130,16 +130,12 @@ fn validate_shadow_dimensions(resolution: i64, cascades: i64) -> PyResult<(u32, 
 pub(super) fn parse_shadow_settings(shadows: &Bound<'_, PyAny>) -> PyResult<ShadowSettingsNative> {
     let softness = shadows.getattr("softness")?.extract().unwrap_or(0.01);
     let pcss_light_radius = extract_attr(shadows, "pcss_light_radius")
-        .ok()
         .unwrap_or(0.0);
     let pcss_blocker_radius = extract_attr(shadows, "pcss_blocker_radius")
-        .ok()
         .unwrap_or(crate::shadows::DEFAULT_PCSS_BLOCKER_RADIUS_TEXELS);
     let pcss_filter_radius = extract_attr(shadows, "pcss_filter_radius")
-        .ok()
         .unwrap_or(crate::shadows::DEFAULT_PCSS_FILTER_RADIUS_TEXELS);
     let light_size = extract_attr(shadows, "light_size")
-        .ok()
         .unwrap_or(crate::shadows::DEFAULT_PCSS_LIGHT_SIZE);
     validate_pcss_controls(
         pcss_light_radius,

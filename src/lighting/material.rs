@@ -1,6 +1,4 @@
-// src/lighting/material.rs
 // Material shading definitions with GPU-aligned layouts
-// Split from types.rs for single-responsibility
 
 use bytemuck::{Pod, Zeroable};
 

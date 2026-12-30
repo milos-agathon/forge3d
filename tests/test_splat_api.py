@@ -1,4 +1,3 @@
-# tests/test_splat_api.py
 # SPLAT-FUSED Python surface: Gaussian splat loading, the analytic ray /
 # Gaussian kernel, page stores, input diagnostics and `render_fused`.
 # CPU-only sections always run; GPU sections follow the recipe-golden skip

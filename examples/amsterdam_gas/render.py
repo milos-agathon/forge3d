@@ -126,7 +126,6 @@ def render(year: int, out: Path, *, size=(1920, 1080), theta=58.0, phi=180.0, ra
         np.save(out.with_suffix(".depth.npy"), result.aov_frame.depth())
     else:
         image = renderer.render_terrain_pbr_pom(f3d.MaterialSet.terrain_default(), ibl, params, heights).to_numpy()
-    out.parent.mkdir(parents=True, exist_ok=True)
     f3d.numpy_to_png(str(out), image)
     return {"out": str(out), "year": year, "size": size, "theta": theta, "phi": phi, "radius": radius,
             "fov": fov, "target": target, "samples": samples, "adapter": session.adapter_name,

@@ -1,7 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-#[cfg(feature = "extension-module")]
 #[pyclass(get_all, module = "forge3d._forge3d", name = "SunPosition")]
 #[derive(Clone)]
 pub struct PySunPosition {
@@ -9,7 +8,6 @@ pub struct PySunPosition {
     pub elevation: f64,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PySunPosition {
     fn __repr__(&self) -> String {
@@ -49,7 +47,6 @@ impl PySunPosition {
     }
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (latitude, longitude, datetime_utc))]
 pub fn sun_position(latitude: f64, longitude: f64, datetime_utc: &str) -> PyResult<PySunPosition> {
@@ -61,7 +58,6 @@ pub fn sun_position(latitude: f64, longitude: f64, datetime_utc: &str) -> PyResu
     })
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (latitude, longitude, year, month, day, hour, minute, second=0))]
 pub fn sun_position_utc(

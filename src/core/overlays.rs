@@ -1,4 +1,3 @@
-// src/core/overlays.rs
 // Native overlay compositor for drape overlays and altitude color ramp.
 // Draws a fullscreen quad with alpha blending onto the scene color target.
 
@@ -21,7 +20,6 @@ settings_with_defaults! {
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     pub struct OverlayUniforms {
-        // reserved for future (e.g., 3D text quads)
         pub view_proj: [[f32; 4]; 4] = Mat4::IDENTITY.to_cols_array_2d(),
         // x: overlay_enabled, y: overlay_alpha, z: altitude_enabled, w: altitude_alpha
         pub overlay_params: [f32; 4] = [0.0, 1.0, 0.0, 0.35],
@@ -30,8 +28,6 @@ settings_with_defaults! {
         // x: contour_enabled, y: interval, z: thickness_mul, w: unused
         pub contour_params: [f32; 4] = [0.0, 0.1, 1.0, 0.0],
         pub contour_color: [f32; 4] = [0.0, 0.0, 0.0, 0.75],  // rgba for contour lines
-        // M5: Vector overlay depth and halo parameters
-        // M5: Depth and halo disabled by default
         // x: depth_test_enabled, y: depth_bias, z: depth_bias_slope, w: pad
         pub depth_params: [f32; 4] = [0.0, 0.001, 1.0, 0.0],
         // x: halo_enabled, y: halo_width, z: halo_blur, w: pad

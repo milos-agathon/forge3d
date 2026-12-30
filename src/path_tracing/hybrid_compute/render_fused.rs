@@ -991,21 +991,14 @@ impl HybridPathTracer {
         let (full_w, full_h) = (desc.width, desc.height);
         let mut base = view.base;
         assign_fields!(base; locals => width, height);
-        base.full_width = full_w;
-        base.full_height = full_h;
         base.pixel_offset_x = x;
         base.pixel_offset_y = y;
-        base.cam_aspect = f32_from_u32(full_w) / f32_from_u32(full_h);
         base.sensor_rect = [
             f32_from_u32(x) / f32_from_u32(full_w),
             f32_from_u32(y) / f32_from_u32(full_h),
             f32_from_u32(x + width) / f32_from_u32(full_w),
             f32_from_u32(y + height) / f32_from_u32(full_h),
         ];
-        reject_if!(width == 0 || height == 0 || x + width > full_w || y + height > full_h =>
-            RenderError::Render(format!(
-                "fused tile {width}x{height} at ({x},{y}) exceeds the {full_w}x{full_h} image"
-            )));
         let aov_flags = if desc.aovs { 0xFF } else { 0 };
         base.aov_flags = aov_flags;
         queue.write_buffer(&view.base_ubo, 0, bytemuck::bytes_of(&base));

@@ -1,4 +1,3 @@
-// src/shaders/pt_raygen.wgsl
 // Wavefront Path Tracer: Ray Generation Stage
 // This file exists to generate primary rays and push them into the ray queue for wavefront processing.
 // RELEVANT FILES:src/path_tracing/wavefront/mod.rs,src/shaders/pt_intersect.wgsl,src/shaders/pt_kernel.wgsl
@@ -30,19 +29,6 @@ struct RestirSettings {
 };
 @group(1) @binding(12) var<uniform> restir_settings: RestirSettings;
 
-// Bind Group 1: Scene (readonly storage: materials, textures/handles, accel/BVH)
-struct Sphere {
-    center: vec3<f32>,
-    radius: f32,
-    albedo: vec3<f32>,
-    metallic: f32,
-    roughness: f32,
-    ior: f32,
-    emissive: vec3<f32>,
-    ax: f32, // anisotropic alpha_x
-    ay: f32, // anisotropic alpha_y
-}
-
 // Bind Group 2: Queues (read/write storage buffers with atomic counters)
 struct Ray {
     o: vec3<f32>,           // origin
@@ -66,10 +52,8 @@ struct QueueHeader {
 
 // Bind Group 3: Accum/Output (HDR accum buffer or storage texture)
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(1) @binding(0) var<storage, read> scene_spheres: array<Sphere>;
 @group(2) @binding(0) var<storage, read_write> ray_queue_header: QueueHeader;
 @group(2) @binding(1) var<storage, read_write> ray_queue: array<Ray>;
-@group(3) @binding(0) var<storage, read_write> accum_hdr: array<vec4<f32>>;
 
 // XorShift32 RNG for consistency with mega-kernel
 fn xorshift32(state: ptr<function, u32>) -> f32 {

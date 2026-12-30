@@ -1,4 +1,3 @@
-// src/py_functions/path_tracing/terrain_reference.rs
 // PROMETHEUS Python seam: GPU-backed converged terrain path-traced reference
 // rooted in HybridPathTracer::render_terrain_reference. This is the honest
 // GPU entry point â€” the legacy `hybrid_render` stays a CPU/SDF compatibility

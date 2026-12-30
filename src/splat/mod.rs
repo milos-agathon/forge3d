@@ -1,4 +1,3 @@
-// src/splat/mod.rs
 // SPLAT-FUSED: anisotropic 3D Gaussian splat representation for the fused
 // path-traced integrator. `GaussianSplatCloud` is a structure-of-arrays store
 // (positions, per-axis sigmas, unit quaternions, opacities, SH colour) with

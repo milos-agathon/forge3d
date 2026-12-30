@@ -97,10 +97,7 @@ class TerrainProjector:
             from .alignment import _affine_from_metadata
             self._inverse = ~_affine_from_metadata(self.grid['transform'])
 
-    def uv(self, point, *, allow_outside=False):
-        if isinstance(point, (str, bytes)) or not hasattr(point, '__len__') or len(point) < 2:
-            raise ValueError('world overlay anchors require east and north coordinates')
-        east, north = float(point[0]), float(point[1])
+    def _world_uv(self, east, north):
         if self._inverse is not None:
             col, row = self._inverse * (east, north)
             from .raster_registration import corner_to_node_uv
@@ -116,18 +113,28 @@ class TerrainProjector:
             u, v = (east - west) / (east_edge - west), (north_edge - north) / (north_edge - south)
         else:
             u, v = east / self.span + 0.5, 0.5 - north / self.span
+        return u, v
+
+    def uv(self, point, *, allow_outside=False):
+        if isinstance(point, (str, bytes)) or not hasattr(point, '__len__') or len(point) < 2:
+            raise ValueError('world overlay anchors require east and north coordinates')
+        u, v = self._world_uv(float(point[0]), float(point[1]))
         if not all(math.isfinite(value) for value in (u, v)):
             raise ValueError('world overlay coordinates must be finite')
         if not allow_outside and (self._three_dimensional or not self._pixel_area_grid) and not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
             raise ValueError('world overlay anchor is outside the terrain footprint')
         return u, v
 
-    def height(self, uv):
+    def _sample_xy(self, uv):
         if self._pixel_area_grid:
             x = np.clip(uv[0] * self.heightmap.shape[1] - .5, 0, self.heightmap.shape[1]-1)
             y = np.clip(uv[1] * self.heightmap.shape[0] - .5, 0, self.heightmap.shape[0]-1)
         else:
             x, y = uv[0] * (self.heightmap.shape[1] - 1), uv[1] * (self.heightmap.shape[0] - 1)
+        return x, y
+
+    def height(self, uv):
+        x, y = self._sample_xy(uv)
         x0, y0 = int(x), int(y)
         x1, y1 = min(x0 + 1, self.heightmap.shape[1] - 1), min(y0 + 1, self.heightmap.shape[0] - 1)
         tx, ty = x - x0, y - y0

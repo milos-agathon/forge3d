@@ -23,9 +23,6 @@ impl TimestampResources {
         })
     }
 
-    pub(crate) fn write_begin(&self, encoder: &mut wgpu::CommandEncoder) {
-        apply_if!(let Some(query_set) = &self.query_set => encoder.write_timestamp(query_set, 0))
-    }
 
     pub(crate) fn enabled(&self) -> bool {
         self.query_set.is_some()

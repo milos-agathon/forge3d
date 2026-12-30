@@ -1,6 +1,28 @@
 // --- Transform helpers ---
 fn transform_pos(m: mat4x4<f32>, p: vec3<f32>) -> vec3<f32> { return (m * vec4<f32>(p, 1.0)).xyz; }
 
+// Moller-Trumbore with an open shadow-ray interval.
+fn triangle_any_hit(
+    ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32,
+    v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>,
+) -> bool {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = cross(rd, e2);
+    let a = dot(e1, h);
+    let eps = 1e-7;
+    if (abs(a) < eps) { return false; }
+    let f = 1.0 / a;
+    let s = ro - v0;
+    let u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) { return false; }
+    let q = cross(s, e1);
+    let v = f * dot(rd, q);
+    if (v < 0.0 || u + v > 1.0) { return false; }
+    let t = f * dot(e2, q);
+    return t > tmin && t < tmax;
+}
+
 fn mesh_any_hit_desc(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32, desc_idx: u32) -> bool {
     let desc_count = arrayLength(&blas_descs);
     if (desc_idx >= desc_count) { return false; }
@@ -29,22 +51,7 @@ fn mesh_any_hit_desc(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32, desc_id
                 let v0 = mesh_vertices[i0].position;
                 let v1 = mesh_vertices[i1].position;
                 let v2 = mesh_vertices[i2].position;
-                // Moller-Trumbore any-hit
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                let h = cross(rd, e2);
-                let a = dot(e1, h);
-                let eps = 1e-7;
-                if (abs(a) < eps) { continue; }
-                let f = 1.0 / a;
-                let s = ro - v0;
-                let u = f * dot(s, h);
-                if (u < 0.0 || u > 1.0) { continue; }
-                let q = cross(s, e1);
-                let v = f * dot(rd, q);
-                if (v < 0.0 || u + v > 1.0) { continue; }
-                let t = f * dot(e2, q);
-                if (t > tmin && t < tmax) { return true; }
+                if (triangle_any_hit(ro, rd, tmin, tmax, v0, v1, v2)) { return true; }
             }
         } else {
             let l = node.left + desc.node_offset;
@@ -60,24 +67,6 @@ fn transform_dir(m: mat4x4<f32>, v: vec3<f32>) -> vec3<f32> { return (m * vec4<f
 // Wavefront Path Tracer: Shadow (visibility) Stage
 // Pops shadow rays, tests visibility against spheres and mesh BVH, and accumulates contribution if visible.
 // RELEVANT FILES: src/path_tracing/wavefront/pipeline.rs, src/shaders/pt_intersect.wgsl, src/shaders/pt_shade.wgsl
-
-// Bind Group 0: Uniforms
-struct Uniforms {
-    width: u32,
-    height: u32,
-    frame_index: u32,
-    spp: u32,
-    cam_origin: vec3<f32>,
-    cam_fov_y: f32,
-    cam_right: vec3<f32>,
-    cam_aspect: f32,
-    cam_up: vec3<f32>,
-    cam_exposure: f32,
-    cam_forward: vec3<f32>,
-    seed_hi: u32,
-    seed_lo: u32,
-    _pad: u32,
-}
 
 // Instance data (matches pt_intersect.wgsl)
 struct Instance {
@@ -134,7 +123,6 @@ struct ShadowRay {
     _pad1: vec3<u32>,
 }
 
-@group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(1) @binding(0) var<storage, read> scene_spheres: array<Sphere>;
 @group(1) @binding(1) var<storage, read> mesh_vertices: array<Vertex>;
 @group(1) @binding(2) var<storage, read> mesh_indices: array<u32>;
@@ -182,7 +170,6 @@ fn ray_sphere(ro: vec3<f32>, rd: vec3<f32>, c: vec3<f32>, r: f32, tmin: f32, tma
     let s = sqrt(disc);
     let t0 = -b - s;
     let t1 = -b + s;
-    let t = select(t1, t0, t0 > tmin && t0 < tmax);
     // If t0 not in range, test t1
     let hit0 = t0 > tmin && t0 < tmax;
     let hit1 = t1 > tmin && t1 < tmax;
@@ -233,22 +220,7 @@ fn mesh_any_hit(ro: vec3<f32>, rd: vec3<f32>, tmin: f32, tmax: f32) -> bool {
                 let v0 = mesh_vertices[i0].position;
                 let v1 = mesh_vertices[i1].position;
                 let v2 = mesh_vertices[i2].position;
-                // Moller-Trumbore any-hit
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                let h = cross(rd, e2);
-                let a = dot(e1, h);
-                let eps = 1e-7;
-                if (abs(a) < eps) { continue; }
-                let f = 1.0 / a;
-                let s = ro - v0;
-                let u = f * dot(s, h);
-                if (u < 0.0 || u > 1.0) { continue; }
-                let q = cross(s, e1);
-                let v = f * dot(rd, q);
-                if (v < 0.0 || u + v > 1.0) { continue; }
-                let t = f * dot(e2, q);
-                if (t > tmin && t < tmax) { return true; }
+                if (triangle_any_hit(ro, rd, tmin, tmax, v0, v1, v2)) { return true; }
             }
         } else {
             // Internal

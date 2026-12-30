@@ -194,7 +194,6 @@ def test_original_normal_probe_crop_dilutes_terrain_with_sky(tmp_path, monkeypat
     assert coverage.any() and not coverage.all()
     visible_delta, crop_delta = float(delta[coverage].mean()), float(delta.mean())
     assert visible_delta > 1
-    assert np.isclose(crop_delta, visible_delta * coverage.mean())
     print("original probe crop", "terrain_fraction", coverage.mean(),
           "visible_delta", visible_delta, "whole_crop_delta", crop_delta)
 

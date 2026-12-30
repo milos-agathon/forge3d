@@ -262,6 +262,12 @@ impl TerrainScene {
             self.device.as_ref(),
             self.terrain_layouts(light_buffer.bind_group_layout()),
             AovPipelineKey {
+                shader: self.forward_shader_for_draw(
+                    &offline_params,
+                    self.shadow_technique_for_frame(&decoded.shadow)?,
+                    &height_inputs.heightmap_texture,
+                    &materials.overlay_binding.uniform,
+                ),
                 sample_count: 1,
                 color_format: OFFLINE_HDR_FORMAT,
                 output_mask: AOV_ALL_BITS,
@@ -312,7 +318,6 @@ impl TerrainScene {
             internal_width,
             internal_height,
             needs_scaling,
-            prev_tile_means: Vec::new(),
             prev_tile_mean_history: Vec::new(),
             prev_tile_size: 0,
         })
@@ -392,7 +397,7 @@ impl TerrainScene {
             let height_curve_view =
                 self.height_curve_view(state.height_curve_lut_uploaded.as_ref());
 
-            let shadow_setup = self.prepare_shadow_setup(
+            let shadow_setup = self.prepare_shadow_setup_with_mode(
                 &mut encoder,
                 &state.params,
                 &state.decoded,
@@ -400,6 +405,7 @@ impl TerrainScene {
                 &height_curve_view,
                 state.height_inputs.width,
                 state.height_inputs.height,
+                crate::terrain::renderer::shadows::ShadowFrame::Independent,
             )?;
             let shadow_bind_group = shadow_setup
                 .shadow_bind_group
@@ -1084,7 +1090,6 @@ impl TerrainRenderer {
             } else {
                 vec![1.0; means.len()]
             };
-            state.prev_tile_means = means.clone();
             state.prev_tile_mean_history.push(means);
             apply_if!(state.prev_tile_mean_history.len() > DEFAULT_METRIC_HISTORY_WINDOW =>
                 state.prev_tile_mean_history.remove(0));
@@ -1294,7 +1299,6 @@ impl TerrainRenderer {
         size: (u32, u32),
     ) -> PyResult<Py<crate::HdrFrame>> {
         self.check_gpu_generation()?;
-        reject_if!(data.ndim() != 3 => PyValueError::new_err("data must be a 3D float32 array"));
         let shape = data.shape();
         let (height, width, channels) = (shape[0] as u32, shape[1] as u32, shape[2]);
         reject_if! {

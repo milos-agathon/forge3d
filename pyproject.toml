@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "forge3d"
-version = "1.53.1"
+version = "1.54.0"
 description = "forge3d: Rust/WebGPU offline 3D maps with Rust-first GIS vector, rasterization, mask, thematic, CRS, affine, windowing, and reprojection support"
 requires-python = ">=3.10"
 dependencies = [
@@ -163,7 +163,3 @@ exclude = ["tests*"]
 [tool.setuptools.package-data]
 # Include data files in Python package
 "forge3d" = ["data/*.rgba", "data/*.npy", "data/*.geojson", "data/fonts/*.png", "data/fonts/*.json", "data/fonts/*.ttf", "data/fonts/*.txt", "data/fonts/*.md", "assets/*.png"]
-
-[project.entry-points."forge3d.colormaps"]
-# third parties can register here; example kept for docs
-# mypkg = "mypkg.colormaps:entrypoint"

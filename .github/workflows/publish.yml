@@ -299,7 +299,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.release-full-ci.outputs.release_tag }}
           TAG_OBJECT: ${{ needs.release-full-ci.outputs.tag_object }}
-        run: |
+        run: &verify-release-tag |
           tag_ref="refs/tags/$RELEASE_TAG"
           remote_tag=$(git ls-remote --exit-code --refs origin "$tag_ref")
           if [[ "$remote_tag" != "$TAG_OBJECT"$'\t'"$tag_ref" ]]; then
@@ -378,23 +378,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.release-full-ci.outputs.release_tag }}
           TAG_OBJECT: ${{ needs.release-full-ci.outputs.tag_object }}
-        run: |
-          tag_ref="refs/tags/$RELEASE_TAG"
-          remote_tag=$(git ls-remote --exit-code --refs origin "$tag_ref")
-          if [[ "$remote_tag" != "$TAG_OBJECT"$'\t'"$tag_ref" ]]; then
-            echo '::error::The remote release tag changed after verification.'
-            exit 1
-          fi
-          python - <<'PY'
-          import os
-          import tomllib
-
-          with open('pyproject.toml', 'rb') as project:
-              version = tomllib.load(project)['project']['version']
-          tag = os.environ['RELEASE_TAG']
-          if version != tag.lstrip('v'):
-              raise SystemExit(f'Package version {version} does not match release tag {tag}.')
-          PY
+        run: *verify-release-tag
 
       - name: Publish to PyPI with API token
         if: env.HAS_PYPI_API_TOKEN == 'true'

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# tools/verify_provenance.py
 # VERITAS: standalone offline verifier for a forge3d provenance triple
 # (image.png, source_map.npy, provenance.json). Runs WITHOUT the compiled
 # _forge3d extension: numpy + stdlib hashlib + the pure-Python Ed25519

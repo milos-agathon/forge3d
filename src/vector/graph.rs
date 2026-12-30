@@ -39,11 +39,9 @@ impl GraphRenderer {
         let mut edge_instances = Vec::new();
 
         for graph in graphs {
-            // Validate graph structure
             reject_if!(graph.nodes.is_empty() =>
                 RenderError::upload("Graph must have at least one node"));
 
-            // Pack nodes as point instances
             push_each!(node_instances, for &node_pos in &graph.nodes => PointInstance {
                 position: [node_pos.x, node_pos.y],
                 size: graph.node_style.point_size,
@@ -53,10 +51,8 @@ impl GraphRenderer {
                 _pad: 0.0,
             });
 
-            // Pack edges as line instances
             let node_count = graph.nodes.len() as u32;
             for &(from_idx, to_idx) in &graph.edges {
-                // Validate edge indices
                 reject_if!(from_idx >= node_count || to_idx >= node_count =>
                     RenderError::Upload(format!(
                         "Edge ({}, {}) references invalid node indices (max: {})",
@@ -249,7 +245,6 @@ pub fn layout_force_directed(
     let mut forces = vec![Vec2::ZERO; node_count];
 
     for _ in 0..iterations {
-        // Clear forces
         forces.fill(Vec2::ZERO);
 
         // Repulsive forces between all node pairs
@@ -286,7 +281,6 @@ pub fn layout_force_directed(
             }
         }
 
-        // Apply forces with damping
         for i in 0..node_count {
             nodes[i] += forces[i] * damping;
         }
@@ -353,11 +347,9 @@ mod tests {
         assert_eq!(packed.node_instances.len(), 3);
         assert_eq!(packed.edge_instances.len(), 3);
 
-        // Check node instance data
         assert_eq!(packed.node_instances[0].size, 5.0);
         assert_eq!(packed.node_instances[0].color, [1.0, 0.0, 0.0, 1.0]);
 
-        // Check edge instance data
         assert_eq!(packed.edge_instances[0].width, 2.0);
         assert_eq!(packed.edge_instances[0].color, [0.0, 1.0, 0.0, 1.0]);
     }

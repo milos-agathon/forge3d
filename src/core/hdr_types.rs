@@ -1,4 +1,3 @@
-// src/core/hdr_types.rs
 // Type definitions for HDR rendering and tone mapping
 // RELEVANT FILES: shaders/postprocess_tonemap.wgsl
 

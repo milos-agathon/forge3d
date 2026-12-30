@@ -1,5 +1,3 @@
-// CENSOR Task 9: Scene render-path GPU-pass timing.
-//
 // Mirrors the terrain renderer's timing plumbing (take/store/record around a
 // `Mutex<Option<GpuTimingManager>>`) so a `Scene.render_rgba` / `render_png`
 // produces its own RenderCertificate capture with live per-pass GPU timings.

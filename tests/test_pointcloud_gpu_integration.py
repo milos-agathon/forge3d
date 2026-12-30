@@ -170,7 +170,6 @@ class TestPointCloudGpuIntegration:
         assert isinstance(vbuf, np.ndarray)
         assert vbuf.dtype == np.float32
         assert vbuf.shape == (2 * 12,)
-        assert vbuf.nbytes == 2 * 48
 
     def test_python_lod_traversal_with_fixture(self):
         """LOD traversal over fixture dataset returns at least one visible node."""

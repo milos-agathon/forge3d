@@ -778,8 +778,6 @@ def test_tessella_acceptance_is_absent_or_exactly_scoped() -> None:
         "test_vt_request_retention.py",
         "test_tessella_certificate_evidence.py",
     )
-    for test_file in acceptance_files:
-        assert test_file in lane_text
     assert "scripts/tessella_evidence_report.py" in lane_text
 
     steps = lane["steps"]

@@ -6,12 +6,9 @@ pub(super) fn create_pipelines(
     layouts: &ConstructorLayouts,
 ) -> ConstructorPipelines {
     repeat_calls! { bind [function create_labeled_shader_module; before (device)];
-        trace_shader => ("p5.ssr.trace", include_str!("../../../../shaders/ssr/trace.wgsl")),
-        shade_shader => ("p5.ssr.shade", include_str!("../../../../shaders/ssr/shade.wgsl")),
-        fallback_shader => (
-            "p5.ssr.fallback",
-            include_str!("../../../../shaders/ssr/fallback_env.wgsl"),
-        ),
+        trace_shader => ("p5.ssr.trace", SSR_TRACE_SRC),
+        shade_shader => ("p5.ssr.shade", SSR_SHADE_SRC),
+        fallback_shader => ("p5.ssr.fallback", SSR_FALLBACK_ENV_SRC),
         temporal_shader => (
             "p5.ssr.temporal",
             include_str!("../../../../shaders/ssr/temporal.wgsl"),

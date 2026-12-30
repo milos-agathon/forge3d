@@ -314,7 +314,6 @@ impl PySmokeDomain {
                 .map_err(PyValueError::new_err)?;
         config.brick_size = tuple3_usize(brick_size);
         config.sparse_threshold = sparse_threshold;
-        config.validate().map_err(PyValueError::new_err)?;
         let inner = SmokeVolume::new(config).map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }

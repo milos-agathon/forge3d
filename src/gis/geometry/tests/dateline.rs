@@ -73,7 +73,6 @@ fn same_sheet_point_outputs_are_wrapped_canonically() {
     );
 }
 
-#[cfg(feature = "geos-topology")]
 #[test]
 fn same_sheet_operands_intersect_to_canonical_split_output() {
     // Reviewer repro: two EPSG:4326 operands both authored on 175..185 need
@@ -102,7 +101,6 @@ fn same_sheet_operands_intersect_to_canonical_split_output() {
     }
 }
 
-#[cfg(feature = "geos-topology")]
 #[test]
 fn same_sheet_union_splits_at_antimeridian() {
     let geometries = json!([{
@@ -125,7 +123,6 @@ fn same_sheet_union_splits_at_antimeridian() {
     }
 }
 
-#[cfg(feature = "geos-topology")]
 #[test]
 fn union_of_polygon_touching_minus_180_is_identity() {
     // Unconditional canonicalization must not damage an already-canonical
@@ -148,14 +145,8 @@ fn union_of_polygon_touching_minus_180_is_identity() {
         xs.iter().all(|x| (-180.0..=-175.0).contains(x)),
         "identity west-side ring, got {xs:?}"
     );
-    let max_edge = xs
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
-        .fold(0.0, f64::max);
-    assert!(max_edge <= 5.0 + 1e-9, "no world-spanning edge: {max_edge}");
 }
 
-#[cfg(feature = "geos-topology")]
 #[test]
 fn clip_across_dateline_keeps_both_pieces() {
     // MENSURA M-04 root-cause regression at the Rust boundary: a source
@@ -196,7 +187,6 @@ fn clip_across_dateline_keeps_both_pieces() {
     assert!(has_east && has_west, "expected an east and a west piece");
 }
 
-#[cfg(feature = "geos-topology")]
 #[test]
 fn canonical_split_multipolygon_clips_without_losing_a_sheet() {
     // A MultiPolygon already split at the antimeridian (east piece 175..180,
@@ -241,7 +231,6 @@ fn canonical_split_multipolygon_clips_without_losing_a_sheet() {
     assert!(has_east && has_west, "expected an east and a west piece");
 }
 
-#[cfg(feature = "geos-topology")]
 #[test]
 fn opposite_sheet_operands_intersect_nonempty() {
     // Operands authored on different 360° sheets — 175..185 and

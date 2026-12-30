@@ -18,7 +18,6 @@ pub mod oit;
 pub mod point;
 pub mod polygon;
 
-// Re-export main types for convenience
 pub use api::{
     add_graph_py, add_lines_py, add_points_py, add_polygons_py, clear_vectors_py,
     extrude_polygon_py, get_vector_counts_py, CrsType, GraphDef, PointDef, PolygonDef, PolylineDef,

@@ -1,4 +1,3 @@
-# tests/test_reproject_error_policy.py
 # MENSURA win 6 (CI-gated): the silent lie in warp.rs is dead.
 # reproject_raster raises TransformFailed{count, first_pixel} by default when
 # any pixel's transform fails; on_transform_error="nodata" is an explicit
@@ -201,6 +200,5 @@ def test_transform_failed_is_surfaced_at_package_level():
     import forge3d
     from forge3d._forge3d import TransformFailed as _native_tf
 
-    assert hasattr(forge3d, "TransformFailed")
     assert forge3d.TransformFailed is _native_tf
     assert "TransformFailed" in forge3d.__all__

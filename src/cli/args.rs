@@ -1,6 +1,4 @@
-// src/cli/args.rs
 // GI CLI configuration and argument parsing
-// Refactored: types, params, parsing, formatting extracted to submodules
 
 // Re-exports for backward compatibility
 pub use super::gi_formatting::{format_bool_word, format_float};

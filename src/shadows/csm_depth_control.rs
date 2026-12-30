@@ -1,4 +1,3 @@
-// src/shadows/csm_depth_control.rs
 // B17: Depth-clip control methods for CSM
 // RELEVANT FILES: shaders/shadows.wgsl
 
@@ -6,7 +5,6 @@ use super::cascade_math::calculate_unclipped_cascade_splits;
 use super::csm_renderer::CsmRenderer;
 use wgpu::Device;
 
-/// Extension trait for unclipped depth control on CsmRenderer
 impl CsmRenderer {
     /// Detect hardware support for unclipped depth
     pub fn detect_unclipped_depth_support(device: &Device) -> bool {

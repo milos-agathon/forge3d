@@ -53,7 +53,6 @@ macro_rules! material_texture_setter {
 impl PbrMaterialGpu {
     /// Create PBR material GPU resources
     pub fn new(device: &Device, material: PbrMaterial) -> RenderResult<Self> {
-        // Create uniform buffer
         let uniform_buffer = device.tracked_updatable_uniform("pbr_material_uniforms", &material)?;
 
         Ok(Self {

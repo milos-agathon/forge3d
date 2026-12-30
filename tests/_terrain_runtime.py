@@ -116,7 +116,6 @@ def _terrain_rendering_unavailable_reason() -> "str | None":
         return f"adapter is not terrain-safe: {probe}"
 
     env = os.environ.copy()
-    env["FORGE3D_TERRAIN_PROBE_CHILD"] = "1"
     repo = Path(__file__).resolve().parents[1]
     # The golden lane validates the installed wheel.  Do not prepend the source
     # package here: it shadows that wheel but does not contain the platform

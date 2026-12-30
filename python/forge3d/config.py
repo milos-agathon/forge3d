@@ -1,4 +1,3 @@
-# python/forge3d/config.py
 # Renderer configuration parsing utilities for lighting and shading
 # Exists to keep Python and Rust renderer config structures aligned
 # RELEVANT FILES: python/forge3d/__init__.py, src/render/params.rs, examples/terrain_demo.py, tests/test_renderer_config.py
@@ -44,7 +43,6 @@ _BRDF_MODELS: Dict[str, str] = _choice_aliases({
 })
 
 # Supported shadow techniques for terrain rendering
-# P0.2/M3: VSM/EVSM/MSM now fully supported with moment-based shadow maps
 _SHADOW_TECHNIQUES: Dict[str, str] = {
     "none": "none",  # P0: Disable shadows entirely
     "hard": "hard",  # Single-sample, hard-edged shadows
@@ -384,7 +382,6 @@ class ShadowParams:
             base.enabled = bool(data["enabled"])
         if "technique" in data:
             base.technique = validate_shadow_technique(data["technique"])
-            # P0: 'none' technique means shadows disabled
             if base.technique == "none":
                 base.enabled = False
         _apply_options(

@@ -1,4 +1,3 @@
-// src/geometry/mesh_python.rs
 // Mesh <-> Python dict conversion utilities
 // RELEVANT FILES: python/forge3d/geometry.py
 
@@ -56,8 +55,6 @@ pub fn mesh_from_python_dict(mesh: &PyDict) -> PyResult<MeshBuffers> {
         indices = slice.to_vec();
     }
 
-    reject_if!(!indices.len().is_multiple_of(3) =>
-        PyValueError::new_err("indices length must be a multiple of 3"));
 
     Ok(MeshBuffers {
         positions,

@@ -38,7 +38,6 @@ pub(crate) fn open_viewer(
     snapshot_height: [Option<u32>] = [None],
     initial_commands: [Option<Vec<String>>] = [None],
 ) -> PyResult<()> {
-    // Argument validation mirroring the Python wrapper
     if obj_path.is_some() && gltf_path.is_some() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "obj_path and gltf_path are mutually exclusive; provide at most one",
@@ -90,7 +89,6 @@ pub(crate) fn open_terrain_viewer(
     // cfg is currently unused on the Rust side; keep it to preserve the Python API shape.
     let _ = cfg;
 
-    // Argument validation mirrors open_viewer
     validate_snapshot_size(snapshot_width, snapshot_height)?;
 
     let config = ViewerConfig {

@@ -327,8 +327,6 @@ def _mean_abs_diff(left: np.ndarray, right: np.ndarray) -> float:
 
 @pytest.fixture()
 def tv20_render_env():
-    if not GPU_AVAILABLE:
-        pytest.skip("TV20 runtime tests require a terrain-capable hardware-backed forge3d runtime")
 
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)
@@ -349,7 +347,6 @@ def tv20_render_env():
 class TestTerrainMaterialVirtualTexturing:
     def test_vt_disabled_preserves_baseline_output(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
-        renderer.clear_material_vt_sources()
 
         baseline = _render_albedo(
             renderer,
@@ -376,7 +373,6 @@ class TestTerrainMaterialVirtualTexturing:
 
     def test_vt_enabled_changes_albedo_and_reports_residency(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
-        renderer.clear_material_vt_sources()
 
         baseline = _render_albedo(
             renderer,
@@ -415,7 +411,6 @@ class TestTerrainMaterialVirtualTexturing:
 
     def test_vt_normal_family_changes_normal_aov_and_reports_dual_residency(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
-        renderer.clear_material_vt_sources()
 
         baseline = _render_normal(
             renderer,
@@ -457,7 +452,6 @@ class TestTerrainMaterialVirtualTexturing:
 
     def test_vt_dual_family_respects_512_mib_residency_budget(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
-        renderer.clear_material_vt_sources()
         _register_vt_sources(renderer, virtual_size=4096, include_normal=True)
 
         vt_settings = TerrainVTSettings(
@@ -495,7 +489,6 @@ class TestTerrainMaterialVirtualTexturing:
 
     def test_vt_budget_is_enforced_under_camera_motion(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
-        renderer.clear_material_vt_sources()
         _register_vt_sources(renderer, virtual_size=4096)
 
         vt_settings = TerrainVTSettings(
@@ -538,7 +531,6 @@ class TestTerrainMaterialVirtualTexturing:
 
     def test_vt_feedback_converges_with_async_readback_delay(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
-        renderer.clear_material_vt_sources()
         _register_vt_sources(renderer, virtual_size=2048)
 
         vt_settings = TerrainVTSettings(

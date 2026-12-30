@@ -1,28 +1,6 @@
 // src/shaders/filters/edge_aware_upsample.wgsl
 // P5.2: Edge-aware upsample from half to full resolution with bilateral weights
 
-struct SsgiSettings {
-    radius: f32,
-    intensity: f32,
-    num_steps: u32,
-    step_size: f32,
-    inv_resolution: vec2<f32>,
-    temporal_alpha: f32,
-    temporal_enabled: u32,
-    use_half_res: u32,
-    upsample_depth_sigma: f32,
-    upsample_normal_sigma: f32,
-    use_edge_aware: u32,
-    _pad1: u32,
-    frame_index: u32,
-    _pad3: u32,
-    _pad4: u32,
-    _pad5: u32,
-    _pad6: vec4<u32>,
-    _pad7: vec3<u32>,
-    _pad8: vec4<u32>,
-};
-
 @group(0) @binding(0) var tHalf: texture_2d<f32>;
 @group(0) @binding(1) var outFull: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var sLinear: sampler;

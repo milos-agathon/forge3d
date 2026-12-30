@@ -1,4 +1,3 @@
-// tests/test_splat_fusion_occlusion.rs
 // SPLAT-FUSED acceptance: cross-representation shadow correctness at
 // billion-primitive scale inside the 512 MiB budget.
 //

@@ -1,4 +1,3 @@
-// src/geo/units.rs
 // MENSURA: phantom-typed geodetic scalar algebra.
 // Unit, height-system, CRS, and epoch mismatches are compile errors, not runtime bugs.
 // RELEVANT FILES: src/geo/projections/mod.rs, src/geo/geoid.rs, src/camera/anchor.rs

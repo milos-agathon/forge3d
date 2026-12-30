@@ -22,7 +22,6 @@ from urllib.request import Request, urlopen
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from pyproj import Transformer
-from shapely import affinity
 from shapely.geometry import LineString, Point, shape
 from shapely.ops import transform, unary_union
 
@@ -1412,13 +1411,6 @@ def add_helsinki_text_overlay(
         stroke_width=max(1, stroke - 1),
     )
     counts_y = legend_bbox[3] + gap
-    counts_bbox = text_bbox_for(
-        draw,
-        (x, counts_y),
-        counts,
-        counts_font,
-        stroke_width=max(1, stroke - 1),
-    )
 
     clock_text = day.format_clock_text(frame_index, total_frames, start_hour, end_hour)
     clock_font = day.fit_timer_font(
@@ -1431,12 +1423,6 @@ def add_helsinki_text_overlay(
     clock_w = clock_bbox[2] - clock_bbox[0]
     clock_x = canvas.width - margin - clock_w - clock_bbox[0]
     clock_y = margin - clock_bbox[1]
-    clock_draw_bbox = (
-        int(clock_x + clock_bbox[0]),
-        int(clock_y + clock_bbox[1]),
-        int(clock_x + clock_bbox[2]),
-        int(clock_y + clock_bbox[3]),
-    )
 
     draw.rectangle([(0, 0), (canvas.width, header_height)], fill=TITLE_HEADER_RGB + (255,))
 

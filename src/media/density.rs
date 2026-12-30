@@ -537,7 +537,6 @@ impl MajorantGrid {
     }
 
     pub fn validate_for(&self, medium: &Medium) -> Result<(), MediaError> {
-        medium.validate()?;
         reject_if!(self.medium_identity != medium.identity(self.medium_identity.version)? =>
             MediaError::InvalidMajorant("majorant belongs to a different extinction model".into()));
         let expected = Self::construct(medium, self.medium_identity.version)?;

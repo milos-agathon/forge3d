@@ -1,4 +1,3 @@
-// src/overlay_layer.rs
 // PyO3 overlay layer wrapper describing colormap-driven terrain overlays
 // Exists to ferry overlay configuration from Python into the renderer core
 // RELEVANT FILES: src/colormap1d.rs, src/terrain_render_params.rs, src/terrain_renderer.rs, tests/test_overlay_layer.py

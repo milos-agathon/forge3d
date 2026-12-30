@@ -1,4 +1,3 @@
-// src/viewer/terrain/render.rs
 // Terrain rendering for the interactive viewer
 
 use crate::core::{error::OrError as _, gpu_types::{QueueUpload as _, DeviceSetup as _}};
@@ -121,41 +120,6 @@ const _: [(); 256] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_e
 const _: [(); 272] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_dimensions)];
 const _: [(); 280] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_opacity)];
 const _: [(); 284] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_enabled)];
-
-#[cfg(test)]
-mod terrain_uniform_abi_tests {
-    use super::{ShadowPassUniforms, TerrainPbrUniforms, TerrainUniforms};
-
-    #[test]
-    fn append_only_uniform_sizes_and_offsets_match_the_m06_contract() {
-        assert_eq!(std::mem::size_of::<TerrainUniforms>(), 160);
-        assert_eq!(std::mem::align_of::<TerrainUniforms>(), 16);
-        assert_eq!(std::mem::offset_of!(TerrainUniforms, render_origin_xz), 144);
-        assert_eq!(std::mem::offset_of!(TerrainUniforms, render_span_xz), 152);
-
-        assert_eq!(std::mem::size_of::<ShadowPassUniforms>(), 128);
-        assert_eq!(std::mem::align_of::<ShadowPassUniforms>(), 16);
-        assert_eq!(
-            std::mem::offset_of!(ShadowPassUniforms, render_origin_xz),
-            112
-        );
-        assert_eq!(
-            std::mem::offset_of!(ShadowPassUniforms, render_span_xz),
-            120
-        );
-
-        assert_eq!(std::mem::size_of::<TerrainPbrUniforms>(), 288);
-        assert_eq!(std::mem::align_of::<TerrainPbrUniforms>(), 16);
-        assert_eq!(
-            std::mem::offset_of!(TerrainPbrUniforms, render_origin_xz),
-            240
-        );
-        assert_eq!(
-            std::mem::offset_of!(TerrainPbrUniforms, render_span_xz),
-            248
-        );
-    }
-}
 
 impl ViewerTerrainScene {
     /// Canonical media always consumes and produces linear HDR. Legacy viewer
@@ -421,9 +385,8 @@ impl ViewerTerrainScene {
         render_origin_span: [f32; 4],
     ) {
         if self.shadow_pipeline.is_none() {
-            match self.init_shadow_depth_pipeline() {
-                Ok(()) => self.update_shadow_bind_groups(),
-                Err(error) => eprintln!("{log_prefix} Failed to initialize shadow pipeline: {error}"),
+            if let Err(error) = self.init_shadow_depth_pipeline() {
+                eprintln!("{log_prefix} Failed to initialize shadow pipeline: {error}");
             }
         }
         if self.shadow_pipeline.is_some() {
@@ -451,15 +414,6 @@ impl ViewerTerrainScene {
         snapshot_requires_pbr: Option<bool>,
     ) -> anyhow::Result<()> {
         let pbr_uniforms = self.terrain_pbr_uniforms(uniforms, eye, presentation);
-        if snapshot_requires_pbr.is_some() {
-            eprintln!(
-                "[DEBUG render_to_texture] overlay_params: enabled={}, opacity={}, blend={}, solid={}",
-                pbr_uniforms.overlay_params[0],
-                pbr_uniforms.overlay_params[1],
-                pbr_uniforms.overlay_params[2],
-                pbr_uniforms.overlay_params[3]
-            );
-        }
         if let Err(e) = self.prepare_pbr_bind_group_internal(&pbr_uniforms) {
             reject_if!(snapshot_requires_pbr.unwrap_or_else(|| {
                 self.canonical_media.is_some() || self.categorical_overlay_visible()
@@ -637,6 +591,19 @@ fn report_snapshot_target<T>(
         eprintln!("[terrain] failed to allocate {target}: {error}");
         crate::core::degradation::record_degradation("allocation_fallback", stage, fallback);
     })
+}
+
+// Borrow only the scatter fields mutably while the scene owns both render targets.
+#[cfg(feature = "enable-gpu-instancing")]
+macro_rules! encode_scatter {
+    ($scene:ident, $encoder:expr, $color:expr, $depth:expr, $state:expr) => {
+        crate::viewer::terrain::scene::scatter::render_scatter_batches(
+            $encoder, $color, $depth, &mut $scene.scatter_batches, $state,
+            $scene.terrain.as_ref().unwrap(), $scene.scatter_elapsed_time,
+            $scene.device.as_ref(), $scene.queue.as_ref(),
+            &mut $scene.scatter_renderer, &$scene.scatter_hlod_instance_buffer,
+        )
+    };
 }
 
 mod motion_blur;

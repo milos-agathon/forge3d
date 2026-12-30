@@ -1,4 +1,3 @@
-# tests/test_trust_boundary_diagnostics.py
 # Trust-boundary diagnostics: native import root-cause capture, informative
 # missing-symbol errors, the device_probe status taxonomy, and the guarantee
 # that GPU acquisition failures raise catchable RuntimeError, never

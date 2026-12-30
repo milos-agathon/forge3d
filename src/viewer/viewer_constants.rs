@@ -1,7 +1,3 @@
-// src/viewer/viewer_constants.rs
-// Constants and thresholds for the interactive viewer
-// RELEVANT FILES: src/viewer/mod.rs
-
 /// Quick sanity-check version for viewer lit WGSL
 pub const LIT_WGSL_VERSION: u32 = 2;
 

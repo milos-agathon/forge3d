@@ -48,7 +48,6 @@ pub(super) fn anchored_model(
         * local_model
 }
 
-// F16: GPU Instancing batch description
 #[cfg(feature = "enable-gpu-instancing")]
 pub(super) struct InstancedBatch {
     pub(super) vbuf: crate::core::resource_tracker::TrackedBuffer,

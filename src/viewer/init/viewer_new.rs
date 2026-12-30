@@ -1,6 +1,4 @@
-// src/viewer/init/viewer_new.rs
 // Orchestrates Viewer::new() using init/ factory functions
-// Extracted from mod.rs as part of the viewer refactoring
 
 use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
 use std::{collections::VecDeque, sync::Arc};
@@ -291,9 +289,6 @@ impl Viewer {
                 taa_renderer: None,
                 // P5: Point cloud state (initialized lazily when loaded)
                 point_cloud: None,
-                // Scene bundle save/load requests (handled by Python-side)
-                pending_bundle_save: None,
-                pending_bundle_load: None,
                 scene_review_registry: crate::viewer::scene_review::ViewerSceneReviewRegistry::default(
                 ),
                 command_error: None,
@@ -322,7 +317,6 @@ fn read_sky_env_params() -> SkyUniforms {
             .replace(['-', '_', ' '], "");
         model = match key.as_str() {
             "preetham" => 0,
-            "hosekwilkie" => 1,
             _ => 1,
         };
     }

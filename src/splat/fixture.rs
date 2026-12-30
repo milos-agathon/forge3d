@@ -1,4 +1,3 @@
-// src/splat/fixture.rs
 // Deterministic three-representation demo scene for the fused integrator:
 // a mini DEM with a shadow-casting ridge, a Gaussian splat cloud (one blob
 // floating above the terrain, one mound in the ridge's shadow), and a COPC

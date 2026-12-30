@@ -5,17 +5,19 @@ impl SsaoResources {
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
-        _color: &wgpu::Texture,
-        _normal: &wgpu::Texture,
     ) -> Result<(), String> {
-        assign_fields!(self; locals => width, height);
         let (ao_texture, ao_view) =
             create_ssao_texture(device, width, height, "scene-ssao").map_err(|e| e.to_string())?;
-        let (blur_texture, blur_view) = create_ssao_texture(device, width, height, "scene-ssao-blur")
-            .map_err(|e| e.to_string())?;
-        assign_fields!(self; locals => ao_texture, ao_view, blur_texture, blur_view);
+        assign_fields!(self; locals => width, height, ao_texture, ao_view);
         self.update_inv_resolution(queue);
         Ok(())
+    }
+
+    pub(super) fn texture_bytes(&self) -> usize {
+        [&self.ao_texture, &self.depth.texture, &self.noise.texture]
+            .iter()
+            .map(|texture| texture.width() as usize * texture.height() as usize * 4)
+            .sum()
     }
 
     pub(super) fn set_params(
@@ -53,7 +55,6 @@ impl SsaoResources {
             ao_min,
         };
         queue.write_buffer(&self.buffers.settings_buffer, 0, bytemuck::bytes_of(&uniform));
-        queue.write_buffer(&self.buffers.blur_settings_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
     pub(super) fn dispatch(
@@ -85,14 +86,6 @@ impl SsaoResources {
             ],
         );
 
-        let _blur_bind_group = device.bind_group(
-            "ssao-blur-bind_group", &self.layouts.blur_bind_group_layout, &[
-                binding::texture(0, &self.ao_view),
-                binding::texture(1, &self.blur_view),
-                binding::resource(2, self.buffers.blur_settings_buffer.as_entire_binding()),
-                binding::texture(3, normal_view),
-            ],
-        );
 
         let color_input_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let color_storage_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -100,7 +93,6 @@ impl SsaoResources {
             "ssao-composite-bind_group", &self.layouts.composite_bind_group_layout, &[
                 binding::texture(0, &color_input_view),
                 binding::texture(1, &color_storage_view),
-                // Use AO output directly as blurred AO input (blur pass disabled)
                 binding::texture(2, &self.ao_view),
                 binding::resource(3, self.buffers.settings_buffer.as_entire_binding()),
             ],

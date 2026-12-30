@@ -523,7 +523,6 @@ def validate_materiality(
     cases: Iterable[dict[str, Any]], coverage_entries: Iterable[dict[str, Any]]
 ) -> list[str]:
     cases = list(cases)
-    coverage_entries = list(coverage_entries)
     errors: list[str] = []
     case_by_id = {case["id"]: case for case in cases}
     coverage_by_id: dict[str, dict[str, Any]] = {}

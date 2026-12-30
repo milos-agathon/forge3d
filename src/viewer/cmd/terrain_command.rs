@@ -4,7 +4,6 @@ use crate::viewer::{terrain, viewer_enums::ViewerCmd, Viewer};
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
         ViewerCmd::LoadTerrain(path) => {
-            println!("[XYZZY_TERRAIN] LoadTerrain handler entry, path={}", path);
             if let Err(err) = terrain::ViewerTerrainScene::preflight_terrain_path(path) {
                 eprintln!("[terrain] rejected before scene/resource mutation: {err}");
                 viewer.reject_command(format!(
@@ -13,7 +12,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 return true;
             }
             if viewer.terrain_viewer.is_none() {
-                eprintln!("[DEBUG LoadTerrain] Staging new terrain_viewer");
                 let mut candidate = value_or!(
                     terrain::ViewerTerrainScene::new(
                         std::sync::Arc::clone(&viewer.device),
@@ -34,9 +32,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 }
                 viewer.terrain_viewer = Some(candidate);
                 println!("[terrain] Loaded: {}", path);
-                eprintln!("[DEBUG LoadTerrain] staged terrain_viewer published");
             } else {
-                eprintln!("[DEBUG LoadTerrain] terrain_viewer already exists");
                 if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                     if let Err(error) = terrain_viewer.load_terrain(path) {
                         viewer.reject_command(format!(
@@ -379,11 +375,9 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             opacity,
             z_order,
         } => {
-            println!("[overlay] LoadOverlay command received: name='{name}' path='{path}'");
             if let Some(ref mut terrain_viewer) = viewer.terrain_viewer {
                 let opacity = opacity.unwrap_or(1.0);
                 let z_order = z_order.unwrap_or(0);
-                println!("[overlay] terrain_viewer exists, calling add_overlay_image...");
                 match terrain_viewer.add_overlay_image(
                     name,
                     std::path::Path::new(path),

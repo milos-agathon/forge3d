@@ -64,7 +64,6 @@ def test_round_trip_through_an_independent_reader_is_within_one_rgbe_step(tmp_pa
     assert decoded.shape == source.shape
     assert np.all(decoded <= source), "truncating RGBE never decodes above the input"
     assert np.all(source - decoded < step), np.max((source - decoded) / step)
-    assert np.all(decoded[0, 0] == 0.0) and np.all(decoded[1, 2] == 0.0)
 
 
 def test_identical_input_writes_identical_bytes(tmp_path):

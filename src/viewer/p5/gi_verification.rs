@@ -1,6 +1,4 @@
-// src/viewer/p5/gi_verification.rs
 // P5.4 GI verification methods
-// Split from gi.rs as part of the viewer refactoring
 
 use serde_json::json;
 

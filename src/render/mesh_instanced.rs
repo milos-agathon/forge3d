@@ -1,4 +1,3 @@
-// src/render/mesh_instanced.rs
 // GPU instanced mesh renderer (feature-gated by enable-gpu-instancing)
 
 use crate::core::{gpu_types::{DeviceSetup as _, QueueUpload as _, binding}, error::RenderResult};
@@ -609,6 +608,27 @@ impl MeshInstancedRenderer {
         queue: &Queue,
         transforms: &[Mat4],
     ) -> RenderResult<()> {
+        self.upload_instances(device, queue, transforms, Mat4::to_cols_array)
+    }
+
+    pub fn upload_instances_from_rowmajor(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        row_major_4x4: &[[f32; 16]],
+    ) -> RenderResult<()> {
+        self.upload_instances(device, queue, row_major_4x4, |row| {
+            Mat4::from_cols_array(row).transpose().to_cols_array()
+        })
+    }
+
+    fn upload_instances<T>(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        transforms: &[T],
+        to_columns: impl Fn(&T) -> [f32; 16],
+    ) -> RenderResult<()> {
         return_if!(transforms.is_empty() => Ok(()));
         let needed = transforms.len();
         if needed > self.instance_capacity {
@@ -619,38 +639,7 @@ impl MeshInstancedRenderer {
             )?);
             self.instance_capacity = new_cap;
         }
-        let mut packed: Vec<f32> = Vec::with_capacity(needed * 16);
-        for m in transforms {
-            // Pack as column-major (Mat4 is column-major to_cols_array)
-            let cols = m.to_cols_array();
-            packed.extend_from_slice(&cols);
-        }
-        apply_if!(let Some(inst) = &self.instbuf => queue.write_slice(inst, &packed));
-        Ok(())
-    }
-
-    pub fn upload_instances_from_rowmajor(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        row_major_4x4: &[[f32; 16]],
-    ) -> RenderResult<()> {
-        return_if!(row_major_4x4.is_empty() => Ok(()));
-        let needed = row_major_4x4.len();
-        if needed > self.instance_capacity {
-            let new_cap = (needed * 2).max(128);
-            self.instbuf = Some(device.tracked_vertex_upload(
-                "mesh_instanced_instance_buf", (new_cap * 64) as u64,
-            )?);
-            self.instance_capacity = new_cap;
-        }
-        // Convert row-major to column-major packing
-        let mut packed: Vec<f32> = Vec::with_capacity(needed * 16);
-        for r in row_major_4x4 {
-            // r is row-major; convert to column-major by transposing
-            let m = Mat4::from_cols_array(r).transpose();
-            packed.extend_from_slice(&m.to_cols_array());
-        }
+        let packed: Vec<_> = transforms.iter().map(to_columns).collect();
         apply_if!(let Some(inst) = &self.instbuf => queue.write_slice(inst, &packed));
         Ok(())
     }
@@ -791,7 +780,6 @@ impl MeshInstancedRenderer {
             });
             return;
         };
-        // Stage uniforms without mutating self
         let mut u = self.uniforms;
         u.view = view.to_cols_array_2d();
         u.proj = proj.to_cols_array_2d();

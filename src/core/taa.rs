@@ -80,12 +80,16 @@ pub(crate) struct PreparedTaaTargets {
     views: [TextureView; 2],
 }
 
+#[cfg(feature = "extension-module")]
+pub(crate) const SHARED_SHADER_LABEL: &str = "concordia.taa.shader";
+
 impl TaaRenderer {
     /// Create new TAA renderer
     pub fn new(device: &Device, width: u32, height: u32) -> RenderResult<Self> {
         Self::new_with_source(device, width, height, TAA_SHADER_SRC, "taa.shader")
     }
 
+    #[cfg(any(feature = "extension-module", test))]
     pub(crate) fn shared_geometry_source() -> RenderResult<String> {
         let before = "let history_uv = uv - velocity * 2.0;";
         reject_if!(TAA_SHADER_SRC.matches(before).count() != 1 =>
@@ -100,6 +104,7 @@ impl TaaRenderer {
 
     /// Shared geometry stores current minus previous UV. Reuse the existing
     /// temporal kernel with that convention; legacy producers keep theirs.
+    #[cfg(feature = "extension-module")]
     pub(crate) fn new_shared_geometry(
         device: &Device,
         width: u32,
@@ -110,7 +115,7 @@ impl TaaRenderer {
             width,
             height,
             &Self::shared_geometry_source()?,
-            "concordia.taa.shader",
+            SHARED_SHADER_LABEL,
         )
     }
 
@@ -144,14 +149,6 @@ impl TaaRenderer {
         // Create shader module
         let shader = device.registered_shader(shader_label, source);
 
-        // Bind group layout:
-        // 0: current color (texture)
-        // 1: history color (texture)
-        // 2: velocity (texture)
-        // 3: depth (texture)
-        // 4: sampler
-        // 5: settings (uniform)
-        // 6: output (storage texture)
         let bind_group_layout = device.bind_group_layout("taa.bgl", &[
             // Current color input
             crate::core::gpu_types::layout::filterable_texture_2d(0, ShaderStages::COMPUTE),
@@ -159,19 +156,6 @@ impl TaaRenderer {
             crate::core::gpu_types::layout::filterable_texture_2d(1, ShaderStages::COMPUTE),
             // Velocity texture
             crate::core::gpu_types::layout::filterable_texture_2d(2, ShaderStages::COMPUTE),
-            // Depth texture
-            BindGroupLayoutEntry {
-                binding: 3,
-                visibility: ShaderStages::COMPUTE,
-                ty: BindingType::Texture {
-                    // Depth is R32Float and is read with textureLoad.
-                    // Filtering would need an optional device feature.
-                    sample_type: TextureSampleType::Float { filterable: false },
-                    view_dimension: TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
             // Sampler
             crate::core::gpu_types::layout::filtering_sampler(4, ShaderStages::COMPUTE),
             // Settings uniform
@@ -270,7 +254,7 @@ impl TaaRenderer {
             self.history_textures[1].ledger_id(),
         ]
     }
-
+    #[cfg(feature = "extension-module")]
     pub(crate) fn history_texture(&self) -> &Texture {
         &self.history_textures[self.read_index]
     }
@@ -292,7 +276,6 @@ impl TaaRenderer {
         &self.history_textures[write_index]
     }
 
-    /// Resize TAA buffers
     #[cfg(all(test, windows))]
     pub(crate) fn viewport_textures(&self) -> &[TrackedTexture; 2] {
         &self.history_textures
@@ -356,7 +339,7 @@ impl TaaRenderer {
     /// * `encoder` - Command encoder
     /// * `current_color` - Current frame color (after lighting, before tonemap)
     /// * `velocity_view` - Motion vectors from GBuffer (P1.1)
-    /// * `depth_view` - Depth buffer for disocclusion detection
+    /// * `_depth_view` - Kept for callers of the original resolve API.
     ///
     /// # Returns
     /// True if TAA was applied (output in history buffer), false if disabled
@@ -367,7 +350,7 @@ impl TaaRenderer {
         queue: &Queue,
         current_color: &TextureView,
         velocity_view: &TextureView,
-        depth_view: &TextureView,
+        _depth_view: &TextureView,
     ) -> bool {
         use crate::core::gpu_types::descriptor;
         return_if!(!self.enabled => false);
@@ -396,10 +379,6 @@ impl TaaRenderer {
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::TextureView(velocity_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(depth_view),
                 },
                 BindGroupEntry {
                     binding: 4,

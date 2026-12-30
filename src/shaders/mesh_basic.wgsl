@@ -1,4 +1,3 @@
-// src/shaders/mesh_basic.wgsl
 // Simple unlit/Lambert mesh shader for 3D text meshes
 
 struct MeshUniforms {

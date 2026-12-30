@@ -4,7 +4,6 @@ use super::*;
 impl GpuBvhBuilder {
     pub(super) fn sort_morton_codes(&self, buffers: &GpuBuffers, prim_count: u32) -> Result<()> {
         use crate::core::gpu_types::descriptor;
-        return_if!(prim_count == 0 => Ok(()));
         let size_bytes = (prim_count * 4) as u64;
 
         // For very small arrays, use GPU bitonic sorter (single workgroup)

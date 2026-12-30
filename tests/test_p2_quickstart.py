@@ -47,7 +47,6 @@ def test_p2_quickstart_vt_textured_building_and_large_scene_diagnostics(tmp_path
     codes = {diagnostic.code for diagnostic in report.diagnostics}
 
     assert codes == {"estimated_gpu_memory"}
-    assert "vt_unsupported_family" not in codes
     assert report.supported_features["vt.albedo"] == "supported"
     assert report.supported_features["vt.normal"] == "supported"
     assert report.supported_features["vt.mask"] == "supported"

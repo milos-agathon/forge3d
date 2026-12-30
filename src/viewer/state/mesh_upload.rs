@@ -1,9 +1,3 @@
-// src/viewer/state/mesh_upload.rs
-// Mesh upload helpers for the Viewer
-// Extracted from mod.rs as part of the viewer refactoring
-
-use std::path::Path;
-
 use crate::core::resource_tracker::tracked_create_buffer_from_bytes;
 use crate::viewer::{event_loop::update_ipc_stats, viewer_types::PackedVertex, Viewer};
 
@@ -22,7 +16,6 @@ impl Viewer {
         self.object_rotation = glam::Quat::IDENTITY;
         self.object_scale = glam::Vec3::ONE;
 
-        // Convert MeshBuffers to PackedVertex format
         let vertex_count = mesh.positions.len();
         let mut vertices: Vec<PackedVertex> = Vec::with_capacity(vertex_count);
 
@@ -67,8 +60,4 @@ impl Viewer {
         Ok(())
     }
 
-    /// No-op loader until albedo textures are wired in.
-    pub(crate) fn load_albedo_texture(&mut self, _path: &Path) -> anyhow::Result<()> {
-        Ok(())
-    }
 }

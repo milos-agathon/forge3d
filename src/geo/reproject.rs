@@ -1,4 +1,3 @@
-// src/geo/reproject.rs
 // CRS reprojection using the PROJ library (feature-gated)
 // RELEVANT FILES: src/geo/mod.rs, python/forge3d/crs.py
 
@@ -41,11 +40,9 @@ pub fn reproject_coords(
 ) -> Result<Vec<[f64; 2]>, GeoError> {
     use proj::Proj;
 
-    // Create the transformation
     let transformer = Proj::new_known_crs(from_crs, to_crs, None)
         .map_err(|e| GeoError::Projection(format!("Failed to create transform: {}", e)))?;
 
-    // Transform each coordinate
     let mut result = Vec::with_capacity(coords.len());
     for coord in coords {
         let (x, y) = transformer.convert((coord[0], coord[1])).map_err(format_error!(block e => GeoError::Projection;
@@ -99,16 +96,13 @@ pub fn parse_epsg_code(crs: &str) -> Option<u32> {
 /// Check if two CRS strings refer to the same coordinate system.
 #[cfg(feature = "proj")]
 pub fn crs_equal(crs1: &str, crs2: &str) -> bool {
-    // Quick check for identical strings
     return_if!(crs1 == crs2 => true);
 
-    // Check EPSG codes
     let code1 = parse_epsg_code(crs1);
     let code2 = parse_epsg_code(crs2);
     apply_if!(let (Some(c1), Some(c2)) = (code1, code2) => return c1 == c2);
 
     // More complex comparison would require PROJ authority lookup
-    // For now, fall back to string comparison
     false
 }
 

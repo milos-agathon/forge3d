@@ -19,7 +19,6 @@ pub(crate) struct LabelCompositor {
     overlay_enabled: bool,
     text_overlay_renderer: Option<crate::core::text_overlay::TextOverlayRenderer>,
     text_overlay_enabled: bool,
-    text_overlay_alpha: f32,
     text_instances: Vec<crate::core::text_overlay::TextInstance>,
     text_label_starts: Vec<usize>,
     allocation_owner: AllocationOwner,
@@ -53,8 +52,6 @@ impl LabelCompositor {
             linear_light,
         )?;
         text.set_resolution(width, height);
-        text.set_alpha(1.0);
-        text.set_enabled(false);
         text.upload_uniforms(&g.queue);
         g.check_handle()?;
         Ok(Self {
@@ -68,7 +65,6 @@ impl LabelCompositor {
             overlay_enabled: false,
             text_overlay_renderer: Some(text),
             text_overlay_enabled: false,
-            text_overlay_alpha: 1.0,
             text_instances: Vec::new(),
             text_label_starts: Vec::new(),
             allocation_owner,

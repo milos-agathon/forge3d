@@ -1,10 +1,8 @@
-// src/path_tracing/reference_scene.rs
 // AEQUITAS deterministic adjudication reference scene.
 // Single source of truth consumed by BOTH the wavefront PT reference
 // (src/path_tracing/adjudication.rs) and the raster twin
 // (src/offscreen/adjudication_raster.rs). Every numeric constant is a
 // hard-coded literal: no RNG, no time, no environment lookups.
-// RELEVANT FILES: src/shaders/pt_shade.wgsl, src/shaders/adjudication_raster.wgsl
 
 use crate::{accel::cpu_bvh::MeshCPU, path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight}};
 use bytemuck::{Pod, Zeroable};
@@ -172,12 +170,8 @@ impl ReferenceSceneDesc {
         [1.0, 1.0, 1.0, 1.0]
     }
 
-    /// The single environment uniform BOTH renderers consume. The 4-slot
-    /// gradient layout is a GPU ABI shared with pt_shade/pt_scatter and
-    /// adjudication_raster.wgsl; duplicating each constant into both mix()
-    /// endpoints collapses the shader-side gradient to the literal constant
-    /// without touching WGSL, and makes it impossible for the two slots of one
-    /// term to diverge.
+    /// Both renderers use this four-slot gradient. Matching endpoints
+    /// keep the ambient and sky colors constant in every direction.
     pub fn environment_raw(&self) -> ReferenceEnvironmentRaw {
         let a = self.ambient_color;
         let s = self.sky_color;

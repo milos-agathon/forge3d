@@ -6,7 +6,8 @@ use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
 use wgpu::{BindGroupLayout, Device};
 
 pub(super) fn needs_fxc_specialization(adapter: &wgpu::Adapter) -> bool {
-    crate::core::gpu::deterministic_mode() && adapter.get_info().backend == wgpu::Backend::Dx12
+    // wgpu 0.19 uses FXC for ordinary DX12 devices as well as deterministic ones.
+    adapter.get_info().backend == wgpu::Backend::Dx12
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,13 @@ impl ForwardShader {
             Self::Local(Some(ShadowTechnique::CSM)) => unreachable!("CSM is not a terrain filter"),
         }
     }
-
+    fn aov_label(self, history: bool) -> String {
+        super::aov::AOV_SHADER_LABELS[usize::from(history)].replacen(
+            "terrain_pbr_pom",
+            self.label().trim_end_matches(".shader"),
+            1,
+        )
+    }
     // FXC expands both sides of many uniform branches before compiling the
     // fragment. Specialize only facts established by the textures and uniforms
     // for this draw. All arithmetic and texture sampling come from the usual source.
@@ -149,6 +156,11 @@ fn terrain_pipeline<'a>(
     }
 }
 
+const BLIT_SHADER: &str = concat!(
+    include_str!("../../shaders/includes/terrain_blit.wgsl"),
+    include_str!("../../shaders/terrain_blit.wgsl"),
+);
+
 // Every blit uses the same fullscreen pass. Each entry supplies the shader,
 // registry labels and depth contract for one renderer entry point.
 macro_rules! blit_pipelines {
@@ -200,7 +212,6 @@ impl TerrainScene {
         shader_source: &str,
         depth_stencil: Option<wgpu::DepthStencilState>,
     ) -> wgpu::RenderPipeline {
-        use crate::core::gpu_types::descriptor;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
             shader_label,
@@ -409,10 +420,16 @@ impl TerrainScene {
         sample_count: u32,
         geometry: ForwardGeometry,
     ) -> Result<wgpu::RenderPipeline> {
+        // Optimizing FXC rejects the local beauty entry with a predicate error.
+        // The MRT entry shades the same color and writes the same feedback.
+        // Only location 0 is bound here. Keep deterministic builds on fs_main.
+        let use_mrt_entry = matches!(geometry, ForwardGeometry::Grid(ForwardShader::Local(_)))
+            && !crate::core::gpu::deterministic_mode();
+        let entry = if use_mrt_entry { "fs_aov_main" } else { "fs_main" };
         let (shader, layout_label, pipeline_label) = match geometry {
             ForwardGeometry::Grid(forward_shader) => {
-                let shader_source =
-                    forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?;
+                let shader_source = forward_shader
+                    .specialize(Self::preprocess_terrain_shader(device, use_mrt_entry))?;
                 let shader = crate::core::shader_registry::create_labeled_shader_module(
                     device,
                     forward_shader.label(),
@@ -452,7 +469,7 @@ impl TerrainScene {
                 pipeline_label,
                 &layout,
                 vertex,
-                descriptor::fragment_stage(&shader, "fs_main", &[Some(color_format.into())]),
+                descriptor::fragment_stage(&shader, entry, &[Some(color_format.into())]),
                 sample_count,
                 TerrainDepth::Write,
             ),
@@ -466,7 +483,6 @@ impl TerrainScene {
         layouts: TerrainLayouts<'_>,
         color_format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        use crate::core::gpu_types::descriptor;
         let source = Self::preprocess_terrain_shader(device, false);
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
@@ -540,7 +556,6 @@ impl TerrainScene {
         visibility_resolve_bind_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        use crate::core::gpu_types::descriptor;
         let shader_source = Self::preprocess_visibility_resolve_shader(device);
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
@@ -582,7 +597,7 @@ impl TerrainScene {
         pub(super) create_blit_pipeline {
             pipeline: "terrain.blit.pipeline",
             shader: "terrain.blit.shader",
-            source: include_str!("../../shaders/terrain_blit.wgsl"),
+            source: BLIT_SHADER,
             depth: None,
         }
     }
@@ -640,7 +655,7 @@ impl TerrainScene {
         pub(super) create_depth_blit_pipeline {
             pipeline: "terrain.blit.depth.pipeline",
             shader: "terrain.blit.depth.shader",
-            source: include_str!("../../shaders/terrain_blit.wgsl"),
+            source: BLIT_SHADER,
             depth: Some(descriptor::depth_test(TERRAIN_DEPTH_FORMAT, false, wgpu::CompareFunction::Always)),
         }
         #[cfg(feature = "enable-globe")]
@@ -659,7 +674,10 @@ impl TerrainScene {
         pub(super) create_normal_blit_pipeline {
             pipeline: "terrain.blit.normal.pipeline",
             shader: "terrain.blit.normal.shader",
-            source: include_str!("../../shaders/terrain_normal_blit.wgsl"),
+            source: concat!(
+                include_str!("../../shaders/includes/terrain_blit.wgsl"),
+                include_str!("../../shaders/terrain_normal_blit.wgsl"),
+            ),
             depth: None,
         }
     }
@@ -669,21 +687,23 @@ impl TerrainScene {
     /// VERITAS: with `include_source_id` a 5th `R32Uint` target carries the
     /// per-pixel VT source-id map (requires sample_count == 1 — R32Uint is
     /// not multisample-capable).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_aov_render_pipeline(
         device: &wgpu::Device,
         layouts: TerrainLayouts<'_>,
-        AovPipelineKey {
+        key: AovPipelineKey,
+    ) -> Result<super::aov::CachedAovPipeline> {
+        use crate::core::gpu_types::{descriptor, layout};
+        let AovPipelineKey {
+            shader,
             sample_count,
             color_format,
             output_mask,
             include_source_id,
             clipmap_geometry,
             categorical_history,
-        }: AovPipelineKey,
-    ) -> Result<wgpu::RenderPipeline> {
-        use crate::core::gpu_types::{descriptor, layout};
-        let mut shader_source = Self::preprocess_terrain_shader(device, true);
+        } = key;
+        let label = shader.aov_label(categorical_history);
+        let mut shader_source = shader.specialize(Self::preprocess_terrain_shader(device, true))?;
         let history_layout = if categorical_history {
             anyhow::ensure!(
                 device.limits().max_bind_groups >= 8,
@@ -699,7 +719,7 @@ impl TerrainScene {
         };
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            super::aov::AOV_SHADER_LABELS[usize::from(categorical_history)],
+            &label,
             &shader_source,
         );
 
@@ -731,7 +751,7 @@ impl TerrainScene {
         let vertex = terrain_vertex(&shader, clipmap_geometry, &buffers);
         let pipeline_label = select_value!(clipmap_geometry =>
             "terrain_pbr_pom.aov.clipmap.pipeline"; otherwise "terrain_pbr_pom.aov.pipeline");
-        crate::core::shader_registry::try_create_render_pipeline_scoped(
+        let pipeline = crate::core::shader_registry::try_create_render_pipeline_scoped(
             device,
             &terrain_pipeline(
                 pipeline_label,
@@ -741,8 +761,8 @@ impl TerrainScene {
                 sample_count,
                 TerrainDepth::Write,
             ),
-        )
-        .map_err(Into::into)
+        )?;
+        Ok(super::aov::CachedAovPipeline { key, pipeline, label })
     }
 }
 
@@ -801,6 +821,8 @@ impl TerrainScene {
 /// modules. The release drift check compares their hashes with the committed
 /// certificates before any physical acceptance starts.
 pub(crate) fn certificate_shader_sources() -> Result<Vec<(&'static str, Vec<String>)>> {
+    use crate::core::taa::{TaaRenderer, SHARED_SHADER_LABEL};
+
     let variants = |include_aov_depth: bool| -> Vec<String> {
         [true, false]
             .into_iter()
@@ -826,6 +848,7 @@ pub(crate) fn certificate_shader_sources() -> Result<Vec<(&'static str, Vec<Stri
                 .map(super::interactive::shaders::terrain_source)
                 .collect::<Result<Vec<_>>>()?,
         ),
+        (SHARED_SHADER_LABEL, vec![TaaRenderer::shared_geometry_source()?]),
         ("concordia.atmosphere.shader", vec![super::interactive::shaders::atmosphere_source()?]),
         (
             "concordia.compose.shader",
@@ -860,6 +883,23 @@ mod forward_shader_tests {
         begin_degradation_capture();
         TerrainScene::record_terrain_pipeline_use(bindless, label);
         assert!(finish_degradation_capture().is_empty());
+    }
+
+    #[test]
+    fn aov_variants_keep_distinct_shader_identities() {
+        let local = ForwardShader::Local(Some(ShadowTechnique::PCF));
+        let other = ForwardShader::Local(None);
+        assert_eq!(ForwardShader::General.aov_label(false), "terrain_pbr_pom.aov.shader");
+        assert_ne!(local.aov_label(false), local.label());
+        assert_ne!(local.aov_label(false), local.aov_label(true));
+        assert_ne!(local.aov_label(false), other.aov_label(false));
+        for bindless in [true, false] {
+            let source = super::TerrainScene::assemble_terrain_source(bindless, true, false);
+            let specialized = local.specialize(source).unwrap();
+            assert!(specialized.contains("fn fs_aov_main("));
+            assert!(!specialized.contains("height_pages.header.enabled"));
+            crate::shader_sources::assert_valid_wgsl(&specialized);
+        }
     }
 
     #[test]

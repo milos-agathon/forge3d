@@ -262,24 +262,9 @@ impl ViewerTerrainScene {
             );
             self.shadow_uniform_buffers.push(buffer);
         }
-
-        // Create sampler for heightmap (non-filtering for R32Float compatibility)
-        let height_sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer.shadow_depth.height_sampler"));
-
-        // Create per-cascade bind groups (will be recreated when terrain loads)
-        // For now, store the layout for later use
         self.shadow_bind_groups.clear();
 
-        // Store layout for bind group creation when terrain is available
-        if let Some(ref terrain) = self.terrain {
-            for i in 0..cascade_count {
-                let bind_group = self.device.bind_buffer_texture(
-                    &format!("terrain_viewer.shadow_bind_group_{}", i), &shadow_bind_group_layout,
-                    &self.shadow_uniform_buffers[i], &terrain.heightmap_view, &height_sampler,
-                );
-                self.shadow_bind_groups.push(bind_group);
-            }
-        }
+        self.update_shadow_bind_groups();
 
         println!("[terrain_scene] Shadow depth pipeline initialized ({cascade_count} cascades)");
         Ok(())
@@ -311,7 +296,6 @@ impl ViewerTerrainScene {
 
         let cascade_count = csm.config.cascade_count as usize;
 
-        // Recreate bind group layout (needed for bind group creation)
         let shadow_bind_group_layout = self.shadow_uniform_layout();
 
         let height_sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer.shadow_depth.height_sampler"));
@@ -357,7 +341,6 @@ impl ViewerTerrainScene {
             ],
         );
 
-        // Create bind group with new textures
 
         self.wboit_color_texture = Some(color_texture);
         self.wboit_color_view = Some(color_view);
@@ -395,14 +378,6 @@ impl ViewerTerrainScene {
                 }
                 Err(e) => eprintln!("[terrain] failed to initialize DoF pass: {e}"),
             }
-        }
-    }
-
-    /// Initialize Denoise pass (called lazily when enabled)
-    pub fn init_denoise_pass(&mut self) {
-        if self.denoise_pass.is_none() {
-            self.denoise_pass = Some(DenoisePass::new(self.device.clone()));
-            println!("[terrain] Denoise pass initialized");
         }
     }
 

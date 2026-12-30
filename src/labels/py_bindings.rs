@@ -1,8 +1,3 @@
-// src/labels/py_bindings.rs
-// PyO3 bindings for label style types (P2.3) and the CARTOGRAPHER-PRIME
-// optimal-declutter rationale.
-// Exposes LabelStyle, LabelFlags, and LabelRationale to Python
-
 use pyo3::prelude::*;
 
 use pyo3::types::PyDict;

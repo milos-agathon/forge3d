@@ -204,6 +204,24 @@ pub(in crate::path_tracing) fn create_layout(
     device.bind_group_layout(label, entries)
 }
 
+// On DX12, wgpu 0.19's inferred layout reads zeros for the terrain uniform
+// and samples the wrong texture. Both trace entries share group 2 but differ in group 3.
+pub(super) fn terrain_trace_layout(
+    device: &wgpu::Device,
+    backend: wgpu::Backend,
+    queries: [wgpu::BindGroupLayoutEntry; 2],
+) -> Option<wgpu::PipelineLayout> {
+    if backend != wgpu::Backend::Dx12 {
+        return None;
+    }
+    let empty = device.bind_group_layout("terrain-trace-empty", &[]);
+    let terrain = device.bind_group_layout("terrain-trace-inputs", &[
+        sampled_texture_entry(1), sampled_texture_entry(2), uniform_entry(3), uniform_entry(10),
+    ]);
+    let io = device.bind_group_layout("terrain-trace-queries", &queries);
+    Some(device.pipeline_layout("terrain-trace", &[&empty, &empty, &terrain, &io]))
+}
+
 /// Terrain textures and per-pixel G-buffer for main_terrain_gbuffer (group 2).
 pub(in crate::path_tracing) const TERRAIN_GBUFFER: [wgpu::BindGroupLayoutEntry; 6] = [
     sampled_texture_entry(1),

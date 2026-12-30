@@ -1,6 +1,4 @@
-// src/cli/gi_types.rs
 // GI-related CLI types and enums
-// Extracted from args.rs for maintainability (<300 lines)
 
 use std::fmt;
 

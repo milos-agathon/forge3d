@@ -72,11 +72,10 @@ pub(crate) fn decode_pnts_py(py: Python<'_>, data: &[u8]) -> PyResult<PyObject> 
     set_dict_fields!(d, payload.header; version, byte_length);
     d.set_item("point_count", payload.point_count())?;
     write_tile_tables(&d, &payload.feature_table, payload.batch_table.as_ref())?;
-    let relative_positions = payload.positions.clone();
     let world_positions = payload.world_positions();
     set_dict_fields!(d; items
         "positions" => PyArray1::from_vec_bound(py, world_positions),
-        "relative_positions" => PyArray1::from_vec_bound(py, relative_positions),
+        "relative_positions" => PyArray1::from_vec_bound(py, payload.positions),
     );
     set_dict_fields!(d, payload; rtc_center, quantized_volume_offset, quantized_volume_scale);
     set_dict_fields!(d; items

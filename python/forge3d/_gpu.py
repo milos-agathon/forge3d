@@ -1,4 +1,3 @@
-# python/forge3d/_gpu.py
 # GPU capability helpers separated from the monolithic __init__ facade.
 # Ensures detection logic can be reused by tests and other modules.
 # RELEVANT FILES:python/forge3d/__init__.py,python/forge3d/_native.py,python/forge3d/_gpu.py

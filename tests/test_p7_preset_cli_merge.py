@@ -1,4 +1,3 @@
-# tests/test_p7_preset_cli_merge.py
 # Small integration test to assert that `--preset outdoor_sun` plus CLI-style
 # overrides yields the expected RendererConfig fields.
 # RELEVANT FILES: python/forge3d/presets.py, python/forge3d/config.py, examples/terrain_demo.py
@@ -28,10 +27,8 @@ def test_p7_outdoor_sun_cli_overrides_merge(overrides: dict) -> None:
     base = presets.get("outdoor_sun")
     cfg = load_renderer_config(base, overrides)
 
-    # Shading override applied
     assert cfg.shading.brdf == "cooktorrance-ggx"
 
-    # Shadows technique and cascades applied
     assert cfg.shadows.technique == "pcf"
     assert cfg.shadows.cascades == 4
 

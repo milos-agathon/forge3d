@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import forge3d as f3d
 from forge3d.diagnostics import capabilities
@@ -109,8 +111,16 @@ def test_terrain_indirect_fallback_is_recorded_at_the_taken_branch():
 
     execute = (ROOT / "src/terrain/renderer/draw/execute.rs").read_text(encoding="utf-8")
     assert "IndirectDrawMode::negotiate(granted)" in execute
-    assert "if indirect.is_some() {" in execute
-    assert "draw_mode.record_fallbacks(granted)" in execute
+    assert re.search(
+        r"\bif\s+indirect\.is_some\(\)\s*\{\s*draw_mode\.record_fallbacks\(granted\);\s*\}",
+        execute,
+    )
+    assert execute.count(".record_fallbacks(") == 1
+
+    # The certificate deduplicates entries, so a second report per draw is invisible there.
+    geometry = (ROOT / "src/terrain/renderer/geometry.rs").read_text(encoding="utf-8")
+    assert '"terrain_multi_draw_indirect"' not in geometry
+    assert ".record_fallbacks(" not in geometry
 
 
 def test_indirect_draw_fallback_matches_granted_capabilities():

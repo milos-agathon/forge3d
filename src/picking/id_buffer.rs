@@ -1,4 +1,3 @@
-// src/picking/id_buffer.rs
 // ID buffer rendering pass for feature picking
 // Renders feature IDs to an R32Uint texture for GPU-based picking
 

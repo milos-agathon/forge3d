@@ -1,7 +1,4 @@
-// src/lib.rs
 // Rust crate root for forge3d - GPU rendering library with Python bindings
-// Provides SDF primitives, CSG operations, hybrid traversal, and path tracing
-// RELEVANT FILES:src/sdf/mod.rs,src/path_tracing/mod.rs,python/forge3d/__init__.py
 
 #[cfg(feature = "extension-module")]
 pub(crate) use {
@@ -22,7 +19,6 @@ pub(crate) use {
     },
 };
 
-// C1/C3/C5/C6/C7: Additional imports for PyO3 functions
 #[cfg(feature = "extension-module")]
 pub(crate) use crate::{
     core::{
@@ -522,12 +518,6 @@ macro_rules! repeat_calls {
     (@invoke [block_value $call:tt] $args:tt) => {{
         repeat_calls!(@invoke $call $args)
     }};
-    (@invoke [block_stmt $call:tt] $args:tt) => {{
-        repeat_calls!(@invoke $call $args);
-    }};
-    (@invoke [returned $call:tt] $args:tt) => {
-        return repeat_calls!(@invoke $call $args)
-    };
     (bind $call:tt; $($name:ident $(: $ty:ty)? => $args:tt),+ $(,)?) => {
         $(let $name $(: $ty)? = repeat_calls!(@invoke $call $args);)+
     };
@@ -805,6 +795,8 @@ pub const NATIVE_CONTRACTS: &[&str] = &[
     "sky-hdri/1",
     // IBL.from_hdr / IBL.intensity refuse negative and non-finite values
     "ibl-intensity/1",
+    // geometry.extrude_polygon(..., holes=)
+    "extrude-holes/1",
 ];
 
 // PyO3 module entry point so Python can `import forge3d._forge3d`

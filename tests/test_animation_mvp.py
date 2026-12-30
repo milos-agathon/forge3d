@@ -1,4 +1,3 @@
-# tests/test_animation_mvp.py
 """
 Tests for Feature C: Camera Animation MVP (Plan 1)
 

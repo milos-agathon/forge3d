@@ -411,7 +411,6 @@ impl Scheduler {
         )?;
         self.report.misses.push(request.label.to_string());
         self.report.bytes_written += blob.len() as u64;
-        let _elapsed = started.elapsed();
         Ok((key, blob))
     }
 

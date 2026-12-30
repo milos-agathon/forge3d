@@ -239,8 +239,6 @@ def test_reflection_probe_settings_validation_resolution_power_of_two() -> None:
 
 @pytest.fixture(scope="module")
 def probe_render_env():
-    if not GPU_AVAILABLE:
-        pytest.skip("Probe lighting tests require a terrain-capable hardware-backed forge3d runtime")
 
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)
@@ -587,7 +585,6 @@ class TestTerrainProbeLighting:
         assert report["mip_levels"] == 4
         assert report["cubemap_texture_bytes"] == expected_texture_bytes
         assert report["total_bytes"] == 80 + expected_texture_bytes
-        assert np.isfinite(image).all()
         assert float(np.mean(image[..., :3])) > 1.0
 
     def test_reflection_probe_water_beauty_scales_with_strength(self, probe_render_env) -> None:

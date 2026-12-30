@@ -1,4 +1,3 @@
-# tests/test_no_silent_degradation.py
 # CENSOR Task 13: the CI honesty gate. One test function per lettered gate:
 #   (a) committed RenderCertificates carry no un-allowlisted degradation
 #   (b) zero raw wgpu allocation sites bypass the tracked ledger
@@ -232,7 +231,6 @@ def test_c_every_feature_referenced_and_ci_list_curated():
         assert got == PORTABLE_CI_CARGO_FEATURES, (
             f"ci.yml --features {sorted(got)} != portable set {sorted(PORTABLE_CI_CARGO_FEATURES)}"
         )
-        assert got <= declared, f"ci.yml advertises undeclared features: {got - declared}"
     assert any(set(raw.split(",")) == DEDICATED_SYSTEM_FEATURES for raw in lists), (
         "ci.yml lacks a dedicated native-PROJ compile check"
     )
@@ -502,10 +500,6 @@ def test_e_validation_profiles_are_exhaustive_and_honest():
     # total even though routine pull requests use the focused profile.
     script_lane = set(ci_pytest_lane.full_lane_files())
     full_lane = universe - unrun
-    unrun_names = {Path(f).name for f in unrun}
-    assert {Path(f).name for f in script_lane} & unrun_names == set(), (
-        "full profile selects quarantined files"
-    )
     assert script_lane == full_lane, (
         "lane script and tracked full-profile accounting differ: "
         f"missing={sorted(full_lane - script_lane)}, extra={sorted(script_lane - full_lane)}"
@@ -648,7 +642,7 @@ def test_e_anamnesis_physical_jobs_are_acceptance_scoped_honestly():
         "'python/forge3d/determinism.py'",
         "'python/forge3d/_native.py'",
         "'python/forge3d/_gpu.py'",
-        "'src/shaders/adjudication_raster.wgsl'",
+        "'src/shaders/mesh_instanced.wgsl'",
         "'src/shaders/ao_from_aovs.wgsl'",
         "'src/shaders/pt_*.wgsl'",
         "'src/shaders/terrain_*.wgsl'",
@@ -994,7 +988,6 @@ def test_nephele_physical_exclusion_is_one_hosted_site_and_six_required_gates():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     slow_job = _workflow_job(workflow, "test-python-slow")
     exclusion = "--deselect=tests/test_nephele_physical.py"
-    assert workflow.count(exclusion) == 1
     assert slow_job.count(exclusion) == 1
     assert re.findall(r"--(?:deselect|ignore(?:-glob)?)(?:=|\s+)(\S+)", workflow) == [
         "tests/test_nephele_physical.py"

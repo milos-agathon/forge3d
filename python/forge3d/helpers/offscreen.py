@@ -1,5 +1,3 @@
-# python/forge3d/helpers/offscreen.py
-# Workstream I2: Offscreen + Jupyter helpers (offscreen half)
 # - Headless render wrappers returning numpy RGBA
 # - Deterministic PNG writer for stable hashing
 # RELEVANT FILES: python/forge3d/path_tracing.py, python/forge3d/__init__.py

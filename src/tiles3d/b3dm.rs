@@ -92,7 +92,6 @@ fn parse_gltf_geometry(
     if is_glb {
         parse_glb_geometry(data)
     } else {
-        // Embedded JSON glTF - try to parse as JSON
         Err(Tiles3dError::Unsupported(
             "Embedded JSON glTF not yet supported, use GLB".into(),
         ))

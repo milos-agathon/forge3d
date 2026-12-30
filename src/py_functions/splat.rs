@@ -1,4 +1,3 @@
-// src/py_functions/splat.rs
 // SPLAT-FUSED Python seam: Gaussian splat loading and the fused
 // splat + LiDAR + terrain ReSTIR render (HybridPathTracer::render_fused),
 // plus the hard-proxy path-traced reference the acceptance tests score

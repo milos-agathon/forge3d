@@ -19,7 +19,6 @@ pub(super) fn render_brdf_tile_impl<'py>(
     mode: Option<&str>,
     certificate: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyArray3<u8>>> {
-    request.roughness = request.roughness.clamp(0.0, 1.0);
     request.sphere_sectors = request.sphere_sectors.clamp(8, 1024);
     request.sphere_stacks = request.sphere_stacks.clamp(4, 512);
 
@@ -82,7 +81,6 @@ pub(super) fn render_brdf_tile_impl<'py>(
 
     apply_if!(request.wi3_debug_mode != 0 && request.wi3_debug_roughness <= 0.0 =>
         request.wi3_debug_roughness = request.roughness);
-    request.wi3_debug_roughness = request.wi3_debug_roughness.clamp(0.0, 1.0);
 
     let certificate_capture = crate::core::certificate::begin_render_capture("render_brdf_tile");
     let ctx = crate::core::gpu::try_ctx_generation()?;
@@ -92,13 +90,6 @@ pub(super) fn render_brdf_tile_impl<'py>(
     })?;
 
     let (width, height) = (request.width, request.height);
-    let expected_size = (height * width * 4) as usize;
-    reject_if!(buffer.len() != expected_size =>
-        PyRuntimeError::new_err(format!(
-            "Buffer size mismatch: got {} bytes, expected {}",
-            buffer.len(),
-            expected_size
-        )));
 
     let array = ndarray::Array3::from_shape_vec((height as usize, width as usize, 4), buffer)
         .map_err(crate::core::error::runtime_context("Failed to reshape buffer to array"))?;

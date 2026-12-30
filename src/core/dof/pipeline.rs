@@ -9,15 +9,11 @@ use wgpu::{
 pub fn create_bind_group_layout(device: &Device) -> BindGroupLayout {
     use crate::core::gpu_types::layout;
     device.bind_group_layout("dof_bind_group_layout", &[
-        // Uniforms
         layout::compute::uniform(0),
         // Color texture
         layout::filterable_texture_2d(1, wgpu::ShaderStages::COMPUTE),
-        // Depth texture
         layout::depth_texture(2, wgpu::ShaderStages::COMPUTE, wgpu::TextureViewDimension::D2),
-        // Sampler
         layout::filtering_sampler(3, wgpu::ShaderStages::COMPUTE),
-        // Output storage texture
         layout::compute::write_only_texture_2d(4, TextureFormat::Rgba16Float),
     ])
 }

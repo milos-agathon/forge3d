@@ -1,4 +1,3 @@
-// src/shaders/pt_shade.wgsl
 // Placeholder WGSL for path tracing shading stage.
 // Exists to reserve file location and naming for future compute pipeline wiring.
 // RELEVANT FILES:src/shaders/pbr_textured.wgsl,src/shaders/pt_kernel.wgsl
@@ -533,7 +532,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let a = max(0.02, roughness * roughness);
         let ax = max(0.002, scene_spheres[mat_idx].ax);
         let ay = max(0.002, scene_spheres[mat_idx].ay);
-        let F0 = mix(vec3<f32>(0.04), albedo, saturate(metallic));
 
         // --- ReSTIR-driven primary direct lighting (resolved reservoir) ---
         var restir_light_type = 0u;
@@ -717,15 +715,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (is_hair) {
             // Simple Kajiya–Kay: two-lobe specular aligned with strand tangent
             let T = normalize(h.tangent);
-            let B = normalize(cross(n, T));
-            // Build an oriented frame (T, B, N)
-            let Vt = dot(wo, T);
             // Sample direction using cosine hemisphere around N for continuation
             let u1 = xorshift32(&rng_state);
             let u2 = xorshift32(&rng_state);
             let local_dir = sample_cosine_hemisphere(u1, u2);
             wi = normalize(basis * local_dir);
-            let Lt = dot(wi, T);
             // Two specular lobes around tangent direction
             let f1 = pow(max(0.0, dot(normalize(reflect(-wo, T)), wi)), HAIR_M1);
             let f2 = pow(max(0.0, dot(normalize(reflect(-wo, T)), wi)), HAIR_M2);
@@ -755,21 +749,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             wi = normalize(reflect(-wo, h_world));
             let n_dot_l = max(dot(n, wi), 0.0);
-            let n_dot_h = max(dot(n, h_world), 0.0);
-            let v_dot_h = max(dot(wo, h_world), 0.0);
             if (n_dot_l > 0.0 && n_dot_v > 0.0) {
-                let D = select(
-                    ggx_D(n_dot_h, a),
-                    ggx_D_aniso(h_world, t, bb, nn, ax, ay),
-                    abs(ax - ay) >= 1e-4
-                );
-                let G = select(
-                    smith_G(n_dot_l, n_dot_v, a),
-                    smith_G_aniso(wi, wo, t, bb, nn, ax, ay),
-                    abs(ax - ay) >= 1e-4
-                );
-                let F = fresnel_schlick(v_dot_h, F0);
-                let spec = (D * G) / max(4.0 * n_dot_l * n_dot_v, 1e-6) * F;
                 let brdf = bsdf_eval_pdf(wo, wi, n, albedo, metallic, roughness, ax, ay);
                 pdf = brdf.pdf;
                 new_throughput = h.throughput * sampled_brdf_weight(brdf, n_dot_l);
@@ -855,9 +835,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if qidx < scatter_queue_header.capacity {
                 scatter_queue[qidx] = s;
             }
-        } else {
-            // Path terminated at surface: no direct accumulation here for MVP.
-            // Background accumulation is handled by miss processing in pt_scatter.
         }
 
         // Debug AOV preview: overwrite RGB with debug AOV if enabled

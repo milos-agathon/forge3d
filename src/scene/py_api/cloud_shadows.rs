@@ -27,7 +27,6 @@ impl Scene {
 
 scene_effect_methods! {
     cloud_shadow_renderer;
-    // B7: Cloud Shadow API
     #[pyo3(text_signature = "($self, quality='medium')")]
     pub fn enable_cloud_shadows(&mut self, quality: Option<&str>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
@@ -146,7 +145,6 @@ scene_effect_methods! {
                     "static" => "calm",
                     "gentle" => "calm",
                     "moderate" => "windy",
-                    "stormy" => "stormy",
                     other => other,
                 };
                 let params = crate::core::cloud_shadows::utils::create_animation_preset(mapped);

@@ -141,9 +141,6 @@ def ao_reference_metrics():
     # sensitivity is at most two times the 3-vector normal storage envelope.
     precision=2*np.sqrt(3)*np.finfo(np.float16).eps
     agreement=float(np.mean(np.abs(data["gtao_raw"][contact]-reference_contact[contact])<=precision))
-    # Independent reference selects fully clear opaque receivers in this mixed canyon /
-    # building scene. Every reference RGB channel must be white within its
-    # float32 storage precision, rather than selecting pixels with native AO.
     # Strictly clear terrain facets, independently selected by the PT white
     # furnace. Terrain albedo is exactly one; no native AO value selects ROI.
     nonoccluded=terrain&ref_hit&np.all(reference_albedo==1.0,axis=-1)&np.all(

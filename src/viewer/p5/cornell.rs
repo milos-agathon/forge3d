@@ -1,6 +1,4 @@
-// src/viewer/viewer_p5_cornell.rs
 // P5.1 Cornell box SSAO capture methods
-// RELEVANT FILES: src/viewer/mod.rs, src/viewer/viewer_p5.rs
 
 use crate::core::gpu_types::labeled_encoder;
 use anyhow::Context;

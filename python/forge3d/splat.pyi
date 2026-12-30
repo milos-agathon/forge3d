@@ -1,4 +1,3 @@
-# python/forge3d/splat.pyi
 # SPLAT-FUSED: typed surface for Gaussian splats and the fused
 # splat + LiDAR + terrain ReSTIR render.
 # RELEVANT FILES: python/forge3d/splat.py, src/py_functions/splat.rs
@@ -7,7 +6,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union, overload
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, TypedDict, Union, overload
+from typing_extensions import Unpack
 
 import numpy as np
 
@@ -154,105 +154,71 @@ PointCloudInput = Union[
 TerrainInput = Union[np.ndarray, FusedTerrain, Mapping[str, Any], None]
 CameraInput = Union[FusedCamera, Mapping[str, Any]]
 
+class _FusedOptions(TypedDict, total=False):
+    splats: SplatsInput
+    pointcloud: PointCloudInput
+    point_positions: Optional[np.ndarray]
+    point_colors: Optional[np.ndarray]
+    terrain: TerrainInput
+    samples: int
+    samples_per_frame: Optional[int]
+    width: int
+    height: int
+    sky_turbidity: float
+    sky_ground_albedo: float
+    sky_intensity: float
+    env_map: Optional[PathLike]
+    env_rotation_deg: float
+    kappa: float
+    lidar_radius: float
+    lidar_opacity: float
+    ibl_occlusion_distance: float
+    sun_angular_radius_deg: float
+    splat_self_bias_sigmas: float
+    lidar_self_bias_radii: float
+    terrain_smooth_normals: bool
+    lidar_surfels: bool
+    splat_color: Literal["legacy", "albedo", "captured"]
+    splat_captured_strength: float
+    tile: Optional[Tuple[int, int]]
+    brdf: str
+    roughness: float
+    metallic: float
+    fog_density: float
+    fog_height_falloff: float
+    page_capacity: int
+    splat_page_size: Optional[int]
+    splat_slots: int
+    point_slots: int
+    policy: Literal["exact", "progressive"]
+    certificate: Union[bool, PathLike]
+    cache: Optional[str]
+
 @overload
 def render_fused(
     *,
-    splats: SplatsInput = ...,
-    pointcloud: PointCloudInput = ...,
-    point_positions: Optional[np.ndarray] = ...,
-    point_colors: Optional[np.ndarray] = ...,
-    terrain: TerrainInput = ...,
     camera: CameraInput,
-    samples: int = ...,
-    samples_per_frame: Optional[int] = ...,
-    width: int = ...,
-    height: int = ...,
     seed: int = ...,
     exposure: float = ...,
     sun_azimuth_deg: float = ...,
     sun_elevation_deg: float = ...,
     sun_intensity: float = ...,
     sun_color: Tuple[float, float, float] = ...,
-    sky_turbidity: float = ...,
-    sky_ground_albedo: float = ...,
-    sky_intensity: float = ...,
-    env_map: Optional[PathLike] = ...,
-    env_rotation_deg: float = ...,
-    kappa: float = ...,
-    lidar_radius: float = ...,
-    lidar_opacity: float = ...,
-    ibl_occlusion_distance: float = ...,
-    sun_angular_radius_deg: float = ...,
-    splat_self_bias_sigmas: float = ...,
-    lidar_self_bias_radii: float = ...,
-    terrain_smooth_normals: bool = ...,
-    lidar_surfels: bool = ...,
-    splat_color: Literal["legacy", "albedo", "captured"] = ...,
-    splat_captured_strength: float = ...,
-    tile: Optional[Tuple[int, int]] = ...,
-    brdf: str = ...,
-    roughness: float = ...,
-    metallic: float = ...,
-    fog_density: float = ...,
-    fog_height_falloff: float = ...,
-    page_capacity: int = ...,
-    splat_page_size: Optional[int] = ...,
-    splat_slots: int = ...,
-    point_slots: int = ...,
-    policy: Literal["exact", "progressive"] = ...,
     return_aovs: Literal[False] = ...,
-    certificate: Union[bool, PathLike] = ...,
-    cache: Optional[str] = ...,
+    **options: Unpack[_FusedOptions],
 ) -> np.ndarray: ...
 @overload
 def render_fused(
     *,
-    splats: SplatsInput = ...,
-    pointcloud: PointCloudInput = ...,
-    point_positions: Optional[np.ndarray] = ...,
-    point_colors: Optional[np.ndarray] = ...,
-    terrain: TerrainInput = ...,
     camera: CameraInput,
-    samples: int = ...,
-    samples_per_frame: Optional[int] = ...,
-    width: int = ...,
-    height: int = ...,
     seed: int = ...,
     exposure: float = ...,
     sun_azimuth_deg: float = ...,
     sun_elevation_deg: float = ...,
     sun_intensity: float = ...,
     sun_color: Tuple[float, float, float] = ...,
-    sky_turbidity: float = ...,
-    sky_ground_albedo: float = ...,
-    sky_intensity: float = ...,
-    env_map: Optional[PathLike] = ...,
-    env_rotation_deg: float = ...,
-    kappa: float = ...,
-    lidar_radius: float = ...,
-    lidar_opacity: float = ...,
-    ibl_occlusion_distance: float = ...,
-    sun_angular_radius_deg: float = ...,
-    splat_self_bias_sigmas: float = ...,
-    lidar_self_bias_radii: float = ...,
-    terrain_smooth_normals: bool = ...,
-    lidar_surfels: bool = ...,
-    splat_color: Literal["legacy", "albedo", "captured"] = ...,
-    splat_captured_strength: float = ...,
-    tile: Optional[Tuple[int, int]] = ...,
-    brdf: str = ...,
-    roughness: float = ...,
-    metallic: float = ...,
-    fog_density: float = ...,
-    fog_height_falloff: float = ...,
-    page_capacity: int = ...,
-    splat_page_size: Optional[int] = ...,
-    splat_slots: int = ...,
-    point_slots: int = ...,
-    policy: Literal["exact", "progressive"] = ...,
     return_aovs: Literal[True],
-    certificate: Union[bool, PathLike] = ...,
-    cache: Optional[str] = ...,
+    **options: Unpack[_FusedOptions],
 ) -> FusedRenderResult: ...
 @dataclass(frozen=True)
 class FusedView:
@@ -266,46 +232,9 @@ class FusedView:
 
 def render_fused_sequence(
     *,
-    splats: SplatsInput = ...,
-    pointcloud: PointCloudInput = ...,
-    point_positions: Optional[np.ndarray] = ...,
-    point_colors: Optional[np.ndarray] = ...,
-    terrain: TerrainInput = ...,
     views: Sequence[FusedView],
-    samples: int = ...,
-    samples_per_frame: Optional[int] = ...,
-    width: int = ...,
-    height: int = ...,
-    sky_turbidity: float = ...,
-    sky_ground_albedo: float = ...,
-    sky_intensity: float = ...,
-    env_map: Optional[PathLike] = ...,
-    env_rotation_deg: float = ...,
-    kappa: float = ...,
-    lidar_radius: float = ...,
-    lidar_opacity: float = ...,
-    ibl_occlusion_distance: float = ...,
-    sun_angular_radius_deg: float = ...,
-    splat_self_bias_sigmas: float = ...,
-    lidar_self_bias_radii: float = ...,
-    terrain_smooth_normals: bool = ...,
-    lidar_surfels: bool = ...,
-    splat_color: Literal["legacy", "albedo", "captured"] = ...,
-    splat_captured_strength: float = ...,
-    tile: Optional[Tuple[int, int]] = ...,
-    brdf: str = ...,
-    roughness: float = ...,
-    metallic: float = ...,
-    fog_density: float = ...,
-    fog_height_falloff: float = ...,
-    page_capacity: int = ...,
-    splat_page_size: Optional[int] = ...,
-    splat_slots: int = ...,
-    point_slots: int = ...,
-    policy: Literal["exact", "progressive"] = ...,
     return_aovs: bool = ...,
-    certificate: Union[bool, PathLike] = ...,
-    cache: Optional[str] = ...,
+    **options: Unpack[_FusedOptions],
 ) -> List[Union[np.ndarray, FusedRenderResult]]: ...
 def render_fused_reference(
     *,

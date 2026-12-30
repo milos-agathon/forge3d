@@ -9,15 +9,6 @@
     "semantic": 50,
     "viewer_scene": 20
   },
-  "schema": {
-    "expect_classes": [
-      "ok",
-      "error",
-      "panic",
-      "hang"
-    ],
-    "watchdog_seconds_default": 10
-  },
   "semantic_value_cases": 50,
   "total_cases": 500
 }

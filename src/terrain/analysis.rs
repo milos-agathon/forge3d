@@ -148,8 +148,7 @@ fn compute_slope_aspect_at_point(
         let raw_aspect = (-dz_dy).atan2(-dz_dx);
         let aspect_geographic = raw_aspect + PI / 2.0; // Rotate so 0 = North
         select_value! {
-            aspect_geographic < 0.0 => aspect_geographic + 2.0 * PI,
-            aspect_geographic >= 2.0 * PI => aspect_geographic - 2.0 * PI;
+            aspect_geographic < 0.0 => aspect_geographic + 2.0 * PI;
             otherwise aspect_geographic,
         }
     };

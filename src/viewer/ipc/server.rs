@@ -1,4 +1,3 @@
-// src/viewer/ipc_split/server.rs
 // TCP server for IPC viewer control
 
 use std::{io::{BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, sync::mpsc, thread};
@@ -94,7 +93,6 @@ where
 
             match listener.accept() {
                 Ok((stream, _addr)) => {
-                    // Handle connection in a new thread
                     let cmd_sender_clone = std::sync::Arc::clone(&cmd_sender);
                     let stats_getter_clone = std::sync::Arc::clone(&stats_getter);
                     handle_ipc_connection(

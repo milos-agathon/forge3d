@@ -13,7 +13,6 @@ pub(super) fn require_light<T>(light: Option<T>, light_id: u32) -> PyResult<T> {
 
 scene_effect_methods! {
     point_spot_lights_renderer;
-    // B13: Point & Spot Lights (Realtime) API
     #[pyo3(text_signature = "($self, max_lights=32)")]
     pub fn enable_point_spot_lights(&mut self, max_lights: Option<usize>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();

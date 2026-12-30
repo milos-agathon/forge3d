@@ -254,12 +254,16 @@ fn incircle_full(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Vec<f64>
     let cdx = difference_expansion(c[0], d[0]);
     let cdy = difference_expansion(c[1], d[1]);
 
-    let abdet = cross_expansion(&adx, &ady, &bdx, &bdy);
-    let bcdet = cross_expansion(&bdx, &bdy, &cdx, &cdy);
-    let cadet = cross_expansion(&cdx, &cdy, &adx, &ady);
-    let adet = expansion_product(&lift_expansion(&adx, &ady), &bcdet);
-    let bdet = expansion_product(&lift_expansion(&bdx, &bdy), &cadet);
-    let cdet = expansion_product(&lift_expansion(&cdx, &cdy), &abdet);
+    incircle_expansion([&adx, &ady, &bdx, &bdy, &cdx, &cdy])
+}
+
+fn incircle_expansion([adx, ady, bdx, bdy, cdx, cdy]: [&[f64]; 6]) -> Vec<f64> {
+    let abdet = cross_expansion(adx, ady, bdx, bdy);
+    let bcdet = cross_expansion(bdx, bdy, cdx, cdy);
+    let cadet = cross_expansion(cdx, cdy, adx, ady);
+    let adet = expansion_product(&lift_expansion(adx, ady), &bcdet);
+    let bdet = expansion_product(&lift_expansion(bdx, bdy), &cadet);
+    let cdet = expansion_product(&lift_expansion(cdx, cdy), &abdet);
     expansion_sum(&expansion_sum(&adet, &bdet), &cdet)
 }
 
@@ -294,15 +298,6 @@ pub fn incircle_with_stage(
         + (adxbdy.abs() + bdxady.abs()) * clift;
     return_if!(det.abs() > INCIRCLE_ERRBOUND_A * permanent => (det, PredicateStage::Filter));
 
-    let head_exact = {
-        let abdet = cross_expansion(&[adx], &[ady], &[bdx], &[bdy]);
-        let bcdet = cross_expansion(&[bdx], &[bdy], &[cdx], &[cdy]);
-        let cadet = cross_expansion(&[cdx], &[cdy], &[adx], &[ady]);
-        let adet = expansion_product(&lift_expansion(&[adx], &[ady]), &bcdet);
-        let bdet = expansion_product(&lift_expansion(&[bdx], &[bdy]), &cadet);
-        let cdet = expansion_product(&lift_expansion(&[cdx], &[cdy]), &abdet);
-        expansion_sum(&expansion_sum(&adet, &bdet), &cdet)
-    };
     let all_tails_zero = [
         two_diff(a[0], d[0]).1,
         two_diff(a[1], d[1]).1,
@@ -313,9 +308,10 @@ pub fn incircle_with_stage(
     ]
     .iter()
     .all(|tail| *tail == 0.0);
-    return_if!(
-        all_tails_zero => (expansion_value_with_exact_sign(&head_exact), PredicateStage::Adaptive,)
-    );
+    if all_tails_zero {
+        let head = incircle_expansion([&[adx], &[ady], &[bdx], &[bdy], &[cdx], &[cdy]]);
+        return (expansion_value_with_exact_sign(&head), PredicateStage::Adaptive);
+    }
 
     let exact = incircle_full(a, b, c, d);
     let estimate = expansion_estimate(&exact);

@@ -1,6 +1,4 @@
-// src/sdf/mod.rs
 // Signed Distance Function (SDF) module for procedural geometry and CSG operations
-// This module provides analytic SDF primitives and constructive solid geometry operations
 
 pub mod hybrid;
 pub mod hybrid_types;
@@ -10,7 +8,6 @@ pub mod primitives;
 #[cfg(feature = "extension-module")]
 pub mod py;
 
-// Re-export commonly used types
 pub use primitives::{
     SdfBox, SdfCapsule, SdfCylinder, SdfPlane, SdfPrimitive, SdfPrimitiveType, SdfSphere, SdfTorus,
 };
@@ -345,11 +342,9 @@ mod tests {
 
         let scene = builder.build();
 
-        // Test that we have the expected number of primitives and nodes
         assert_eq!(scene.primitive_count(), 2);
         assert_eq!(scene.node_count(), 3); // 2 leaves + 1 union
 
-        // Test evaluation
         let result = scene.evaluate(Vec3::ZERO);
         // Should be inside the union of two spheres
         assert!(result.distance < 0.0);

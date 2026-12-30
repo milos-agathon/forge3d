@@ -267,7 +267,7 @@ mod shared_depth_tests {
             ),
             (
                 "authoritative GTAO",
-                crate::core::screen_space_effects::GTAO_SHADER_SRC.to_owned(),
+                crate::core::screen_space_effects::ao_shader(crate::core::screen_space_effects::GTAO_ENTRY),
             ),
             (
                 "linear HZB",
@@ -361,22 +361,22 @@ mod specialized_effect_tests {
         for (name, source, camera) in [
             (
                 "SSGI",
-                include_str!("../../../shaders/ssgi/trace.wgsl"),
+                crate::core::screen_space_effects::SSGI_TRACE_SRC,
                 "uCam",
             ),
             (
                 "SSR trace",
-                include_str!("../../../shaders/ssr/trace.wgsl"),
+                crate::core::screen_space_effects::SSR_TRACE_SRC,
                 "camera",
             ),
             (
                 "SSR shade",
-                include_str!("../../../shaders/ssr/shade.wgsl"),
+                crate::core::screen_space_effects::SSR_SHADE_SRC,
                 "camera",
             ),
             (
                 "SSR fallback",
-                include_str!("../../../shaders/ssr/fallback_env.wgsl"),
+                crate::core::screen_space_effects::SSR_FALLBACK_ENV_SRC,
                 "camera",
             ),
         ] {

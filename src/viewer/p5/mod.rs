@@ -1,6 +1,4 @@
-// src/viewer/p5/mod.rs
 // P5 (Phase 5) screen-space effects module
-// Split from viewer_p5*.rs files as part of the viewer refactoring
 
 pub mod ao;
 pub mod cornell;

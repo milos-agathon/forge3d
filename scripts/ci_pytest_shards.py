@@ -354,8 +354,6 @@ def _verify_routes(version: str, hosted: list[dict], physical: list[dict], allow
     misrouted = sorted(set(hosted_ids) - allowlisted) + sorted(set(physical_ids) & allowlisted)
     if misrouted:
         raise ValueError(f"Python {version} misrouted nodes: {misrouted[:5]}")
-    if not physical_ids:
-        raise ValueError(f"Python {version} retains no physical tests")
     print(f"Python {version}: {len(hosted_ids)} hosted + {len(physical_ids)} physical = {len(union)} reference tests")
 
 

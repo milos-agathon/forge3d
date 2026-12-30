@@ -69,14 +69,11 @@ fn get_shaft_intensity() -> f32 { return u.shaft_params.x; }
 fn get_light_shafts_enabled() -> bool { return u.shaft_params.y > 0.5; }
 fn get_steps() -> u32 { return u32(u.shaft_params.z); }
 fn get_mode() -> u32 { return u32(u.shaft_params.w); }
-fn get_near() -> f32 { return u.near_far.x; }
-fn get_far() -> f32 { return u.near_far.y; }
 fn get_density_volume_count() -> u32 { return u32(u.density_volume_count.x); }
 fn has_density_volumes() -> bool { return u.density_volume_count.y > 0.5; }
 
 // Helper to get terrain height at world pos (xz)
 fn get_terrain_height(world_pos: vec3<f32>) -> vec2<f32> {
-    let terrain_width = u.terrain_params.x;
     let min_h = u.terrain_params.y;
     let z_scale = u.terrain_params.z;
     
@@ -133,7 +130,6 @@ fn fog_density_at(world_pos: vec3<f32>) -> f32 {
         base_density = density;
     } else {
         // Height-based exponential falloff
-        // Use height relative to terrain center (0.5 * terrain height range)
         // This makes fog denser in valleys and thinner at peaks
         let z_scale = u.terrain_params.z;
         let h_range = u.terrain_params.w;
@@ -148,13 +144,6 @@ fn fog_density_at(world_pos: vec3<f32>) -> f32 {
     }
 
     return base_density + sample_density_volumes(world_pos);
-}
-
-// Henyey-Greenstein phase function for anisotropic scattering
-fn phase_hg(cos_theta: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    let denom = 1.0 + g2 - 2.0 * g * cos_theta;
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
 }
 
 // Light shaft shadow estimation using sun ray march through volume
@@ -236,9 +225,6 @@ fn raymarch_fog_with_depth(
     
     // Use terrain dimensions for proper scale reference
     let terrain_width = u.terrain_params.x;
-    let h_range = u.terrain_params.w;
-    let z_scale = u.terrain_params.z;
-    let terrain_max_height = h_range * z_scale;
     
     // Reference scale: typical viewing distance as fraction of terrain
     let reference_dist = terrain_width * 0.5;
@@ -313,9 +299,6 @@ fn raymarch_fog_with_depth(
         // Light that bounces once in the fog - creates softer fill
         let secondary_scatter = shadow * 0.15 * sun_intensity * (1.0 + radial_halo * 0.5);
         
-        // 3. Ambient sky contribution (always present, gives depth to shadows)
-        let ambient_contrib = 0.08;
-        
         // Accumulate shaft brightness with depth falloff
         // Beams become less intense further from camera (atmospheric perspective)
         let depth_factor = 1.0 - smoothstep(0.0, 1.0, t / max(scene_dist, 1.0)) * 0.3;
@@ -382,8 +365,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     
     // Sample depth buffer to get scene distance
     let ndc_depth = textureSample(depth_tex, depth_sampler, uv);
-    let near = get_near();
-    let far = get_far();
     
     // Detect sky pixels (at or very close to far plane in Standard Z)
     // In Standard Z (used by wgpu default): ndc_depth near 1.0 means far plane (sky)
@@ -438,11 +419,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     
     // ===== 10/10 QUALITY FOG ENHANCEMENTS =====
     
-    // Camera and world space calculations for advanced effects
-    let camera_height = camera_pos.y;
-    let world_height = world_pos.y;
     let height_norm = clamp(world_pos.y / max(terrain_max_height, 1.0), -0.5, 2.5);
-    let camera_height_norm = clamp(camera_pos.y / max(terrain_max_height, 1.0), 0.0, 2.0);
     
     // Ray direction vertical component for horizon detection
     let ray_vertical = ray_dir.y;

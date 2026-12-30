@@ -1,4 +1,3 @@
-// src/geo/projections/merc.rs
 // Mercator Variant A (EPSG method 9804) and spherical Web Mercator
 // ("Popular Visualisation Pseudo Mercator", EPSG method 1024).
 // RELEVANT FILES: src/geo/projections/mod.rs, src/gis/crs.rs

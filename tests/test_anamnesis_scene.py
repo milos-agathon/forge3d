@@ -1044,7 +1044,6 @@ def test_snapshot_preserves_newargs_hooks(monkeypatch, hook):
 def test_mapscene_cache_owns_content_and_matches_independent_render(tmp_path, source):
     """Exercise the public method, not a parallel key implementation."""
     import hashlib
-    from pathlib import Path
     from PIL import Image
     import forge3d.map_scene as ms
     from test_chronos_flythrough import _synthetic_scene

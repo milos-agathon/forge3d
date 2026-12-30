@@ -1,4 +1,3 @@
-// src/path_tracing/hybrid_compute/sdf_scene.rs
 // PROMETHEUS GPU SDF: validates a native SdfScene and compiles it into the
 // hybrid kernel's constant declarations. The CSG tree becomes straight-line
 // WGSL evaluated by the existing sdf_primitives/sdf_operations helpers — no

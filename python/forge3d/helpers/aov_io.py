@@ -1,4 +1,3 @@
-# python/forge3d/helpers/aov_io.py
 # Utilities to load RGBA32F AOV dumps produced by examples (e.g., wavefront_instances)
 # Format: raw bytes of float32, layout [H*W, 4] flattened, as written by std::fs::write
 

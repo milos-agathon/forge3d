@@ -308,7 +308,6 @@ pub fn simplify_geometry(
         GisError::invalid_argument("simplify tolerance must be finite and non-negative"));
     let input = normalize_input(source, false)?;
     validate_input_or_error(&input)?;
-    require_topology_backend("simplify_geometry")?;
     let geometry = input.first_geometry()?;
     let geographic = resolve_geographic(&input, crs.as_ref())?;
     let (geometries, _) = dateline_normalized(core::slice::from_ref(geometry), geographic);

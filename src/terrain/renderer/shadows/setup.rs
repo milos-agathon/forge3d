@@ -80,8 +80,8 @@ impl TerrainScene {
         Ok(())
     }
 
-    pub(in crate::terrain::renderer) fn ensure_shadow_atlas(
-        &mut self,
+    pub(in crate::terrain::renderer) fn shadow_technique_for_frame(
+        &self,
         settings: &crate::terrain::render_params::ShadowSettingsNative,
     ) -> Result<Option<ShadowTechnique>> {
         // Match the ORBIS flag in the overlay uniform. Flat clipmaps still cast.
@@ -99,6 +99,13 @@ impl TerrainScene {
         } else {
             None
         };
+        Ok(technique)
+    }
+    pub(in crate::terrain::renderer) fn ensure_shadow_atlas(
+        &mut self,
+        settings: &crate::terrain::render_params::ShadowSettingsNative,
+    ) -> Result<Option<ShadowTechnique>> {
+        let technique = self.shadow_technique_for_frame(settings)?;
         let replacement = if let Some(filter) = technique {
             let requires_moments = filter.requires_moments();
             if self.csm_renderer.as_ref().is_some_and(|csm| {
@@ -139,51 +146,6 @@ impl TerrainScene {
         self.csm_renderer = replacement;
         Ok(technique)
     }
-
-    pub(in crate::terrain::renderer) fn prepare_shadow_setup(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-        decoded: &crate::terrain::render_params::DecodedTerrainSettings,
-        heightmap_view: &wgpu::TextureView,
-        height_curve_view: &wgpu::TextureView,
-        heightmap_width: u32,
-        heightmap_height: u32,
-    ) -> Result<ShadowSetup> {
-        self.prepare_shadow_setup_with_mode(
-            encoder,
-            params,
-            decoded,
-            heightmap_view,
-            height_curve_view,
-            heightmap_width,
-            heightmap_height,
-            false,
-        )
-    }
-
-    pub(in crate::terrain::renderer) fn prepare_interactive_shadow_setup(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-        decoded: &crate::terrain::render_params::DecodedTerrainSettings,
-        heightmap_view: &wgpu::TextureView,
-        height_curve_view: &wgpu::TextureView,
-        heightmap_width: u32,
-        heightmap_height: u32,
-    ) -> Result<ShadowSetup> {
-        self.prepare_shadow_setup_with_mode(
-            encoder,
-            params,
-            decoded,
-            heightmap_view,
-            height_curve_view,
-            heightmap_width,
-            heightmap_height,
-            true,
-        )
-    }
-
     pub(in crate::terrain::renderer) fn prepare_shadow_setup_with_mode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -193,7 +155,7 @@ impl TerrainScene {
         height_curve_view: &wgpu::TextureView,
         heightmap_width: u32,
         heightmap_height: u32,
-        shared_frame: bool,
+        frame: ShadowFrame,
     ) -> Result<ShadowSetup> {
         let phi_rad = params.cam_phi_deg.to_radians();
         let theta_rad = params.cam_theta_deg.to_radians();
@@ -230,10 +192,9 @@ impl TerrainScene {
 
         let shadow_settings = &decoded.shadow;
         let mut setup = ShadowSetup {
-            eye: if shared_frame {
-                super::super::interactive::camera_matrices(params).0
-            } else {
-                eye
+            eye: match frame {
+                ShadowFrame::Shared => super::super::interactive::camera_matrices(params).0,
+                ShadowFrame::Independent => eye,
             },
             view_matrix,
             proj_matrix,
@@ -336,18 +297,8 @@ impl TerrainScene {
             shadow_settings.normal_bias, shadow_settings.softness, cascade_splits
         );
 
-        let height_curve = [
-            match params.height_curve_mode.as_str() {
-                "linear" => 0.0,
-                "pow" => 1.0,
-                "smoothstep" => 2.0,
-                "lut" => 3.0,
-                _ => 0.0,
-            },
-            params.height_curve_strength.clamp(0.0, 1.0),
-            params.height_curve_power.max(0.01),
-            0.0,
-        ];
+        let [mode, strength, power] = Self::height_curve_params(params);
+        let height_curve = [mode, strength, power, 0.0];
 
         setup.shadow_bind_group = Some(self.render_shadow_depth_passes(
             encoder,
@@ -367,8 +318,6 @@ impl TerrainScene {
             height_exag,
             height_min,
             height_max,
-            view_matrix,
-            proj_matrix,
             sun_direction,
             params.clip.0,
             shadow_far,

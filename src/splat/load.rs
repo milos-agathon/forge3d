@@ -1,4 +1,3 @@
-// src/splat/load.rs
 // Reader/writer for the standard 3D Gaussian Splatting `.ply` layout
 // (`x y z`, `scale_0..2`, `rot_0..3`, `opacity`, `f_dc_0..2`, `f_rest_*`).
 // Parsing uses only std byte/IO primitives in the style of the mesh readers

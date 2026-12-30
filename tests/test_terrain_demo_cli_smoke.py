@@ -1,5 +1,3 @@
-# tests/test_terrain_demo_cli_smoke.py
-# End-to-end smoke test for examples/terrain_demo.py CLI config wiring.
 # Loads the module by path, constructs a minimal argparse.Namespace and invokes
 # _build_renderer_config(args) to validate preset merge order and overrides.
 from __future__ import annotations

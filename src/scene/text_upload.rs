@@ -30,7 +30,6 @@ pub(super) fn upload_atlas(
     g.queue.write_image_2d(&tex, &padded, padded_bpr, w, h);
     let view = tex.default_view();
 
-    // Update text overlay renderer state
     if let Some(tr) = renderer {
         tr.set_atlas(tex, view);
         tr.set_distance_range(px_range);
@@ -80,7 +79,6 @@ pub(super) fn glyph_instance(
     Ok(instance)
 }
 
-// Keep the shared glyph declaration in its original position in each Python class.
 macro_rules! native_text_methods {
     ($owner:ident { $($before:item)* }
         @glyph $glyph:ident, |$this:ident| $linear:expr;

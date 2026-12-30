@@ -3,7 +3,7 @@
 //! Writes binary STL from `MeshBuffers`. Computes face normals per triangle.
 //! Optional watertightness check ensures each edge is shared by exactly two triangles.
 
-use std::{collections::HashMap, fs::File, io::{BufWriter, Write}, path::Path};
+use std::{collections::HashMap, io::Write, path::Path};
 
 use crate::{core::error::RenderError, geometry::{mesh_math::{edge_key, face_normal}, MeshBuffers}};
 
@@ -28,9 +28,9 @@ pub fn export_stl_binary<P: AsRef<Path>>(
     mesh: &MeshBuffers,
     validate_watertight: bool,
 ) -> Result<bool, RenderError> {
+    super::validate_export_indices(mesh)?;
     let tri_count = mesh.indices.len() / 3;
-    let file = File::create(path.as_ref())?;
-    let mut w = BufWriter::new(file);
+    let (output, mut w) = super::StagedOutput::open(path.as_ref())?;
 
     // 80-byte header
     let mut header = [0u8; 80];
@@ -51,13 +51,13 @@ pub fn export_stl_binary<P: AsRef<Path>>(
         // Attribute byte count (u16)
         w.write_all(&0u16.to_le_bytes()).map_err(RenderError::io)?;
     }
-
+    w.flush()?;
+    drop(w);
+    output.publish()?;
     let watertight = select_value!(validate_watertight =>
         watertight_edge_check(&mesh.indices); otherwise false);
     Ok(watertight)
 }
-
-// ---------------- PyO3 bridge -----------------
 
 #[cfg(feature = "extension-module")]
 use {crate::geometry::mesh_from_python, pyo3::prelude::*, pyo3::types::PyDict};

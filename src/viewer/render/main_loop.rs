@@ -1,6 +1,4 @@
-// src/viewer/render/main_loop.rs
 // Main render loop for the interactive viewer
-// Extracted from mod.rs as part of the viewer refactoring
 
 mod finalize;
 pub(crate) mod frame_anchor;

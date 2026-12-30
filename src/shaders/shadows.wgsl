@@ -96,23 +96,39 @@ fn select_cascade(view_depth: f32) -> u32 {
     return cascade_idx;
 }
 
-// Basic shadow sampling (single sample) - Hard shadows
-fn sample_shadow_basic(light_space_pos: vec4<f32>, cascade_idx: u32) -> f32 {
-    // Perspective divide and convert to texture coordinates
+fn project_shadow(light_space_pos: vec4<f32>) -> vec3<f32> {
     let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
     // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
     // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
+    return vec3<f32>(
         det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
         proj_coords.z,
     );
+}
 
-    // Check if position is within shadow map bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
+fn outside_shadow_map(shadow_coords: vec3<f32>) -> bool {
+    return shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
         shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0; // Outside shadow map bounds - not in shadow
-    }
+        shadow_coords.z < 0.0 || shadow_coords.z > 1.0;
+}
+
+fn shadow_slope_bias(cascade_idx: u32, world_normal: vec3<f32>) -> f32 {
+    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
+    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001); // Avoid division by zero
+
+    // Clamp slope scale to prevent excessive bias at grazing angles
+    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
+
+    // Use per-cascade texel size for better bias scaling
+    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
+    let max_bias = cascade_texel_size * 3.0; // Clamp total bias to 3 texels
+    return min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+}
+
+// Basic shadow sampling (single sample) - Hard shadows
+fn sample_shadow_basic(light_space_pos: vec4<f32>, cascade_idx: u32) -> f32 {
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
 
     // Apply depth bias with clamping to prevent excessive peter-panning
     // Use per-cascade texel size for better bias scaling
@@ -128,33 +144,9 @@ fn sample_shadow_basic(light_space_pos: vec4<f32>, cascade_idx: u32) -> f32 {
 
 // PCF (Percentage-Closer Filtering) implementation
 fn sample_shadow_pcf(light_space_pos: vec4<f32>, cascade_idx: u32, world_normal: vec3<f32>) -> f32 {
-    // Perspective divide and convert to texture coordinates
-    let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
-    // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
-    // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
-        det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
-        proj_coords.z,
-    );
-
-    // Check if position is within shadow map bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
-        shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0; // Outside shadow map bounds
-    }
-
-    // Calculate slope-scaled bias with proper clamping
-    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
-    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001); // Avoid division by zero
-
-    // Clamp slope scale to prevent excessive bias at grazing angles
-    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
-
-    // Use per-cascade texel size for better bias scaling
-    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
-    let max_bias = cascade_texel_size * 3.0; // Clamp total bias to 3 texels
-    let bias = min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
+    let bias = shadow_slope_bias(cascade_idx, world_normal);
     let biased_depth = clamp(det_barrier(shadow_coords.z) - bias, 0.0, 1.0);
 
     // PCF kernel size
@@ -189,54 +181,12 @@ fn sample_shadow_pcf(light_space_pos: vec4<f32>, cascade_idx: u32, world_normal:
 
 // Advanced PCF with Poisson disk sampling for better quality
 fn sample_shadow_poisson_pcf(light_space_pos: vec4<f32>, cascade_idx: u32, world_normal: vec3<f32>) -> f32 {
-    // Perspective divide and convert to texture coordinates
-    let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
-    // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
-    // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
-        det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
-        proj_coords.z,
-    );
-
-    // Check bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
-        shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0;
-    }
-
-    // Calculate bias with proper clamping
-    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
-    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001); // Avoid division by zero
-
-    // Clamp slope scale to prevent excessive bias at grazing angles
-    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
-
-    // Use per-cascade texel size for better bias scaling
-    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
-    let max_bias = cascade_texel_size * 3.0; // Clamp total bias to 3 texels
-    let bias = min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
+    let bias = shadow_slope_bias(cascade_idx, world_normal);
     let biased_depth = clamp(det_barrier(shadow_coords.z) - bias, 0.0, 1.0);
 
-    // Poisson disk samples for better distribution
-    var poisson_disk = array<vec2<f32>, 16>(
-        vec2<f32>(-0.94201624, -0.39906216),
-        vec2<f32>(0.94558609, -0.76890725),
-        vec2<f32>(-0.094184101, -0.92938870),
-        vec2<f32>(0.34495938, 0.29387760),
-        vec2<f32>(-0.91588581, 0.45771432),
-        vec2<f32>(-0.81544232, -0.87912464),
-        vec2<f32>(-0.38277543, 0.27676845),
-        vec2<f32>(0.97484398, 0.75648379),
-        vec2<f32>(0.44323325, -0.97511554),
-        vec2<f32>(0.53742981, -0.47373420),
-        vec2<f32>(-0.26496911, -0.41893023),
-        vec2<f32>(0.79197514, 0.19090188),
-        vec2<f32>(-0.24188840, 0.99706507),
-        vec2<f32>(-0.81409955, 0.91437590),
-        vec2<f32>(0.19984126, 0.78641367),
-        vec2<f32>(0.14383161, -0.14100790)
-    );
+    var poisson_disk = SHADOW_POISSON_DISK;
 
     // Sample using Poisson disk
     let texel_size = det_div(1.0, csm_uniforms.shadow_map_size);
@@ -274,21 +224,7 @@ fn pcss_blocker_search(
     if (cascade_idx >= layer_count) {
         return -1.0;
     }
-    // Poisson disk for blocker search (using first 12 samples for performance)
-    var poisson_disk = array<vec2<f32>, 12>(
-        vec2<f32>(-0.94201624, -0.39906216),
-        vec2<f32>(0.94558609, -0.76890725),
-        vec2<f32>(-0.094184101, -0.92938870),
-        vec2<f32>(0.34495938, 0.29387760),
-        vec2<f32>(-0.91588581, 0.45771432),
-        vec2<f32>(-0.81544232, -0.87912464),
-        vec2<f32>(-0.38277543, 0.27676845),
-        vec2<f32>(0.97484398, 0.75648379),
-        vec2<f32>(0.44323325, -0.97511554),
-        vec2<f32>(0.53742981, -0.47373420),
-        vec2<f32>(-0.26496911, -0.41893023),
-        vec2<f32>(0.79197514, 0.19090188)
-    );
+    var poisson_disk = SHADOW_POISSON_DISK;
 
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
@@ -352,30 +288,10 @@ fn sample_shadow_pcss(
     cascade_idx: u32,
     world_normal: vec3<f32>
 ) -> f32 {
-    // Perspective divide and convert to texture coordinates
-    let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
-    // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
-    // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
-        det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
-        proj_coords.z,
-    );
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
 
-    // Check bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
-        shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0;
-    }
-
-    // Calculate bias
-    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
-    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001);
-    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
-
-    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
-    let max_bias = cascade_texel_size * 3.0;
-    let bias = min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+    let bias = shadow_slope_bias(cascade_idx, world_normal);
     let receiver_depth = det_barrier(det_barrier(shadow_coords.z) - bias);
 
     // Extract PCSS parameters
@@ -383,7 +299,7 @@ fn sample_shadow_pcss(
     let base_filter_radius = csm_uniforms.technique_params.y;
     let light_size = csm_uniforms.technique_params.w;
 
-    // PCSS radii are measured in shadow-map texels; cascade_texel_size is world-space.
+    // PCSS radii use shadow-map texels. The cascade texel size is world-space.
     let clamped_blocker_radius = min(blocker_search_radius, 50.0);
 
     // Step 1: Blocker search
@@ -409,25 +325,7 @@ fn sample_shadow_pcss(
         max_filter_radius
     );
 
-    // Use Poisson disk for final filtering
-    var poisson_disk = array<vec2<f32>, 16>(
-        vec2<f32>(-0.94201624, -0.39906216),
-        vec2<f32>(0.94558609, -0.76890725),
-        vec2<f32>(-0.094184101, -0.92938870),
-        vec2<f32>(0.34495938, 0.29387760),
-        vec2<f32>(-0.91588581, 0.45771432),
-        vec2<f32>(-0.81544232, -0.87912464),
-        vec2<f32>(-0.38277543, 0.27676845),
-        vec2<f32>(0.97484398, 0.75648379),
-        vec2<f32>(0.44323325, -0.97511554),
-        vec2<f32>(0.53742981, -0.47373420),
-        vec2<f32>(-0.26496911, -0.41893023),
-        vec2<f32>(0.79197514, 0.19090188),
-        vec2<f32>(-0.24188840, 0.99706507),
-        vec2<f32>(-0.81409955, 0.91437590),
-        vec2<f32>(0.19984126, 0.78641367),
-        vec2<f32>(0.14383161, -0.14100790)
-    );
+    var poisson_disk = SHADOW_POISSON_DISK;
 
     let texel_size = det_div(1.0, csm_uniforms.shadow_map_size);
     let scaled_filter_radius = det_barrier(clamped_filter_radius * texel_size);
@@ -470,30 +368,10 @@ fn sample_shadow_vsm(
     cascade_idx: u32,
     world_normal: vec3<f32>
 ) -> f32 {
-    // Perspective divide and convert to texture coordinates
-    let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
-    // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
-    // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
-        det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
-        proj_coords.z,
-    );
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
 
-    // Check bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
-        shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0;
-    }
-
-    // Calculate bias
-    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
-    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001);
-    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
-
-    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
-    let max_bias = cascade_texel_size * 3.0;
-    let bias = min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+    let bias = shadow_slope_bias(cascade_idx, world_normal);
     let receiver_depth = clamp(det_barrier(shadow_coords.z) - bias, 0.0, 1.0);
 
     // Sample moment map (RG channels contain E[x] and E[x^2])
@@ -527,30 +405,10 @@ fn sample_shadow_evsm(
     cascade_idx: u32,
     world_normal: vec3<f32>
 ) -> f32 {
-    // Perspective divide and convert to texture coordinates
-    let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
-    // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
-    // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
-        det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
-        proj_coords.z,
-    );
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
 
-    // Check bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
-        shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0;
-    }
-
-    // Calculate bias
-    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
-    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001);
-    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
-
-    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
-    let max_bias = cascade_texel_size * 3.0;
-    let bias = min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+    let bias = shadow_slope_bias(cascade_idx, world_normal);
     let receiver_depth = clamp(det_barrier(shadow_coords.z) - bias, 0.0, 1.0);
 
     // Sample moment map (RGBA channels)
@@ -601,30 +459,10 @@ fn sample_shadow_msm(
     cascade_idx: u32,
     world_normal: vec3<f32>
 ) -> f32 {
-    // Perspective divide and convert to texture coordinates
-    let proj_coords = det_div3(light_space_pos.xyz, vec3<f32>(light_space_pos.w));
-    // orthographic_rh NDC -> shadow UV: y flips (NDC up vs texture-down);
-    // z is already in [0,1] and must NOT be remapped (terrain convention).
-    let shadow_coords = vec3<f32>(
-        det_barrier2(proj_coords.xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5),
-        proj_coords.z,
-    );
+    let shadow_coords = project_shadow(light_space_pos);
+    if (outside_shadow_map(shadow_coords)) { return 1.0; }
 
-    // Check bounds
-    if (shadow_coords.x < 0.0 || shadow_coords.x > 1.0 ||
-        shadow_coords.y < 0.0 || shadow_coords.y > 1.0 ||
-        shadow_coords.z < 0.0 || shadow_coords.z > 1.0) {
-        return 1.0;
-    }
-
-    // Calculate bias
-    let light_dir = det_normalize3(csm_uniforms.light_direction.xyz);
-    let n_dot_l = max(det_dot3(world_normal, -light_dir), 0.001);
-    let slope_scale = min(det_div(det_sqrt(max(1.0 - det_barrier(n_dot_l * n_dot_l), 0.0)), n_dot_l), 10.0);
-
-    let cascade_texel_size = csm_uniforms.cascades[cascade_idx].texel_size;
-    let max_bias = cascade_texel_size * 3.0;
-    let bias = min(csm_uniforms.depth_bias + det_barrier(csm_uniforms.slope_bias * slope_scale), max_bias);
+    let bias = shadow_slope_bias(cascade_idx, world_normal);
     let receiver_depth = clamp(det_barrier(shadow_coords.z) - bias, 0.0, 1.0);
 
     // Sample moment map (4 moments in RGBA)
@@ -632,6 +470,25 @@ fn sample_shadow_msm(
 
     let moment_bias = csm_uniforms.technique_params.z;
     return msm_visibility_from_moments(moments, receiver_depth, moment_bias);
+}
+
+fn sample_shadow_cascade(world_pos: vec3<f32>, cascade_idx: u32, world_normal: vec3<f32>) -> f32 {
+    let light_space_pos = world_to_light_space(world_pos, cascade_idx);
+    if (csm_uniforms.technique == 3u) {
+        return sample_shadow_vsm(light_space_pos, cascade_idx, world_normal);
+    } else if (csm_uniforms.technique == 4u) {
+        return sample_shadow_evsm(light_space_pos, cascade_idx, world_normal);
+    } else if (csm_uniforms.technique == 5u) {
+        return sample_shadow_msm(light_space_pos, cascade_idx, world_normal);
+    } else if (csm_uniforms.technique == 2u) {
+        return sample_shadow_pcss(light_space_pos, cascade_idx, world_normal);
+    } else if (csm_uniforms.pcf_kernel_size <= 1u) {
+        return sample_shadow_basic(light_space_pos, cascade_idx);
+    } else if (csm_uniforms.pcf_kernel_size <= 5u) {
+        return sample_shadow_pcf(light_space_pos, cascade_idx, world_normal);
+    } else {
+        return sample_shadow_poisson_pcf(light_space_pos, cascade_idx, world_normal);
+    }
 }
 
 // Main shadow calculation function with optional cascade blending
@@ -644,35 +501,7 @@ fn calculate_shadow(world_pos: vec3<f32>, view_depth: f32, world_normal: vec3<f3
     // Select appropriate cascade
     let cascade_idx = select_cascade(view_depth);
 
-    // Transform to light space
-    let light_space_pos = world_to_light_space(world_pos, cascade_idx);
-
-    // Choose filtering method based on technique and kernel size
-    var shadow_factor: f32;
-
-    // Dispatch based on shadow technique
-    if (csm_uniforms.technique == 3u) {
-        // VSM (Variance Shadow Maps)
-        shadow_factor = sample_shadow_vsm(light_space_pos, cascade_idx, world_normal);
-    } else if (csm_uniforms.technique == 4u) {
-        // EVSM (Exponential Variance Shadow Maps)
-        shadow_factor = sample_shadow_evsm(light_space_pos, cascade_idx, world_normal);
-    } else if (csm_uniforms.technique == 5u) {
-        // MSM (Moment Shadow Maps)
-        shadow_factor = sample_shadow_msm(light_space_pos, cascade_idx, world_normal);
-    } else if (csm_uniforms.technique == 2u) {
-        // PCSS (Percentage-Closer Soft Shadows)
-        shadow_factor = sample_shadow_pcss(light_space_pos, cascade_idx, world_normal);
-    } else if (csm_uniforms.pcf_kernel_size <= 1u) {
-        // Hard shadows (no filtering)
-        shadow_factor = sample_shadow_basic(light_space_pos, cascade_idx);
-    } else if (csm_uniforms.pcf_kernel_size <= 5u) {
-        // Standard PCF
-        shadow_factor = sample_shadow_pcf(light_space_pos, cascade_idx, world_normal);
-    } else {
-        // High-quality Poisson PCF
-        shadow_factor = sample_shadow_poisson_pcf(light_space_pos, cascade_idx, world_normal);
-    }
+    var shadow_factor = sample_shadow_cascade(world_pos, cascade_idx, world_normal);
 
     // Optional cascade blending at boundaries to reduce visible transitions
     if (csm_uniforms.cascade_blend_range > 0.0 && cascade_idx < csm_uniforms.cascade_count - 1u) {
@@ -681,25 +510,7 @@ fn calculate_shadow(world_pos: vec3<f32>, view_depth: f32, world_normal: vec3<f3
 
         // Check if we're in the blend region
         if (view_depth > blend_start) {
-            // Sample next cascade
-            let next_light_space_pos = world_to_light_space(world_pos, cascade_idx + 1u);
-
-            var next_shadow_factor: f32;
-            if (csm_uniforms.technique == 3u) {
-                next_shadow_factor = sample_shadow_vsm(next_light_space_pos, cascade_idx + 1u, world_normal);
-            } else if (csm_uniforms.technique == 4u) {
-                next_shadow_factor = sample_shadow_evsm(next_light_space_pos, cascade_idx + 1u, world_normal);
-            } else if (csm_uniforms.technique == 5u) {
-                next_shadow_factor = sample_shadow_msm(next_light_space_pos, cascade_idx + 1u, world_normal);
-            } else if (csm_uniforms.technique == 2u) {
-                next_shadow_factor = sample_shadow_pcss(next_light_space_pos, cascade_idx + 1u, world_normal);
-            } else if (csm_uniforms.pcf_kernel_size <= 1u) {
-                next_shadow_factor = sample_shadow_basic(next_light_space_pos, cascade_idx + 1u);
-            } else if (csm_uniforms.pcf_kernel_size <= 5u) {
-                next_shadow_factor = sample_shadow_pcf(next_light_space_pos, cascade_idx + 1u, world_normal);
-            } else {
-                next_shadow_factor = sample_shadow_poisson_pcf(next_light_space_pos, cascade_idx + 1u, world_normal);
-            }
+            let next_shadow_factor = sample_shadow_cascade(world_pos, cascade_idx + 1u, world_normal);
 
             // Blend between cascades based on depth
             let blend_factor = det_div(view_depth - blend_start, current_far - blend_start);

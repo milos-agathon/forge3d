@@ -30,8 +30,6 @@ fn strip_includes(source: &str) -> String {
 /// the assembled text back to the on-disk file.
 #[derive(Clone, Copy)]
 pub(crate) struct SourcePart {
-    /// File path used by the test-only assembled-source mapper.
-    #[allow(dead_code)]
     pub path: &'static str,
     pub text: &'static str,
     pub strip: bool,
@@ -64,7 +62,11 @@ const PART_DET: SourcePart = SourcePart {
     text: include_str!("shaders/includes/determinism.wgsl"),
     strip: false,
 };
-#[cfg(test)]
+const PART_SHADOW_POISSON: SourcePart = SourcePart {
+    path: "src/shaders/includes/shadow_poisson.wgsl",
+    text: include_str!("shaders/includes/shadow_poisson.wgsl"),
+    strip: false,
+};
 const PART_TONEMAP_COMMON: SourcePart = SourcePart {
     path: "src/shaders/includes/tonemap_common.wgsl",
     text: include_str!("shaders/includes/tonemap_common.wgsl"),
@@ -1122,7 +1124,6 @@ fn terrain_base(bindless: bool) -> String {
 
 /// TESSELLA pass 1: the shared terrain module plus the visibility-write
 /// fragment stage. Depth + R32Uint primitive identity only, no material work.
-#[cfg(test)]
 pub(crate) fn terrain_visbuffer_write_parts() -> Vec<SourcePart> {
     let mut parts = terrain_parts().to_vec();
     parts.push(SourcePart {
@@ -1143,7 +1144,6 @@ pub(crate) fn terrain_visbuffer_write(bindless: bool) -> String {
 
 /// TESSELLA pass 2: the shared terrain module plus the full-screen material
 /// resolve that decodes pass 1's identity and shades each visible pixel once.
-#[cfg(test)]
 pub(crate) fn terrain_visbuffer_resolve_parts() -> Vec<SourcePart> {
     let mut parts = terrain_parts().to_vec();
     parts.push(SourcePart {
@@ -1162,11 +1162,11 @@ pub(crate) fn terrain_visbuffer_resolve(bindless: bool) -> String {
     .join("\n")
 }
 
-/// File composition of [`pbr`]: the first three parts are what
+/// File composition of [`pbr`]: the first four parts are what
 /// `CsmRenderer::shader_source()` concatenates; its `@group(2)`->`@group(3)`
 /// remap is byte-length-preserving, so file offsets still line up with the
 /// assembled text.
-#[cfg(test)]
+#[cfg(any(test, all(feature = "enable-pbr", feature = "enable-tbn")))]
 pub(crate) fn pbr_parts() -> &'static [SourcePart] {
     &[
         SourcePart {
@@ -1179,6 +1179,7 @@ pub(crate) fn pbr_parts() -> &'static [SourcePart] {
             text: include_str!("shaders/includes/shadow_moments.wgsl"),
             strip: false,
         },
+        PART_SHADOW_POISSON,
         SourcePart {
             path: "src/shaders/shadows.wgsl",
             text: include_str!("shaders/shadows.wgsl"),
@@ -1269,7 +1270,6 @@ pub(crate) fn pbr_parts() -> &'static [SourcePart] {
 
 /// File composition of the CSM module (same concatenation as
 /// `crate::shadows::CSM_SHADER_SOURCE`).
-#[cfg(test)]
 pub(crate) fn csm_parts() -> &'static [SourcePart] {
     &[
         PART_DET,
@@ -1278,6 +1278,7 @@ pub(crate) fn csm_parts() -> &'static [SourcePart] {
             text: include_str!("shaders/includes/shadow_moments.wgsl"),
             strip: false,
         },
+        PART_SHADOW_POISSON,
         SourcePart {
             path: "src/shaders/shadows.wgsl",
             text: include_str!("shaders/shadows.wgsl"),
@@ -1288,7 +1289,6 @@ pub(crate) fn csm_parts() -> &'static [SourcePart] {
 
 /// File composition of the tone-mapping module (same concatenation as
 /// `crate::pipeline::pbr::tone_map_shader_source()`).
-#[cfg(test)]
 pub(crate) fn tone_map_parts() -> &'static [SourcePart] {
     &[
         PART_DET,
@@ -1328,15 +1328,14 @@ pub(crate) fn det_raster_parts() -> Vec<SourcePart> {
     .to_vec()
 }
 
-/// Deterministic-path modules as (name, parts) for the span-to-file
+/// Deterministic modules shared by the proof ledger and span-to-file
 /// rewriter. Deliberately excludes the derived variants whose byte offsets
 /// do not line up with any single file (`terrain_bindless`,
 /// `visbuffer_*_bindless`, and the `dd_harness_*` substitution assemblies);
 /// their violations live in shared files that the listed modules already
 /// cover.
-#[cfg(test)]
 pub(crate) fn deterministic_module_parts() -> Vec<(&'static str, Vec<SourcePart>)> {
-    let mut modules: Vec<(&'static str, Vec<SourcePart>)> = vec![
+    vec![
         ("aether_sky", aether_sky_parts().to_vec()),
         ("sky_hdri", sky_hdri_parts()),
         ("aether_blit", aether_blit_parts().to_vec()),
@@ -1351,6 +1350,7 @@ pub(crate) fn deterministic_module_parts() -> Vec<(&'static str, Vec<SourcePart>
         ("ibl_equirect", ibl_equirect_parts().to_vec()),
         ("ibl_prefilter", ibl_prefilter_parts().to_vec()),
         ("ibl_brdf", ibl_brdf_parts().to_vec()),
+        #[cfg(any(test, feature = "enable-hdr-offscreen"))]
         ("hdr_tonemap", hdr_tonemap_parts().to_vec()),
         ("offline_tonemap", offline_tonemap_parts().to_vec()),
         ("viewshed", viewshed_parts().to_vec()),
@@ -1367,10 +1367,9 @@ pub(crate) fn deterministic_module_parts() -> Vec<(&'static str, Vec<SourcePart>
         ("tone_map", tone_map_parts().to_vec()),
         ("det_probe", det_probe_parts().to_vec()),
         ("det_raster", det_raster_parts().to_vec()),
-    ];
-    #[cfg(any(test, all(feature = "enable-pbr", feature = "enable-tbn")))]
-    modules.push(("pbr", pbr_parts().to_vec()));
-    modules
+        #[cfg(any(test, all(feature = "enable-pbr", feature = "enable-tbn")))]
+        ("pbr", pbr_parts().to_vec()),
+    ]
 }
 
 #[cfg(test)]
@@ -1539,7 +1538,6 @@ mod tests {
         assert!(bindless
             .contains("terrain_vt_atlas[terrain_vt_atlas_layer(family_slot)], terrain_vt_sampler"));
         assert!(bindless.contains("fn terrain_vt_atlas_layer(family_slot: u32) -> u32"));
-        assert_ne!(fixed, bindless);
     }
 
     #[test]

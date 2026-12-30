@@ -206,76 +206,6 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.pro)
 
 
-# Track P5.7 test results for artifact generation
-_p57_results = {}
-
-
-def pytest_runtest_logreport(report):
-    """Track P5.7 test results."""
-
-    if report.when == "call":
-        if (
-            "test_p5_ssao" in report.nodeid
-            or "test_p5_ssgi" in report.nodeid
-            or "test_p5_ssr" in report.nodeid
-        ):
-            _p57_results[report.nodeid] = report.outcome
-
-
-def pytest_sessionfinish(session, exitstatus):
-    """Write p5_PASS.txt if all P5.7 tests passed."""
-
-    import hashlib
-    import json
-    from datetime import datetime
-
-    del session, exitstatus
-
-    if not _p57_results:
-        return
-
-    passed = [k for k, v in _p57_results.items() if v == "passed"]
-    failed = [k for k, v in _p57_results.items() if v == "failed"]
-    skipped = [k for k, v in _p57_results.items() if v == "skipped"]
-
-    repo_root = _repo_root()
-    report_dir = repo_root / "reports" / "p5"
-    report_dir.mkdir(parents=True, exist_ok=True)
-
-    if failed:
-        fail_file = report_dir / "p5_FAIL.txt"
-        with open(fail_file, "w", encoding="utf-8") as f:
-            f.write("P5.7 Acceptance Tests FAILED\n")
-            f.write(f"Timestamp: {datetime.now().isoformat()}\n")
-            f.write(f"Passed: {len(passed)}\n")
-            f.write(f"Failed: {len(failed)}\n")
-            f.write(f"Skipped: {len(skipped)}\n")
-            f.write("\nFailed tests:\n")
-            for test_name in failed:
-                f.write(f"  - {test_name}\n")
-    elif passed:
-        metrics = {
-            "passed_count": len(passed),
-            "skipped_count": len(skipped),
-            "timestamp": datetime.now().isoformat(),
-            "tests": passed,
-        }
-        metrics_hash = hashlib.sha256(
-            json.dumps(metrics, sort_keys=True).encode()
-        ).hexdigest()
-
-        pass_file = report_dir / "p5_PASS.txt"
-        with open(pass_file, "w", encoding="utf-8") as f:
-            f.write("P5.7 Acceptance Tests PASSED\n")
-            f.write(f"Timestamp: {metrics['timestamp']}\n")
-            f.write(f"Passed: {len(passed)}\n")
-            f.write(f"Skipped: {len(skipped)}\n")
-            f.write(f"Metrics hash: {metrics_hash}\n")
-            f.write("\nPassed tests:\n")
-            for test_name in passed:
-                f.write(f"  - {test_name}\n")
-
-
 def pytest_sessionstart(session):
     del session
 
@@ -292,20 +222,14 @@ def pytest_sessionstart(session):
         return
 
     _ensure_python_path()
-    needs_bootstrap = False
     try:
         import forge3d
 
         if _native_runtime_ready(forge3d):
             return
-        needs_bootstrap = True
     except Exception as exc:
         if not _needs_build_from_exc(exc):
             raise
-        needs_bootstrap = True
-
-    if not needs_bootstrap:
-        return
 
     _clear_forge3d_modules()
     _ensure_python_path()

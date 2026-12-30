@@ -52,11 +52,9 @@ PHASE_SETTINGS = {
     "baseline": {"shadows": "none"},  # P0: No shadows for baseline
     "P1": {"shadows": "csm", "cascades": 4},  # CSM enabled
     "P2": {"shadows": "csm", "cascades": 4, "fog_density": 0.0},  # Fog disabled (no-op)
-    "P2_fog": {"shadows": "csm", "cascades": 4, "fog_density": 0.002, "fog_height_falloff": 0.01},
     "P3": {"shadows": "csm", "cascades": 4},  # Toksvig enabled by default
     "P4": {"shadows": "csm", "cascades": 4},  # Reflections (auto-enabled on water)
     "P5": {"shadows": "csm", "cascades": 4, "debug_mode": 0},  # AO weight 0 (no-op)
-    "P5_ao": {"shadows": "csm", "cascades": 4, "debug_mode": 28},  # Raw SSAO debug
     "P6": {"shadows": "csm", "cascades": 4},  # Micro-detail (enabled by default)
 }
 

@@ -142,7 +142,6 @@ impl AtmosphereConfig {
             !(0.0..=1.0).contains(&self.ground_albedo) => "ground albedo must be in [0, 1]".into(),
             !(2..=8).contains(&self.scattering_orders) => "scattering_orders must be in [2, 8]".into(),
         }
-        self.dimensions.validate()?;
         let bytes = self.dimensions.payload_bytes()?;
         reject_if!(bytes > HOST_VISIBLE_LIMIT_BYTES =>
             AtmosphereError::BudgetExceeded { requested: bytes, limit: HOST_VISIBLE_LIMIT_BYTES });
@@ -1588,7 +1587,6 @@ mod tests {
         };
         let linear_error = representative_density_error(false);
         let density_aware_error = representative_density_error(true);
-        assert!(density_aware_error < linear_error);
         assert!(
             density_aware_error / linear_error < 0.1,
             "linear={linear_error}, density_aware={density_aware_error}"

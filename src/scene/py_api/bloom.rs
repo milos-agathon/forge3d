@@ -2,7 +2,6 @@ use super::*;
 
 #[pymethods]
 impl Scene {
-    // ---- Bloom methods (P1.2) ----
 
     /// Enable bloom post-processing.
     #[pyo3(text_signature = "()")]

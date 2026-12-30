@@ -62,7 +62,6 @@ impl TerrainScene {
                 buffer(3, Stages::FRAGMENT, BufferBindingType::Uniform),
                 sampled_texture(4, Stages::FRAGMENT, D2Array, FILTERABLE_FLOAT),
                 sampler(5, Stages::FRAGMENT, Filtering),
-                // VT bindings (6-10, but labeled as 3-7 in spec)
                 // binding 6: VT uniforms
                 buffer(6, Stages::FRAGMENT, BufferBindingType::Uniform),
                 // binding 7: VT fallback colors

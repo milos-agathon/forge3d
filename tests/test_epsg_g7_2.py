@@ -1,4 +1,3 @@
-# tests/test_epsg_g7_2.py
 # MENSURA win 2 (CI-gated): EPSG Guidance Note 7-2 conformance.
 #
 # CHOICE (stated per the spec): the authoritative per-method G7-2 worked

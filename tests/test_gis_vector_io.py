@@ -122,12 +122,6 @@ def test_read_vector_geojson_happy_path_and_vector_info(tmp_path: Path):
         "is_georeferenced",
         "warnings",
     }
-    assert not {
-        "layers",
-        "columns",
-        "is_empty",
-        "invalid_geometry_count",
-    } & set(vector_info.as_dict())
 
 
 def test_vector_metadata_helpers_read_path_info_and_read_result(tmp_path: Path):

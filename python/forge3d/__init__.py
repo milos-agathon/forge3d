@@ -1,4 +1,3 @@
-# python/forge3d/__init__.py
 # Public Python API for forge3d terrain renderer
 """
 forge3d - GPU-accelerated terrain rendering library.
@@ -21,7 +20,7 @@ Utilities:
 
 # Set before any submodule import: the native loader compares it with the
 # extension's own version (forge3d._native._check_native_identity).
-__version__ = "1.53.1"
+__version__ = "1.54.0"
 version = __version__
 
 from .terrain_materials import (MaterialGrid, MaterialTexture, MaterialMask, TerrainMaterialLayer,
@@ -171,7 +170,6 @@ _NATIVE_ONLY_EXPORTS = (
     "OfflineMetrics",
     "Light",
     "Atmosphere",
-    "open_viewer",
     "open_terrain_viewer",
     "PickResult",  # Feature B: Picking system (Plan 1)
     "TerrainQueryResult",  # Feature B: Plan 2
@@ -189,7 +187,6 @@ _NATIVE_ONLY_EXPORTS = (
     "calculate_triangle_reduction_py",  # P2.1/M5: Triangle reduction calculation
     *_NATIVE_EXPORT_GROUPS["point_cloud_io"],
     "render_adjudication_pair",  # AEQUITAS: PT-vs-raster adjudication pair
-    "hybrid_render_terrain_reference",  # PROMETHEUS: terrain PT reference
     "hybrid_render_aether_spectral_reference",  # AETHER: stochastic PT acceptance reference
     *_NATIVE_EXPORT_GROUPS["atmosphere"],
     "inverse_solve",  # DIFFERENTIA: reverse-mode scene recovery
@@ -345,7 +342,6 @@ from .offline import OfflineProgress, OfflineResult, render_offline
 from .denoise_oidn import oidn_available, oidn_denoise
 from . import presets
 from . import geo
-from . import terrain
 from . import animation
 from . import gis
 from . import thematic
@@ -842,7 +838,6 @@ __all__ = [
     # P0.3/M2: Sun ephemeris
     *_NATIVE_EXPORT_GROUPS["sun_position"],
     "geo",
-    "terrain",
     # AEQUITAS: PT-vs-raster adjudication
     "render_adjudication_pair",
     # PROMETHEUS: GPU terrain path-traced reference

@@ -166,7 +166,6 @@ fn write_registered_wgsl_modules() {
         index += 1;
     }
     modules.sort();
-    modules.dedup();
 
     let mut generated = String::from("&[\n");
     for module in modules {

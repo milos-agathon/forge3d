@@ -1,7 +1,5 @@
-// src/picking/mod.rs
 // Picking system for interactive feature selection in forge3d viewer
 // Implements ID buffer rendering, ray picking, hover support, multi-select, BVH, and lasso
-// Plan 1: MVP ID buffer + Plan 2: Standard ray picking + Plan 3: Premium BVH + Lasso
 
 use crate::core::gpu_types::DeviceSetup as _;
 mod bounds;

@@ -1,6 +1,4 @@
-// src/path_tracing/compute.rs
 // Minimal GPU compute path tracer implementation (A1) using WGSL kernel and wgpu.
-// This exists to create the compute pipeline, allocate buffers/textures, dispatch, and read back RGBA and AOVs.
 // RELEVANT FILES:src/path_tracing/mod.rs,src/shaders/pt_kernel.wgsl,python/forge3d/path_tracing.py,src/lib.rs
 
 use half::f16;

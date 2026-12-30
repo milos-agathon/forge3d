@@ -26,12 +26,8 @@ impl GpuBvhBuilder {
             sort_bitonic_pipeline => ("Bitonic Sort Pipeline", &sort_shader, "bitonic_sort"),
             link_nodes_pipeline => ("LBVH Link Nodes Pipeline", &link_shader, "link_nodes"),
             init_leaves_pipeline => ("LBVH Init Leaves Pipeline", &link_shader, "init_leaves"),
-            refit_leaves_pipeline => ("BVH Refit Leaves Pipeline", &refit_shader, "refit_leaves"),
+            refit_iterative_pipeline => ("BVH Refit Iterative Pipeline", &refit_shader, "refit_iterative"),
         };
-        let refit_internal_pipeline =
-            pipeline("BVH Refit Internal Pipeline", &refit_shader, "refit_internal");
-        let refit_iterative_pipeline =
-            pipeline("BVH Refit Iterative Pipeline", &refit_shader, "refit_iterative");
 
         Ok(Self {
             device,
@@ -44,8 +40,6 @@ impl GpuBvhBuilder {
             sort_bitonic_pipeline,
             link_nodes_pipeline,
             init_leaves_pipeline,
-            _refit_leaves_pipeline: refit_leaves_pipeline,
-            _refit_internal_pipeline: refit_internal_pipeline,
             refit_iterative_pipeline,
         })
     }

@@ -1,4 +1,3 @@
-// src/sdf/hybrid_types.rs
 // Type definitions for hybrid SDF/mesh traversal system
 
 use crate::core::resource_tracker::TrackedBuffer;

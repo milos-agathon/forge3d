@@ -339,7 +339,6 @@ pub extern "C" fn forge3d_orbis_loader_poll_request(handle: u32) -> u32 {
         {
             return 1;
         }
-        facade.last_request = None;
         facade.last_request = facade.loader.next_wasm_request();
         facade.last_request.is_some() as u32
     })

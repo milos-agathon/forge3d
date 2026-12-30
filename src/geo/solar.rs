@@ -51,7 +51,6 @@ impl SolarTime {
                 || self.day > u32::from(crate::util::days_in_month(self.year, self.month).unwrap_or(0))
                 || self.hour > 23
                 || self.minute > 59
-                || !self.second.is_finite()
                 || !(0.0..60.0).contains(&self.second) => "invalid civil date/time".into(),
         }
         finite_range("latitude", self.latitude_deg, -90.0, 90.0)?;

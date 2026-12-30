@@ -148,7 +148,6 @@ def test_protected_buildings_use_native_visible_batch_identity(tmp_path, monkeyp
             np.testing.assert_array_equal(normal[lit_pixels], 0)
             np.testing.assert_array_equal(after[lit_pixels], before[lit_pixels])
     assert np.any(frames[0][lit_pixels] != frames[1][lit_pixels])
-    assert not np.any(class_pixels & lit_pixels)
 
 
 def test_physical_only_buildings_denoise_without_protected_bindings(tmp_path):

@@ -1,4 +1,3 @@
-// src/py_functions/provenance.rs
 // VERITAS: PyO3 surface for sealing and verifying per-pixel provenance.
 // Builds the SHA256 Merkle commitment over contributing VT tiles + the
 // source-id map, signs the root with Ed25519, and emits/verifies the

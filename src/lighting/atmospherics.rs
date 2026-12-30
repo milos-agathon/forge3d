@@ -1,6 +1,4 @@
-// src/lighting/atmospherics.rs
 // Sky and volumetric fog settings (P6)
-// Split from types.rs for single-responsibility
 
 use bytemuck::{Pod, Zeroable};
 

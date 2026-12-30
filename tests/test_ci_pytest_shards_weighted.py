@@ -25,7 +25,6 @@ def test_weighted_split_isolates_the_long_node_and_balances_the_rest():
     weights = {"t.py::test_03": 2000.0, **{n: 100.0 for n in nodes[5:]}}
     shards = cps.partition(nodes, 2, weights)
     assert sorted(n for s in shards for n in s) == sorted(nodes)
-    assert not set(shards[0]) & set(shards[1])
     assert shards[0] == ["t.py::test_03"]  # the heaviest node goes alone to shard 1
     loads = [sum(weights.get(n, cps.DEFAULT_SECONDS) for n in s) for s in shards]
     assert loads == [2000.0, 500.0 + 4 * cps.DEFAULT_SECONDS]

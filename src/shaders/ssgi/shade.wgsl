@@ -1,44 +1,7 @@
-// src/shaders/ssgi/shade.wgsl
 // P5.2: Shade half-res SSGI using previous-frame color with IBL fallback.
 // Produces `outRadiance` as Rgba16Float where rgb = diffuse GI radiance in linear HDR
 // units and a = 1.0. This is a purely diffuse term intended to be added onto
 // L_diffuse_base (never the specular component).
-
-struct SsgiSettings {
-    radius: f32,
-    intensity: f32,
-    num_steps: u32,
-    step_size: f32,
-    inv_resolution: vec2<f32>,
-    temporal_alpha: f32,
-    temporal_enabled: u32,
-    use_half_res: u32,
-    upsample_depth_sigma: f32,
-    upsample_normal_sigma: f32,
-    use_edge_aware: u32,
-    _pad1: u32,
-    frame_index: u32,
-    _pad3: u32,
-    _pad4: u32,
-    _pad5: u32,
-    _pad6: vec4<u32>,
-    _pad7: vec3<u32>,
-    _pad8: vec4<u32>,
-};
-
-struct CameraParams {
-    view_matrix: mat4x4<f32>,
-    inv_view_matrix: mat4x4<f32>,
-    proj_matrix: mat4x4<f32>,
-    inv_proj_matrix: mat4x4<f32>,
-    // P1.1: Previous frame view-projection for motion vectors
-    prev_view_proj_matrix: mat4x4<f32>,
-    camera_pos: vec3<f32>,
-    frame_index: u32,
-    // P1.2: Sub-pixel jitter offset for TAA (pixel units, [-0.5, 0.5])
-    jitter_offset: vec2<f32>,
-    _pad_jitter: vec2<f32>,
-};
 
 @group(0) @binding(0) var tPrevColor: texture_2d<f32>;
 @group(0) @binding(1) var sLinear: sampler;
@@ -50,10 +13,6 @@ struct CameraParams {
 @group(0) @binding(7) var<uniform> uCam: CameraParams;
 @group(0) @binding(8) var tNormalFull: texture_2d<f32>;
 @group(0) @binding(9) var tAlbedo: texture_2d<f32>;
-
-fn decode_normal(encoded: vec4<f32>) -> vec3<f32> {
-    return normalize(encoded.xyz * 2.0 - 1.0);
-}
 
 fn to_world(normal_vs: vec3<f32>) -> vec3<f32> {
     return normalize((uCam.inv_view_matrix * vec4<f32>(normal_vs, 0.0)).xyz);

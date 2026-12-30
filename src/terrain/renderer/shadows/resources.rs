@@ -91,7 +91,6 @@ impl TerrainScene {
             [1, 1],
             moment_maps_format,
         )?;
-        debug_assert_eq!(moment_maps_format, wgpu::TextureFormat::Rgba16Float);
         let moment_maps_view = moment_maps_texture.create_view(&single_mip_array_view(
             "terrain.noop_shadow.moments.view",
             wgpu::TextureFormat::Rgba16Float,
@@ -112,7 +111,6 @@ impl TerrainScene {
             binding::sampler(4, &moment_sampler),
         ];
 
-        debug_assert_eq!(entries.len(), 5);
 
         let bind_group = device.bind_group(
             "terrain.noop_shadow.bind_group",

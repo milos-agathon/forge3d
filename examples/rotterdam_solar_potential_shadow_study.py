@@ -134,8 +134,6 @@ SOLAR_COLORS = (
     (190, 40, 60),     # Deep red
     (120, 20, 40),     # Dark maroon - high potential
 )
-STUDY_SHADOW_TINT_RGB = (91, 110, 136)
-STUDY_SHADOW_OPACITY = 0.64
 RECTANGULAR_AOI_ASPECT_MIN = 0.75
 RECTANGULAR_AOI_ASPECT_MAX = 2.20
 # Scene rotation to align horizontally with canvas (0 = no rotation from base orientation)
@@ -865,12 +863,8 @@ def sun_state_for_local_time(
 ) -> day.SunState:
     azimuth, elevation = sun_angles_for_local_time(lat, lon, study_date, study_time)
     noon_weight = float(np.clip((elevation - 3.0) / 53.0, 0.0, 1.0)) ** 0.75
-    dawn_weight = float(np.clip((elevation + 4.0) / 14.0, 0.0, 1.0))
     sky_top = (255, 255, 255)
     sky_bottom = (255, 255, 255)
-    if elevation < -1.0:
-        sky_top = (255, 255, 255)
-        sky_bottom = (255, 255, 255)
     return day.SunState(
         t=float(progress),
         noon_weight=noon_weight,
@@ -1741,13 +1735,11 @@ def add_scale_bar(canvas: Image.Image, prepared: day.PreparedScene) -> None:
     draw_text_halo(draw, (x0, y0 - 40.0 * scale), label, font, fill=(20, 28, 32, 245), halo=(250, 252, 246, 220))
 
 
-def add_direction_cues(canvas: Image.Image, prepared: day.PreparedScene, sun: day.SunState) -> None:
+def add_direction_cues(canvas: Image.Image, prepared: day.PreparedScene) -> None:
     draw = ImageDraw.Draw(canvas, "RGBA")
     scale = max(0.82, canvas.width / 1100.0)
     font = load_font(max(20, int(round(26 * scale))))
-    small_font = load_font(max(16, int(round(20 * scale))))
     north_dir = screen_direction_for_local_vector(prepared, (0.0, 1.0))
-    sun_dir = screen_direction_for_local_vector(prepared, (float(sun.light_dir[0]), float(-sun.light_dir[2])))
 
     # North arrow - black lines without background
     north_center = np.array([canvas.width - 100.0 * scale, 90.0 * scale], dtype=np.float32)
@@ -1845,7 +1837,6 @@ def add_cartographic_overlays(
     image: Image.Image,
     prepared: day.PreparedScene,
     ctx: MetricContext,
-    sun: day.SunState,
     *,
     top_roofs: list[tuple[float, float, float, int]] | None = None,
 ) -> Image.Image:
@@ -1854,7 +1845,7 @@ def add_cartographic_overlays(
     if top_roofs:
         canvas = add_best_roof_markers(canvas, prepared, top_roofs)
     add_scale_bar(canvas, prepared)
-    add_direction_cues(canvas, prepared, sun)
+    add_direction_cues(canvas, prepared)
     return canvas
 
 
@@ -2101,7 +2092,6 @@ def render_study_frame(
     sun: day.SunState,
     study_date: dt.date,
     study_time: dt.time,
-    surfaces: list[RoofSurface] | None = None,
 ) -> Image.Image:
     map_image = day.render_frame(
         prepared,
@@ -2115,7 +2105,7 @@ def render_study_frame(
         shadow_opacity=STUDY_SHADOW_OPACITY,
     )
     # No roof markers - let the solar colors speak for themselves
-    map_image = add_cartographic_overlays(map_image, prepared, ctx, sun, top_roofs=None)
+    map_image = add_cartographic_overlays(map_image, prepared, ctx, top_roofs=None)
     return compose_study_frame(
         map_image,
         layout,
@@ -2310,7 +2300,6 @@ def main() -> int:
             sun=study_sun,
             study_date=study_date,
             study_time=study_time,
-            surfaces=surfaces,
         )
         frame.save(output_path, format="PNG")
         print(f"[Rotterdam] Wrote {display_path(output_path)}")
@@ -2350,7 +2339,6 @@ def main() -> int:
                 sun=sun,
                 study_date=study_date,
                 study_time=frame_time,
-                surfaces=surfaces,
             )
             frame.save(frames_dir / f"frame_{frame_index:05d}.png", format="PNG", compress_level=0)
             if frame_index == 0 or (frame_index + 1) % max(1, fps) == 0 or frame_index + 1 == frame_count:

@@ -39,16 +39,13 @@ impl CloudShadowRenderer {
         use crate::core::gpu_types::layout;
         let texture_size = quality.texture_size();
 
-        // Create uniform buffer
         let uniform_buffer =
             tracked_empty_uniform_buffer::<CloudShadowUniforms>(device, "cloud_shadow_uniforms")?;
 
-        // Create cloud shadow texture
         let shadow_texture = device.tracked_sampled_storage_readback(
             "cloud_shadow_texture", [texture_size, texture_size], TextureFormat::Rgba8Unorm,
         )?;
 
-        // Create texture views
         let shadow_view = shadow_texture.default_view();
         let shadow_storage_view = shadow_texture.default_view();
 
@@ -57,12 +54,10 @@ impl CloudShadowRenderer {
             &crate::core::gpu_types::descriptor::repeating_sampler("cloud_shadow_sampler"),
         );
 
-        // Load shader and create pipeline
         let shader = device.registered_shader(
             "cloud_shadow_compute_shader", include_str!("../../shaders/cloud_shadows.wgsl"),
         );
 
-        // Create bind group layout
         let bind_group_layout = device.bind_group_layout(
             "cloud_shadow_bind_group_layout",
             &[
@@ -71,11 +66,9 @@ impl CloudShadowRenderer {
             ],
         );
 
-        // Create pipeline layout
         let pipeline_layout =
             device.pipeline_layout("cloud_shadow_pipeline_layout", &[&bind_group_layout]);
 
-        // Create compute pipeline
         let compute_pipeline = crate::core::shader_registry::try_create_compute_pipeline_for_entry(
             device,
             "cloud_shadow_pipeline",
@@ -230,17 +223,14 @@ impl CloudShadowRenderer {
         self.quality = new_quality;
         let texture_size = new_quality.texture_size();
 
-        // Update uniforms
         self.uniforms.texture_size = [texture_size as f32, texture_size as f32];
         self.uniforms.inv_texture_size = [1.0 / texture_size as f32, 1.0 / texture_size as f32];
         self.uniforms.noise_octaves = new_quality.noise_octaves();
 
-        // Recreate shadow texture
         self.shadow_texture = device.tracked_sampled_storage_readback(
             "cloud_shadow_texture", [texture_size, texture_size], TextureFormat::Rgba8Unorm,
         )?;
 
-        // Recreate views
         self.shadow_view = self.shadow_texture.default_view();
         self.shadow_storage_view = self.shadow_texture.default_view();
 

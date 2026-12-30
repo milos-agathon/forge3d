@@ -91,8 +91,6 @@ pub(crate) mod texture_readback;
 // Q3: GPU profiling and timing
 pub mod gpu_timing;
 
-// Q1: Post-processing compute pipeline
-
 // Q5: Bloom post-processing effect
 pub mod bloom;
 
@@ -105,7 +103,6 @@ pub mod texture_format; // O3: Texture format registry and detection
 pub mod texture_format_defs; // O3: Texture format definitions
 pub mod tile_cache;
 
-// New framegraph implementation
 pub mod framegraph_impl;
 
 // C8: Tonemap post-processing
@@ -127,7 +124,6 @@ pub mod scene_graph;
 // C6: Multi-thread command recording
 pub mod multi_thread;
 
-// C7: Async compute prepasses
 pub mod anamnesis;
 pub mod async_compute;
 
@@ -227,11 +223,6 @@ pub mod text_mesh;
 pub mod fence_tracker;
 #[cfg(feature = "enable-staging-rings")]
 pub mod staging_rings;
-
-// O2: Memory pools are integrated into memory_tracker
-// Available when enable-memory-pools feature is enabled
-
-// O3: Compressed texture pipeline (already declared above)
 
 // P5: Screen-space effects (SSAO/GTAO, SSGI, SSR)
 pub mod gbuffer;

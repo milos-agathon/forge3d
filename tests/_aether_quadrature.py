@@ -131,10 +131,6 @@ def physical_aether_probe(backend: str | None = None) -> tuple[bool, dict]:
     return physical, probe
 
 
-def physical_metal_probe() -> tuple[bool, dict]:
-    return physical_aether_probe("metal")
-
-
 __all__ = [
     "SUN_ELEVATIONS_DEG",
     "SUNSET_DISPLAY_ORDER_DEG",
@@ -145,7 +141,6 @@ __all__ = [
     "AETHER_PHYSICAL_BACKENDS",
     "aether_physical_backend",
     "physical_aether_probe",
-    "physical_metal_probe",
     "saturation",
     "sunset_strip",
     "write_constant_hdr",

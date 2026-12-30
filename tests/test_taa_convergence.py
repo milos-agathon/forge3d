@@ -1,7 +1,9 @@
 """Source contracts for the viewer TAA settings, resolve, and bindings."""
 
-import pytest
+import re
 from pathlib import Path
+
+import pytest
 
 # Skip if forge3d not built
 pytest.importorskip("forge3d")
@@ -44,25 +46,36 @@ class TestTaaJitterIntegration:
             encoding="utf-8"
         )
         setter = source.split("pub fn set_taa_enabled(", 1)[1].split("pub fn is_taa_enabled(", 1)[0]
-        assert "self.taa_jitter.enabled = enabled;" in setter
+        assert re.search(
+            r"if enabled\s*\{\s*(?://[^\n]*\n\s*)?"
+            r"self\.taa_jitter = crate::core::jitter::JitterState::enabled\(\);\s*"
+            r"\}\s*else\s*\{\s*"
+            r"self\.taa_jitter = crate::core::jitter::JitterState::new\(\);",
+            setter,
+        )
 
 
 class TestTaaBindings:
     """Test TAA shader bindings."""
 
+    slots = [0, 1, 2, 4, 5, 6]
+    source_root = Path(__file__).parent.parent / "src"
+
+    def test_shader_bindings_complete(self):
+        shader = (self.source_root / "shaders/taa.wgsl").read_text()
+        bindings = re.findall(r"@group\(0\)\s*@binding\((\d+)\)\s+var(?:<\w+>)?\s+(\w+)", shader)
+        assert [(int(slot), name) for slot, name in bindings] == list(zip(self.slots, (
+            "current_color", "history_color", "velocity_tex", "linear_sampler", "settings", "output_tex",
+        ), strict=True))
+        assert "depth_tex" not in shader
+
     def test_rust_bindings_match_shader(self):
-        """Verify Rust bind group layout matches shader."""
-        taa_path = Path(__file__).parent.parent / "src" / "core" / "taa.rs"
-        content = taa_path.read_text()
-        
-        # Check Rust side has all bindings
-        assert "binding: 0" in content, "Rust binding 0 not found"
-        assert "binding: 1" in content, "Rust binding 1 not found"
-        assert "binding: 2" in content, "Rust binding 2 not found"
-        assert "binding: 3" in content, "Rust binding 3 not found"
-        assert "binding: 4" in content, "Rust binding 4 not found"
-        assert "binding: 5" in content, "Rust binding 5 not found"
-        assert "binding: 6" in content, "Rust binding 6 not found"
+        source = (self.source_root / "core/taa.rs").read_text()
+        layout = source.split('device.bind_group_layout("taa.bgl"', 1)[1].split("]);", 1)[0]
+        resources = source.split('label: Some("taa.bind_group")', 1)[1].split("});", 1)[0]
+        for block in (layout, resources):
+            slots = re.findall(r"(?:binding:\s*|::\w+\(\s*)(\d+)\s*,", block)
+            assert [int(slot) for slot in slots] == self.slots
 
 
 class TestTaaMotionRejection:

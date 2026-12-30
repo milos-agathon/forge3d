@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -36,7 +37,7 @@ from _import_shim import ensure_repo_import
 
 ensure_repo_import()
 
-from forge3d.viewer_ipc import find_viewer_binary, send_ipc
+from forge3d.viewer_ipc import close_viewer, find_viewer_binary, send_ipc
 from forge3d.colormaps import get as get_colormap
 
 # -- Paths -----------------------------------------------------------------
@@ -233,12 +234,18 @@ def generate_magma_overlay(data: np.ndarray, clip_max: float, valid_mask: np.nda
 # 3.  INTERACTIVE VIEWER RENDER (direct IPC)
 # =====================================================================
 
-def render_spike_map(dem_path: Path) -> None:
-    """Launch viewer via direct IPC, configure scene, take 4K snapshot."""
+def _render_snapshot(
+    dem_path: Path,
+    configure: Callable[[socket.socket], None],
+    *,
+    window_size: int,
+    snap_size: int,
+    snapshot_path: Path,
+) -> None:
     binary = find_viewer_binary()
     print(f"  Viewer binary  : {binary}")
 
-    cmd = [binary, "--ipc-port", "0", "--size", f"{WINDOW_SIZE}x{WINDOW_SIZE}"]
+    cmd = [binary, "--ipc-port", "0", "--size", f"{window_size}x{window_size}"]
     process = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
     )
@@ -266,9 +273,11 @@ def render_spike_map(dem_path: Path) -> None:
 
     # Drain stdout/stderr in background threads
     stderr_lines: list[str] = []
-    threading.Thread(
-        target=lambda: [None for _ in process.stdout], daemon=True
-    ).start()
+    def drain_stdout():
+        for _ in process.stdout:
+            pass
+
+    threading.Thread(target=drain_stdout, daemon=True).start()
 
     def drain_stderr():
         for line in process.stderr:
@@ -277,60 +286,29 @@ def render_spike_map(dem_path: Path) -> None:
     threading.Thread(target=drain_stderr, daemon=True).start()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.connect(("127.0.0.1", port))
-    sock.settimeout(120.0)
-
     try:
+        sock.connect(("127.0.0.1", port))
+        sock.settimeout(120.0)
         # Delete old snapshot so file-polling works correctly
-        if SNAPSHOT_PATH.exists():
-            SNAPSHOT_PATH.unlink()
+        if snapshot_path.exists():
+            snapshot_path.unlink()
 
         # Load terrain
         resp = send_ipc(sock, {"cmd": "load_terrain", "path": str(dem_path)})
         print(f"  Terrain loaded : {resp.get('ok')}")
         time.sleep(6)
 
-        # Scene: dark background, dramatic lighting, camera angle
-        send_ipc(sock, {
-            "cmd": "set_terrain",
-            "phi": 80.0, "theta": 55.0, "radius": 2400.0, "fov": 28.0,
-            "zscale": 0.005,
-            "sun_azimuth": 155.0, "sun_elevation": 16.0,
-            "sun_intensity": 4.0, "ambient": 0.10,
-            "background": BG_COLOR,
-        })
-
-        # PBR: high-quality shadows and lighting
-        send_ipc(sock, {
-            "cmd": "set_terrain_pbr",
-            "enabled": True,
-            "exposure": 1.1,
-            "shadow_technique": "pcss",
-            "shadow_map_res": 4096,
-            "msaa": 4,
-            "normal_strength": 0.5,
-        })
-        time.sleep(3)
-
-        # Magma overlay
-        send_ipc(sock, {
-            "cmd": "load_overlay",
-            "name": "magma",
-            "path": str(OVERLAY_PATH.resolve()),
-            "opacity": 1.0,
-        })
-        send_ipc(sock, {"cmd": "set_overlay_solid", "solid": False})
+        configure(sock)
         time.sleep(4)
 
-        # 4K snapshot
-        SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        snap_path = str(SNAPSHOT_PATH.resolve())
-        print(f"  Taking {SNAP_SIZE}x{SNAP_SIZE} snapshot...")
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_path = str(snapshot_path.resolve())
+        print(f"  Taking {snap_size}x{snap_size} snapshot...")
         send_ipc(sock, {
             "cmd": "snapshot",
             "path": snap_path,
-            "width": SNAP_SIZE,
-            "height": SNAP_SIZE,
+            "width": snap_size,
+            "height": snap_size,
         })
 
         # Poll for file
@@ -346,12 +324,48 @@ def render_spike_map(dem_path: Path) -> None:
                 print(f"    stderr: {line}")
 
     finally:
-        try:
-            send_ipc(sock, {"cmd": "close"})
-        except Exception:
-            pass
-        sock.close()
-        process.terminate()
+        close_viewer(sock, process)
+
+
+def _configure_viewer(sock: socket.socket) -> None:
+    # Scene: dark background, dramatic lighting, camera angle
+    send_ipc(sock, {
+        "cmd": "set_terrain",
+        "phi": 80.0, "theta": 55.0, "radius": 2400.0, "fov": 28.0,
+        "zscale": 0.005,
+        "sun_azimuth": 155.0, "sun_elevation": 16.0,
+        "sun_intensity": 4.0, "ambient": 0.10,
+        "background": BG_COLOR,
+    })
+
+    # PBR: high-quality shadows and lighting
+    send_ipc(sock, {
+        "cmd": "set_terrain_pbr",
+        "enabled": True,
+        "exposure": 1.1,
+        "shadow_technique": "pcss",
+        "shadow_map_res": 4096,
+        "msaa": 4,
+        "normal_strength": 0.5,
+    })
+    time.sleep(3)
+
+    # Magma overlay
+    send_ipc(sock, {
+        "cmd": "load_overlay",
+        "name": "magma",
+        "path": str(OVERLAY_PATH.resolve()),
+        "opacity": 1.0,
+    })
+    send_ipc(sock, {"cmd": "set_overlay_solid", "solid": False})
+
+
+def render_spike_map(dem_path: Path) -> None:
+    """Launch viewer via direct IPC, configure scene, take 4K snapshot."""
+    _render_snapshot(
+        dem_path, _configure_viewer, window_size=WINDOW_SIZE,
+        snap_size=SNAP_SIZE, snapshot_path=SNAPSHOT_PATH,
+    )
 
 
 # =====================================================================
@@ -377,10 +391,23 @@ def _local_max(img: np.ndarray, radius: int) -> np.ndarray:
     return np.maximum.reduce(windows)
 
 
-def postprocess_magma(raw: np.ndarray) -> np.ndarray:
-    """Remap 3D render brightness to Magma palette, darken floor/bg, add bloom."""
-    magma_lut = build_magma_lut_srgb()
+class _MagmaFeatures(NamedTuple):
+    lum: np.ndarray
+    warmth: np.ndarray
+    sat: np.ndarray
+    bg_mask: np.ndarray
+    spike_mask: np.ndarray
+    summit_cap_conf: np.ndarray
+    structure_conf: np.ndarray
+    magma_idx: np.ndarray
+    spike_neighbor_conf: np.ndarray
+    summit_neighbor_conf: np.ndarray
+    bright_neighbor_lum: np.ndarray
 
+
+def _magma_features(
+    raw: np.ndarray, *, include_bright_caps: bool = False, gamma: float | None = None,
+) -> _MagmaFeatures:
     rgb = raw[:, :, :3].astype(np.float32)
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
 
@@ -406,6 +433,14 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
         * np.clip((0.20 - sat) / 0.20, 0.0, 1.0)
         * np.clip((spike_neighbor_conf - 0.42) / 0.36, 0.0, 1.0)
     )
+    if include_bright_caps:
+        # Flat shading exposes bright caps even far from colored spike edges.
+        bright_lowsat = (
+            np.clip((lum - 110.0) / 60.0, 0.0, 1.0)
+            * np.clip((0.25 - sat) / 0.20, 0.0, 1.0)
+            * (~bg_mask).astype(np.float32)
+        )
+        summit_cap_conf = np.maximum(summit_cap_conf, bright_lowsat)
     summit_neighbor_conf = _local_max(summit_cap_conf, radius=3)
     bright_neighbor_lum = _local_max(lum, radius=3)
     sat_mean = (
@@ -427,8 +462,6 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
         * np.clip((bright_neighbor_lum - 170.0) / 45.0, 0.0, 1.0)
         * np.clip((lum - 95.0) / 90.0, 0.0, 1.0),
     )
-    floor_conf = 1.0 - sat_weight
-    floor_conf[bg_mask] = 0.0
     spike_mask = (sat_weight > 0.5) & ~bg_mask
 
     norm = np.clip(lum / 255.0, 0, 1)
@@ -440,6 +473,8 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
     bright_override = bright_blend * (0.35 + 0.65 * peak_tint)
     norm_weighted = norm * sat_weight * (1.0 - bright_blend) + norm * bright_override
     norm_weighted = np.clip(norm_weighted, 0, 1)
+    if gamma is not None:
+        norm_weighted = norm_weighted ** gamma
 
     # Piecewise Magma mapping
     magma_idx = np.zeros_like(norm_weighted, dtype=np.int32)
@@ -449,12 +484,24 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
     magma_idx[lo] = (norm_weighted[lo] / 0.30 * 100).astype(np.int32)
     magma_idx[mid] = (100 + (norm_weighted[mid] - 0.30) / 0.40 * 100).astype(np.int32)
     magma_idx[hi] = (200 + (norm_weighted[hi] - 0.70) / 0.30 * 55).astype(np.int32)
+    return _MagmaFeatures(
+        lum, warmth, sat, bg_mask, spike_mask, summit_cap_conf, structure_conf, magma_idx,
+        spike_neighbor_conf, summit_neighbor_conf, bright_neighbor_lum,
+    )
+
+
+def postprocess_magma(raw: np.ndarray) -> np.ndarray:
+    """Remap 3D render brightness to Magma palette, darken floor/bg, add bloom."""
+    magma_lut = build_magma_lut_srgb()
+
+    features = _magma_features(raw)
+    lum = features.lum
     # Stay off Magma's yellowest tail; that segment can read olive once the
     # viewer's white summit highlights are compressed back into the plate.
-    magma_idx = np.clip(magma_idx, 0, 168)
+    magma_idx = np.clip(features.magma_idx, 0, 168)
 
     # Visible spikes get at least deep purple
-    magma_idx = np.where(spike_mask & (lum > 25), np.maximum(magma_idx, 18), magma_idx)
+    magma_idx = np.where(features.spike_mask & (lum > 25), np.maximum(magma_idx, 18), magma_idx)
 
     result = np.zeros((raw.shape[0], raw.shape[1], 3), dtype=np.uint8)
     for c in range(3):
@@ -476,25 +523,25 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
     # surfaces under the low-angle sun).  Spike sides have sat > 0.30 and
     # are safely above this ramp.  Bright warm spike tips (desaturated by
     # sunlight) are protected by the luminance+warmth guard below.
-    visibility = np.clip((sat - 0.12) / 0.15, 0, 1) ** 1.2
+    visibility = np.clip((features.sat - 0.12) / 0.15, 0, 1) ** 1.2
     # Protect genuinely bright spike tips: high lum AND overlay-tinted.
     # The bare gray floor outside Poland peaks at warmth ≈ 10; spike tips
     # with Magma overlay tint start at warmth ≈ 12.
-    visibility = np.where((lum > 180) & (warmth > 12),
+    visibility = np.where((lum > 180) & (features.warmth > 12),
                           np.maximum(visibility, 1.0), visibility)
     # Desaturated summit caps are bright enough to belong to spikes, but can
     # still fall below the saturation ramp and get turned into background.
-    visibility = np.maximum(visibility, 0.58 * summit_cap_conf)
+    visibility = np.maximum(visibility, 0.58 * features.summit_cap_conf)
     # Keep shadowed spike faces in dark purple instead of letting low-sat
     # lighting collapse them all the way to the background color.
-    visibility_soft = np.maximum(visibility, 0.40 * structure_conf)
+    visibility_soft = np.maximum(visibility, 0.40 * features.structure_conf)
     result_f *= visibility_soft[:, :, np.newaxis]
-    result_f[bg_mask] = 0.0
+    result_f[features.bg_mask] = 0.0
 
     # Summit caps are the fragile case: bright, low-saturation, but still
     # warmed by the overlay. Pull them toward a controlled warm highlight to
     # avoid the olive/yellow splash that can show up on the highest peaks.
-    summit_strength = summit_cap_conf * (0.72 + 0.28 * np.clip((lum - 190.0) / 45.0, 0.0, 1.0))
+    summit_strength = features.summit_cap_conf * (0.72 + 0.28 * np.clip((lum - 190.0) / 45.0, 0.0, 1.0))
     summit_target = np.empty_like(result_f)
     summit_target[:, :, 0] = 242.0 + 13.0 * np.clip((lum - 190.0) / 55.0, 0.0, 1.0)
     summit_target[:, :, 1] = 94.0 + 18.0 * np.clip((lum - 200.0) / 45.0, 0.0, 1.0)
@@ -505,15 +552,15 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
     )
 
     # Bloom on bright colored peaks only (conservative to avoid color bleed)
-    bright_mask_f = np.clip((lum - 190.0) / 65.0, 0, 1) * np.maximum(visibility, 0.55 * structure_conf)
-    bright_mask_f[bg_mask] = 0.0
+    bright_mask_f = np.clip((lum - 190.0) / 65.0, 0, 1) * np.maximum(visibility, 0.55 * features.structure_conf)
+    bright_mask_f[features.bg_mask] = 0.0
     glow_source = result_f * bright_mask_f[:, :, np.newaxis]
     glow = _gaussian_blur(glow_source.astype(np.uint8), radius=12)
-    glow *= np.maximum(visibility, 0.40 * structure_conf)[:, :, np.newaxis]
+    glow *= np.maximum(visibility, 0.40 * features.structure_conf)[:, :, np.newaxis]
     result_f = result_f + glow * 0.15
 
     result = np.clip(result_f, 0, 255).astype(np.uint8)
-    final_bg = bg_mask | ((structure_conf < 0.10) & (visibility < 0.04))
+    final_bg = features.bg_mask | ((features.structure_conf < 0.10) & (visibility < 0.04))
     result[final_bg] = [3, 3, 5]
 
     # Clamp green channel harder to stay warm -- prevent greenish-yellow spike tips
@@ -525,7 +572,7 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
     res_lum = (0.2126 * result[:, :, 0].astype(np.float32)
                + 0.7152 * result[:, :, 1].astype(np.float32)
                + 0.0722 * result[:, :, 2].astype(np.float32))
-    result[(res_lum < 6.0) & (structure_conf < 0.08)] = [3, 3, 5]
+    result[(res_lum < 6.0) & (features.structure_conf < 0.08)] = [3, 3, 5]
 
     # Fill tiny dark holes that survive on bright spike caps after the
     # saturation/visibility shaping. Restrict this to spike-like neighborhoods
@@ -540,10 +587,10 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
         (res_lum < 24.0)
         & (mean_lum > 78.0)
         & (
-            (summit_cap_conf > 0.05)
-            | (summit_neighbor_conf > 0.10)
-            | (structure_conf > 0.24)
-            | (spike_neighbor_conf > 0.44)
+            (features.summit_cap_conf > 0.05)
+            | (features.summit_neighbor_conf > 0.10)
+            | (features.structure_conf > 0.24)
+            | (features.spike_neighbor_conf > 0.44)
         )
     )
     result[hole_mask] = local_mean[hole_mask]
@@ -568,11 +615,11 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
             (res_lum < 20.0)
             & (summit_fill_lum > 26.0)
             & (
-                (structure_conf > 0.24)
-                | ((spike_neighbor_conf > 0.90) & (warmth > 12.0))
-                | (summit_neighbor_conf > 0.45)
+                (features.structure_conf > 0.24)
+                | ((features.spike_neighbor_conf > 0.90) & (features.warmth > 12.0))
+                | (features.summit_neighbor_conf > 0.45)
             )
-            & ((summit_neighbor_conf > 0.08) | (bright_neighbor_lum > 205.0))
+            & ((features.summit_neighbor_conf > 0.08) | (features.bright_neighbor_lum > 205.0))
         )
         if not summit_hole_mask.any():
             break
@@ -585,7 +632,7 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
     # and blend only the darkest supported pixels toward the warm summit target.
     plateau_support = (
         np.array(
-            Image.fromarray((np.clip(summit_neighbor_conf, 0.0, 1.0) * 255).astype(np.uint8)).filter(
+            Image.fromarray((np.clip(features.summit_neighbor_conf, 0.0, 1.0) * 255).astype(np.uint8)).filter(
                 ImageFilter.BoxBlur(12)
             ),
             dtype=np.float32,
@@ -624,7 +671,7 @@ def postprocess_magma(raw: np.ndarray) -> np.ndarray:
             Image.fromarray(np.clip(lum, 0.0, 255.0).astype(np.uint8)).filter(ImageFilter.BoxBlur(8)),
             dtype=np.float32,
         )
-        largest_plateau_seed = (raw_plateau_mean > 185.0) & (sat < 0.30) & (bright_neighbor_lum > 220.0)
+        largest_plateau_seed = (raw_plateau_mean > 185.0) & (features.sat < 0.30) & (features.bright_neighbor_lum > 220.0)
         if largest_plateau_seed.any():
             labels, _ = label(largest_plateau_seed)
             areas = np.bincount(labels.ravel())

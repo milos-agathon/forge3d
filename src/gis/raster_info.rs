@@ -327,8 +327,6 @@ pub(super) fn raster_read_result(
     }
     info.band_count = array.bands as u16;
     info.dtype_per_band = select_band_metadata(&source.dtype_per_band, &bands);
-    apply_if!(info.dtype_per_band.len() != array.bands =>
-        info.dtype_per_band = vec![array.dtype().name().to_string(); array.bands]);
     info.nodata_per_band = nodata_per_band.clone();
     info.block_size = source
         .block_size

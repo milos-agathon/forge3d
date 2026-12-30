@@ -1,7 +1,5 @@
-// src/geometry/primitives.rs
 // Procedural unit primitives for Forge3D geometry workflows
 // Exists to supply reusable base meshes for geometry and IO pipelines
-// RELEVANT FILES:src/geometry/mod.rs,tests/test_f9_primitives.py,examples/f9_primitives_demo.py,src/geometry/validate.rs
 
 use std::f32::consts::TAU;
 

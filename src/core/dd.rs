@@ -14,7 +14,7 @@ mod vector;
 
 pub(crate) use gpu::{harness, initialize_for_context, selftest};
 #[cfg(test)]
-pub(crate) use gpu::{harness_for_test, harness_window_for_test};
+pub(crate) use gpu::{harness_window_for_test, run_harness as harness_for_test};
 #[cfg(test)]
 pub(crate) use gpu_report::DdOperation;
 pub(crate) use gpu_report::DdSelftestReport;

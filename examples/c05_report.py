@@ -62,7 +62,6 @@ def registration(root):
     if (any(abs(v)>spacing/2 for v in best['grid_offset_xy_m']) or
             not all(zero['iou']>s['iou'] for s in cardinal)):
         raise AssertionError('Independent BRT/AHN displacement check no longer peaks within half an output pixel')
-    import rasterio
     with rasterio.open(root/'common/grindelwald-alti-2025-2m.tif') as ds:
         heights=ds.read(1,masked=True)
         row,col=np.unravel_index(np.argmax(heights),heights.shape)

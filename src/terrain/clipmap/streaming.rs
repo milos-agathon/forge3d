@@ -153,7 +153,6 @@ impl ClipmapStreamer {
         for tile in &self.required_tiles {
             if resident.contains(tile) {
                 apply_if!(!self.loaded_tiles.contains(tile) => self.loaded_tiles.push(*tile));
-                self.pending_tiles.retain(|pending| pending != tile);
             } else if !self.pending_tiles.contains(tile) {
                 self.pending_tiles.push(*tile);
             }

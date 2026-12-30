@@ -1,4 +1,3 @@
-# tests/test_splat_colour_encoding.py
 # SPLAT-FUSED splat colour encoding (CAND-UE59-SPLAT-COLOUR-ENCODING): the
 # display-referred 3DGS SH colour is decoded before lighting
 # (splat_color="albedo") or shown as captured through the inverse of the

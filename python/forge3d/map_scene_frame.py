@@ -1,6 +1,3 @@
-# python/forge3d/map_scene_frame.py
-# The per-render result of MapScene.render: buffers plus the exact projection
-# Exists so callers that composite over a frame read the frame, never a rebuild
 # RELEVANT FILES: python/forge3d/map_scene.py, src/py_types/aov.rs, src/terrain/render_params/py_api.rs
 """Versioned per-render result of `MapScene.render`.
 

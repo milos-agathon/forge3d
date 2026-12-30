@@ -23,7 +23,7 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
 
     def function(path, name):
         text = read(path)
-        matches = list(re.finditer(r'\b(?:pub(?:\([^)]*\))?\s+)?fn\s+' + re.escape(name) + r'\s*\(', text))
+        matches = list(re.finditer(r'\b(?:pub(?:\([^)]*\))?\s+)?fn\s+' + re.escape(name) + r'(?:<[^()]*>)?\s*\(', text))
         if len(matches) != 1:
             raise ValueError(f"expected one pure builder {path}::{name}")
         start = matches[0].start()
@@ -36,12 +36,27 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     configure = function(ssao_path, 'configure_concordia_gtao')
     filter_prefix = configure[configure.index('let filter_source ='):configure.index('let filter =')]
     ssao = '\n'.join(function(ssao_path, n) for n in ('shared_contacts_source', 'concordia_gtao_source'))
-    reconstruction = function('src/core/screen_space_effects.rs', 'concordia_reconstruction')
+    effects_path = 'src/core/screen_space_effects.rs'
+    effects = '\n'.join(function(effects_path, name) for name in (
+        'concordia_reconstruction', 'ao_entry', 'ao_shader', 'bilateral_shader',
+    ))
+    ssgi = function('src/core/screen_space_effects/ssgi.rs', 'configure_concordia_projection')
+    ssr = function('src/core/screen_space_effects/ssr.rs', 'configure_concordia_projection')
+    ssgi_projection = assignment(ssgi, 'source', ssgi.index('self.pipelines.trace_pipeline ='))
+    ssr_projection = assignment(ssr, 'source', ssr.index('super::concordia_effect_pipeline('))
+    if ssgi_projection is None or ssr_projection is None:
+        raise ValueError('missing CONCORDIA screen-space projection source')
     hzb = function('src/core/screen_space_effects/hzb.rs', 'linear_depth_source')
     taa = function('src/core/taa.rs', 'shared_geometry_source')
     point = function('src/vector/point/renderer/shared.rs', 'shared_depth_source')
     overlay_path = 'src/core/overlays.rs'
     overlay = '\n'.join(function(overlay_path, name) for name in ('shared_depth_source', 'overlay_shader_source'))
+    text_overlay_path = 'src/core/text_overlay.rs'
+    text_overlay = function(text_overlay_path, 'linear_text_overlay_source')
+    text_overlay_setup = function(text_overlay_path, 'new_with_color_mode')
+    text_overlay_source = assignment(text_overlay_setup, 'source', text_overlay_setup.index('let shader ='))
+    if text_overlay_source is None:
+        raise ValueError('missing text overlay source selection')
     pipeline_path = 'src/terrain/renderer/pipeline_cache.rs'
     forward_preprocess = '\n'.join(function(pipeline_path, name) for name in (
         'preprocess_terrain_shader', 'preprocess_terrain_shader_with_orbis', 'assemble_terrain_source',
@@ -117,6 +132,8 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     def included(path):
         return 'include_str!(' + json.dumps((root / path).as_posix()) + ')'
 
+    geometry_path = 'src/viewer/init/gbuffer_init.rs'
+
     # Keep module nesting so Self/super/crate references execute unchanged.
     harness = '''#![allow(dead_code, unexpected_cfgs, unused_macros, unused_imports)]
 CRATE_MACROS
@@ -150,8 +167,18 @@ mod core {
   }
   pub mod screen_space_effects {
     use crate::core::error::OrError as _;
-    const GTAO_SHADER_SRC: &str = GTAO;
-    RECONSTRUCTION
+    pub(crate) const SSAO_ENTRY: &str = SSAO_ENTRY_SOURCE;
+    pub(crate) const GTAO_ENTRY: &str = GTAO_ENTRY_SOURCE;
+    EFFECTS_FUNCTIONS
+    pub mod projection {
+      use crate::core::error::RenderResult;
+      const SSGI_TRACE_SRC: &str = SSGI_TRACE_SOURCE;
+      pub const SSR_TRACE_SRC: &str = SSR_TRACE_SOURCE;
+      pub const SSR_SHADE_SRC: &str = SSR_SHADE_SOURCE;
+      pub const SSR_FALLBACK_ENV_SRC: &str = SSR_FALLBACK_SOURCE;
+      pub fn ssgi() -> RenderResult<String> { Ok(SSGI_PROJECTION) }
+      pub fn ssr(source: &str) -> RenderResult<String> { Ok(SSR_PROJECTION) }
+    }
     pub mod hzb { const HZB_BUILD_SOURCE: &str = HZB; HZB_FUNCTION }
     pub mod ssao { pub mod constructor {
       use super::super::*; use crate::core::error::RenderResult;
@@ -166,6 +193,15 @@ mod core {
     pub struct TaaRenderer; impl TaaRenderer { TAA_FUNCTION }
   }
   pub mod overlays { use super::error::{OrError as _, RenderResult}; OVERLAY_FUNCTION }
+  pub mod text_overlay {
+    use super::error::{RenderError, RenderResult};
+    TEXT_OVERLAY_FUNCTION
+    pub fn source(linear_light: bool) -> RenderResult<String> {
+      let linear_source;
+      let source = TEXT_OVERLAY_SELECTION;
+      Ok(source.to_owned())
+    }
+  }
 }
 mod point {
   use crate::core::error::RenderError;
@@ -189,13 +225,25 @@ mod terrain_forward {
   pub fn sources() -> Vec<(String, String)> {
     let mut sources = Vec::new();
     for bindless in [false, true] {
-      let source = TerrainScene::preprocess_terrain_shader(&wgpu::Device(bindless), false);
-      sources.push((format!("terrain-forward-{bindless}-general"), ForwardShader::General.specialize(source.clone()).unwrap()));
       use ShadowTechnique::*;
-      for filter in [None, Some(Hard), Some(PCF), Some(PCSS), Some(VSM), Some(EVSM), Some(MSM)] {
-        let label = filter.map_or("off".to_owned(), |f| format!("{f:?}"));
-        let local = ForwardShader::Local(filter).specialize(source.clone()).unwrap();
-        sources.push((format!("terrain-forward-{bindless}-{label}"), local));
+      let device = Device(bindless);
+      let orbis = TerrainScene::preprocess_terrain_shader_with_orbis(&device, false, true);
+      sources.push((format!("terrain-orbis-{bindless}"), orbis));
+      for mrt in [false, true] {
+        let source = TerrainScene::preprocess_terrain_shader(&device, mrt);
+        let mut emit = |label: &str, shader: ForwardShader| {
+          let wgsl = shader.specialize(source.clone()).unwrap();
+          if mrt {
+            let history = crate::shader_sources::with_terrain_categorical_history(wgsl.clone()).unwrap();
+            sources.push((format!("terrain-history-{bindless}-{label}"), history));
+          }
+          sources.push((format!("terrain-forward-{bindless}-{mrt}-{label}"), wgsl));
+        };
+        emit("general", ForwardShader::General);
+        for filter in [None, Some(Hard), Some(PCF), Some(PCSS), Some(VSM), Some(EVSM), Some(MSM)] {
+          let label = filter.map_or("off".to_owned(), |f| format!("{f:?}"));
+          emit(&label, ForwardShader::Local(filter));
+        }
       }
     }
     sources
@@ -218,7 +266,13 @@ mod viewer_pbr {
     sources
   }
 }
+mod viewer_geometry {
+  GEOMETRY_MACRO
+  pub const GBUFFER: &str = GBUFFER_SOURCE;
+  pub const OVERLAY: &str = OBJECT_OVERLAY_SOURCE;
+}
 fn main() {
+  use core::screen_space_effects::{ao_shader, bilateral_shader, projection, GTAO_ENTRY, SSAO_ENTRY};
   let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
   let records = [
     ("terrain-false", interactive::terrain_source(false).unwrap()),
@@ -232,6 +286,17 @@ fn main() {
     ("contacts", core::screen_space_effects::ssao::constructor::SsaoRenderer::shared_contacts_source().unwrap()),
     ("gtao", core::screen_space_effects::ssao::constructor::SsaoRenderer::concordia_gtao_source().unwrap()),
     ("ao-filter", core::screen_space_effects::ssao::constructor::filter_source().unwrap()),
+    ("ssao-kernel", ao_shader(SSAO_ENTRY)),
+    ("gtao-kernel", ao_shader(GTAO_ENTRY)),
+    ("bilateral-kernel", bilateral_shader()),
+    ("ssgi-projection", projection::ssgi().unwrap()),
+    ("ssr-trace-projection", projection::ssr(projection::SSR_TRACE_SRC).unwrap()),
+    ("ssr-shade-projection", projection::ssr(projection::SSR_SHADE_SRC).unwrap()),
+    ("ssr-fallback-projection", projection::ssr(projection::SSR_FALLBACK_ENV_SRC).unwrap()),
+    ("viewer-gbuffer", viewer_geometry::GBUFFER.to_owned()),
+    ("viewer-object-overlay", viewer_geometry::OVERLAY.to_owned()),
+    ("text-overlay-legacy", core::text_overlay::source(false).unwrap()),
+    ("text-overlay-linear", core::text_overlay::source(true).unwrap()),
     ("taa", core::taa::TaaRenderer::shared_geometry_source().unwrap()),
     ("points", point::PointRenderer::shared_depth_source().unwrap()),
     ("fog-legacy", FOG.to_owned()),
@@ -259,9 +324,19 @@ fn main() {
                          INTERACTIVE=json.dumps((root/'src/terrain/renderer/interactive/shaders.rs').as_posix()),
                          SHADOW_TYPES=json.dumps((root/'src/lighting/shadow.rs').as_posix()),
                          FORWARD_PREPROCESS=forward_preprocess, FORWARD_SPECIALIZE=forward_specialize,
-                         RECONSTRUCTION=reconstruction, HZB_FUNCTION=hzb, SSAO_FUNCTIONS=ssao,
+                         EFFECTS_FUNCTIONS=effects, HZB_FUNCTION=hzb, SSAO_FUNCTIONS=ssao,
                          FILTER_PREFIX=filter_prefix, TAA_FUNCTION=taa, POINT_FUNCTION=point, OVERLAY_FUNCTION=overlay,
-                         GTAO=constant('src/core/screen_space_effects.rs','GTAO_SHADER_SRC'),
+                         TEXT_OVERLAY_FUNCTION=text_overlay, TEXT_OVERLAY_SELECTION=text_overlay_source,
+                         SSAO_ENTRY_SOURCE=constant(effects_path, 'SSAO_ENTRY'),
+                         GTAO_ENTRY_SOURCE=constant(effects_path, 'GTAO_ENTRY'),
+                         SSGI_TRACE_SOURCE=constant(effects_path, 'SSGI_TRACE_SRC'),
+                         SSR_TRACE_SOURCE=constant(effects_path, 'SSR_TRACE_SRC'),
+                         SSR_SHADE_SOURCE=constant(effects_path, 'SSR_SHADE_SRC'),
+                         SSR_FALLBACK_SOURCE=constant(effects_path, 'SSR_FALLBACK_ENV_SRC'),
+                         SSGI_PROJECTION=ssgi_projection, SSR_PROJECTION=ssr_projection,
+                         GEOMETRY_MACRO=macros(geometry_path, ['geometry_shader']),
+                         GBUFFER_SOURCE=constant(geometry_path, 'GBUFFER_GEOM_SHADER'),
+                         OBJECT_OVERLAY_SOURCE=constant(geometry_path, 'OBJECT_OVERLAY_SHADER'),
                          HZB=constant('src/core/screen_space_effects/hzb.rs','HZB_BUILD_SOURCE'),
                          TAA=constant('src/core/taa.rs','TAA_SHADER_SRC'), FOG=included('src/shaders/volumetric.wgsl'),
                          SDF_SPECIALIZER=json.dumps((root/sdf_specializer_path).as_posix()),
@@ -292,13 +367,24 @@ fn main() {
         if completed.returncode:
             raise ValueError('pure Rust shader builders failed: '+completed.stderr)
         sources={p.stem:p.read_text(encoding='utf-8') for p in temporary.glob('*.wgsl')}
+    filters = ('off', 'Hard', 'PCF', 'PCSS', 'VSM', 'EVSM', 'MSM')
+    local_variants = [f'{mrt}-{mode}' for mrt in ('false', 'true') for mode in filters]
     return {name:[sources[k] for k in keys] for name,keys in {
         'terrain_source': ['terrain-false','terrain-true'],
+        'orbis_terrain_source': ['terrain-orbis-false', 'terrain-orbis-true'],
         'forward_terrain_source': [f'terrain-forward-{atlas}-{variant}' for atlas in ('false', 'true')
-                                   for variant in ('general', 'off', 'Hard', 'PCF', 'PCSS', 'VSM', 'EVSM', 'MSM')],
+                                   for variant in ('false-general', *local_variants)],
+        'aov_terrain_source': [name for atlas in ('false', 'true') for mode in ('general', *filters)
+                               for name in (f'terrain-forward-{atlas}-true-{mode}', f'terrain-history-{atlas}-{mode}')],
         'scatter_source':['scatter'], 'fused_kernel':['fused-kernel'],
         'atmosphere_source':['atmosphere'], 'concordia_height_ao':['height-ao'],
         'shared_contacts_source':['contacts'], 'concordia_gtao_source':['gtao'],
+        'ssao_kernel_source': ['ssao-kernel'], 'gtao_kernel_source': ['gtao-kernel'],
+        'bilateral_kernel_source': ['bilateral-kernel'],
+        'concordia_ssgi_projection': ['ssgi-projection'],
+        'concordia_ssr_projection': ['ssr-trace-projection', 'ssr-shade-projection', 'ssr-fallback-projection'],
+        'viewer_gbuffer_source': ['viewer-gbuffer'], 'viewer_object_overlay_source': ['viewer-object-overlay'],
+        'text_overlay_source': ['text-overlay-legacy', 'text-overlay-linear'],
         'shared_geometry_source':['taa'], 'shared_depth_source':['points'],
         'hzb_sources':['hzb-linear','hzb-legacy'], 'filter_source':['ao-filter'],
         'fog_sources':['froxels','fog-legacy'],
@@ -325,14 +411,13 @@ def _traced_categorical_source(text, before, assignment, balanced, split_args) -
 
     consumer = text[dispatch_start:before]
     closure = "letcategorical_dispatch=categorical.zip(categorical_resources.as_ref()).map(|((_,source),resources)|{"
-    constructor = 'create_labeled_shader_module(device,"hybrid-pt-terrain-categorical-kernel",source)'
     if not compact(consumer).startswith(closure) or re.search(r"\bsource\s*=", consumer):
         return False
     call = re.match(r"create_labeled_shader_module\s*\(", text[before:])
     if not call:
         return False
-    _, end = balanced(text, before + call.end() - 1)
-    if compact(text[before:end]) != constructor:
+    args, _ = balanced(text, before + call.end() - 1)
+    if split_args(args) != ["device", '"hybrid-pt-terrain-categorical-kernel"', "source"]:
         return False
 
     categorical_callers = []
@@ -366,6 +451,15 @@ def _traced_categorical_source(text, before, assignment, balanced, split_args) -
 def builder_variants(expr, path, text, before, assignment, sources, balanced, split_args):
     """Resolve pure factories and their executed structural source variants."""
     bare=expr.strip().lstrip('&').strip()
+    if path.as_posix().endswith('/src/viewer/init/gbuffer_init.rs'):
+        geometry_sources = {
+            'GBUFFER_GEOM_SHADER': 'viewer_gbuffer_source',
+            'OBJECT_OVERLAY_SHADER': 'viewer_object_overlay_source',
+        }
+        key = geometry_sources.get(bare)
+        definition = assignment(text, bare, before) if key else None
+        if definition and definition.startswith('geometry_shader!('):
+            return sources[key]
     if (bare == 'source'
             and path.as_posix().endswith('/src/path_tracing/hybrid_compute/render_terrain.rs')
             and _traced_categorical_source(text, before, assignment, balanced, split_args)):
@@ -376,13 +470,47 @@ def builder_variants(expr, path, text, before, assignment, sources, balanced, sp
             bare = value.strip()
     if (path.as_posix().endswith('/src/terrain/renderer/pipeline_cache.rs')
             and re.fullmatch(
-                r'forward_shader\.specialize\(\s*Self::preprocess_terrain_shader\(device,\s*false\)\s*\)\s*\?',
+                r'forward_shader\s*\.specialize\(\s*Self::preprocess_terrain_shader\(device,\s*use_mrt_entry\)\s*\)\s*\?',
                 bare,
             )):
         return sources['forward_terrain_source']
+    if (path.as_posix().endswith('/src/terrain/renderer/pipeline_cache.rs')
+            and re.sub(r'\s+', '', bare) == 'shader.specialize(Self::preprocess_terrain_shader(device,true))?'):
+        start = text.rfind("let mut shader_source", 0, before)
+        writes = re.findall(r'\bshader_source\s*=\s*([^;]+);', text[start:before])
+        if len(writes) == 2 and re.sub(r'\s+', '', writes[1]) == (
+                'crate::shader_sources::with_terrain_categorical_history(shader_source)?'):
+            return sources['aov_terrain_source']
+    if (path.as_posix().endswith('/src/terrain/renderer/orbis_capture.rs')
+            and re.sub(r'\s+', '', bare).removesuffix('.into()') ==
+            'Self::preprocess_terrain_shader_with_orbis(self.device.as_ref(),false,true)'):
+        return sources['orbis_terrain_source']
+    if path.as_posix().endswith('/src/core/screen_space_effects/ssao/pipelines.rs'):
+        ao_sources = {
+            'ao_shader(SSAO_ENTRY)': 'ssao_kernel_source',
+            'ao_shader(GTAO_ENTRY)': 'gtao_kernel_source',
+            'bilateral_shader()': 'bilateral_kernel_source',
+        }
+        key = ao_sources.get(re.sub(r'\s+', '', bare))
+        if key is not None:
+            return sources[key]
+    if (path.as_posix().endswith('/src/core/screen_space_effects/ssgi.rs')
+            and re.sub(r'\s+', '', bare) ==
+            'super::concordia_reconstruction(SSGI_TRACE_SRC,"uCam","reconstruct_view_position",)?'):
+        return sources['concordia_ssgi_projection']
+    if (path.as_posix().endswith('/src/core/screen_space_effects/ssr.rs')
+            and re.match(r'super::concordia_reconstruction\(source,\s*"camera",\s*"reconstruct_view_position"\)\?', bare)):
+        projection_calls = re.findall(r'=\s*build\(\s*(\w+),', text[before:])
+        if projection_calls == ['SSR_TRACE_SRC', 'SSR_SHADE_SRC', 'SSR_FALLBACK_ENV_SRC']:
+            return sources['concordia_ssr_projection']
     if (path.as_posix().endswith('/src/core/overlays.rs')
             and re.fullmatch(r'overlay_shader_source\s*\(\s*shared_depth\s*,\s*linear_light\s*\)\s*\?', bare)):
         return sources['overlay_shader_source']
+    if (path.as_posix().endswith('/src/core/text_overlay.rs')
+            and re.sub(r'\s+', '', bare) ==
+            'iflinear_light{linear_source=linear_text_overlay_source()?;linear_source.as_str()}'
+            'else{include_str!("../shaders/text_overlay.wgsl")}'):
+        return sources['text_overlay_source']
     factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|fused_kernel|scatter_source|atmosphere_source|concordia_height_ao|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
     if factory:
         owners = {

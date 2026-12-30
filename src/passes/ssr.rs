@@ -1,4 +1,3 @@
-//! src/passes/ssr.rs
 //! Thin wrapper for SSR renderer pass used by P5 harness tooling.
 
 use crate::core::{error::RenderResult, gbuffer::GBuffer};

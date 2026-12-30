@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 from forge3d.io import calculate_dem_stats, fill_nodata, load_dem_from_array
 
 def test_nan_nodata_fill_statistics_and_domain():

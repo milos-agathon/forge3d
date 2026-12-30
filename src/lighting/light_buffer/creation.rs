@@ -10,9 +10,7 @@ impl LightBuffer {
         use crate::core::gpu_types::layout;
         // Create bind group layout
         let bind_group_layout = device.bind_group_layout("Light Buffer Bind Group Layout", &[
-            // Binding 0: Light array (SSBO, read-only storage)
             layout::read_only_storage(3, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE),
-            // Binding 1: Light count (uniform)
             layout::uniform(
                 4,
                 wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -67,7 +65,6 @@ impl LightBuffer {
 
     /// Create a single count uniform buffer
     fn create_count_buffer(device: &Device, index: usize) -> RenderResult<TrackedBuffer> {
-        // Single u32 with padding to 16 bytes (uniform buffer alignment)
         device.tracked_uniform_upload(&format!("Light Count Buffer {}", index), 16)
     }
 }

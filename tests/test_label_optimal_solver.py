@@ -1,4 +1,3 @@
-# tests/test_label_optimal_solver.py
 # CARTOGRAPHER-PRIME: bounded-optimal, silhouette-aware, explainable label solver.
 # Gated DoD: optimality gap <= 2% vs brute force, zero occluded-anchor
 # placements, and a canonical plan hash emitted for the dependent three-runner

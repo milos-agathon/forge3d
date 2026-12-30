@@ -1,4 +1,3 @@
-// src/core/ibl.rs
 // Image-based lighting precompute pipeline and runtime bindings
 // Provides compute-based irradiance/specular integration with disk caching
 // RELEVANT FILES: src/ibl_wrapper.rs, src/shaders/ibl_equirect.wgsl, src/shaders/ibl_prefilter.wgsl, src/shaders/ibl_brdf.wgsl, src/shaders/lighting.wgsl, src/terrain_renderer.rs

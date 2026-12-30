@@ -65,7 +65,6 @@ RULE_RGB = (168, 164, 156)
 RENDER_BG_RGB = (3, 3, 5)
 TITLE_FONT_SIZE = 156
 SUBTITLE_FONT_SIZE = 81
-LEGEND_NOTE_FONT_SIZE = 51
 CAPTION_FONT_SIZE = 57
 INSET_LABEL_FONT_SIZE = 51
 
@@ -386,7 +385,6 @@ def cleanup_snapshot(raw: np.ndarray) -> np.ndarray:
     """Clean up France render by remapping lit pixels back onto Roma."""
     rgb = raw[:, :, :3].astype(np.float32)
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
-    mean_c = np.mean(rgb, axis=2, keepdims=True)
     max_c = np.max(rgb, axis=2)
     min_c = np.min(rgb, axis=2)
     sat = np.where(max_c > 0, (max_c - min_c) / (max_c + 1e-6), 0.0)
@@ -471,25 +469,6 @@ def ensure_france_raster_available() -> None:
 def fit_map_rect(render_size: tuple[int, int]) -> tuple[int, int, int, int]:
     """Return an aspect-preserving final-plate rect for the rendered map."""
     return fit_rect(render_size, (MAP_AREA_X, MAP_AREA_Y, MAP_AREA_W, MAP_AREA_H))
-
-
-def content_rect_for_crop(
-    bounds: tuple[int, int, int, int, int, int, int, int],
-    map_rect: tuple[int, int, int, int],
-) -> tuple[float, float, float, float]:
-    """Map raw-render content bounds into the fitted plate rectangle."""
-    content_x0, content_y0, content_x1, content_y1, crop_x0, crop_y0, crop_x1, crop_y1 = bounds
-    map_x, map_y, map_w, map_h = map_rect
-    crop_w = max(1, crop_x1 - crop_x0)
-    crop_h = max(1, crop_y1 - crop_y0)
-    scale_x = map_w / crop_w
-    scale_y = map_h / crop_h
-    return (
-        map_x + (content_x0 - crop_x0) * scale_x,
-        map_y + (content_y0 - crop_y0) * scale_y,
-        map_x + (content_x1 - crop_x0) * scale_x,
-        map_y + (content_y1 - crop_y0) * scale_y,
-    )
 
 
 def compose_final_plate(roma_img: np.ndarray, clip_max: float) -> None:

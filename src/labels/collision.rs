@@ -50,18 +50,15 @@ impl CollisionGrid {
     pub fn try_insert(&mut self, bounds: [f32; 4]) -> bool {
         let [x0, y0, x1, y1] = bounds;
 
-        // Clamp to screen bounds
         let x0 = x0.max(0.0);
         let y0 = y0.max(0.0);
         let x1 = x1.min(self.width as f32);
         let y1 = y1.min(self.height as f32);
 
-        // Check if completely off-screen
         if x0 >= x1 || y0 >= y1 {
             return false;
         }
 
-        // Get cell range
         let col0 = (x0 / self.cell_size as f32).floor() as u32;
         let col1 = (x1 / self.cell_size as f32).ceil() as u32;
         let row0 = (y0 / self.cell_size as f32).floor() as u32;

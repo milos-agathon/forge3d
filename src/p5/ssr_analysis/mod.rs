@@ -246,14 +246,12 @@ fn accumulate_mismatch(
     roi_y0: u32,
     roi_y1: u32,
 ) -> f32 {
-    return_if!(reference.is_empty() || ssr.is_empty() || width == 0 => 0.0);
     let w = width as usize;
     let mut sum = 0.0f64;
     let mut count = 0usize;
 
     for (y, x) in crate::util::grid_indices(roi_y0..roi_y1, roi_x0..roi_x1) {
         let idx = (y as usize * w + x as usize) * 4;
-        continue_if!(idx + 3 >= reference.len() || idx + 3 >= ssr.len());
         let l_ref = luminance(&reference[idx..idx + 4]);
         let l_ssr = luminance(&ssr[idx..idx + 4]);
         let diff = (l_ref - l_ssr).abs();

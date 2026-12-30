@@ -20,7 +20,6 @@ fn extract_f32_array<const N: usize>(obj: &PyAny, name: &str) -> PyResult<[f32; 
     Ok(arr)
 }
 
-#[cfg(feature = "extension-module")]
 #[pyclass(get_all, set_all, module = "forge3d._forge3d", name = "Light")]
 #[derive(Clone)]
 pub struct PyLight {
@@ -39,7 +38,6 @@ pub struct PyLight {
     pub area_height: f32,
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl PyLight {
     #[new]
@@ -133,7 +131,6 @@ impl PyLight {
     }
 }
 
-#[cfg(feature = "extension-module")]
 pub fn parse_light_dict(_py: Python, dict: &PyAny) -> PyResult<Light> {
     let dict = dict
         .downcast::<PyDict>().or_value_error("Light spec must be a dict")?;

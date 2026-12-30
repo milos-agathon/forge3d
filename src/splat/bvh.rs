@@ -1,4 +1,3 @@
-// src/splat/bvh.rs
 // Bounding-volume hierarchies for the fused scene: one top-level tree over
 // heterogeneous leaves (splat pages, COPC/LiDAR octree nodes, terrain tiles)
 // and a small per-page tree over the primitives of a resident page. Both use

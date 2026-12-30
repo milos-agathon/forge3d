@@ -103,7 +103,6 @@ impl GlobeFrame {
 
     /// Return the same frame mode and radius anchored at a new camera.
     pub fn reanchored(&self, camera_anchor: DVec3) -> Result<Self, GlobeFrameError> {
-        reject_if!(!camera_anchor.is_finite() => GlobeFrameError::NonFiniteCameraAnchor);
         match self.mode {
             GlobeMode::Flat => Self::flat(camera_anchor),
             GlobeMode::Globe => Self::globe(self.radius, camera_anchor),

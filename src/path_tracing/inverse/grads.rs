@@ -1,4 +1,3 @@
-// src/path_tracing/inverse/grads.rs
 // DIFFERENTIA: memory-tracked inverse-state storage.
 //
 // Two consolidated storage buffers carry every inverse-side array so the

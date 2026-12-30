@@ -134,7 +134,7 @@ pub(super) fn selftest_on(
     }
 }
 
-fn run_harness(op: DdOperation, generated: u64, adversarial: u64) -> RenderResult<DdHarnessReport> {
+pub(crate) fn run_harness(op: DdOperation, generated: u64, adversarial: u64) -> RenderResult<DdHarnessReport> {
     let context = crate::core::gpu::try_ctx_generation()?;
     let capability = selftest_on(&context)?;
     let capture = crate::core::certificate::begin_render_capture("dupla.dd_harness");
@@ -214,15 +214,6 @@ pub fn harness(operation: &str, n: u64) -> RenderResult<DdHarnessReport> {
         n > u32::MAX as u64 => format!("DD harness vector count must not exceed {}", u32::MAX),
     }
     run_harness(DdOperation::parse(operation)?, n, ADVERSARIAL_COUNT)
-}
-
-#[cfg(test)]
-pub(crate) fn harness_for_test(
-    operation: DdOperation,
-    n: u64,
-    adversarial: u64,
-) -> RenderResult<DdHarnessReport> {
-    run_harness(operation, n, adversarial)
 }
 
 #[cfg(test)]

@@ -1,4 +1,3 @@
-// src/vector/line_pipeline.rs
 // GPU pipeline creation for anti-aliased line rendering
 // RELEVANT FILES: shaders/line_aa.wgsl
 

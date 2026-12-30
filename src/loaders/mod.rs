@@ -1,6 +1,4 @@
 //! Texture and asset loaders
-//!
-//! This module provides various format loaders for textures and assets.
 
 pub mod ktx2;
 

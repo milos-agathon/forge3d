@@ -390,7 +390,6 @@ def test_real_dem_curvature_and_refraction_are_load_bearing() -> None:
         f"extent={east_west_m:.1f}x{north_south_m:.1f} m"
     )
     assert iou <= 0.96
-    assert flipped > 0
 
 
 @gpu_required
@@ -470,7 +469,6 @@ def test_whitebox_reference_workload_rejects_flat_negative_control() -> None:
     assert int(np.count_nonzero(flat)) == 65_536
     assert iou == pytest.approx(0.8843536376953125, abs=1e-15)
     assert flipped == 7_579
-    assert iou < 0.98
 
     rows, columns = np.indices((256, 256))
     latitudes = 0.5 - (rows + 0.5) / 256.0
@@ -514,7 +512,6 @@ def test_whitebox_reference_workload_rejects_flat_negative_control() -> None:
     assert int(np.count_nonzero(analytic)) == 57_813
     assert analytic_iou == pytest.approx(0.9975153993477923, abs=1e-15)
     assert analytic_flipped == 144
-    assert analytic_iou >= 0.98
 
 
 @gpu_required

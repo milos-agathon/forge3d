@@ -61,17 +61,6 @@ def _utc(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _oracle_rows():
-    """Yield the parsed body rows of the committed Horizons vector file."""
-    for line in DATA.read_text(encoding="ascii").splitlines():
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split()
-        if fields[0].startswith("@"):
-            continue
-        yield fields
-
-
 def _tagged_rows(tag):
     for line in DATA.read_text(encoding="ascii").splitlines():
         if line.startswith(tag + " "):

@@ -25,7 +25,6 @@ pub(crate) fn render_brdf_tile(
     let timestamps = TimestampResources::new(device)?;
 
     let mut encoder = labeled_encoder(device, "offscreen.brdf_tile.encoder");
-    timestamps.write_begin(&mut encoder);
     encode_render_pass(
         &mut encoder,
         &pipeline,

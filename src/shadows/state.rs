@@ -1,7 +1,5 @@
-// src/shadows/state.rs
 // CPU fallback state for cascaded shadow maps configuration and validation
 // Exists to keep Python bindings and tests working without GPU dependencies
-// RELEVANT FILES: src/lib.rs, python/forge3d/lighting.py, tests/test_b4_csm.py, src/shadows/csm.rs
 
 use glam::Vec3;
 

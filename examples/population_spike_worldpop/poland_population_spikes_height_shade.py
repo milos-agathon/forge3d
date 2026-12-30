@@ -11,16 +11,13 @@ workflow to a rayshader-like approach:
 
 from __future__ import annotations
 
-import re
 import socket
-import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import poland_population_spikes as base
@@ -77,214 +74,81 @@ def build_height_dem(data: np.ndarray, clip_max: float, valid_mask: np.ndarray) 
     return height.astype(np.float32)
 
 
+def _configure_viewer(sock: socket.socket) -> None:
+    base.send_ipc(
+        sock,
+        {
+            "cmd": "set_terrain",
+            "phi": CAMERA_PHI,
+            "theta": CAMERA_THETA,
+            "radius": CAMERA_RADIUS,
+            "fov": CAMERA_FOV,
+            "zscale": CAMERA_ZSCALE,
+            "sun_azimuth": 155.0,
+            "sun_elevation": 34.0,
+            "sun_intensity": 0.95,
+            "ambient": AMBIENT,
+            "shadow": SHADOW,
+            "background": BG_COLOR,
+        },
+    )
+    base.send_ipc(
+        sock,
+        {
+            "cmd": "set_terrain_pbr",
+            "enabled": True,
+            "exposure": 1.0,
+            "shadow_technique": "pcss",
+            "shadow_map_res": 4096,
+            "msaa": 4,
+            "normal_strength": NORMAL_STRENGTH,
+            "height_ao": {
+                "enabled": True,
+                "directions": 6,
+                "steps": 14,
+                "max_distance": 120.0,
+                "strength": HEIGHT_AO_STRENGTH,
+                "resolution_scale": 0.5,
+            },
+        },
+    )
+    time.sleep(3)
+
+    base.send_ipc(
+        sock,
+        {
+            "cmd": "load_overlay",
+            "name": "height_shade",
+            "path": str(OVERLAY_PATH.resolve()),
+            "opacity": 1.0,
+        },
+    )
+    base.send_ipc(sock, {"cmd": "set_overlay_solid", "solid": False})
+    base.send_ipc(sock, {"cmd": "set_overlay_preserve_colors", "preserve_colors": True})
+
+
 def render_height_shade_map(dem_path: Path) -> None:
     """Render the spikes with a flat color pass, similar to rayshader height_shade."""
-    binary = base.find_viewer_binary()
-    print(f"  Viewer binary  : {binary}")
-
-    cmd = [binary, "--ipc-port", "0", "--size", f"{WINDOW_SIZE}x{WINDOW_SIZE}"]
-    process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
+    base._render_snapshot(
+        dem_path, _configure_viewer, window_size=WINDOW_SIZE,
+        snap_size=SNAP_SIZE, snapshot_path=SNAPSHOT_PATH,
     )
-
-    ready_pattern = re.compile(r"FORGE3D_VIEWER_READY\s+port=(\d+)")
-    port = None
-    start = time.time()
-    while time.time() - start < 30:
-        if process.poll() is not None:
-            print("  ERROR: viewer exited early")
-            return
-        line = process.stdout.readline()
-        if line:
-            match = ready_pattern.search(line)
-            if match:
-                port = int(match.group(1))
-                break
-
-    if port is None:
-        print("  ERROR: timeout waiting for viewer")
-        process.terminate()
-        return
-
-    print(f"  Viewer ready   : port {port}")
-
-    stderr_lines: list[str] = []
-    threading.Thread(target=lambda: [None for _ in process.stdout], daemon=True).start()
-
-    def drain_stderr() -> None:
-        for line in process.stderr:
-            stderr_lines.append(line.rstrip())
-
-    threading.Thread(target=drain_stderr, daemon=True).start()
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.connect(("127.0.0.1", port))
-    sock.settimeout(120.0)
-
-    try:
-        if SNAPSHOT_PATH.exists():
-            SNAPSHOT_PATH.unlink()
-
-        resp = base.send_ipc(sock, {"cmd": "load_terrain", "path": str(dem_path)})
-        print(f"  Terrain loaded : {resp.get('ok')}")
-        time.sleep(6)
-
-        base.send_ipc(
-            sock,
-            {
-                "cmd": "set_terrain",
-                "phi": CAMERA_PHI,
-                "theta": CAMERA_THETA,
-                "radius": CAMERA_RADIUS,
-                "fov": CAMERA_FOV,
-                "zscale": CAMERA_ZSCALE,
-                "sun_azimuth": 155.0,
-                "sun_elevation": 34.0,
-                "sun_intensity": 0.95,
-                "ambient": AMBIENT,
-                "shadow": SHADOW,
-                "background": BG_COLOR,
-            },
-        )
-        base.send_ipc(
-            sock,
-            {
-                "cmd": "set_terrain_pbr",
-                "enabled": True,
-                "exposure": 1.0,
-                "shadow_technique": "pcss",
-                "shadow_map_res": 4096,
-                "msaa": 4,
-                "normal_strength": NORMAL_STRENGTH,
-                "height_ao": {
-                    "enabled": True,
-                    "directions": 6,
-                    "steps": 14,
-                    "max_distance": 120.0,
-                    "strength": HEIGHT_AO_STRENGTH,
-                    "resolution_scale": 0.5,
-                },
-            },
-        )
-        time.sleep(3)
-
-        base.send_ipc(
-            sock,
-            {
-                "cmd": "load_overlay",
-                "name": "height_shade",
-                "path": str(OVERLAY_PATH.resolve()),
-                "opacity": 1.0,
-            },
-        )
-        base.send_ipc(sock, {"cmd": "set_overlay_solid", "solid": False})
-        base.send_ipc(sock, {"cmd": "set_overlay_preserve_colors", "preserve_colors": True})
-        time.sleep(4)
-
-        snap_path = str(SNAPSHOT_PATH.resolve())
-        print(f"  Taking {SNAP_SIZE}x{SNAP_SIZE} snapshot...")
-        base.send_ipc(
-            sock,
-            {
-                "cmd": "snapshot",
-                "path": snap_path,
-                "width": SNAP_SIZE,
-                "height": SNAP_SIZE,
-            },
-        )
-
-        for i in range(120):
-            time.sleep(1)
-            snap = Path(snap_path)
-            if snap.exists() and snap.stat().st_size > 0:
-                print(f"  Snapshot saved : {snap} ({snap.stat().st_size:,} bytes, {i + 1}s)")
-                break
-        else:
-            print("  ERROR: snapshot timed out")
-            for line in stderr_lines[-10:]:
-                print(f"    stderr: {line}")
-    finally:
-        try:
-            base.send_ipc(sock, {"cmd": "close"})
-        except Exception:
-            pass
-        sock.close()
-        process.terminate()
 
 
 def cleanup_snapshot(raw: np.ndarray) -> np.ndarray:
     """Height-shade color cleanup with stronger Magma color and accurate floor."""
     magma_lut = base.build_magma_lut_srgb()
 
-    rgb = raw[:, :, :3].astype(np.float32)
-    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
-    warmth = rgb[:, :, 0] - rgb[:, :, 2]
-    bg_mask = (lum < 25.0) & (warmth < 8.0)
-
-    max_c = np.max(rgb, axis=2)
-    min_c = np.min(rgb, axis=2)
-    sat = np.where(max_c > 0, (max_c - min_c) / (max_c + 1e-6), 0.0)
-    peak_tint = np.clip((warmth - 6.0) / 18.0, 0.0, 1.0)
-    sat_weight = np.clip(sat / 0.10, 0.0, 1.0)
-    spike_neighbor_conf = base._local_max(sat_weight, radius=2)
-    summit_cap_conf = (
-        np.clip((lum - 178.0) / 55.0, 0.0, 1.0)
-        * np.clip((0.20 - sat) / 0.20, 0.0, 1.0)
-        * np.clip((spike_neighbor_conf - 0.42) / 0.36, 0.0, 1.0)
-    )
-    # Bright + low-sat + not-background = summit cap, regardless of distance
-    # to spike edges.  The floor inside Poland is lum < 80; summit caps are
-    # lum > 120.  Background is already masked by bg_mask.
-    bright_lowsat = (
-        np.clip((lum - 110.0) / 60.0, 0.0, 1.0)
-        * np.clip((0.25 - sat) / 0.20, 0.0, 1.0)
-        * (~bg_mask).astype(np.float32)
-    )
-    summit_cap_conf = np.maximum(summit_cap_conf, bright_lowsat)
-    summit_neighbor_conf = base._local_max(summit_cap_conf, radius=3)
-    bright_neighbor_lum = base._local_max(lum, radius=3)
-    sat_mean = (
-        np.array(
-            Image.fromarray((np.clip(sat_weight, 0.0, 1.0) * 255).astype(np.uint8)).filter(
-                ImageFilter.BoxBlur(2)
-            ),
-            dtype=np.float32,
-        )
-        / 255.0
-    )
-    structure_conf = np.maximum(
-        np.clip((sat_mean - 0.22) / 0.32, 0.0, 1.0),
-        np.clip((summit_neighbor_conf - 0.04) / 0.30, 0.0, 1.0),
-    )
-    structure_conf = np.maximum(
-        structure_conf,
-        np.clip((spike_neighbor_conf - 0.82) / 0.18, 0.0, 1.0)
-        * np.clip((bright_neighbor_lum - 170.0) / 45.0, 0.0, 1.0)
-        * np.clip((lum - 95.0) / 90.0, 0.0, 1.0),
-    )
-    spike_mask = (sat_weight > 0.5) & ~bg_mask
-
-    norm = np.clip(lum / 255.0, 0.0, 1.0)
-    bright_blend = np.clip((lum - 160.0) / 70.0, 0.0, 1.0)
-    bright_override = bright_blend * (0.35 + 0.65 * peak_tint)
-    norm_weighted = norm * sat_weight * (1.0 - bright_blend) + norm * bright_override
-    norm_weighted = np.clip(norm_weighted, 0.0, 1.0) ** COLOR_GAMMA
-
-    magma_idx = np.zeros_like(norm_weighted, dtype=np.int32)
-    lo = norm_weighted < 0.30
-    mid = (norm_weighted >= 0.30) & (norm_weighted < 0.70)
-    hi = norm_weighted >= 0.70
-    magma_idx[lo] = (norm_weighted[lo] / 0.30 * 100).astype(np.int32)
-    magma_idx[mid] = (100 + (norm_weighted[mid] - 0.30) / 0.40 * 100).astype(np.int32)
-    magma_idx[hi] = (200 + (norm_weighted[hi] - 0.70) / 0.30 * 55).astype(np.int32)
-    magma_idx = np.clip(magma_idx, 6, 225)
-    magma_idx = np.where(spike_mask & (lum > 25.0), np.maximum(magma_idx, 10), magma_idx)
+    features = base._magma_features(raw, include_bright_caps=True, gamma=COLOR_GAMMA)
+    lum = features.lum
+    magma_idx = np.clip(features.magma_idx, 6, 225)
+    magma_idx = np.where(features.spike_mask & (lum > 25.0), np.maximum(magma_idx, 10), magma_idx)
 
     # Summit caps: bright, low-sat pixels near spike structure -> hot magma
     summit_idx_override = np.clip(
         (150 + (lum - 160.0) / 80.0 * 70).astype(np.int32), 150, 220
     )
-    summit_blend = summit_cap_conf * np.clip((lum - 140.0) / 60.0, 0.0, 1.0)
+    summit_blend = features.summit_cap_conf * np.clip((lum - 140.0) / 60.0, 0.0, 1.0)
     magma_idx = np.where(
         summit_blend > 0.08,
         np.maximum(magma_idx, summit_idx_override),
@@ -308,7 +172,7 @@ def cleanup_snapshot(raw: np.ndarray) -> np.ndarray:
     summit_target[:, :, 1] = 140.0 + 30.0 * np.clip((lum - 190.0) / 50.0, 0.0, 1.0)
     summit_target[:, :, 2] = 55.0 + 15.0 * np.clip((lum - 210.0) / 35.0, 0.0, 1.0)
     summit_strength = (
-        summit_cap_conf
+        features.summit_cap_conf
         * np.clip((lum - 130.0) / 70.0, 0.0, 1.0)
         * (0.80 + 0.20 * np.clip((lum - 190.0) / 45.0, 0.0, 1.0))
     )
@@ -317,14 +181,14 @@ def cleanup_snapshot(raw: np.ndarray) -> np.ndarray:
         + summit_target * summit_strength[:, :, np.newaxis]
     )
 
-    visibility = np.clip((sat - 0.10) / 0.12, 0.0, 1.0) ** 1.05
-    visibility = np.where((lum > 180.0) & (warmth > 12.0), np.maximum(visibility, 1.0), visibility)
-    visibility = np.maximum(visibility, 0.52 * summit_cap_conf)
+    visibility = np.clip((features.sat - 0.10) / 0.12, 0.0, 1.0) ** 1.05
+    visibility = np.where((lum > 180.0) & (features.warmth > 12.0), np.maximum(visibility, 1.0), visibility)
+    visibility = np.maximum(visibility, 0.52 * features.summit_cap_conf)
     # Summit caps get full visibility so they don't get dimmed
     visibility = np.where(summit_blend > 0.15, np.maximum(visibility, 0.92), visibility)
-    visibility_soft = np.maximum(visibility, 0.35 + 0.35 * structure_conf)
+    visibility_soft = np.maximum(visibility, 0.35 + 0.35 * features.structure_conf)
 
-    floor_lift = np.clip((0.18 - sat) / 0.18, 0.0, 1.0) * (1.0 - 0.70 * structure_conf)
+    floor_lift = np.clip((0.18 - features.sat) / 0.18, 0.0, 1.0) * (1.0 - 0.70 * features.structure_conf)
     # Suppress floor-lift on summit caps so they don't get washed toward dark floor
     floor_lift = np.where(summit_blend > 0.15, floor_lift * 0.1, floor_lift)
     vis_mix = np.maximum(visibility_soft, 0.18 + 0.32 * floor_lift)
@@ -335,7 +199,7 @@ def cleanup_snapshot(raw: np.ndarray) -> np.ndarray:
     result_f = result_f * (1.0 - floor_alpha) + dark_floor.reshape(1, 1, 3) * floor_alpha
 
     result = np.clip(result_f, 0.0, 255.0).astype(np.uint8)
-    final_bg = bg_mask | ((structure_conf < 0.08) & (vis_mix < 0.18))
+    final_bg = features.bg_mask | ((features.structure_conf < 0.08) & (vis_mix < 0.18))
     result[final_bg] = [3, 3, 5]
     return result
 def main() -> int:

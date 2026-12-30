@@ -1,7 +1,3 @@
-// src/render/mesh_camera.rs
-// Caller-controlled camera for the instanced mesh renderer
-// Exists so a mesh composited over a terrain still can share the terrain's orbit
-// RELEVANT FILES: src/render/instancing.rs, src/camera/mod.rs, python/forge3d/geometry.py
 //! The camera contract of `geometry.instance_mesh_gpu_render(..., camera=...)`.
 //!
 //! The conventions are the engine's own camera conventions: a right-handed

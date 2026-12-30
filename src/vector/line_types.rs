@@ -1,4 +1,3 @@
-// src/vector/line_types.rs
 // Type definitions for anti-aliased line rendering
 // RELEVANT FILES: shaders/line_aa.wgsl
 

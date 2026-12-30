@@ -623,7 +623,6 @@ mod tests {
     #[test]
     fn density_metadata_uses_anchored_non_square_terrain_contract() {
         let mut context = flat_context();
-        context.contract_extent = [8.0, 8.0];
         context.render_origin_span = [-100.0, 40.0, 800.0, 200.0];
         let mut volume = config("localized_haze");
         volume.center = [4.0, 10.0, 2.0];

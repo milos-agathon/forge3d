@@ -9618,5 +9618,45 @@
     ]
       }
     }
+  },
+  "unused_terrain_uniform_dimensions": {
+    "review": "The forward and AOV calls no longer pass unused grid dimensions to build_uniforms. Neither file retains any narrowing conversions.",
+    "files": {
+      "src/terrain/renderer/aov.rs": {
+        "base": [
+          ["src/terrain/renderer/aov.rs", "render_internal_with_aov_presentation", "as_f32", 1, "} let uniforms = self.build_uniforms( params, decoded, height_inputs.width as f32, height_inputs.height as f32, )?"],
+          ["src/terrain/renderer/aov.rs", "render_internal_with_aov_presentation", "as_f32", 2, "} let uniforms = self.build_uniforms( params, decoded, height_inputs.width as f32, height_inputs.height as f32, )?"]
+        ],
+        "result": []
+      },
+      "src/terrain/renderer/draw/mod.rs": {
+        "base": [
+          ["src/terrain/renderer/draw/mod.rs", "render_internal", "as_f32", 1, "} let uniforms = self.build_uniforms( params, decoded, height_inputs.width as f32, height_inputs.height as f32, )?"],
+          ["src/terrain/renderer/draw/mod.rs", "render_internal", "as_f32", 2, "} let uniforms = self.build_uniforms( params, decoded, height_inputs.width as f32, height_inputs.height as f32, )?"]
+        ],
+        "result": []
+      }
+    }
+  },
+  "terrain_shared_lod": {
+    "review": "The live and frozen LOD paths now share viewport aspect and texels per pixel. All conversions are image or atlas dimensions.",
+    "retained_digest": "2dfcb5ace772e6083ff1afb49dbaf185d83258dfe1b25f6d9396eee02d73418f",
+    "prior_digest": "2bf67b461036287718e4c111eedc753e80d8399bf1787caa521be83515b60f6e",
+    "added": [
+      ["src/terrain/camera_mode.rs", "<module>", "as_f32", 1, "let aspect = viewport.0 as f32 / viewport.1.max(1) as f32"],
+      ["src/terrain/camera_mode.rs", "<module>", "as_f32", 2, "let aspect = viewport.0 as f32 / viewport.1.max(1) as f32"],
+      ["src/terrain/camera_mode.rs", "<module>", "as_f32", 3, "let pixels = pixels.max(1) as f32"],
+      ["src/terrain/camera_mode.rs", "<module>", "as_f32", 4, "texels as f32 * span / pixels"]
+    ],
+    "removed_tail": [
+      ["src/terrain/renderer/virtual_texture.rs", "<module>", "as_f32", 14, "let aspect = params.size_px.0 as f32 / params.size_px.1.max(1) as f32"],
+      ["src/terrain/renderer/virtual_texture.rs", "<module>", "as_f32", 15, "let aspect = params.size_px.0 as f32 / params.size_px.1.max(1) as f32"],
+      ["src/terrain/renderer/virtual_texture.rs", "target_mip_level", "as_f32", 1, "let uv_span_x = (uv_max[0] - uv_min[0]).max(1.0 / render_width.max(1) as f32)"],
+      ["src/terrain/renderer/virtual_texture.rs", "target_mip_level", "as_f32", 2, "let uv_span_y = (uv_max[1] - uv_min[1]).max(1.0 / render_height.max(1) as f32)"],
+      ["src/terrain/renderer/virtual_texture.rs", "target_mip_level", "as_f32", 3, "let texels_per_pixel_x = self.virtual_size.0 as f32 * uv_span_x / render_width.max(1) as f32"],
+      ["src/terrain/renderer/virtual_texture.rs", "target_mip_level", "as_f32", 4, "let texels_per_pixel_x = self.virtual_size.0 as f32 * uv_span_x / render_width.max(1) as f32"],
+      ["src/terrain/renderer/virtual_texture.rs", "target_mip_level", "as_f32", 5, "let texels_per_pixel_y = self.virtual_size.1 as f32 * uv_span_y / render_height.max(1) as f32"],
+      ["src/terrain/renderer/virtual_texture.rs", "target_mip_level", "as_f32", 6, "let texels_per_pixel_y = self.virtual_size.1 as f32 * uv_span_y / render_height.max(1) as f32"]
+    ]
   }
 }

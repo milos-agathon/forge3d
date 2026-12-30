@@ -1,6 +1,3 @@
-// src/viewer/terrain/shader.rs
-// WGSL shader for terrain rendering
-
 pub const TERRAIN_SHADER: &str = concat!(
     include_str!("shader_pbr/masked_grid.wgsl"),
     r#"
@@ -39,7 +36,6 @@ fn compute_heightmap_normal(uv: vec2<f32>) -> vec3<f32> {
     let tap = textureLoad(heightmap,node,0).rg;
     if (tap.y != 0.0) { return viewer_masked_normal(node,tap.x,1.0); }
     let dims_u = textureDimensions(heightmap);
-    let dims = vec2<f32>(f32(dims_u.x), f32(dims_u.y));
     let max_texel = vec2<i32>(i32(dims_u.x) - 1, i32(dims_u.y) - 1);
     let texel = clamp(
         vec2<i32>(

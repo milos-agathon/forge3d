@@ -39,10 +39,6 @@ fn hash_probe_bake_inputs(
     settings.height_offset.to_bits().hash(&mut hasher);
     settings.ray_count.hash(&mut hasher);
     settings
-        .fallback_blend_distance
-        .map(f32::to_bits)
-        .hash(&mut hasher);
-    settings
         .sky_color
         .map(f32::to_bits)
         .into_iter()

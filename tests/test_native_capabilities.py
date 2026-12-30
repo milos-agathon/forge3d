@@ -285,7 +285,7 @@ from types import ModuleType
 original_import = importlib.import_module
 def module():
     result = ModuleType("forge3d._forge3d")
-    result.__contracts__ = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
+    result.__contracts__ = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1", "extrude-holes/1")
     for name in ("Scene", "MemoryBudgetExceeded", "CameraAnimation", "CameraKeyframe",
                  "CameraState", "ShapedText", "RasterInfo", "VectorInfo",
                  "AffineTransform", "CrsTransform"):
@@ -364,7 +364,7 @@ class NativeFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         return ModuleType(spec.name)
 
     def exec_module(self, module):
-        module.__contracts__ = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
+        module.__contracts__ = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1", "extrude-holes/1")
         module.CogDataset = type("CogDataset", (), {})
         module.mesh_generate_cube_tbn = lambda: None
         module.decode_b3dm_py = lambda _: {"native": True}

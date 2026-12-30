@@ -8,7 +8,6 @@ pub(super) struct AtlasAllocator {
     slots_x: u32,
     slots_y: u32,
     free_slots: Vec<AtlasSlot>,
-    used_slots: Vec<bool>,
 }
 
 impl AtlasAllocator {
@@ -26,10 +25,8 @@ impl AtlasAllocator {
     pub(super) fn new_with_dimensions(atlas_width: u32, atlas_height: u32, slot_size: u32) -> Self {
         let slots_x = atlas_width / slot_size;
         let slots_y = atlas_height / slot_size;
-        let total_slots = slots_x * slots_y;
 
         let mut free_slots = Vec::new();
-        let used_slots = vec![false; total_slots as usize];
 
         for (y, x) in crate::util::grid_indices(0..slots_y, 0..slots_x) {
             let atlas_x = x * slot_size;
@@ -53,7 +50,6 @@ impl AtlasAllocator {
             slots_x,
             slots_y,
             free_slots,
-            used_slots,
         }
     }
 
@@ -66,9 +62,7 @@ impl AtlasAllocator {
     }
 
     pub(super) fn clear(&mut self) {
-        let total_slots = self.slots_x * self.slots_y;
         self.free_slots.clear();
-        self.used_slots = vec![false; total_slots as usize];
 
         for y in 0..self.slots_y {
             for x in 0..self.slots_x {

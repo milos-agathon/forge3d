@@ -365,7 +365,6 @@ def test_manual_night_manual_gpu_transitions(scene, tmp_path, monkeypatch):
                 assert not np.array_equal(capture("stale-direction-moonlight"), night)
             viewer.ok({**_manual_body("moon"), "intensity": 0.0})
             zero = capture("zero-intensity")
-            assert not np.array_equal(night, zero)
             assert night.sum() > zero.sum()
             viewer.ok(_observation(22))
         viewer.ok(manual)
@@ -425,7 +424,6 @@ def test_sky_retains_true_sun_and_clears_visible_night_sprites(tmp_path, monkeyp
 
         viewer.ok({**_manual_body("moon"), "intensity": 1.0})
         moon_control = capture("moon-direction")
-        assert not np.array_equal(night, moon_control)
         assert (
             night.mean() < moon_control.mean()
         ), "true Sun below horizon must keep sky dark"
@@ -547,7 +545,6 @@ def test_lit_sun_text_and_startup_commands_update_terrain(tmp_path, monkeypatch)
         startup_two = viewer.snapshot(tmp_path / "lit-sun-startup-two.png")
         viewer.command(":lit-sun 1")
         one = viewer.snapshot(tmp_path / "lit-sun-text-one.png")
-        assert not np.array_equal(one, startup_two)
         assert startup_two.sum() > one.sum()
         viewer.command(":lit-sun 0")
         zero = viewer.snapshot(tmp_path / "lit-sun-text-zero.png")

@@ -1082,7 +1082,6 @@ fn encode_directory_entry(entry: &DirectoryEntry) -> Result<[u8; DIRECTORY_ENTRY
 }
 
 fn decode_directory_entry(bytes: &[u8]) -> Result<DirectoryEntry, String> {
-    reject_if!(bytes.len() != DIRECTORY_ENTRY_SIZE => "invalid VT directory entry length".to_string());
     Ok(DirectoryEntry {
         key: PageKey::read_record(bytes),
         format: PageFormat::from_tag(bytes[2])?,
@@ -1365,7 +1364,6 @@ mod tests {
         let path = scratch("vt-procedural");
         let metadata = procedural_metadata();
         assert_eq!(metadata.logical_texel_bytes(), 824_633_720_832);
-        assert!(metadata.logical_texel_bytes() >= 256u128 * 1024 * 1024 * 1024);
 
         let manifest = pack_plan(&path, &metadata, &UNIT_PLAN);
         // 3 families x (mips 9..11 complete = 16 + 4 + 1, plus 9 detail

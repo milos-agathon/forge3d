@@ -352,43 +352,13 @@ fn parse_virtual_texture(
     let page_table_levels = u32::BITS - pages_x0.max(pages_y0).max(1).leading_zeros();
     let max_mip_levels = requested_max_mip_levels.min(page_table_levels).max(1);
 
-    let is_mesh = camera_mode
-        .split(':')
-        .next()
-        .unwrap_or(camera_mode)
-        .trim()
-        .eq_ignore_ascii_case("mesh");
-    // Same frame rule as the renderer visible_uv_rect: a `north` camera
-    // target is geographic (+Y north) and mesh UV v runs south.
-    let target = select_value!(crate::terrain::camera_mode::is_north_up_camera_mode(camera_mode) =>
-        crate::terrain::camera_mode::north_up_to_world(target); otherwise target);
-    let (uv_min, uv_max) = if is_mesh {
-        let aspect = render_w as f32 / render_h.max(1) as f32;
-        let center = [0, 1].map(|i| (target[i] / terrain_span.max(1e-3)) + 0.5);
-        let half_height = camera_distance.max(1.0) * (fov_deg.to_radians() * 0.5).tan();
-        let half_width = half_height * aspect;
-        let span_u = ((half_width * 2.5) / terrain_span.max(1e-3)).clamp(0.05, 1.0);
-        let span_v = ((half_height * 2.5) / terrain_span.max(1e-3)).clamp(0.05, 1.0);
-        (
-            [
-                (center[0] - span_u * 0.5).clamp(0.0, 1.0),
-                (center[1] - span_v * 0.5).clamp(0.0, 1.0),
-            ],
-            [
-                (center[0] + span_u * 0.5).clamp(0.0, 1.0),
-                (center[1] + span_v * 0.5).clamp(0.0, 1.0),
-            ],
-        )
-    } else {
-        ([0.0f32, 0.0], [1.0f32, 1.0])
-    };
-    let uv_span_x = (uv_max[0] - uv_min[0]).max(1.0 / render_w.max(1) as f32);
-    let uv_span_y = (uv_max[1] - uv_min[1]).max(1.0 / render_h.max(1) as f32);
-    let texels_per_pixel_x = virtual_width as f32 * uv_span_x / render_w.max(1) as f32;
-    let texels_per_pixel_y = virtual_height as f32 * uv_span_y / render_h.max(1) as f32;
-    let texels_per_pixel = texels_per_pixel_x.max(texels_per_pixel_y).max(1.0);
-    let desired_mip =
-        (texels_per_pixel.log2().floor().max(0.0) as u32).min(max_mip_levels.saturating_sub(1));
+    let render_size = (render_w, render_h);
+    let (uv_min, uv_max) = super::camera_mode::visible_uv_rect(
+        camera_mode, target, terrain_span, camera_distance, fov_deg, render_size,
+    );
+    let desired_mip = super::camera_mode::target_mip_level(
+        (uv_min, uv_max), (virtual_width, virtual_height), render_size, max_mip_levels,
+    );
 
     let div = 1u64.checked_shl(desired_mip).unwrap_or(u64::MAX).max(1);
     let pages_x = (((pages_x0.max(1) as u64) + div - 1) / div).max(1) as u32;
@@ -1052,12 +1022,10 @@ mod tests {
         );
         let compiled = compile_fixture(&scene).unwrap();
         let residency = compiled.payload()["residency"].as_array().unwrap();
-        assert!(!residency.is_empty());
         let mips: Vec<u64> = residency
             .iter()
             .map(|record| record["mip_level"].as_u64().unwrap())
             .collect();
-        assert!(mips.iter().all(|mip| *mip < 2));
         assert_eq!(mips.iter().max().copied(), Some(1));
     }
 

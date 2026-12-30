@@ -1,4 +1,3 @@
-# tests/test_terrain_tv4_material_variation.py
 # TV4: Terrain material variation regression and acceptance coverage.
 # Verifies the shared noise module, public material-noise controls, image output
 # differences for snow/rock/wetness, and a bounded render-time budget.
@@ -117,8 +116,6 @@ def _mean_abs_diff(a: np.ndarray, b: np.ndarray) -> float:
 
 @pytest.fixture(scope="module")
 def tv4_render_env():
-    if not GPU_AVAILABLE:
-        pytest.skip("TV4 rendering tests require GPU-backed forge3d module")
 
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)

@@ -1,4 +1,3 @@
-# tests/test_geodesic_karney.py
 # MENSURA win 4 (CI-gated): Karney geodesics.
 # Inverse vs the committed GeodTest subset: |Δs12| < 1e-8 m, |Δazi| < 1e-9°.
 # Direct closes the same lines to < 1e-9° in position and azimuth.

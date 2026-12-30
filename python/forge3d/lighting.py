@@ -800,7 +800,6 @@ class CsmController:
         self.config = config or CsmConfig()
         self._enabled = False
         self._light_direction = np.array([0.0, -1.0, 0.0], dtype=np.float32)
-        self._cascade_splits = []
         self._sync_native_state()
 
     def _sync_native_state(self) -> None:

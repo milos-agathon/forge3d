@@ -1,7 +1,3 @@
-// src/vector/api.rs
-// Python-facing vector API, validation, and GPU bridges
-// Exists to expose safe typed bindings and orchestrate mesh workflows
-// RELEVANT FILES: src/vector/extrusion.rs, src/vector/gpu_extrusion.rs, python/forge3d/__init__.py, docs/api/polygon_extrusion.md
 //! H1: Public API definition (vectors)
 //! Freeze Python surface for vectors/graphs with CRS validation.
 

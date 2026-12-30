@@ -130,7 +130,6 @@ def record_substratia_result(name: str, values: Mapping[str, Any]) -> None:
     if not isinstance(gates, dict):
         raise ValueError("SUBSTRATIA results ledger gates must be a JSON object")
     gates[name] = dict(values)
-    ledger["gates"] = {key: gates[key] for key in sorted(gates)}
     temporary = ledger_path.with_suffix(".json.tmp")
     temporary.write_text(
         json.dumps(ledger, indent=2, sort_keys=True, allow_nan=False) + "\n",

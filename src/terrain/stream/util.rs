@@ -76,12 +76,6 @@ pub fn copy_rows_with_padding(
     rows: usize,
 ) -> Vec<u8> {
     let mut out = vec![0u8; padded_row_bytes * rows];
-    if row_bytes == padded_row_bytes {
-        out.chunks_exact_mut(row_bytes)
-            .zip(src.chunks_exact(row_bytes))
-            .for_each(|(dst, src)| dst.copy_from_slice(src));
-        return out;
-    }
     crate::core::texture_layout::copy_texel_rows(&mut out, src, row_bytes, padded_row_bytes, rows);
     out
 }

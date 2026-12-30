@@ -50,7 +50,6 @@ def test_snapshot_dimensions_match_reference_plate_aspect() -> None:
 
     assert width == 4200
     assert height == 2874
-    assert width / height == pytest.approx(7706 / 5274, rel=1e-3)
 
 
 def test_combine_render_passes_uses_relief_luminance(tmp_path: Path) -> None:
@@ -92,7 +91,6 @@ def test_reframe_snapshot_outputs_white_landscape_plate() -> None:
     assert tuple(reframed.getpixel((0, 0))) == (255, 255, 255, 255)
     assert ys.min() <= int(274 * 0.12)
     assert ys.max() >= int(274 * 0.88)
-    assert (ys.max() - ys.min()) > int(274 * 0.76)
     assert (xs.max() - xs.min()) > int(400 * 0.90)
 
 

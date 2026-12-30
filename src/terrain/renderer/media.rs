@@ -410,7 +410,6 @@ const FROXEL_TILE_Y_GROUPS: u32 = 4;
 
 struct DirectionalTransport {
     iterations: [[CloudlightDispatch; 3]; 2],
-    final_incoming: [CloudlightDispatch; 2],
     camera: CloudlightDispatch,
     primary: [CloudlightDispatch; 2],
     clear: CloudlightDispatch,
@@ -748,7 +747,6 @@ fn viewer_terrain_trace_placement(
     render_origin_xz: [f32; 2],
     render_span_xz: [f32; 2],
     height_min: f32,
-    _height_range: f32,
     z_scale: f32,
 ) -> ViewerTerrainTracePlacement {
     ViewerTerrainTracePlacement {
@@ -804,6 +802,7 @@ impl ViewerMediaPass {
             version,
             options.froxel_depth_slices,
         )?;
+        fill_radiance_provider(queue, &resources.radiance_provider, viewport, options.ambient_radiance)?;
         resources.uniform_ambient_radiance = Some(options.ambient_radiance);
         resources.diffuse_ibl = diffuse_ibl_irradiance(options.ambient_radiance);
         Ok(resources)
@@ -831,14 +830,6 @@ impl ViewerMediaPass {
             sun_radiance,
             true,
         );
-        if let Some(ambient) = self.resources.uniform_ambient_radiance {
-            fill_radiance_provider(
-                queue,
-                &self.resources.radiance_provider,
-                self.resources.viewport,
-                ambient,
-            )?;
-        }
         let mut encoder = labeled_encoder(device, "nephele.viewer.surface_cloudlight.encoder");
         self.resources
             .encode_cloudlight(device, queue, &mut encoder, uniforms)?;
@@ -945,12 +936,7 @@ impl ViewerMediaPass {
             stable_words_hash(albedo.into_iter().map(|value| u64::from(value.to_bits()))),
         ]);
         let placement = viewer_terrain_trace_placement(
-            dimensions,
-            render_origin_xz,
-            render_span_xz,
-            height_min,
-            height_range,
-            z_scale,
+            dimensions, render_origin_xz, render_span_xz, height_min, z_scale,
         );
         self.resources.prepare_terrain_trace_at(
             device,
@@ -996,13 +982,6 @@ impl ViewerMediaPass {
             "viewer media frame was not prepared before terrain direct lighting",
         )?;
         let ambient = self.options.ambient_radiance;
-        fill_radiance_provider(
-            queue,
-            &self.resources.radiance_provider,
-            self.resources.viewport,
-            ambient,
-        )?;
-        self.resources.diffuse_ibl = diffuse_ibl_irradiance(ambient);
         let history_key = self.resources.build_history_key(
             view_projection,
             terrain_revision,
@@ -1539,10 +1518,8 @@ impl TerrainMediaResources {
                     let within_reach = homogeneous_reach
                         .is_none_or(|reach| world.distance(camera_position) <= reach);
                     let (physical_density, extinction) = if within_reach {
-                        (
-                            medium.density().physical_density(world.to_array()),
-                            medium.extinction_at(world.to_array()).components(),
-                        )
+                        let density = medium.density().physical_density(world.to_array());
+                        (density, medium.sigma_t().scale(density).components())
                     } else {
                         (0.0, [0.0; 3])
                     };
@@ -1696,9 +1673,6 @@ impl TerrainMediaResources {
         self.density_froxel_count = density_froxel_count;
         self.f16_flush = f16_flush;
         self.sun_transmittance_diagnostic = sun_transmittance_diagnostic;
-        let identity = medium
-            .identity(density_version)
-            .map_err(crate::core::error::RenderError::render)?;
         self.medium_identity = Some(identity);
         self.majorant_proof = Some(majorant.proof().clone());
         self.sigma_s = medium.sigma_s().components();
@@ -2182,18 +2156,6 @@ impl TerrainMediaResources {
                 ])
             };
             let iterations = [iteration(0)?, iteration(1)?];
-            let final_incoming = [
-                dispatch(
-                    "main_nephele_directional_incoming",
-                    "nephele.media.directional.incoming",
-                    0,
-                )?,
-                dispatch(
-                    "main_nephele_directional_incoming",
-                    "nephele.media.directional.incoming",
-                    1,
-                )?,
-            ];
             let camera = dispatch(
                 "main_nephele_directional_camera",
                 "nephele.media.directional.camera",
@@ -2225,14 +2187,7 @@ impl TerrainMediaResources {
                 + ba
                 + buffers[4].size();
             Some(DirectionalTransport {
-                iterations,
-                final_incoming,
-                camera,
-                primary,
-                clear,
-                buffers,
-                slice_offset,
-                textures,
+                iterations, camera, primary, clear, buffers, slice_offset, textures,
                 cache_workgroups: [width.div_ceil(8), (height as u32).div_ceil(8), 1],
                 surface_workgroups: [self.grid.width.div_ceil(8), self.grid.height.div_ceil(8), 1],
                 allocation_bytes,
@@ -2486,7 +2441,7 @@ impl TerrainMediaResources {
             let parity = (orders % 2) as usize;
             dispatch_tiled(
                 encoder,
-                &directional.final_incoming[parity],
+                &directional.iterations[parity][0],
                 workgroups,
                 4,
                 FROXEL_TILE_Y_GROUPS,
@@ -4202,8 +4157,6 @@ fn froxel_footprint_for_uv(grid: FroxelGrid, uv: glam::Vec2) -> ([u32; 2], glam:
 }
 
 settings_with_defaults! {
-    /// Rejects a reach that is not finite and positive, or one given for a
-    /// bounded medium (whose own bounds already limit every ray).
     /// Viewer-only controls for an attached canonical medium.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct ViewerMediaOptions {
@@ -5528,21 +5481,13 @@ mod tests {
         let trace = viewer.resources.terrain_trace.as_ref().unwrap();
         let samples = [(0_u32, 0_u32, 400.0_f32), (2, 1, 525.0), (4, 2, 650.0)];
         let placement = viewer_terrain_trace_placement(
-            dimensions,
-            origin,
-            span,
-            height_min,
-            height_range,
-            z_scale,
+            dimensions, origin, span, height_min, z_scale,
         );
         assert_eq!(placement.origin_xz, origin);
         assert_eq!(placement.spacing_xz, [-20.0, 15.0]);
         assert_eq!(placement.height_offset, height_min);
         assert_eq!(placement.height_scale, z_scale);
         let forced_pbr_y = |raw_height: f32| (raw_height - height_min) * z_scale;
-        assert_eq!(525.0 - height_min, 125.0);
-        assert_eq!(forced_pbr_y(525.0), 218.75);
-        assert_ne!(forced_pbr_y(525.0), 0.07);
         let rays = samples.map(|(x, z, raw_height)| {
             let world = [
                 placement.origin_xz[0] + x as f32 * placement.spacing_xz[0],

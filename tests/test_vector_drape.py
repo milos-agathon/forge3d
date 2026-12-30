@@ -1,4 +1,3 @@
-# tests/test_vector_drape.py
 # M5: Test suite for Depth-Correct Vector Overlays
 # Verifies that vector overlay depth testing and halo rendering work correctly
 #

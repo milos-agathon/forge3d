@@ -11,9 +11,6 @@ use wgpu::{Queue, Sampler, Texture, TextureView};
 impl OverlayStack {
     /// Build or rebuild the composite texture from all visible layers.
     /// This flattens the layer stack into a single RGBA texture.
-    ///
-    /// For the initial implementation, we use a simple CPU compositing approach.
-    /// A GPU compute pass could be added later for better performance.
     pub fn build_composite(&mut self, target_width: u32, target_height: u32) -> anyhow::Result<()> {
         return_if!(!self.dirty && self.composite_dimensions == (target_width, target_height) => Ok(()));
 

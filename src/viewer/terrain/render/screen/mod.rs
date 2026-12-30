@@ -12,7 +12,6 @@ pub(super) struct ScreenRenderFlags {
     pub(super) needs_post_process: bool,
     pub(super) needs_volumetrics: bool,
     pub(super) needs_canonical_media: bool,
-    pub(super) needs_denoise: bool,
 }
 
 impl ViewerTerrainScene {

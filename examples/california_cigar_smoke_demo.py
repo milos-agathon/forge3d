@@ -55,9 +55,6 @@ REFERENCE_VIDEO_DEFAULT = ROOT / "rapidsave.com_oc_heat_and_smoke_the_recordbrea
 REFERENCE_FIRST30_AUDIT_DIR = OUT_DIR / "reference_first30_every_frame_audit"
 REFERENCE_EXACT_AUDIT_DIR = OUT_DIR / "reference_exact_smoke_audit"
 REFERENCE_EXACT_CACHE = ROOT / "examples" / ".cache" / "california_cigar_smoke" / "reference_exact"
-REFERENCE_EXACT_FRAMES_DIR = REFERENCE_EXACT_CACHE / "frames"
-REFERENCE_EXACT_MASKS_DIR = REFERENCE_EXACT_CACHE / "masks"
-REFERENCE_EXACT_SMOKE_DIR = REFERENCE_EXACT_CACHE / "smoke"
 
 WEB_MERCATOR_LIMIT = 20037508.342789244
 FPS = 30
@@ -1392,7 +1389,6 @@ def regional_reference_extent() -> tuple[Image.Image, np.ndarray, tuple[float, f
 
     alpha = np.asarray(overlay.getchannel("A"), dtype=np.uint8) > 8
     valid_y, valid_x = np.where(alpha)
-    target_aspect = 16.0 / 9.0
     if valid_x.size:
         valid_w = int(valid_x.max() - valid_x.min() + 1)
         min_w = min(overlay.width, 900)
@@ -2112,8 +2108,6 @@ def _hrrr_smoke_image_to_density(image: Image.Image, map_size: tuple[int, int]) 
         )
 
     rgb = np.asarray(source_image, dtype=np.float32) / 255.0
-    if rgb.ndim != 3 or rgb.shape[2] != 3:
-        return np.zeros((height, width), dtype=np.float32)
 
     r = rgb[..., 0]
     g = rgb[..., 1]
@@ -3002,8 +2996,6 @@ class HybridSmokeSimulator:
         self.layer_density = np.zeros((HYBRID_SMOKE_LAYER_COUNT, height, width), dtype=np.float32)
         self.layer_age_mass = np.zeros((HYBRID_SMOKE_LAYER_COUNT, height, width), dtype=np.float32)
         self.residual_haze = np.zeros((height, width), dtype=np.float32)
-        self.previous_density = self.density.copy()
-        self.previous_age_mass = self.age_mass.copy()
         self.previous_layer_density = self.layer_density.copy()
         self.previous_layer_age_mass = self.layer_age_mass.copy()
         self.previous_residual_haze = self.residual_haze.copy()
@@ -3047,8 +3039,6 @@ class HybridSmokeSimulator:
     def step(self, frame_index: int | None = None) -> HybridSmokeState:
         frame = self.frame_index if frame_index is None else int(frame_index)
         x, y = _pixel_grids(self.density.shape)
-        self.previous_density = self.density.copy()
-        self.previous_age_mass = self.age_mass.copy()
         self.previous_layer_density = self.layer_density.copy()
         self.previous_layer_age_mass = self.layer_age_mass.copy()
         self.previous_residual_haze = self.residual_haze.copy()
@@ -3307,7 +3297,6 @@ def _hybrid_smoke_field_rgba(
     base_rgb += fresh[..., None] * np.array([12.0, 11.0, 6.0], dtype=np.float32)
     base_rgb += (broad_texture[..., None] - 0.5) * 9.0 * coverage[..., None]
     base_rgb += np.asarray(color_bias, dtype=np.float32)[None, None, :]
-    # Apply self-shadowing
     base_rgb = base_rgb * shadow_factor[..., None]
 
     # Atmospheric perspective: distance fade based on age and downwind position
@@ -3319,7 +3308,6 @@ def _hybrid_smoke_field_rgba(
     # Desaturate: blend toward gray
     gray = np.mean(base_rgb, axis=-1, keepdims=True)
     base_rgb = base_rgb * (1.0 - atmo_fade[..., None] * 0.4) + gray * (atmo_fade[..., None] * 0.4)
-    # Reduce contrast: blend toward mid-gray (128)
     base_rgb = base_rgb * (1.0 - atmo_fade[..., None] * 0.25) + 145.0 * (atmo_fade[..., None] * 0.25)
 
     rgb = np.clip(base_rgb, 0.0, 245.0)
@@ -5537,105 +5525,38 @@ def _fire_region_mask(
 
 
 def _connected_component_stats(mask: np.ndarray) -> dict[str, float]:
-    binary = np.asarray(mask, dtype=bool)
-    total = int(np.count_nonzero(binary))
-    if total == 0:
+    labels, count = _component_labels(mask)
+    if count == 0:
         return {
             "component_count": 0.0,
             "largest_component_area": 0.0,
             "largest_component_fraction": 0.0,
             "mean_component_width_px": 0.0,
         }
-    try:
-        from scipy import ndimage  # type: ignore
+    areas = np.bincount(labels.ravel())[1:]
+    ys, xs = np.nonzero(labels)
+    components = labels[ys, xs] - 1
 
-        labels, count = ndimage.label(binary)
-        if count == 0:
-            raise RuntimeError("no components")
-        sizes = ndimage.sum(binary, labels, range(1, count + 1))
-        objects = ndimage.find_objects(labels)
-        widths: list[float] = []
-        for idx, slc in enumerate(objects, start=1):
-            if slc is None:
-                continue
-            area = float(sizes[idx - 1])
-            h = float(slc[0].stop - slc[0].start)
-            w = float(slc[1].stop - slc[1].start)
-            widths.append(area / max(max(w, h), 1.0))
-        largest = float(np.max(sizes)) if len(sizes) else 0.0
-        return {
-            "component_count": float(count),
-            "largest_component_area": largest,
-            "largest_component_fraction": largest / max(float(binary.size), 1.0),
-            "mean_component_width_px": float(np.mean(widths)) if widths else 0.0,
-        }
-    except Exception:
-        visited = np.zeros(binary.shape, dtype=bool)
-        component_count = 0
-        largest = 0
-        widths: list[float] = []
-        height, width = binary.shape
-        coords = np.argwhere(binary)
-        for y0, x0 in coords:
-            if visited[y0, x0]:
-                continue
-            component_count += 1
-            stack = [(int(y0), int(x0))]
-            visited[y0, x0] = True
-            area = 0
-            min_x = max_x = int(x0)
-            min_y = max_y = int(y0)
-            while stack:
-                y, x = stack.pop()
-                area += 1
-                min_x = min(min_x, x)
-                max_x = max(max_x, x)
-                min_y = min(min_y, y)
-                max_y = max(max_y, y)
-                for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                    if 0 <= ny < height and 0 <= nx < width and binary[ny, nx] and not visited[ny, nx]:
-                        visited[ny, nx] = True
-                        stack.append((ny, nx))
-            largest = max(largest, area)
-            widths.append(float(area) / max(float(max(max_x - min_x + 1, max_y - min_y + 1)), 1.0))
-        return {
-            "component_count": float(component_count),
-            "largest_component_area": float(largest),
-            "largest_component_fraction": float(largest) / max(float(binary.size), 1.0),
-            "mean_component_width_px": float(np.mean(widths)) if widths else 0.0,
-        }
+    def extent(coords: np.ndarray) -> np.ndarray:
+        low = np.full(count, max(labels.shape), dtype=np.intp)
+        high = np.zeros(count, dtype=np.intp)
+        np.minimum.at(low, components, coords)
+        np.maximum.at(high, components, coords)
+        return high - low + 1
+
+    widths = areas / np.maximum(extent(xs), extent(ys))
+    largest = float(areas.max())
+    return {
+        "component_count": float(count),
+        "largest_component_area": largest,
+        "largest_component_fraction": largest / labels.size,
+        "mean_component_width_px": float(widths.mean()),
+    }
 
 
 def _connected_component_areas(mask: np.ndarray) -> np.ndarray:
-    binary = np.asarray(mask, dtype=bool)
-    if not np.any(binary):
-        return np.asarray([], dtype=np.float32)
-    try:
-        from scipy import ndimage  # type: ignore
-
-        labels, count = ndimage.label(binary)
-        if count == 0:
-            return np.asarray([], dtype=np.float32)
-        return np.asarray(ndimage.sum(binary, labels, range(1, count + 1)), dtype=np.float32)
-    except Exception:
-        visited = np.zeros(binary.shape, dtype=bool)
-        areas: list[float] = []
-        height, width = binary.shape
-        for y0, x0 in np.argwhere(binary):
-            if visited[y0, x0]:
-                continue
-            stack = [(int(y0), int(x0))]
-            visited[y0, x0] = True
-            area = 0
-            while stack:
-                y, x = stack.pop()
-                area += 1
-                for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                    if 0 <= ny < height and 0 <= nx < width and binary[ny, nx] and not visited[ny, nx]:
-                        visited[ny, nx] = True
-                        stack.append((ny, nx))
-            areas.append(float(area))
-        return np.asarray(areas, dtype=np.float32)
+    labels, _ = _component_labels(mask)
+    return np.bincount(labels.ravel(), minlength=1)[1:].astype(np.float32)
 
 
 def _component_centers_and_areas(mask: np.ndarray) -> list[tuple[float, float, float]]:
@@ -6912,8 +6833,6 @@ def _evaluate_reference_film_audit(
     bitrate_for_gate = actual_bitrate if actual_bitrate > 0.0 else configured_bitrate
     codec = str(stream_report.get("codec_name", "h264" if stream_report == {} else ""))
     codec_is_h264 = 1.0 if codec in {"h264", "avc1"} else 0.0
-    if not stream_report:
-        codec_is_h264 = 1.0
 
     gates.extend(
         [
@@ -7275,7 +7194,6 @@ def regional_transport_smoke_rgba(
     y = yy / max(height - 1, 1)
     texture = _advected_smoke_texture((height, width), frame_index, seed + 61517)
     fine = texture - _pil_blur_float(texture, max(1.0, min(width, height) / 180.0))
-    broad = _pil_blur_float(texture, max(4.0, min(width, height) / 48.0))
     density = np.zeros((height, width), dtype=np.float32)
     t = float(progress)
     lanes = (
@@ -7894,6 +7812,20 @@ def fire_core_emitter_sources(
     return emitters
 
 
+def _ellipse_points(
+    x: float, y: float, radius_x: float, radius_y: float, angle: float, steps: int = 12,
+) -> list[tuple[float, float]]:
+    rad = math.radians(angle)
+    c, s = math.cos(rad), math.sin(rad)
+    points = []
+    for i in range(steps):
+        theta = 2 * math.pi * i / steps
+        px = radius_x * math.cos(theta)
+        py = radius_y * math.sin(theta)
+        points.append((x + (px * c - py * s), y + (px * s + py * c)))
+    return points
+
+
 def hybrid_fire_sources_rgba(
     sources: list[HybridSmokeSource],
     frame_index: int,
@@ -7963,43 +7895,16 @@ def hybrid_fire_sources_rgba(
         angle = cluster_rng.uniform(0, 360)
         aspect = cluster_rng.uniform(0.55, 0.85)
 
-        # Draw rotated ellipse as polygon approximation
-        n_points = 16
-        patch_points = []
-        for i in range(n_points):
-            theta = 2 * math.pi * i / n_points
-            px = patch_radius * math.cos(theta)
-            py = patch_radius * aspect * math.sin(theta)
-            # Rotate
-            rad = math.radians(angle)
-            rx = px * math.cos(rad) - py * math.sin(rad)
-            ry = px * math.sin(rad) + py * math.cos(rad)
-            patch_points.append((cx + rx, cy + ry))
+        patch_points = _ellipse_points(cx, cy, patch_radius, patch_radius * aspect, angle, 16)
 
         # Cluster bloom patch
         local_draw.polygon(patch_points, fill=(255, 95, 28, patch_alpha))
         wide_draw.polygon(patch_points, fill=(255, 70, 18, int(patch_alpha * 0.22)))
         if not glow_only and cluster_intensity > 0.48:
-            inner_points = []
-            for i in range(n_points):
-                theta = 2 * math.pi * i / n_points
-                px = patch_radius * 0.52 * math.cos(theta)
-                py = patch_radius * aspect * 0.34 * math.sin(theta)
-                rad = math.radians(angle)
-                rx = px * math.cos(rad) - py * math.sin(rad)
-                ry = px * math.sin(rad) + py * math.cos(rad)
-                inner_points.append((cx + rx, cy + ry))
+            inner_points = _ellipse_points(cx, cy, patch_radius * 0.52, patch_radius * aspect * 0.34, angle, 16)
             flare_draw.polygon(inner_points, fill=(255, 182, 58, int(patch_alpha * 0.50)))
             if cluster_intensity > 0.58:
-                core_points = []
-                for i in range(n_points):
-                    theta = 2 * math.pi * i / n_points
-                    px = patch_radius * 0.30 * math.cos(theta)
-                    py = patch_radius * aspect * 0.17 * math.sin(theta)
-                    rad = math.radians(angle)
-                    rx = px * math.cos(rad) - py * math.sin(rad)
-                    ry = px * math.sin(rad) + py * math.cos(rad)
-                    core_points.append((cx + rx, cy + ry))
+                core_points = _ellipse_points(cx, cy, patch_radius * 0.30, patch_radius * aspect * 0.17, angle, 16)
                 core_draw.polygon(core_points, fill=(255, 246, 214, max(72, int(patch_alpha * 0.68))))
 
         cluster_points = np.array([(s.x, s.y) for _, s in cluster], dtype=np.float32)
@@ -8158,15 +8063,7 @@ def hybrid_fire_sources_rgba(
         # Asymmetric bloom: rotated ellipse instead of circle
         bloom_angle = rng.uniform(0, 360)
         bloom_aspect = rng.uniform(0.6, 0.9)
-        bloom_points = []
-        for i in range(12):
-            theta = 2 * math.pi * i / 12
-            px = local_radius * math.cos(theta)
-            py = local_radius * bloom_aspect * math.sin(theta)
-            rad = math.radians(bloom_angle)
-            rx = px * math.cos(rad) - py * math.sin(rad)
-            ry = px * math.sin(rad) + py * math.cos(rad)
-            bloom_points.append((x + rx, y + ry))
+        bloom_points = _ellipse_points(x, y, local_radius, local_radius * bloom_aspect, bloom_angle)
         local_draw.polygon(bloom_points, fill=(255, 105, 30, local_alpha))
 
         # Wide bloom
@@ -8201,28 +8098,12 @@ def hybrid_fire_sources_rgba(
             # Strong sources: bright white-hot core + yellow flare + orange ember edge
             ember_radius = radius * 1.6
             ember_alpha = int(core_alpha_base * 0.55)
-            ember_points = []
-            for i in range(12):
-                theta = 2 * math.pi * i / 12
-                px = ember_radius * math.cos(theta)
-                py = ember_radius * core_aspect * math.sin(theta)
-                rad = math.radians(core_angle)
-                rx = px * math.cos(rad) - py * math.sin(rad)
-                ry = px * math.sin(rad) + py * math.cos(rad)
-                ember_points.append((x + rx, y + ry))
+            ember_points = _ellipse_points(x, y, ember_radius, ember_radius * core_aspect, core_angle)
             ember_draw.polygon(ember_points, fill=(255, 95, 22, ember_alpha))
 
             flare_radius = radius * 1.0
             flare_alpha = int(core_alpha_base * 0.78)
-            flare_points = []
-            for i in range(12):
-                theta = 2 * math.pi * i / 12
-                px = flare_radius * math.cos(theta)
-                py = flare_radius * core_aspect * math.sin(theta)
-                rad = math.radians(core_angle)
-                rx = px * math.cos(rad) - py * math.sin(rad)
-                ry = px * math.sin(rad) + py * math.cos(rad)
-                flare_points.append((x + rx, y + ry))
+            flare_points = _ellipse_points(x, y, flare_radius, flare_radius * core_aspect, core_angle)
             flare_draw.polygon(flare_points, fill=(255, 195, 65, flare_alpha))
 
             hot_radius = radius * 0.45
@@ -8234,15 +8115,7 @@ def hybrid_fire_sources_rgba(
         elif is_medium:
             ember_radius = radius * 1.35
             ember_alpha = int(core_alpha_base * 0.5)
-            ember_points = []
-            for i in range(12):
-                theta = 2 * math.pi * i / 12
-                px = ember_radius * math.cos(theta)
-                py = ember_radius * core_aspect * math.sin(theta)
-                rad = math.radians(core_angle)
-                rx = px * math.cos(rad) - py * math.sin(rad)
-                ry = px * math.sin(rad) + py * math.cos(rad)
-                ember_points.append((x + rx, y + ry))
+            ember_points = _ellipse_points(x, y, ember_radius, ember_radius * core_aspect, core_angle)
             ember_draw.polygon(ember_points, fill=(255, 105, 28, ember_alpha))
 
             flare_radius = radius * 0.7
@@ -9074,42 +8947,6 @@ def _physical_projection_view_direction() -> tuple[float, float, float]:
     norm = max(float(np.linalg.norm(view)), 1.0e-6)
     view /= norm
     return float(view[0]), float(view[1]), float(view[2])
-
-
-def _python_volume_light_transmittance(
-    density: np.ndarray,
-    soot: np.ndarray,
-    layer_index: int,
-    density_scale: float,
-    extinction: float,
-    soot_absorption: float,
-    settings: object | None,
-) -> np.ndarray:
-    depth, altitude_count, width = density.shape
-    z_grid, x_grid = np.mgrid[0:depth, 0:width].astype(np.float32)
-    light_dir = np.asarray((0.34, 0.82, -0.22), dtype=np.float32)
-    light_dir /= max(float(np.linalg.norm(light_dir)), 1.0e-6)
-    shadow_steps = int(max(1, getattr(settings, "shadow_steps", 18)))
-    shadow_step_size = float(getattr(settings, "shadow_step_size", 1.15))
-    if shadow_step_size <= 0.0:
-        shadow_step_size = 1.15
-    optical_depth = np.zeros((depth, width), dtype=np.float32)
-    base_y = np.full((depth, width), float(layer_index), dtype=np.float32)
-    for step_index in range(1, shadow_steps + 1):
-        distance = float(step_index) * shadow_step_size
-        sample_x = x_grid + light_dir[0] * distance
-        sample_y = base_y + light_dir[1] * distance
-        sample_z = z_grid + light_dir[2] * distance
-        sample_density = _trilinear_sample_volume(density, sample_x, sample_y, sample_z)
-        sample_soot = _trilinear_sample_volume(soot, sample_x, sample_y, sample_z)
-        optical_depth += (
-            sample_density
-            * density_scale
-            * extinction
-            * (1.0 + sample_soot * soot_absorption * 0.85)
-            * shadow_step_size
-        ).astype(np.float32)
-    return np.exp(-np.clip(optical_depth, 0.0, 9.0)).astype(np.float32)
 
 
 def _python_volume_shadow_grid(
@@ -9982,8 +9819,6 @@ def _temporal_blend_physical_smoke(
 
 
 def _record_physical_history(effect: PhysicalSmokeMainEffect, frame_index: int, rgba: np.ndarray) -> None:
-    if effect.history and int(effect.history[-1][0]) == int(frame_index):
-        return
     if effect.history and int(frame_index) - int(effect.history[-1][0]) < PHYSICAL_SMOKE_HISTORY_STRIDE:
         return
     stored = np.asarray(rgba, dtype=np.uint8).copy()

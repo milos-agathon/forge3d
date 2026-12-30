@@ -1,6 +1,3 @@
-// src/viewer/init/gi_baseline_init.rs
-// GI baseline pipeline initialization for the Viewer
-
 use crate::{core::gpu_types::DeviceSetup as _, viewer::render_targets::{Target, TargetKind}};
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, ComputePipeline, Device};
@@ -25,7 +22,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// GI split shader source (split lit into diffuse/spec)
 pub const GI_SPLIT_SHADER: &str = r#"
 @group(0) @binding(0) var lit_tex     : texture_2d<f32>;
-@group(0) @binding(1) var normal_tex  : texture_2d<f32>;
 @group(0) @binding(2) var material_tex: texture_2d<f32>;
 @group(0) @binding(3) var diff_tex    : texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var spec_tex    : texture_storage_2d<rgba16float, write>;
@@ -66,7 +62,6 @@ pub fn create_gi_baseline_resources(
     height: u32,
 ) -> RenderResult<GiBaselineResources> {
     use crate::core::gpu_types::layout;
-    // GI baseline bind group layout
     let gi_baseline_bgl = device.bind_group_layout("viewer.gi.baseline.bgl", &[
         layout::compute::unfilterable_texture_2d(0),
         layout::compute::write_only_texture_2d(1, wgpu::TextureFormat::Rgba16Float),
@@ -89,10 +84,8 @@ pub fn create_gi_baseline_resources(
         },
     );
 
-    // GI split bind group layout
     let gi_split_bgl = device.bind_group_layout("viewer.gi.split.bgl", &[
         layout::compute::unfilterable_texture_2d(0),
-        layout::compute::unfilterable_texture_2d(1),
         layout::compute::unfilterable_texture_2d(2),
         layout::compute::write_only_texture_2d(3, wgpu::TextureFormat::Rgba16Float),
         layout::compute::write_only_texture_2d(4, wgpu::TextureFormat::Rgba16Float),
@@ -112,7 +105,6 @@ pub fn create_gi_baseline_resources(
             )
         });
 
-    // Create HDR textures
     let gi_baseline = TargetKind::GiBaseline.create(device, width, height)?;
 
     let gi_diffuse = TargetKind::GiDiffuse.create(device, width, height)?;

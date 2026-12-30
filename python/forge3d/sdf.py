@@ -1,4 +1,3 @@
-# python/forge3d/sdf.py
 # Python bindings for SDF (Signed Distance Function) primitives and CSG operations
 # Provides high-level interface for creating and rendering SDF scenes
 
@@ -255,13 +254,11 @@ class SdfScene:
         if not self.primitives:
             return (float('inf'), 0)
 
-        # If no operations, use simple union
         if not self.operations:
             if len(self.primitives) == 1:
                 distance = self.primitives[0].evaluate(point)
                 return (distance, self.primitives[0].material_id)
 
-            # For multiple primitives, use simple union
             best_distance = float('inf')
             best_material = 0
 
@@ -273,20 +270,16 @@ class SdfScene:
 
             return (best_distance, best_material)
 
-        # Evaluate CSG tree
         return self._evaluate_csg_tree(point)
 
     def _evaluate_csg_tree(self, point: Tuple[float, float, float]) -> Tuple[float, int]:
         """Evaluate the full CSG tree at a point."""
-        # Create evaluation results for all nodes (primitives + operations)
         results = {}
 
-        # Evaluate all primitives first
         for i, prim in enumerate(self.primitives):
             distance = prim.evaluate(point)
             results[i] = (distance, prim.material_id)
 
-        # Evaluate all operations in order
         for i, op in enumerate(self.operations):
             op_id = len(self.primitives) + i
             left_result = results[op['left']]
@@ -351,7 +344,6 @@ class SdfScene:
 
             results[op_id] = (result_dist, result_mat)
 
-        # Return the result of the last operation
         if self.operations:
             last_op_id = len(self.primitives) + len(self.operations) - 1
             return results[last_op_id]
@@ -491,7 +483,6 @@ class HybridRenderer:
         self.early_exit_distance = 0.01
         self.shadow_softness = 4.0
 
-        # Camera parameters
         self.camera_origin = np.array([0.0, 0.0, 5.0], dtype=np.float32)
         self.camera_target = np.array([0.0, 0.0, 0.0], dtype=np.float32)
         self.camera_up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
@@ -697,10 +688,8 @@ class HybridRenderer:
             if solids is not None:
                 return self._march_batches(solids, image)
 
-        # Simple CPU raymarching
         for y in range(self.height):
             for x in range(self.width):
-                # Generate ray
                 ndc_x = ((x + 0.5) / self.width) * 2.0 - 1.0
                 ndc_y = (1.0 - (y + 0.5) / self.height) * 2.0 - 1.0
 
@@ -714,7 +703,6 @@ class HybridRenderer:
                           ray_dir[2] * (-self.camera_forward))
                 ray_dir = ray_dir / np.linalg.norm(ray_dir)
 
-                # Raymarch
                 t = 0.001
                 max_t = 100.0
                 max_steps = 64
@@ -742,7 +730,6 @@ class HybridRenderer:
 
                     t += max(abs(distance), min_distance * 0.1)
 
-                # Convert to 8-bit color
                 color = np.clip(color * 255, 0, 255).astype(np.uint8)
                 image[y, x, :3] = color
                 image[y, x, 3] = 255  # Alpha
@@ -778,11 +765,9 @@ def create_simple_scene() -> SdfScene:
     """Create a simple test scene with a few primitives"""
     builder = SdfSceneBuilder()
 
-    # Add a sphere and box
     builder, sphere_idx = builder.add_sphere((0, 0, 0), 1.0, 1)
     builder, box_idx = builder.add_box((2, 0, 0), (0.8, 0.8, 0.8), 2)
 
-    # Union them
     builder, _ = builder.union(sphere_idx, box_idx)
 
     return builder.build()
@@ -806,17 +791,13 @@ def render_simple_scene(
 _SDF_EXPORTS = [name for name in globals() if not name.startswith("_")] + ["NATIVE_AVAILABLE"]
 
 
-# Example usage
 if __name__ == "__main__":
-    # Create a simple scene
     scene = create_simple_scene()
     print(f"Scene has {scene.primitive_count()} primitives and {scene.operation_count()} operations")
 
-    # Test evaluation
     distance, material = scene.evaluate((0, 0, 0))
     print(f"Distance at origin: {distance}, material: {material}")
 
-    # Render scene
     print("Rendering scene...")
     image = render_simple_scene(256, 256)
     print(f"Rendered image shape: {image.shape}")

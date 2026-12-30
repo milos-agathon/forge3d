@@ -197,6 +197,16 @@ fn visibility_pixel_identity(pixel: vec2<i32>) -> u32 {
     return select(encoded, 0u, depth >= 1.0);
 }
 
+fn count_visibility_fallback(source_id: u32) {
+    if (terrain_vt_uniforms.config2.w != 0u) {
+        if (terrain_vt_enabled()
+            && terrain_vt_family_enabled(TERRAIN_VT_FAMILY_ALBEDO)
+            && source_id == 0u) {
+            atomicAdd(&terrain_frame_counters.fallback_texels, 1u);
+        }
+    }
+}
+
 @vertex
 fn vs_visibility_fullscreen(
     @builtin(vertex_index) vertex_index: u32,
@@ -323,13 +333,7 @@ fn fs_visibility_resolve_fullscreen(
             0u,
             input.clip_position.xy,
         );
-        if (terrain_vt_uniforms.config2.w != 0u) {
-            if (terrain_vt_enabled()
-                && terrain_vt_family_enabled(TERRAIN_VT_FAMILY_ALBEDO)
-                && out.source_id == 0u) {
-                atomicAdd(&terrain_frame_counters.fallback_texels, 1u);
-            }
-        }
+        count_visibility_fallback(out.source_id);
     }
     return out;
 }
@@ -380,12 +384,6 @@ fn fs_visibility_geometry(
         0u,
         input.clip_position.xy,
     );
-    if (terrain_vt_uniforms.config2.w != 0u) {
-        if (terrain_vt_enabled()
-            && terrain_vt_family_enabled(TERRAIN_VT_FAMILY_ALBEDO)
-            && out.source_id == 0u) {
-            atomicAdd(&terrain_frame_counters.fallback_texels, 1u);
-        }
-    }
+    count_visibility_fallback(out.source_id);
     return out;
 }

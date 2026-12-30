@@ -127,7 +127,6 @@ pub(crate) fn _pt_render_gpu_mesh(
 
     let rgba: Vec<u8> = {
         use std::panic::{catch_unwind, AssertUnwindSafe};
-        let params = params.clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
             hybrid.prepare_gpu_resources()
                 .map_err(string_context("hybrid scene preparation failed"))?;

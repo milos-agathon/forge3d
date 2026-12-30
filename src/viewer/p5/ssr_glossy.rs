@@ -1,6 +1,4 @@
-// src/viewer/p5/ssr_glossy.rs
 // P5.3 SSR glossy capture methods
-// Split from ssr.rs as part of the viewer refactoring
 
 use anyhow::{bail, Context};
 use half::f16;

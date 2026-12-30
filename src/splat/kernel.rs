@@ -1,4 +1,3 @@
-// src/splat/kernel.rs
 // CPU mirror of the analytic fused-occlusion kernels in
 // src/shaders/splat/gaussian_intersect.wgsl and
 // src/shaders/fusion/unified_occlusion.wgsl. The arithmetic follows the WGSL

@@ -1,4 +1,3 @@
-// src/geometry/displacement.rs
 // Heightmap and procedural displacement with normal recomputation and bounds growth.
 use super::mesh_math::averaged_vertex_normal;
 use super::MeshBuffers;
@@ -35,7 +34,6 @@ pub fn displace_heightmap(
     scale: f32,
     uv_space: bool,
 ) {
-    // Ensure normals present for displacement direction
     apply_if!(mesh.normals.len() != mesh.positions.len() => recompute_normals(mesh));
     let_or!(Some((min, max)) = mesh.position_bounds() => return);
     let dx = (max[0] - min[0]).abs().max(1e-8);
@@ -65,7 +63,6 @@ pub fn displace_heightmap(
         .flatten()
         .copied()
         .collect());
-    // Update normals after displacement
     recompute_normals(mesh);
 }
 

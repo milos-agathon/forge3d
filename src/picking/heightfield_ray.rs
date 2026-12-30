@@ -1,6 +1,4 @@
-// src/picking/heightfield_ray.rs
 // Ray-heightfield intersection for terrain picking
-// Part of Plan 3: Premium - Unified Picking with BVH + Python Callbacks
 
 use super::ray::{normalize_up as normalize, Ray};
 

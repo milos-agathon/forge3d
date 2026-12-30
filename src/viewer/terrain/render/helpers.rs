@@ -165,7 +165,6 @@ impl ViewerTerrainScene {
             .map_err(|e| anyhow::anyhow!("failed to load HDR '{}': {}", path.display(), e))?;
         let quality = IBLQuality::Low;
         let mut ibl = IBLRenderer::new(&self.device, quality)?;
-        ibl.set_base_resolution(quality.base_environment_size());
         ibl.load_environment_map(
             &self.device,
             &self.queue,
@@ -327,17 +326,14 @@ impl ViewerTerrainScene {
         self.ensure_terrain_ibl_resources()?;
         self.ensure_media_light_transmittance_fallback()?;
 
-        // Early return checks
         return_if!(self.pbr_bind_group_layout.is_none() || self.terrain.is_none() => Ok(()));
 
-        // Create or update uniform buffer
         apply_if!(self.pbr_uniform_buffer.is_none() =>
             self.pbr_uniform_buffer = Some(tracked_empty_uniform_buffer::<TerrainPbrUniforms>(
                 &self.device,
                 "terrain_viewer_pbr.uniform_buffer",
             )?));
 
-        // Recreate bind group
         let sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer_pbr.sampler"));
 
         // Ensure overlay stack exists with fallback texture BEFORE borrowing other fields
@@ -353,7 +349,6 @@ impl ViewerTerrainScene {
             stack.ensure_categorical_fallback()?;
         }
 
-        // Now borrow everything we need
         let layout = self.pbr_bind_group_layout.as_ref().unwrap();
         let terrain = self.terrain.as_ref().unwrap();
         let fallback_view = self.fallback_texture_view.as_ref().unwrap();
@@ -384,7 +379,6 @@ impl ViewerTerrainScene {
         let media_cloudlight_view = self.canonical_media_pass.as_ref()
             .map(crate::terrain::realtime_media::ViewerMediaPass::surface_cloudlight_view);
 
-        // Get overlay view and sampler from stack
         // ensure_fallback_texture() guarantees composite_view is Some (either actual composite or RGBA fallback)
         let overlay_stack = self.overlay_stack.as_ref().unwrap();
         let overlay_view = overlay_stack
@@ -414,7 +408,6 @@ impl ViewerTerrainScene {
             otherwise overlay_stack.sampler(),
         };
 
-        // Get CSM shadow resources - create fallbacks if they don't exist
         let (shadow_view, moment_view, shadow_sampler) =
             if let Some(csm) = self.csm_renderer.as_ref() {
                 (
@@ -427,11 +420,6 @@ impl ViewerTerrainScene {
                 return Ok(());
             };
 
-        // Moment sampler (Filtering)
-        // We can use the existing pbr sampler (linear) or create a new one.
-        // csm_renderer doesn't expose a dedicated moment sampler, but it uses Linear/Linear.
-        // Let's use the one we created above 'sampler' which is Linear/Nearest/Clamp.
-        // Or better, creating a dedicated one matching CSM requirements.
 
         let moment_sampler =
             self.device.linear_sampler("csm.moment.sampler", wgpu::FilterMode::Nearest);
@@ -496,26 +484,6 @@ impl ViewerTerrainScene {
             u
         };
 
-        // Write CSM uniforms to buffer
-        // Debug: log uniform values
-        static CSM_ONCE: std::sync::Once = std::sync::Once::new();
-        CSM_ONCE.call_once(|| {
-            println!(
-                "[csm_uniforms] cascade_count={}, technique={}, shadow_map_size={}",
-                csm_uniforms.cascade_count, csm_uniforms.technique, csm_uniforms.shadow_map_size
-            );
-            for (i, c) in csm_uniforms
-                .cascades
-                .iter()
-                .enumerate()
-                .take(csm_uniforms.cascade_count as usize)
-            {
-                println!(
-                    "[csm_uniforms] cascade[{}] far_distance={:.1}",
-                    i, c.far_distance
-                );
-            }
-        });
         self.queue.write_slice(csm_buffer, &[csm_uniforms]);
 
         apply_if!(let Some(ref buf) = self.pbr_uniform_buffer =>

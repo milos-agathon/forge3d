@@ -1,4 +1,3 @@
-// src/geometry/py_advanced.rs
 // Advanced PyO3 bindings: subdivision, displacement, curves, tangents
 // RELEVANT FILES: python/forge3d/geometry.py
 

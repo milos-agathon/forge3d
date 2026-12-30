@@ -1,4 +1,3 @@
-// src/py_functions/geodesy.rs
 // MENSURA Python surface: EGM96 geoid undulation, Karney geodesics, and the
 // full-f64 geodetic ⇄ geocentric (ECEF) conversion.
 // RELEVANT FILES: src/geo/geoid.rs, src/geo/geodesic.rs, src/geo/projections/geocentric.rs

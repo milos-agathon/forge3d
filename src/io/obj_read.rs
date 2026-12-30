@@ -196,13 +196,11 @@ pub fn import_obj<P: AsRef<Path>>(path: P) -> Result<ObjImport, RenderError> {
             "usemtl" => material_group.select(it.next(), false),
             "g" => named_group.select(it.next(), true),
             "o" => object_group.select(it.next(), true),
-            // mtllib: parse material library (minimal attributes)
             "mtllib" => {
                 if let Some(fname) = it.next() {
                     if let Some(ref dir) = base_dir {
                         let mtl_path = dir.join(fname);
                         if let Ok(map) = parse_mtl_file(&mtl_path) {
-                            // Keep stable order by inserting into materials vec
                             push_each! { materials, for (_k, v) in map => v }
                         }
                     }
@@ -245,7 +243,6 @@ pub fn import_obj<P: AsRef<Path>>(path: P) -> Result<ObjImport, RenderError> {
                         let idx = if let Some(&i) = map.get(vk) {
                             i
                         } else {
-                            // create new vertex
                             let vi = lookup_index(vk.vi, pos.len(), "position", line_no)?;
                             let vertex_index = mesh.positions.len();
                             mesh.positions.push(pos[vi]);
@@ -290,8 +287,6 @@ pub fn import_obj<P: AsRef<Path>>(path: P) -> Result<ObjImport, RenderError> {
     })
 }
 
-// ---------------- PyO3 bridge -----------------
-
 #[cfg(feature = "extension-module")]
 use {crate::geometry::mesh_to_python, pyo3::prelude::*};
 
@@ -304,7 +299,6 @@ pub fn io_import_obj_py(py: Python<'_>, path: &str) -> PyResult<PyObject> {
     let mesh_obj = mesh_to_python(py, &result.mesh)?;
     out.set_item("mesh", mesh_obj)?;
 
-    // materials -> list[dict]
     let materials = pyo3::types::PyList::empty_bound(py);
     for m in &result.materials {
         let md = pyo3::types::PyDict::new_bound(py);
@@ -325,7 +319,6 @@ pub fn io_import_obj_py(py: Python<'_>, path: &str) -> PyResult<PyObject> {
     }
     out.set_item("materials", materials)?;
 
-    // groups -> dict[str, np.ndarray]
     let groups = pyo3::types::PyDict::new_bound(py);
     for (name, tris) in &result.groups {
         let arr = numpy::PyArray1::<u32>::from_vec_bound(py, tris.clone());
@@ -334,7 +327,6 @@ pub fn io_import_obj_py(py: Python<'_>, path: &str) -> PyResult<PyObject> {
     out.set_item("groups", &groups)?; // backward-compat: material groups
     out.set_item("material_groups", &groups)?;
 
-    // g_groups -> dict[str, np.ndarray]
     let g_groups = pyo3::types::PyDict::new_bound(py);
     for (name, tris) in &result.g_groups {
         let arr = numpy::PyArray1::<u32>::from_vec_bound(py, tris.clone());

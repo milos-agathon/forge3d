@@ -84,7 +84,6 @@ pub fn trace_reference_sample<S: ReferenceScene>(
     identity: SampleIdentity,
     config: ReferenceTransportConfig,
 ) -> Result<ReferenceTransportSample, MediaError> {
-    config.validate()?;
     const SPECTRAL_CHANNEL_DIMENSION: u64 = 0x4e45_5048_454c_4500;
     let triple_identity = SampleIdentity {
         sample: identity.sample / 3,
@@ -483,7 +482,6 @@ fn validate_surface_hit(hit: ReferenceSurfaceHit, maximum_distance: f32) -> Resu
             || hit
                 .position
                 .iter()
-                .chain(&hit.normal)
                 .any(|value| !value.is_finite())
             || normalize(hit.normal).is_none() =>
                 MediaError::transport("reference scene returned an invalid surface hit"),

@@ -1,4 +1,3 @@
-// src/sdf/primitives.rs
 // Analytic Signed Distance Function (SDF) primitives for procedural geometry
 // Implementation supports common SDF shapes for CSG operations and raymarching
 
@@ -360,13 +359,10 @@ mod tests {
             radius: 1.0,
         };
 
-        // Point on surface
         assert!((cpu_eval::sphere_sdf(Vec3::new(1.0, 0.0, 0.0), &sphere).abs()) < 1e-6);
 
-        // Point inside
         assert!(cpu_eval::sphere_sdf(Vec3::new(0.5, 0.0, 0.0), &sphere) < 0.0);
 
-        // Point outside
         assert!(cpu_eval::sphere_sdf(Vec3::new(2.0, 0.0, 0.0), &sphere) > 0.0);
     }
 
@@ -379,13 +375,10 @@ mod tests {
             _pad2: 0.0,
         };
 
-        // Point on surface
         assert!((cpu_eval::box_sdf(Vec3::new(1.0, 0.0, 0.0), &sdf_box).abs()) < 1e-6);
 
-        // Point inside
         assert!(cpu_eval::box_sdf(Vec3::new(0.5, 0.5, 0.5), &sdf_box) < 0.0);
 
-        // Point outside
         assert!(cpu_eval::box_sdf(Vec3::new(2.0, 0.0, 0.0), &sdf_box) > 0.0);
     }
 
@@ -405,7 +398,6 @@ mod tests {
     fn test_primitive_evaluation() {
         let sphere = SdfPrimitive::sphere(Vec3::ZERO, 1.0, 0);
 
-        // Test evaluation through generic interface
         let distance = cpu_eval::evaluate_primitive(Vec3::new(2.0, 0.0, 0.0), &sphere);
         assert!((distance - 1.0).abs() < 1e-6);
     }

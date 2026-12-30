@@ -78,18 +78,16 @@ function(forge3d_add_python_module target_name)
     set(target_dir "${CMAKE_CURRENT_BINARY_DIR}/target/${profile_dir}")
     
     if(WIN32)
-        set(lib_extension ".dll")
         set(lib_prefix "")
     else()
-        set(lib_extension ".so")
         set(lib_prefix "lib")
     endif()
     
-    set(rust_lib "${target_dir}/${lib_prefix}${FORGE3D_MODULE_NAME}${lib_extension}")
+    set(rust_lib "${target_dir}/${lib_prefix}${FORGE3D_MODULE_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
     
-    # Custom command to build Rust library
-    add_custom_command(
-        OUTPUT ${rust_lib}
+    # Cargo tracks Rust sources, included assets and build-script inputs.
+    add_custom_target(${target_name} ALL
+        BYPRODUCTS ${rust_lib}
         COMMAND ${CMAKE_COMMAND} -E env
                 "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/target"
                 ${CARGO_EXECUTABLE} build ${build_args}
@@ -98,12 +96,7 @@ function(forge3d_add_python_module target_name)
         COMMENT "Building ${target_name} Rust library"
         VERBATIM
     )
-    
-    # Create CMake target
-    add_custom_target(${target_name} ALL
-        DEPENDS ${rust_lib}
-    )
-    
+
     # Set target properties
     set_target_properties(${target_name} PROPERTIES
         FORGE3D_RUST_LIBRARY ${rust_lib}
@@ -220,10 +213,6 @@ message(STATUS "forge3d configuration loaded (version ${FORGE3D_VERSION})")
 # Validate configuration
 if(NOT FORGE3D_RUST_AVAILABLE)
     message(FATAL_ERROR "forge3d requires Rust toolchain (cargo and rustc)")
-endif()
-
-if(NOT Python3_FOUND)
-    message(FATAL_ERROR "forge3d requires Python 3 development headers")
 endif()
 
 # Set default build type if not specified

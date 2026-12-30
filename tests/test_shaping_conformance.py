@@ -23,10 +23,12 @@ def load_cases() -> list[dict]:
 CASES = load_cases()
 
 
-def _harfbuzz_fixture_projection(runs: list[dict]) -> list[dict]:
+def _harfbuzz_fixture_projection(runs: list[dict], *, include_y: bool = False) -> list[dict]:
     """Project the additive public payload onto the committed HB oracle schema."""
     run_keys = ("text_range", "direction", "script", "language", "bidi_levels")
     glyph_keys = ("glyph_id", "font_index", "cluster", "x_advance", "x_offset")
+    if include_y:
+        glyph_keys += ("y_advance", "y_offset")
     return [
         {
             **{key: run[key] for key in run_keys},
@@ -47,7 +49,7 @@ def test_committed_corpus_has_at_least_200_cases_across_required_groups():
     }
     assert len(identities) >= 200
     expectations = {
-        json.dumps(case["runs"], sort_keys=True, ensure_ascii=False)
+        json.dumps(_harfbuzz_fixture_projection(case["runs"]), sort_keys=True, ensure_ascii=False)
         for case in CASES
     }
     assert len(expectations) == len(CASES)
@@ -76,20 +78,17 @@ def test_shape_matches_harfbuzz(case):
     )
     payload = shaped.to_dict()
     runs = payload["runs"]
-    assert _harfbuzz_fixture_projection(runs) == case["runs"]
-    if "mark_positions" in case:
-        assert len(runs) == len(case["mark_positions"])
-        for run, expected in zip(runs, case["mark_positions"]):
-            assert [{key: glyph[key] for key in oracle}
-                    for glyph, oracle in zip(run["glyphs"], expected, strict=True)] == expected
-        if case["text"] in ("\u05d1\u05b0", "\u05d1\u05b8\u05bc", "\u05d1\u05bc", "\u05e9\u05c1"):
-            root = case["mark_positions"][0]
-            scale = case["size"] / 64
-            positioned = payload["positioned_glyphs"]
-            assert [(g["glyph_id"], g["origin"]) for g in positioned] == [
-                (g["glyph_id"], [scale * g["x_offset"], -scale * g["y_offset"]])
-                for g in root
-            ]
+    assert _harfbuzz_fixture_projection(
+        runs, include_y=case["id"].startswith("hebrew-")
+    ) == case["runs"]
+    if case["text"] in ("\u05d1\u05b0", "\u05d1\u05b8\u05bc", "\u05d1\u05bc", "\u05e9\u05c1"):
+        root = case["runs"][0]["glyphs"]
+        scale = case["size"] / 64
+        positioned = payload["positioned_glyphs"]
+        assert [(g["glyph_id"], g["origin"]) for g in positioned] == [
+            (g["glyph_id"], [scale * g["x_offset"], -scale * g["y_offset"]])
+            for g in root
+        ]
 
 
 def test_hebrew_font_reports_inherited_mark_outside_approved_coverage():

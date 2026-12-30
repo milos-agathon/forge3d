@@ -209,7 +209,6 @@ def test_shadow_replacements_release_dependents_before_tracked_owners():
 class TestShadowTechniqueValidation:
     """Test shadow technique validation in terrain_params.py."""
 
-    # P0.2/M3: All shadow techniques are now supported (including VSM/EVSM/MSM)
     SUPPORTED_TECHNIQUES = ["hard", "pcf", "pcss", "vsm", "evsm", "msm", "none"]
 
     def _make_shadow_settings(self, technique: str) -> ShadowSettings:
@@ -233,7 +232,6 @@ class TestShadowTechniqueValidation:
 
     @pytest.mark.parametrize("technique", SUPPORTED_TECHNIQUES)
     def test_technique_validation_case_insensitive(self, technique: str):
-        """Technique validation should be case-insensitive."""
         for variant in [technique.lower(), technique.upper(), technique.capitalize()]:
             settings = self._make_shadow_settings(variant)
             assert settings.technique == technique.upper()
@@ -1034,9 +1032,6 @@ def test_native_vsm_casts_shadow_moment_visibility_pcss_and_msm(
         np.mean(np.abs(luminance["msm"][cast_shadow] - luminance["vsm"][cast_shadow]))
     )
     print(f"MSM vs VSM cast-shadow MAE={msm_cast_difference:.6f}")
-    assert not np.array_equal(raw["msm"], raw["vsm"]), (
-        "MSM and VSM produced byte-identical native output"
-    )
     assert msm_cast_difference >= 0.005, (
         "MSM does not visibly consume its third and fourth moments: "
         f"cast-shadow MAE={msm_cast_difference:.6f}"

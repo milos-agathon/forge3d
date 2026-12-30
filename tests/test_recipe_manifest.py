@@ -112,8 +112,6 @@ def test_recipe_manifest_public_surface_is_module_local():
         "save_manifest",
     }
 
-    import forge3d as f3d
-
     assert "RecipeManifest" not in f3d.__all__
 
 

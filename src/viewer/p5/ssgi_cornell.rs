@@ -1,6 +1,4 @@
-// src/viewer/p5/ssgi_cornell.rs
 // P5.2 SSGI Cornell capture methods
-// Split from core.rs as part of the viewer refactoring
 
 use anyhow::Context;
 use half::f16;

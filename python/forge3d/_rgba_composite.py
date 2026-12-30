@@ -104,6 +104,23 @@ def over_srgb8(source: np.ndarray, destination: np.ndarray, *, opacity: float = 
     return to_srgb8(over(src, dst)).data
 
 
+def legacy_blend_byte_coverage(
+    image: np.ndarray, coverage: np.ndarray, color: tuple[int, int, int, float], *, text_mask: bool = False,
+) -> None:
+    """Composite coverage into straight sRGB8 with the legacy byte quantization."""
+    # Text masks retain their coverage and round the output bytes.
+    minimum_alpha, rounding = (0.0, 0.5) if text_mask else (1.0e-6, 0.0)
+    source_alpha = coverage[..., None] * (float(color[3]) / 255.0)
+    destination = np.asarray(image, dtype=np.float32) / 255.0
+    destination_alpha = destination[..., 3:4]
+    output_alpha = source_alpha + destination_alpha * (1.0 - source_alpha)
+    source_rgb = np.asarray(color[:3], dtype=np.float32).reshape(1, 1, 3) / 255.0
+    numerator = source_rgb * source_alpha + destination[..., :3] * destination_alpha * (1.0 - source_alpha)
+    output_rgb = np.divide(numerator, output_alpha, out=np.zeros_like(numerator), where=output_alpha > minimum_alpha)
+    image[..., :3] = np.clip(output_rgb * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
+    image[..., 3] = np.clip(output_alpha[..., 0] * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
+
+
 def fade_composited_srgb8(before: np.ndarray, after: np.ndarray, opacity: float) -> np.ndarray:
     """Fade a completed source-over result by interpolating premultiplied snapshots."""
     below = to_linear_premultiplied(RgbaLayer(before, "srgb", "straight"))

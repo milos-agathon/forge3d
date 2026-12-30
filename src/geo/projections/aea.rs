@@ -1,4 +1,3 @@
-// src/geo/projections/aea.rs
 // Albers Equal Area (EPSG method 9822).
 // RELEVANT FILES: src/geo/projections/mod.rs, src/gis/crs.rs
 

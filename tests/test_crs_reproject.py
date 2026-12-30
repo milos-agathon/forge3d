@@ -1,5 +1,3 @@
-# tests/test_crs_reproject.py
-# Unit tests for P3-reproject: CRS reprojection utilities
 """
 Tests for the forge3d.crs module which provides coordinate reprojection.
 
@@ -69,7 +67,6 @@ class TestTransformCoords:
         with pytest.raises(ValueError, match="shape"):
             transform_coords(coords, "EPSG:4326", "EPSG:32654")
 
-    @pytest.mark.skipif(not proj_available(), reason="proj/pyproj not available")
     def test_wgs84_to_utm(self):
         """Transform WGS84 to UTM zone 54N."""
         # Mt. Fuji approximate location
@@ -81,7 +78,6 @@ class TestTransformCoords:
         assert 250_000 < result[0, 0] < 500_000, f"X out of range: {result[0, 0]}"
         assert 3_900_000 < result[0, 1] < 4_000_000, f"Y out of range: {result[0, 1]}"
 
-    @pytest.mark.skipif(not proj_available(), reason="proj/pyproj not available")
     def test_roundtrip(self):
         """WGS84 -> UTM -> WGS84 roundtrip preserves coordinates."""
         original = np.array([[138.70, 35.35], [138.72, 35.36], [138.74, 35.37], [138.76, 35.38]])
@@ -158,7 +154,6 @@ def test_multipoint_preserves_empty_and_non_xy_parts(monkeypatch):
 class TestEdgeCases:
     """Edge case tests for CRS module."""
 
-    @pytest.mark.skipif(not proj_available(), reason="proj/pyproj not available")
     def test_large_batch(self):
         """Handle large coordinate arrays efficiently."""
         # Generate 10,000 random points in WGS84

@@ -78,14 +78,12 @@ impl TerrainSpike {
         let normal = device.tracked_sampled_target("terrain-normal", [width, height], NORMAL_FORMAT)?;
         let normal_view = normal.create_view(&Default::default());
 
-        // Shader + pipeline - using T33 shared pipeline
 
         // T33-BEGIN:remove-local-ubo-layout
         // Removed local, conflated layout; using shared tp.{bgl_globals,bgl_height,bgl_lut}
         // T33-END:remove-local-ubo-layout
 
         // T33-BEGIN:terrainspike-use-t33
-        // Use shared T33 pipeline
         let init_height_filterable = device
             .features()
             .contains(wgpu::Features::FLOAT32_FILTERABLE);
@@ -97,26 +95,14 @@ impl TerrainSpike {
         );
         // T33-END:terrainspike-use-t33
 
-        // Mesh + uniforms
         let (vbuf, ibuf, nidx) = build_grid_xyuv(&device, grid)?;
         let (view, proj, light) = build_view_matrices(width, height);
 
         let mut globals = Globals::default();
-        // R4: Seed globals.sun_dir from computed light
         globals.sun_dir = light;
-        // Use globals (with h_min/h_max) -> h_range is computed inside to_uniforms()
         let uniforms = globals.to_uniforms(view, proj);
 
         let ubo_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
-        let uniform_size = std::mem::size_of::<TerrainUniforms>() as u64;
-
-        // Runtime debug assertion to ensure uniform buffer matches WGSL expectations
-        debug_assert_eq!(
-            uniform_size, 176,
-            "Uniform buffer size {} doesn't match WGSL expectation {}",
-            uniform_size, 176
-        );
-
         let ubo = tracked_create_buffer_init(
             &device,
             &descriptor::buffer_init("terrain-ubo", bytemuck::cast_slice(&[uniforms]), ubo_usage),
@@ -172,7 +158,6 @@ impl TerrainSpike {
         return Ok(Self {
             width,
             height,
-            _grid: grid,
             device,
             queue,
             tp,
@@ -194,8 +179,6 @@ impl TerrainSpike {
             normal_view,
             globals,
             last_uniforms: uniforms,
-            height_view: Some(hview),
-            height_sampler: Some(hsamp),
             height_filterable: init_height_filterable,
             tiling_system: None,
             height_mosaic: None,

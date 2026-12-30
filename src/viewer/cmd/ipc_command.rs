@@ -98,12 +98,10 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
         ViewerCmd::SaveBundle { path, name } => {
             let bundle_name = name.as_deref().unwrap_or("scene");
             println!("SaveBundle requested: {} (name: {})", path, bundle_name);
-            viewer.pending_bundle_save = Some((path.clone(), name.clone()));
             set_pending_bundle_save(path.clone(), name.clone());
         }
         ViewerCmd::LoadBundle { path } => {
             println!("LoadBundle requested: {}", path);
-            viewer.pending_bundle_load = Some(path.clone());
             set_pending_bundle_load(path.clone());
         }
         ViewerCmd::SetFov(fov) => {

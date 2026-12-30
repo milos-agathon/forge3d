@@ -177,7 +177,6 @@ def validate_r3_color(rgb: np.ndarray, mask: np.ndarray, report: ValidationRepor
     report.add("R3.1b hue_std", 0.025 <= h_std <= 0.060, h_std, "[0.025, 0.060]")
     
     # Purple-magenta check
-    purple_mask = (h_masked >= 0.70) | (h_masked <= 0.05)  # Wrap around
     purple_mask = ((h_masked >= 0.70) & (h_masked <= 0.95)) & (s_masked > 0.20)
     purple_pct = 100 * np.sum(purple_mask) / len(h_masked)
     report.add("R3.1c purple_pct", purple_pct <= 1.0, purple_pct, "≤1%")

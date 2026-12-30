@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# scripts/ci_pytest_lane.py
 # CENSOR validation profiles. The fast profile protects architectural truth on
 # routine changes. The full profile retains main's split non-slow/slow lanes for
 # explicit acceptance and release validation.

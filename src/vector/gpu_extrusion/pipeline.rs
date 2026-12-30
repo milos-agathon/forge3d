@@ -74,7 +74,6 @@ impl GpuExtrusion {
             },
         )?;
 
-        reject_if!(tessellated.is_empty() => "no valid polygons to extrude".to_string());
 
         let packed = pack_tessellations(&tessellated)?;
         let PolygonBuffers {

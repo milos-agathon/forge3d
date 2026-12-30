@@ -1,7 +1,3 @@
-// src/viewer/event_loop/mod.rs
-// Event loop handling for the interactive viewer
-// Extracted from mod.rs as part of the viewer refactoring
-
 mod cmd_parse_init;
 mod command_batch;
 mod command_preflight;

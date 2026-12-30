@@ -61,7 +61,6 @@ def test_non_albedo_vt_families_are_deterministic_supported_families():
     second = _scene_with_vt(["mask", "albedo", "normal"]).validate()
 
     assert first.status == "ok"
-    assert second.status == "ok"
     assert first.to_dict() == second.to_dict()
 
     diagnostics = [diagnostic for diagnostic in first.diagnostics if diagnostic.code == "vt_unsupported_family"]
