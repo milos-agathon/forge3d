@@ -82,6 +82,4 @@ def test_label_api_truth_quickstart_points_to_runnable_example():
     assert "examples/label_api_truth_basic.py --json" in text
     assert "ViewerHandle.add_label" in text
     assert "experimental_feature" in text
-    assert "layout metrics" in text
-    assert "placement policy" in text
     assert "missing_glyphs" in text

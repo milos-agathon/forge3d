@@ -244,10 +244,3 @@ def test_web_mercator_rejects_invalid_latitude_and_antimeridian():
 def test_web_mercator_rejects_invalid_3857_bounds_order():
     with pytest.raises(ValueError, match="InvalidBounds"):
         gis.web_mercator_bounds((10.0, 0.0, 5.0, 1.0), "EPSG:3857")
-
-
-def test_web_mercator_output_order():
-    left, bottom, right, top = gis.web_mercator_bounds((0.0, 0.0, 1.0, 1.0), "EPSG:4326")
-
-    assert left < right
-    assert bottom < top

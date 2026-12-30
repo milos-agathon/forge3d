@@ -17,8 +17,20 @@ TEXT_PATHS = ["text.py", "text_atlas.py", "label_plan.py", "_map_scene_render.py
 def test_text_routes_use_native_outlines_without_hidden_dependencies():
     forbidden = ["_draw_text_fallback", "ImageFont", "from PIL", "import PIL", "scipy"]
     counts = {name: 0 for name in forbidden}
+    furniture = {"scale_bar.py", "north_arrow.py", "legend.py", "map_plate.py"}
+    extra_bans = {
+        "_map_scene_render.py": ("ImageDraw", ".text(", "ord(char)"),
+        "text_atlas.py": ("PIL", "ImageDraw", "_sdf", "bitmap-mask"),
+    }
     for name in TEXT_PATHS:
         source = (ROOT / "python/forge3d" / name).read_text(encoding="utf-8")
+        specific = extra_bans.get(name, ())
+        if name in furniture:
+            specific += ("ImageFont", "DejaVuSans", "Arial", "load_default", ".text(")
+            if name != "map_plate.py":
+                specific += ("PIL",)
+        for token in specific:
+            assert token not in source, f"{name}: unexpected dependency or fallback {token}"
         if name == "map_plate.py":
             # Its optional JPEG encoder does not render text. Audit the title
             # text route, matching the existing furniture dependency contract.

@@ -13,30 +13,12 @@ from forge3d.terrain_params import (
 class TestVectorVertex:
     """Test VectorVertex dataclass."""
 
-    def test_create_default_color(self):
-        """Default color should be white (1, 1, 1, 1)."""
-        v = VectorVertex(x=100.0, y=0.0, z=100.0)
-        assert v.r == 1.0
-        assert v.g == 1.0
-        assert v.b == 1.0
-        assert v.a == 1.0
-
-    def test_create_with_color(self):
-        """Create vertex with explicit color."""
-        v = VectorVertex(x=10.0, y=5.0, z=20.0, r=1.0, g=0.0, b=0.0, a=0.5)
-        assert v.x == 10.0
-        assert v.y == 5.0
-        assert v.z == 20.0
-        assert v.r == 1.0
-        assert v.g == 0.0
-        assert v.b == 0.0
-        assert v.a == 0.5
-
     def test_to_array(self):
         """to_array should return [x, y, z, r, g, b, a, feature_id]."""
         v = VectorVertex(x=1.0, y=2.0, z=3.0, r=0.5, g=0.6, b=0.7, a=0.8)
         arr = v.to_array()
         assert arr == [1.0, 2.0, 3.0, 0.5, 0.6, 0.7, 0.8, 0]
+        assert VectorVertex(x=100.0, y=0.0, z=100.0).to_array()[3:7] == [1.0, 1.0, 1.0, 1.0]
 
     def test_color_validation_r_out_of_range(self):
         """Color r must be in [0, 1]."""
@@ -57,23 +39,6 @@ class TestVectorVertex:
 class TestVectorOverlayConfig:
     """Test VectorOverlayConfig dataclass."""
 
-    def test_create_simple_triangle(self):
-        """Create a simple triangle overlay."""
-        config = VectorOverlayConfig(
-            name="marker",
-            vertices=[
-                VectorVertex(100, 0, 100, r=1, g=0, b=0),
-                VectorVertex(200, 0, 100, r=0, g=1, b=0),
-                VectorVertex(150, 0, 200, r=0, g=0, b=1),
-            ],
-            indices=[0, 1, 2],
-            primitive=PrimitiveType.TRIANGLES,
-        )
-        assert config.name == "marker"
-        assert config.vertex_count == 3
-        assert config.index_count == 3
-        assert config.primitive == PrimitiveType.TRIANGLES
-
     def test_default_values(self):
         """Default values should match plan specification."""
         config = VectorOverlayConfig(
@@ -90,23 +55,6 @@ class TestVectorOverlayConfig:
         assert config.visible is True
         assert config.z_order == 0
 
-    def test_create_with_draping(self):
-        """Create overlay with draping enabled."""
-        config = VectorOverlayConfig(
-            name="draped_lines",
-            vertices=[
-                VectorVertex(0, 0, 0),
-                VectorVertex(100, 0, 100),
-            ],
-            indices=[0, 1],
-            primitive=PrimitiveType.LINES,
-            drape=True,
-            drape_offset=1.5,
-        )
-        assert config.drape is True
-        assert config.drape_offset == 1.5
-        assert config.primitive == PrimitiveType.LINES
-
     def test_to_ipc_dict(self):
         """to_ipc_dict should produce valid IPC request."""
         config = VectorOverlayConfig(
@@ -118,6 +66,7 @@ class TestVectorOverlayConfig:
             indices=[0, 1],
             primitive=PrimitiveType.LINES,
             drape=True,
+            drape_offset=1.5,
             opacity=0.8,
         )
         d = config.to_ipc_dict()
@@ -125,6 +74,10 @@ class TestVectorOverlayConfig:
         assert d["name"] == "test_overlay"
         assert d["primitive"] == "lines"
         assert d["drape"] is True
+        assert d["drape_offset"] == 1.5
+        assert d["indices"] == [0, 1]
+        assert config.vertex_count == 2
+        assert config.index_count == 2
         assert d["opacity"] == 0.8
         assert len(d["vertices"]) == 2
         assert d["vertices"][0] == [10, 0, 20, 1, 0, 0, 1, 0]
@@ -202,42 +155,3 @@ class TestPrimitiveType:
         assert PrimitiveType.LINE_STRIP.value == "line_strip"
         assert PrimitiveType.TRIANGLES.value == "triangles"
         assert PrimitiveType.TRIANGLE_STRIP.value == "triangle_strip"
-
-    def test_use_in_config(self):
-        """Primitive types should work in VectorOverlayConfig."""
-        for ptype in PrimitiveType:
-            config = VectorOverlayConfig(
-                name=f"test_{ptype.value}",
-                vertices=[VectorVertex(0, 0, 0)],
-                indices=[0],
-                primitive=ptype,
-            )
-            assert config.primitive == ptype
-
-
-class TestDrapeVerticesFlatTerrain:
-    """Test draping behavior documentation - draping is done in Rust."""
-
-    def test_drape_vertices_flat_terrain_doc(self):
-        """Document expected behavior: on flat terrain, Y = drape_offset.
-        
-        The actual draping is performed in Rust (src/viewer/terrain/vector_overlay.rs).
-        This test documents the expected behavior:
-        - When drape=True and terrain is flat (all heights = 0)
-        - Vertex Y should be set to drape_offset
-        """
-        # Config specifies drape intent
-        config = VectorOverlayConfig(
-            name="flat_test",
-            vertices=[
-                VectorVertex(100, 0, 100),  # Y=0, will be replaced by drape
-                VectorVertex(200, 0, 200),
-            ],
-            indices=[0, 1],
-            primitive=PrimitiveType.LINES,
-            drape=True,
-            drape_offset=0.5,
-        )
-        # Draping intent is captured in config
-        assert config.drape is True
-        assert config.drape_offset == 0.5

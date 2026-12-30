@@ -868,14 +868,6 @@ mod tests {
     }
 
     #[test]
-    fn helmert_roundtrip_closes_below_a_tenth_of_a_millimetre() {
-        let t = Itrf2000ToItrf2014.helmert();
-        let p = DVec3::new(4_027_894.006, 307_045.600, 4_919_474.910);
-        let back = t.inverse().apply(t.apply(p));
-        assert!((back - p).length() < 1e-4);
-    }
-
-    #[test]
     fn epoch_transform_changes_the_tag() {
         let c2000 = Coord::<Ecef, Itrf2000>::ecef(4_027_894.006, 307_045.600, 4_919_474.910);
         let c2014: Coord<Ecef, Itrf2014> = epoch_transform(c2000, &Itrf2000ToItrf2014);

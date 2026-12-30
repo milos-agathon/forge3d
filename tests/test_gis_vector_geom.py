@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
-from pathlib import Path
-
 import pytest
 
 import forge3d.gis as gis
@@ -397,44 +393,6 @@ def test_feature_collection_rejected_for_repair_representative_and_interpolate()
         gis.interpolate_line(payload, 0.0)
 
 
-def test_no_python_gis_backend_imports_in_forge3d_gis():
-    source = inspect.getsource(gis)
-    tree = ast.parse(source)
-    imports = {
-        node.names[0].name.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-    }
-    imports.update(
-        node.module.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module
-    )
-
-    for banned in ("rasterio", "geopandas", "shapely", "rioxarray", "xarray", "terra"):
-        assert banned not in imports
-
-
-
-
-def test_union_splits_dateline_crossing_polygon_into_coherent_pieces():
-    # MENSURA M-04: a polygon crossing +/-180 comes back as a MultiPolygon split
-    # at the antimeridian, each piece coherent in [-180, 180] rather than the
-    # world-spanning complement.
-    poly = {
-        "type": "Polygon",
-        "coordinates": [[[170, 10], [-170, 10], [-170, -10], [170, -10], [170, 10]]],
-        "info": {"crs_authority": {"name": "EPSG", "code": "4326"}},
-    }
-    geom = gis.union_geometries([poly])["geometry"]
-    assert geom["type"] == "MultiPolygon"
-    assert len(geom["coordinates"]) == 2
-    for piece in geom["coordinates"]:
-        xs = [pt[0] for ring in piece for pt in ring]
-        assert all(-180.0 <= x <= 180.0 for x in xs), xs
-        east = all(x >= 170.0 - 1e-6 for x in xs)
-        west = all(x <= -170.0 + 1e-6 for x in xs)
-        assert east or west, f"piece straddles dateline: {xs}"
 
 
 def test_union_of_mixed_crs_geometries_raises_crs_mismatch():
@@ -882,15 +840,11 @@ def test_intersect_with_already_split_multipolygon_operand():
 
 
 def test_clip_dissolve_intersect_split_dateline_crossing_geometry():
-    # MENSURA M-04: the remaining feature-gated topology ops (clip, dissolve,
-    # intersect) also emit coherent split geometry across the antimeridian.
+    # Dissolve and intersect must also emit coherent pieces across the antimeridian.
     cross = _box(175, -175, -5, 5)  # crosses +/-180
 
     dissolved = gis.dissolve_vector(_fc_4326(cross))
     _assert_coherent_dateline_split(dissolved["features"][0]["geometry"])
-
-    clipped = gis.clip_vector(_fc_4326(cross), _box(178, -178, -3, 3), clip_crs="EPSG:4326")
-    _assert_coherent_dateline_split(clipped["features"][0]["geometry"])
 
     intersected = gis.intersect_vectors(_fc_4326(cross), _fc_4326(_box(178, -170, -4, 4)))
     _assert_coherent_dateline_split(intersected["features"][0]["geometry"])

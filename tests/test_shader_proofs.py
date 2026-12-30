@@ -30,8 +30,13 @@ def _stable(report: dict) -> dict:
     return report
 
 
-def test_proven_list_clean_and_large_enough():
-    report = verify.shader_report()
+@pytest.fixture(scope="module", name="report")
+def _proof_report():
+    """Share the static proof results. Runtime observations depend on the last render."""
+    return verify.shader_report()
+
+
+def test_proven_list_clean_and_large_enough(report):
     assert report["status"] == "ok"
     assert report["proven_count"] >= 10
     assert report["module_count"] >= 8
@@ -40,8 +45,7 @@ def test_proven_list_clean_and_large_enough():
     assert sum(v["timing_ms"] for v in report["verdicts"]) < 300_000
 
 
-def test_unsafe_fixture_rejected_and_accumulation_proved():
-    report = verify.shader_report()
+def test_unsafe_fixture_rejected_and_accumulation_proved(report):
     unsafe = report["unsafe_fixture"]
     assert unsafe["proof_status"] == "unproven"
     assert any(a["kind"] == "possible_nan_or_inf" for a in unsafe["alarms"])
@@ -52,8 +56,7 @@ def test_unsafe_fixture_rejected_and_accumulation_proved():
     assert "declared_output_ranges" in hybrid["claims"]
 
 
-def test_terrain_publication_entry_has_its_own_proof():
-    report = verify.shader_report()
+def test_terrain_publication_entry_has_its_own_proof(report):
     entries = {
         verdict["entry_point"]: verdict
         for verdict in report["verdicts"]
@@ -68,8 +71,7 @@ def test_terrain_publication_entry_has_its_own_proof():
     assert "declared_output_ranges" in publication["claims"]
 
 
-def test_seeded_ablations_are_caught():
-    report = verify.shader_report()
+def test_seeded_ablations_are_caught(report):
     div = report["ablations"]["height_range_div"]
     assert div["baseline_proof_status"] == "proven"
     assert div["proof_status"] == "unproven"
@@ -80,14 +82,6 @@ def test_seeded_ablations_are_caught():
     assert guard["proof_status"] == "unproven"
     assert guard["alarms"]
 
-
-def test_runtime_contract_assert_mode_fails_closed_without_observations():
-    runtime_assert = verify.shader_report()["runtime_assert"]
-    if runtime_assert["status"] != "not_run":
-        pytest.skip("a prior test in this process already recorded runtime shader-contract observations")
-    assert runtime_assert["status"] == "not_run"
-    assert runtime_assert["checked_scenes"] == 0
-    assert runtime_assert["observed_inputs"] is False
 
 def test_runtime_contract_asserts_observed_gpu_inputs():
     if not terrain_rendering_available():
@@ -162,8 +156,7 @@ def test_verdicts_are_deterministic_and_containment_checked():
     assert first["containment"]["samples_per_op"] == 1_000_000
 
 
-def test_ledger_is_exhaustive_and_unexpired():
-    report = verify.shader_report()
+def test_ledger_is_exhaustive_and_unexpired(report):
     assert report["ledger"]["missing"] == []
     assert report["ledger"]["expired"] == []
 

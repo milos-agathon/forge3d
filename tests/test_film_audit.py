@@ -8,7 +8,6 @@ import sys
 import numpy as np
 import pytest
 
-import forge3d
 from forge3d._deltae import relative_luminance
 from forge3d._film_audit_signals import temporal_amplitudes
 from forge3d._png import load_png_rgba, save_png
@@ -366,11 +365,6 @@ def test_duplicate_numbers_and_mislabeled_images_are_rejected(tmp_path):
     bad.rename(tmp_path / "after_11.png")
     with pytest.raises(ValueError, match="frame 11.*expected a PNG"):
         audit(tmp_path)
-
-
-def test_public_module_and_exports():
-    assert "film_audit" in forge3d.__all__
-    assert forge3d.film_audit.audit is audit
 
 
 def test_pairwise_luminance_and_second_difference_use_decoded_pixels(tmp_path):

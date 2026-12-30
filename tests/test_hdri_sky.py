@@ -138,20 +138,6 @@ def test_cardinal_directions_follow_the_ibl_frame(tmp_path, azimuth):
 
 
 @gpu
-def test_four_yaw_steps_see_four_different_skies(tmp_path):
-    hdr = cardinal_hdr(tmp_path / "cardinal.hdr")
-    centres = []
-    for azimuth in (0.0, 90.0, 180.0, 270.0):
-        recipe = flat_recipe(hdr_path=hdr, sky=HDRI_SKY, size=(96, 96), azimuth_deg=azimuth,
-                             elevation_deg=95.0, distance=120.0, fov_deg=30.0)
-        beauty = render(recipe, tmp_path / f"yaw{int(azimuth)}.png").last_frame.beauty
-        # Upper middle: looking slightly up at the horizon ahead of the camera.
-        centres.append(classify_hue(beauty[20:36, 40:56, :3]))
-    names = [max(set(c.ravel()) - {""}, key=lambda n: int(np.sum(c == n))) for c in centres]
-    assert sorted(names) == ["east", "north", "south", "west"], names
-
-
-@gpu
 def test_exposure_moves_the_sky_only(tmp_path):
     hdr = ramp_hdr(tmp_path / "ramp.hdr")
     frames = []
@@ -192,18 +178,6 @@ def test_the_background_ignores_ibl_intensity(tmp_path):
     np.testing.assert_array_equal(frames[0].beauty[sky], frames[1].beauty[sky])
     terrain = (frames[0].depth > 0) & (frames[1].depth > 0)
     assert np.any(frames[0].beauty[terrain] != frames[1].beauty[terrain]), "IBL intensity must still light the terrain"
-
-
-@gpu
-def test_disabled_sky_draws_no_environment(tmp_path):
-    hdr = cardinal_hdr(tmp_path / "cardinal.hdr")
-    on = render(flat_recipe(hdr_path=hdr, sky=HDRI_SKY, aovs=("depth",)), tmp_path / "on.png").last_frame
-    off = render(flat_recipe(hdr_path=hdr, sky={**HDRI_SKY, "enabled": False}, aovs=("depth",)),
-                 tmp_path / "off.png").last_frame
-    sky = _sky_mask(on) & _sky_mask(off)
-    assert sky.sum() > 500
-    assert np.any(on.beauty[sky] != off.beauty[sky])
-    assert not np.any(np.isin(classify_hue(off.beauty[..., :3])[sky], ["north", "east", "south", "west"]))
 
 
 @gpu

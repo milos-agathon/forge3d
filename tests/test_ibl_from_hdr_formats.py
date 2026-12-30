@@ -76,10 +76,12 @@ def test_exr_extensions_accepted_case_insensitively(tmp_path):
 
 def test_unsupported_and_missing_files_raise_ioerror(tmp_path):
     for name in ("env.png", "env.tif", "env.jpg", "env"):
-        with pytest.raises(IOError):
-            f3d.IBL.from_hdr(str(tmp_path / name))
-    with pytest.raises(IOError):
-        f3d.IBL.from_hdr(str(tmp_path / "does_not_exist.exr"))
+        path = tmp_path / name
+        _write_radiance(path)
+        with pytest.raises(OSError, match="Unsupported environment map format"):
+            f3d.IBL.from_hdr(str(path))
+    with pytest.raises(OSError, match="Failed to load HDR file.*does_not_exist"):
+        f3d.IBL.from_hdr(str(tmp_path / "does_not_exist.hdr"))
 
 
 def test_missing_exr_channel_raises_ioerror(tmp_path):

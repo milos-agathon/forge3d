@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
-
 import numpy as np
 import pytest
 
 import forge3d.gis as gis
-from forge3d._native import NATIVE_AVAILABLE, get_native_module
+from forge3d._native import NATIVE_AVAILABLE
 
 
 pytestmark = pytest.mark.skipif(
@@ -44,17 +41,6 @@ def _expected_classes(values, bins, *, right=False, valid=None):
     out = np.zeros(values.shape, dtype=np.uint16)
     out[valid] = np.digitize(values[valid], bins, right=right).astype(np.uint16) + 1
     return out
-
-
-def test_public_surface_exposes_thematic_functions():
-    native = get_native_module()
-
-    assert callable(gis.normalize_raster)
-    assert callable(gis.classify_raster)
-    assert callable(native.normalize_raster)
-    assert callable(native.classify_raster)
-    assert "normalize_raster" in gis.__all__
-    assert "classify_raster" in gis.__all__
 
 
 def test_normalize_minmax_numpy_array_stats_and_dtype():
@@ -130,18 +116,11 @@ def test_normalize_unsupported_method_and_bad_clip():
         gis.normalize_raster(source, clip=(0.0, np.inf))
 
 
-def test_valid_mask_shape_mismatch_raises_shape_mismatch():
-    source = np.ones((2, 2), dtype=np.float32)
-
+@pytest.mark.parametrize(("source_shape", "mask_shape"), [((2, 2), (3, 3)), ((2, 2, 2), (1, 2, 2))])
+def test_valid_mask_one_band_3d_does_not_broadcast_to_multiband(source_shape, mask_shape):
+    source = np.ones(source_shape, dtype=np.float32)
     with pytest.raises(ValueError, match="shape_mismatch"):
-        gis.normalize_raster(source, valid_mask=np.ones((3, 3), dtype=bool))
-
-
-def test_valid_mask_one_band_3d_does_not_broadcast_to_multiband():
-    source = np.ones((2, 2, 2), dtype=np.float32)
-
-    with pytest.raises(ValueError, match="shape_mismatch"):
-        gis.normalize_raster(source, valid_mask=np.ones((1, 2, 2), dtype=bool))
+        gis.normalize_raster(source, valid_mask=np.ones(mask_shape, dtype=bool))
 
 
 def test_nodata_list_length_mismatch_raises_invalid_nodata():
@@ -283,31 +262,3 @@ def test_source_as_read_raster_style_dict():
     )
     assert result["info"]["width"] == 2
     assert result["info"]["height"] == 2
-
-
-def test_no_runtime_python_gis_backend_library_usage():
-    repo = Path(__file__).resolve().parents[1]
-    files = [repo / "python/forge3d/gis.py", repo / "src/gis/thematic.rs"]
-    banned = ("rasterio", "geopandas", "shapely", "rioxarray", "xarray", "terra")
-
-    for path in files:
-        if not path.exists():
-            continue
-        source = path.read_text(encoding="utf-8")
-        if path.suffix == ".py":
-            tree = ast.parse(source)
-            imports = {
-                node.names[0].name.split(".")[0]
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Import)
-            }
-            imports.update(
-                node.module.split(".")[0]
-                for node in ast.walk(tree)
-                if isinstance(node, ast.ImportFrom) and node.module
-            )
-            for name in banned:
-                assert name not in imports
-        else:
-            for name in banned:
-                assert name not in source

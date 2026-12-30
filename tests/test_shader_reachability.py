@@ -11,7 +11,7 @@ SHADER_DIR = ROOT / "src" / "shaders"
 # BOP-P2-08: known unreferenced/deferred shaders. These must be wired or
 # deleted in the consolidation sweep; the guard prevents this list from growing.
 ALLOWLIST = {
-    "velocity.wgsl": "BOP-P2-04 decision: helper shader is still locked by motion-vector tests",
+    "velocity.wgsl": "BOP-P2-04 deferred: standalone velocity helper with no renderer integration",
 }
 
 

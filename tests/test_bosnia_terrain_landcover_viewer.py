@@ -44,16 +44,19 @@ def load_module():
     return module
 
 
-def test_overlay_cache_path_tracks_landcover_opacity(tmp_path: Path) -> None:
+def test_overlay_cache_path_tracks_landcover_opacity(tmp_path: Path, monkeypatch) -> None:
     module = load_module()
+    original = module._overlay_cache_path(tmp_path)
+    assert original.parent == tmp_path
+    assert original.suffix == ".png"
 
-    overlay_path = module._overlay_cache_path(tmp_path)
-
-    assert overlay_path.parent == tmp_path
-    assert module.LANDCOVER_OVERLAY_CACHE_KEY in overlay_path.name
-    assert "display-v" in overlay_path.name
-    assert overlay_path.name.startswith("bih_landcover_overlay_")
-    assert overlay_path.suffix == ".png"
+    # Existing overlay files must stop matching when their display key changes.
+    original.touch()
+    monkeypatch.setattr(module, "LANDCOVER_OVERLAY_CACHE_KEY", "display-v-next")
+    updated = module._overlay_cache_path(tmp_path)
+    assert updated.parent == tmp_path
+    assert updated != original
+    assert not updated.exists()
 
 
 def test_build_overlay_uses_display_palette_and_reports_present_classes(tmp_path: Path) -> None:

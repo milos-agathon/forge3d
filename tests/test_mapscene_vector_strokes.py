@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import forge3d as f3d
 import forge3d.map_scene as map_scene
@@ -8,11 +9,12 @@ from forge3d._map_scene_render import _dash_segments, _draw_polygon_fill, _draw_
 
 
 def test_dash_segments_split_polyline_by_arc_length() -> None:
-    segments = _dash_segments([(0, 0), (10, 0)], [4, 2])
+    segments = _dash_segments([(0, 0), (3, 0), (3, 6)], [4, 2])
 
     assert segments == [
-        ((0.0, 0.0), (4.0, 0.0)),
-        ((6.0, 0.0), (10.0, 0.0)),
+        ((0.0, 0.0), (3.0, 0.0)),
+        ((3.0, 0.0), (3.0, 1.0)),
+        ((3.0, 3.0), (3.0, 6.0)),
     ]
 
 
@@ -285,7 +287,7 @@ def test_native_vector_oit_overlap_is_order_independent_with_exact_alpha() -> No
 
 def test_native_vector_oit_zero_alpha_writes_no_pixels() -> None:
     if not hasattr(f3d, "vector_render_oit_py") or not f3d.has_gpu():
-        return
+        pytest.skip("native vector OIT requires a GPU")
 
     image = f3d.vector_render_oit_py(
         64,

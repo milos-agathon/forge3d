@@ -186,8 +186,15 @@ mod tests {
 
     #[test]
     fn test_halton_2_3_range() {
-        // All values should be in [-0.5, 0.5]
-        for i in 0..16 {
+        for (frame, (expected_x, expected_y)) in
+            [(0, (0.0, -1.0 / 6.0)), (1, (-0.25, 1.0 / 6.0))]
+        {
+            let (x, y) = halton_2_3(frame, 8);
+            assert!((x - expected_x).abs() < 1e-6);
+            assert!((y - expected_y).abs() < 1e-6);
+        }
+        for i in 0..8 {
+            assert_eq!(halton_2_3(i, 8), halton_2_3(i + 8, 8));
             let (x, y) = halton_2_3(i, 8);
             assert!(x >= -0.5 && x <= 0.5, "x={} out of range for i={}", x, i);
             assert!(y >= -0.5 && y <= 0.5, "y={} out of range for i={}", y, i);

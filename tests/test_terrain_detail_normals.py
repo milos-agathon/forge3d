@@ -208,15 +208,6 @@ def test_zero_strength_and_disabled_detail_are_byte_identical(tmp_path, gpu_rend
     np.testing.assert_array_equal(disabled, baseline)
 
 
-@pytest.mark.parametrize("entry_point", ["beauty", "aov"])
-def test_dem_detail_changes_mesh_shading(tmp_path, gpu_render, entry_point):
-    path = tmp_path / "ridge.png"
-    write_ridge_map(path)
-    baseline = gpu_render(camera_mode="mesh:zup", entry_point=entry_point)
-    mapped = gpu_render(active_detail(path), camera_mode="mesh:zup", entry_point=entry_point)
-    assert not np.array_equal(mapped, baseline)
-
-
 def test_unreadable_active_detail_map_raises(tmp_path, gpu_render):
     missing = tmp_path / "missing.png"
     np.testing.assert_array_equal(

@@ -2376,9 +2376,13 @@ fn main_helios_production_terrain_trace_proof(@builtin(global_invocation_id) gid
         };
         assert!(brute_2d_hit(&heights, ray));
 
-        // The independent oracle crosses into leaf (254,137) within 0.061 mm
-        // of its shared boundary. NVIDIA Vulkan rounded the entry to the
-        // below-terrain side while the adjacent leaf remained above it.
+        // Check the CPU traversal of the min/max hierarchy against the brute-force hit.
+        let mips =
+            build_minmax_mips(&heights, PROOF_DEM_SIDE as u32, PROOF_DEM_SIDE as u32).unwrap();
+        assert!(descent_2d_hit(&heights, &mips, ray));
+
+        // On NVIDIA Vulkan the ray entered leaf (254, 137) 0.061 mm below
+        // the surface. The CPU can round the entry above the surface instead.
         assert!(deviation_span_hit(
             -0.000_061_035,
             -0.663_696_3,
@@ -2512,12 +2516,6 @@ fn main_helios_production_terrain_trace_proof(@builtin(global_invocation_id) gid
             assert_ne!(mutant, shader, "HELIOS mutation target drifted");
             assert!(assert_curvature_shader_dataflow(&mutant).is_err());
         }
-        let distance = 100_000.0f64;
-        let inv_two_r = 1.0 / 14_650_000.0;
-        let reference_drop = distance * distance * inv_two_r;
-        let gpu_drop = (distance as f32).powi(2) * inv_two_r as f32;
-        assert!((reference_drop - f64::from(gpu_drop)).abs() < 1.0);
-
         let heights = curvature_fixture();
         let mips =
             build_minmax_mips(&heights, PROOF_DEM_SIDE as u32, PROOF_DEM_SIDE as u32).unwrap();

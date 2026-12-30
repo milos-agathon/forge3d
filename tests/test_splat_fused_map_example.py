@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forge3d as f3d
 from forge3d import splat
 
-from _splat_fusion import gpu_available, FIXTURE_DIR
+from _splat_fusion import gpu_available
 
 pytestmark = pytest.mark.skipif(
     not splat.splat_fusion_available(),
@@ -38,12 +38,6 @@ def _load_module():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[attr-defined]
     return mod
-
-
-def test_example_module_loads():
-    mod = _load_module()
-    assert hasattr(mod, "main")
-    assert hasattr(mod, "build_parser")
 
 
 def test_parser_defaults():
@@ -197,10 +191,7 @@ def test_the_dem_download_is_checked_against_its_pointer(tmp_path, monkeypatch):
 def test_default_run_nonblank_and_deterministic(tmp_path):
     if not gpu_available():
         pytest.skip("no GPU adapter available")
-    try:
-        import PIL  # noqa: F401
-    except ImportError:
-        pytest.skip("Pillow not available in this environment")
+    Image = pytest.importorskip("PIL.Image")
     import subprocess
     import os
 
@@ -225,9 +216,6 @@ def test_default_run_nonblank_and_deterministic(tmp_path):
             env=env,
             cwd=str(REPO),
         )
-    # Beauty must be non-blank (not all one color).
-    import numpy as np
-
     # The certificate must be the one the BEAUTY render produced, and it
     # must be signed. Reading it back from the diagnostics module after the
     # run would give the LAST render in the process (the last fly-through
@@ -238,15 +226,12 @@ def test_default_run_nonblank_and_deterministic(tmp_path):
     assert "signature" in cert, "the certificate was written unsigned"
     assert cert["inputs"]["fused.seed"] == "7"
 
-    # Check non-blank by reading raw PNG bytes size (a blank image would be tiny).
-    # Also verify the file exists and is a valid PNG.
     beauty_path = out1 / "splat_fused_beauty.png"
-    assert beauty_path.exists()
-    assert beauty_path.stat().st_size > 10000, "beauty PNG is suspiciously small (likely blank)"
-    # Deterministic rerun already checked via hash below.
-    # Deterministic rerun.
-    h1 = hashlib.sha256((out1 / "splat_fused_beauty.png").read_bytes()).hexdigest()
-    h2 = hashlib.sha256((out2 / "splat_fused_beauty.png").read_bytes()).hexdigest()
+    with Image.open(beauty_path) as image:
+        pixels = np.asarray(image.convert("RGB"))
+    assert np.any(np.ptp(pixels, axis=(0, 1)) > 0), "Beauty PNG is uniform"
+    h1 = hashlib.sha256(beauty_path.read_bytes()).hexdigest()
+    h2 = hashlib.sha256((out2 / beauty_path.name).read_bytes()).hexdigest()
     assert h1 == h2, "rerun is not deterministic"
     # The SHEET is what the sheet's own footer promises ("seed N reproduces
     # this sheet byte-for-byte"), so it earns the same byte-identity check as

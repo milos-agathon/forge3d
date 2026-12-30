@@ -7,10 +7,8 @@ import pytest
 
 from forge3d.style import (
     parse_style,
-    layer_to_vector_style,
     layer_to_label_style,
     apply_style,
-    VectorStyle,
 )
 
 pytestmark = pytest.mark.usefixtures("pro_license")
@@ -77,36 +75,6 @@ STREETS_STYLE = {
 }
 
 
-def test_style_has_multiple_layers():
-    """Style spec has at least 5 layers as required."""
-    spec = parse_style(STREETS_STYLE)
-    assert len(spec.layers) >= 5
-
-
-def test_water_layer_produces_non_default_style():
-    """Water layer produces non-default fill color."""
-    spec = parse_style(STREETS_STYLE)
-    water = spec.layer_by_id("water")
-    style = layer_to_vector_style(water)
-    
-    default = VectorStyle()
-    assert style.fill_color != default.fill_color
-    assert style.fill_color[2] > 0.5
-
-
-def test_road_layer_produces_non_default_style():
-    """Road layers produce non-default line styles."""
-    spec = parse_style(STREETS_STYLE)
-    
-    primary = spec.layer_by_id("road-primary")
-    style = layer_to_vector_style(primary)
-    assert style.stroke_width == 4.0
-    
-    secondary = spec.layer_by_id("road-secondary")
-    style2 = layer_to_vector_style(secondary)
-    assert style2.stroke_width == 2.0
-
-
 def test_label_layer_produces_non_default_style():
     """Symbol layers produce non-default label styles."""
     spec = parse_style(STREETS_STYLE)
@@ -115,22 +83,6 @@ def test_label_layer_produces_non_default_style():
     
     assert style.size == 12.0
     assert style.halo_width == 1.0
-
-
-def test_apply_style_water_features():
-    """Apply style to water features."""
-    spec = parse_style(STREETS_STYLE)
-    
-    features = [
-        {"type": "Feature", "properties": {"name": "Lake"}, "geometry": {}},
-        {"type": "Feature", "properties": {"name": "River"}, "geometry": {}},
-    ]
-    
-    result = apply_style(spec, features, source_layer="water")
-    assert len(result) == 2
-    
-    for _, style in result:
-        assert style.fill_color[2] > 0.5
 
 
 def test_apply_style_landuse_filtering():
@@ -163,22 +115,7 @@ def test_apply_style_road_filtering():
     
     _, primary_style = result[0]
     assert primary_style.stroke_width == 4.0
+    assert primary_style.stroke_color == pytest.approx((1, 193 / 255, 7 / 255, 1))
     
     _, secondary_style = result[1]
     assert secondary_style.stroke_width == 2.0
-
-
-def test_style_vs_default_produces_different_output():
-    """Styled output differs from default style."""
-    spec = parse_style(STREETS_STYLE)
-    
-    features = [
-        {"type": "Feature", "properties": {"class": "primary"}, "geometry": {}},
-    ]
-    
-    result = apply_style(spec, features, source_layer="road")
-    _, styled = result[0]
-    default = VectorStyle()
-    
-    assert styled.stroke_width != default.stroke_width
-    assert styled.stroke_color != default.stroke_color

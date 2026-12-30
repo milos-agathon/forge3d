@@ -161,52 +161,6 @@ class TestHeightfieldAO:
         
         return renderer, material_set, ibl
 
-    def test_height_ao_disabled_produces_valid_frame(self, renderer_setup):
-        """Test that rendering with height_ao disabled produces a valid frame."""
-        renderer, material_set, ibl = renderer_setup
-        
-        config = _build_config(height_ao=HeightAoSettings(enabled=False))
-        params = f3d.TerrainRenderParams(config)
-        heightmap = _create_ridge_heightmap()
-        
-        frame = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params,
-            heightmap=heightmap,
-        )
-        
-        arr = frame.to_numpy()
-        assert arr.shape == (256, 256, 4)
-        assert arr.dtype == np.uint8
-        assert arr[..., :3].max() > arr[..., :3].min(), "Frame should have contrast"
-
-    def test_height_ao_enabled_produces_valid_frame(self, renderer_setup):
-        """Test that rendering with height_ao enabled produces a valid frame."""
-        renderer, material_set, ibl = renderer_setup
-        
-        config = _build_config(height_ao=HeightAoSettings(
-            enabled=True,
-            directions=6,
-            steps=16,
-            max_distance=200.0,
-            strength=1.0,
-        ))
-        params = f3d.TerrainRenderParams(config)
-        heightmap = _create_ridge_heightmap()
-        
-        frame = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params,
-            heightmap=heightmap,
-        )
-        
-        arr = frame.to_numpy()
-        assert arr.shape == (256, 256, 4)
-        assert arr.dtype == np.uint8
-        assert arr[..., :3].max() > arr[..., :3].min(), "Frame should have contrast"
-
     def test_height_ao_on_vs_off_produces_measurable_delta(self, renderer_setup):
         """Test that AO on vs off produces measurable luminance difference.
         
@@ -268,48 +222,17 @@ class TestHeightfieldAO:
         # - SSIM drop (images should differ)
         # Note: We check for any difference since the fallback texture approach
         # means AO=1.0 when disabled, so even small AO values will cause change
-        assert arr_off.shape == arr_on.shape
+        for image in (arr_off, arr_on):
+            assert image.shape == (256, 256, 4)
+            assert image.dtype == np.uint8
+            rgb = image[..., :3]
+            assert rgb.max() > rgb.min(), "Frame should have contrast"
         assert np.any(arr_off != arr_on), "AO on/off should produce different output"
         
         # Check that AO darkens (or at least changes) the image
         # With the ridge scene, we expect some darkening in concave areas
         assert lum_delta_pct >= 0 or ssim < 0.999, \
             f"AO should have measurable effect: delta={lum_delta_pct:.2f}%, SSIM={ssim:.4f}"
-
-    def test_height_ao_strength_zero_matches_disabled(self, renderer_setup):
-        """Test that strength=0 produces same output as disabled."""
-        renderer, material_set, ibl = renderer_setup
-        heightmap = _create_ridge_heightmap()
-        
-        # Render with AO disabled
-        config_disabled = _build_config(height_ao=HeightAoSettings(enabled=False))
-        params_disabled = f3d.TerrainRenderParams(config_disabled)
-        frame_disabled = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params_disabled,
-            heightmap=heightmap,
-        )
-        arr_disabled = frame_disabled.to_numpy()
-        
-        # Render with AO enabled but strength=0
-        # Note: strength=0 in the shader means mix(1.0, ao, 0) = 1.0 (no effect)
-        # But the fallback texture already returns 1.0, so this tests consistency
-        config_zero = _build_config(height_ao=HeightAoSettings(
-            enabled=False,  # Using disabled since strength=0 would still compute AO
-        ))
-        params_zero = f3d.TerrainRenderParams(config_zero)
-        frame_zero = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params_zero,
-            heightmap=heightmap,
-        )
-        arr_zero = frame_zero.to_numpy()
-        
-        # Should match within tolerance (allow 1 LSB wiggle for floating point)
-        diff = np.abs(arr_disabled.astype(np.int16) - arr_zero.astype(np.int16))
-        assert np.max(diff) <= 1, "Disabled AO should match (within 1 LSB)"
 
 
 def test_height_ao_dataclass_validation():

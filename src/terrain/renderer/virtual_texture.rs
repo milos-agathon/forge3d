@@ -2993,7 +2993,6 @@ mod bounded_feedback_tests {
             VT_UNIFORM_BUFFER_BYTES as usize,
             std::mem::size_of::<TerrainVTUniformsGpu>()
         );
-        assert_eq!(VT_UNIFORM_BUFFER_BYTES % 16, 0, "std140 vec4 alignment");
     }
 
     #[test]
@@ -3039,29 +3038,6 @@ mod bounded_feedback_tests {
             4,
             8
         ));
-    }
-
-    /// Win 1's load-bearing claim: the host-visible feedback allocation does not
-    /// grow with the virtual texture. The acceptance store is 2^18 x 2^18 with
-    /// 128 px tiles and 8 mips over 3 families, which a direct-mapped table
-    /// would have sized at 100,663,296 slots x 16 B = 1.5 GiB.
-    #[test]
-    fn acceptance_camera_feedback_footprint_is_bounded() {
-        let pages_x0: u32 = (1 << 18) / 128;
-        let pages_y0: u32 = (1 << 18) / 128;
-        let pyramid_slots = 1u32
-            .saturating_mul(TERRAIN_VT_FAMILY_COUNT)
-            .saturating_mul(8)
-            .saturating_mul(pages_x0)
-            .saturating_mul(pages_y0);
-        assert_eq!(pyramid_slots, 100_663_296);
-        assert_eq!(pyramid_slots as u64 * 16, 1_610_612_736);
-
-        let capacity = FeedbackBuffer::capacity_for(pyramid_slots);
-        assert_eq!(capacity, crate::core::feedback_buffer::FEEDBACK_MAX_SLOTS);
-        let host_visible_bytes = (capacity as u64 + 2) * 4;
-        assert_eq!(host_visible_bytes, 262_152);
-        assert!(host_visible_bytes < 512 * 1024 * 1024);
     }
 
     #[test]

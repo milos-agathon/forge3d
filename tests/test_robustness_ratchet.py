@@ -172,16 +172,6 @@ def test_robustness_ratchet_counts_do_not_increase():
     assert offenders == [], "TERMINUS robustness ratchet increased:\n" + "\n".join(offenders)
 
 
-def test_robustness_ratchet_records_required_burndown():
-    ratchet = load_toml(ROOT / "tests" / "robustness_ratchet.toml")
-    meta = ratchet.get("meta", ratchet)
-    before = int(meta["step0_reachable_panic_unwrap"])
-    after = sum(int(entry["panic"]) + int(entry["unwrap"]) for entry in ratchet["modules"])
-    required_pct = float(meta["required_panic_unwrap_reduction_pct"])
-    actual_pct = 100.0 * (before - after) / before
-    assert actual_pct >= required_pct
-
-
 def test_robustness_ratchet_records_exact_step0_baseline():
     ratchet = load_toml(ROOT / "tests" / "robustness_ratchet.toml")
     meta = ratchet.get("meta", ratchet)
@@ -199,6 +189,10 @@ def test_robustness_ratchet_records_exact_step0_baseline():
     assert sum(counts["panic"] for counts in baseline.values()) == 1
     assert sum(counts["unwrap"] for counts in baseline.values()) == 93
     assert sum(counts["expect"] for counts in baseline.values()) == 27
+    before = int(meta["step0_reachable_panic_unwrap"])
+    after = sum(int(entry["panic"]) + int(entry["unwrap"]) for entry in ratchet["modules"])
+    actual_pct = 100.0 * (before - after) / before
+    assert actual_pct >= float(meta["required_panic_unwrap_reduction_pct"])
 
 
 def test_remaining_sources_match_reasoned_allowlist():

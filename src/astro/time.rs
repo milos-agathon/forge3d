@@ -317,9 +317,18 @@ mod tests {
     #[test]
     fn leap_second_table_is_monotonic_and_complete() {
         let table = leap_seconds().unwrap();
-        assert_eq!(table.len(), 6);
-        assert_eq!(table[0].offset, 32.0);
-        assert_eq!(table[table.len() - 1].offset, 37.0);
+        let historical = [
+            (2000, 1, 1, 32.0),
+            (2006, 1, 1, 33.0),
+            (2009, 1, 1, 34.0),
+            (2012, 7, 1, 35.0),
+            (2015, 7, 1, 36.0),
+            (2017, 1, 1, 37.0),
+        ];
+        assert!(table.len() >= historical.len());
+        for (row, known) in table.iter().zip(historical) {
+            assert_eq!((row.year, row.month, row.day, row.offset), known);
+        }
         for pair in table.windows(2) {
             assert!(pair[1].offset > pair[0].offset);
             assert!(

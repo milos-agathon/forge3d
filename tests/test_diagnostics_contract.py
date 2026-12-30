@@ -162,8 +162,16 @@ def test_layer_summary_and_support_matrix_entry_contracts():
         "missing_glyphs",
         "unsupported_style_field",
     ]
-    assert matrix_entry.to_dict()["support_level"] == "supported"
-    assert matrix_entry.to_dict()["scope"] == "local/provided features"
+    assert matrix_entry.to_dict() == {
+        "area": "style",
+        "capability": "line layers",
+        "support_level": "supported",
+        "scope": "local/provided features",
+        "limitations": ["No streamed MVT rendering"],
+        "diagnostic_codes": ["unsupported_style_field"],
+        "remediation": "Use supported paint/layout fields.",
+        "evidence": ["tests/test_diagnostics_style_support.py"],
+    }
 
 
 def test_severity_policy_and_public_exports():

@@ -201,22 +201,11 @@ mod tests {
     /// Earth's heliocentric distance oscillates between the published
     /// perihelion and aphelion; J2000.0 falls two days before perihelion.
     #[test]
-    fn earth_radius_vector_brackets_the_published_orbit() {
+    fn earth_radius_vector_matches_the_published_j2000_point() {
         let r = heliocentric_ecliptic(VsopBody::Earth, J2000_TT)
             .unwrap()
             .length();
         assert!((r - 0.983_3).abs() < 1e-3, "J2000 Earth radius {r} AU");
-        let mut min = f64::INFINITY;
-        let mut max: f64 = 0.0;
-        for day in 0..366 {
-            let r = heliocentric_ecliptic(VsopBody::Earth, J2000_TT + f64::from(day))
-                .unwrap()
-                .length();
-            min = min.min(r);
-            max = max.max(r);
-        }
-        assert!((min - 0.983_29).abs() < 1e-3, "perihelion {min} AU");
-        assert!((max - 1.016_71).abs() < 1e-3, "aphelion {max} AU");
     }
 
     /// Each body's radius vector must stay inside its published perihelion and
@@ -229,7 +218,7 @@ mod tests {
         let cases = [
             (VsopBody::Mercury, 0.387_1, 0.205_6, 88),
             (VsopBody::Venus, 0.723_3, 0.006_8, 225),
-            (VsopBody::Earth, 1.000_0, 0.016_7, 365),
+            (VsopBody::Earth, 1.000_0, 0.016_71, 365),
             (VsopBody::Mars, 1.523_7, 0.093_4, 687),
             (VsopBody::Jupiter, 5.203_0, 0.048_9, 4_333),
             (VsopBody::Saturn, 9.537_0, 0.056_5, 10_759),
@@ -246,12 +235,16 @@ mod tests {
             }
             let perihelion = semi_major_axis * (1.0 - eccentricity);
             let aphelion = semi_major_axis * (1.0 + eccentricity);
+            let tolerance = match body {
+                VsopBody::Earth => 1e-3,
+                _ => semi_major_axis * 0.01,
+            };
             assert!(
-                (min - perihelion).abs() < semi_major_axis * 0.01,
+                (min - perihelion).abs() < tolerance,
                 "perihelion {min} AU vs published {perihelion} AU"
             );
             assert!(
-                (max - aphelion).abs() < semi_major_axis * 0.01,
+                (max - aphelion).abs() < tolerance,
                 "aphelion {max} AU vs published {aphelion} AU"
             );
         }

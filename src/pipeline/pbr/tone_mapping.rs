@@ -150,13 +150,9 @@ mod tests {
     fn single_srgb_encode_for_linear_half_gray_is_188() {
         let encoded = linear_to_srgb_scalar(0.5);
         let byte = (encoded * 255.0).round() as u8;
-        let double_encoded = linear_to_srgb_scalar(encoded);
-        let double_byte = (double_encoded * 255.0).round() as u8;
 
         assert!((encoded - 0.735_356_9).abs() <= 1.0e-6);
         assert_eq!(byte, 188);
-        assert_eq!(double_byte, 223);
-        assert_ne!(byte, double_byte);
     }
 
     #[test]

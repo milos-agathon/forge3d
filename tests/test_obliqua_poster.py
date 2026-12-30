@@ -103,12 +103,6 @@ def _poster(**kwargs):
     return pt.render_terrain_poster(**kwargs)
 
 
-def test_poster_signature_has_certificate_and_cache():
-    signature = inspect.signature(pt.render_terrain_poster)
-    assert "certificate" in signature.parameters
-    assert "cache" in signature.parameters
-
-
 class _PosterNative:
     def __init__(self):
         self.recorded = None
@@ -168,8 +162,13 @@ def test_poster_tiles_match_exact_grid(monkeypatch):
     assert result["rgba"].shape == (7, 11, 4)
     assert len(result["tiles"]) == 6
     assert native.recorded[-2:] == (3, 2)
-    source = inspect.getsource(pt.render_terrain_poster).lower()
-    assert "feather" not in source and "blend" not in source
+    rows = np.array([
+        [1] * 4 + [2] * 4 + [3] * 3,
+        [4] * 4 + [5] * 4 + [6] * 3,
+    ], dtype=np.uint8)
+    tile_ids = np.repeat(rows, (4, 3), axis=0)
+    expected_rgba = np.repeat(tile_ids[..., None], 4, axis=-1)
+    np.testing.assert_array_equal(result["rgba"], expected_rgba)
 
 
 def test_poster_independent_convergence(monkeypatch):
@@ -222,8 +221,9 @@ def test_poster_per_tile_peak_is_not_global(monkeypatch):
     result = pt.render_terrain_poster(np.zeros((4, 4), np.float32), 8, 8, tile=4)
     recorded = [tile["peak_host_visible_bytes"] for tile in result["tiles"]]
     assert recorded == [80_000_000, 96_000_000, 72_000_000, 88_000_000]
-    assert sum(recorded) > max(recorded)
-    assert max(recorded) <= BUDGET_BYTES
+    assert [tile["peak_device_local_bytes"] for tile in result["tiles"]] == [
+        160_000_000, 192_000_000, 144_000_000, 176_000_000,
+    ]
 
 
 def test_poster_native_per_tile_peaks_stay_owner_scoped(obliqua_artifact_dir):
@@ -247,12 +247,6 @@ def test_poster_native_per_tile_peaks_stay_owner_scoped(obliqua_artifact_dir):
     assert all(0 < peak < ambient_peak for peak in peaks), peaks
 
 
-def test_poster_artifact_dir_fixture(obliqua_artifact_dir):
-    assert obliqua_artifact_dir.is_dir()
-    assert obliqua_artifact_dir.parent.joinpath("sha_tables.json").is_file()
-    assert obliqua_artifact_dir.parent.joinpath("metrics.json").is_file()
-
-
 def test_analytic_fixture_geometry_is_derived():
     dem = ANALYTIC.make_ridge_dem()
     assert dem.shape == (1024, 1024) and dem.dtype == np.float32
@@ -262,7 +256,6 @@ def test_analytic_fixture_geometry_is_derived():
         + ANALYTIC.RIDGE_HEIGHT * math.sin(math.radians(35.0))
     )
     assert ANALYTIC.ORTHOGRAPHIC_HALF_HEIGHT == pytest.approx(derived)
-    assert ANALYTIC.EXPECTED_EDGE_X0 < ANALYTIC.EXPECTED_EDGE_X1
 
 
 EXPECTED_PROCEDURAL_RECIPE_SHA256 = "0bef84e27d095269ad8fe3358864c5ee7f4e72570eb3e1711372cf820f602197"

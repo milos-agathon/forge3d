@@ -554,7 +554,7 @@ def test_converged_tile_ratio_trends_upward_on_flat_scene(
 
     assert ratios[0] == 0.0
     assert all(0.0 <= ratio <= 1.0 for ratio in ratios)
-    assert ratios[2] >= ratios[0]
+    assert ratios[-1] > 0.0
     assert ratios[3] >= ratios[1]
 
 

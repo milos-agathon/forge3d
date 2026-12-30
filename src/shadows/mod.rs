@@ -521,10 +521,16 @@ visibility_output[1] = evsm_moment_leak_control(
 
     #[test]
     fn shared_evsm_uniform_rgba16float_moments_remain_lit_at_the_receiver() {
-        let depths = [0.1, 0.45, 0.5, 0.7, 0.9];
+        // Choose receiver depths whose squared moments straddle the smallest
+        // normal f16. These adjacent values fall between the dense sweep's samples.
+        let depths = [0x03ff, 0x0400, 0x0401].map(|bits| {
+            let second = half::f16::from_bits(bits).to_f32();
+            1.0 + second.ln() / (2.0 * EVSM_MAX_EXPONENT_RGBA16F)
+        });
         let Some(visibility) = execute_evsm_half_uniform_probe(&depths) else {
             return;
         };
+        assert_eq!(visibility.len(), depths.len());
         for (depth, value) in depths.into_iter().zip(visibility) {
             assert_eq!(
                 value, 1.0,
@@ -587,13 +593,12 @@ visibility_output[1] =
         let Some(visibility) = execute_evsm_half_uniform_probe(&depths) else {
             return;
         };
+        assert_eq!(visibility.len(), depths.len());
         let false_shadows = visibility.iter().filter(|&&value| value != 1.0).count();
-        let minimum_visibility = visibility.iter().copied().fold(1.0, f32::min);
         assert_eq!(
             false_shadows, 0,
             "{false_shadows} of 10001 uniform depths were falsely shadowed"
         );
-        assert_eq!(minimum_visibility, 1.0);
     }
 
     #[test]

@@ -231,7 +231,8 @@ mod tests {
 
         assert_eq!(light.width, 4.0);
         assert_eq!(light.height, 2.0);
-        assert!(light.power > 0.0);
+        assert_eq!(light.normal, [0.0, -1.0, 0.0]);
+        assert!((light.power - 120.0 * std::f32::consts::PI).abs() < 1e-4);
         assert!(light.validate().is_ok());
     }
 
@@ -251,13 +252,11 @@ mod tests {
     #[test]
     fn test_ltc_matrix_generation() {
         let matrix = compute_ltc_matrix(0.5, std::f32::consts::FRAC_PI_4);
-
-        // Matrix should be valid (not NaN or infinite)
-        assert!(!matrix.x_axis.x.is_nan());
-        assert!(!matrix.y_axis.y.is_nan());
-        assert!(!matrix.z_axis.z.is_nan());
-        assert!(matrix.x_axis.x.is_finite());
-        assert!(matrix.y_axis.y.is_finite());
-        assert!(matrix.z_axis.z.is_finite());
+        let expected = glam::Mat3::from_cols(
+            Vec3::new(3.984_063_9, 0.0, 0.176_776_69),
+            Vec3::Y,
+            Vec3::Z,
+        );
+        assert!(matrix.abs_diff_eq(expected, 1e-6), "{matrix:?}");
     }
 }

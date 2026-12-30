@@ -245,13 +245,14 @@ mod tests {
         // the camera stays sub-mm accurate at every step (UTM/ECEF magnitudes).
         let mut anchor = Anchor::new();
         let mut cam = DVec3::new(6_378_137.0, 500_000.0, 0.0);
-        anchor.rebase_if_needed(cam);
+        assert!(anchor.rebase_if_needed(cam));
         for _ in 0..10 {
             cam += DVec3::new(1_100.0, 0.0, 0.0);
-            anchor.rebase_if_needed(cam);
-            let near = cam + DVec3::new(2.0, -1.0, 0.5);
+            assert!(anchor.rebase_if_needed(cam));
+            assert_eq!(anchor.origin(), cam);
+            let near = cam + DVec3::new(2.0012, -1.0, 0.5);
             let rel = anchor.to_render_f32(SceneCoord::scene(near));
-            let truth = near - anchor.origin();
+            let truth = near - cam;
             assert!((rel.as_dvec3() - truth).length() < 1e-3, "drift too large");
         }
     }

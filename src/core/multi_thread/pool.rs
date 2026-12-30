@@ -76,9 +76,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_thread_pool_creation() {
-        let pool = ThreadPool::new(4);
-        // Pool should be created successfully
-        drop(pool); // Test cleanup
+    fn dropping_the_pool_drains_a_queued_job() {
+        use std::time::Duration;
+
+        let deadline = Duration::from_secs(10);
+        let pool = ThreadPool::new(1);
+        let (release, gate) = mpsc::channel();
+        let (send, events) = mpsc::channel();
+        let worker = send.clone();
+        pool.execute(move || {
+            worker.send("running").unwrap();
+            gate.recv_timeout(deadline).unwrap();
+        })
+        .unwrap();
+        assert_eq!(events.recv_timeout(deadline).unwrap(), "running");
+        let queued = send.clone();
+        pool.execute(move || queued.send("queued").unwrap()).unwrap();
+
+        let shutdown = thread::spawn(move || {
+            send.send("stopping").unwrap();
+            drop(pool);
+            send.send("stopped").unwrap();
+        });
+        assert_eq!(events.recv_timeout(deadline).unwrap(), "stopping");
+        // Shutdown must wait while the only worker is still occupied.
+        assert_eq!(
+            events.recv_timeout(Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        assert_eq!(events.recv_timeout(deadline).unwrap(), "queued");
+        assert_eq!(events.recv_timeout(deadline).unwrap(), "stopped");
+        shutdown.join().unwrap();
     }
 }

@@ -23,10 +23,10 @@ fn all_sidera_bodies_produce_finite_topocentric_positions() {
 }
 
 #[test]
-fn moon_phase_is_exactly_bounded() {
+fn lunar_illumination_is_near_zero_during_the_2024_eclipse() {
     let utc = UtcDateTime::new(2024, 4, 8, 18, 21, 0.0).unwrap();
     let phase = moon_phase(utc).unwrap();
-    assert!((0.0..=1.0).contains(&phase.illuminated_fraction));
+    assert!((0.0..0.001).contains(&phase.illuminated_fraction));
     assert!(phase.apparent_semidiameter_arcsec > 800.0);
     assert!(phase.apparent_semidiameter_arcsec < 1_100.0);
 }

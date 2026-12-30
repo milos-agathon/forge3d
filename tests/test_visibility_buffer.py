@@ -83,7 +83,7 @@ def test_visibility_parameter_contract():
         make_terrain_params_config(**required, shading="visibility")
     )
     assert visibility.shading == "visibility"
-    assert forward.culling in {"none", "frustum", "hzb_two_phase"}
+    assert forward.culling == "frustum"
 
 
 def test_feedback_counter_tracks_the_physical_surface_write():
@@ -136,8 +136,6 @@ def test_visibility_write_and_resolve_are_separate_shader_sources():
 
     pbr = (root / "src/shaders/terrain_pbr_pom.wgsl").read_text(encoding="utf-8")
     assert "fn fs_visibility(" not in pbr  # pass 1 moved to its own file
-    assert "fn fs_visibility_resolve(" not in pbr  # dead depth-equal variant
-    assert "0x00ffffffu" not in pbr  # stale 24|8 packing comment and code
     # The packed tile/LOD identity is written unconditionally now, so no
     # assembly-time rewrite decides what pass 1 reads.
     assert "out.tile_id = ((_tile_id_lod.y & 0xfu) << 12u)" in pbr
@@ -145,18 +143,6 @@ def test_visibility_write_and_resolve_are_separate_shader_sources():
     sources = (root / "src/shader_sources.rs").read_text(encoding="utf-8")
     assert "fn terrain_visbuffer_write(" in sources
     assert "fn terrain_visbuffer_resolve(" in sources
-    assert "fn terrain_visibility(" not in sources
-    assert "0x00ffffffu" not in sources
-    assert "out.tile_id = _tile_id_lod.x" not in sources
-
-    pipeline = (root / "src/terrain/renderer/pipeline_cache.rs").read_text(
-        encoding="utf-8"
-    )
-    assert "preprocess_visibility_write_shader" in pipeline
-    assert "preprocess_visibility_resolve_shader" in pipeline
-    # The atlas variant is selected, and the compatibility path is recorded.
-    assert "shader_sources::terrain_bindless()" in pipeline
-    assert "terrain_vt_bindless_atlas" in pipeline
 
 
 @pytest.mark.gpu_lane

@@ -371,30 +371,14 @@ mod overview_seed_tests {
             .unwrap();
         assert_eq!(reads, 1, "returning to a cached tile must not reread the COG");
         assert_eq!(cache.get(adjacent).unwrap().heights[0], 2.0);
+        assert_eq!(cache.get(initial).unwrap().heights[0], 1.0);
+        assert_eq!(cache.len(), 2);
 
         let before = cache.clone();
         assert!(cache
             .prepare_with(missing, || Err("deliberate later seed failure".to_string()))
             .is_err());
         assert_eq!(cache, before, "failed seed must not mutate the cache");
-    }
-
-    #[test]
-    fn preload_deduplicates_every_tile_before_frame_iteration() {
-        let first = target_tile(-121.7603, 46.8523, 10);
-        let second = TileId::new(first.lod, first.x.saturating_sub(1), first.y);
-        let mut cache = OverviewSeedCache::new(seed(first, 1.0));
-        let mut reads = Vec::new();
-        for tile in [first, second, second, first] {
-            cache
-                .prepare_with(tile, || {
-                reads.push(tile);
-                Ok(seed(tile, tile.x as f32))
-            })
-            .unwrap();
-        }
-        assert_eq!(reads, vec![second]);
-        assert_eq!(cache.len(), 2);
     }
 
     #[test]

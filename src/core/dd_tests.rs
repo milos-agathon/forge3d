@@ -100,6 +100,14 @@ fn normalization_is_idempotent() {
         lo: f32::EPSILON,
     };
     let once = dd_renorm(value);
+    assert_bits_equal(
+        once,
+        DD {
+            hi: 1.0 + f32::EPSILON,
+            lo: 0.0,
+        },
+    );
+    assert_eq!(once.to_f64(), value.to_f64());
     assert_bits_equal(dd_renorm(once), once);
 }
 
@@ -131,17 +139,17 @@ fn gpu_harness_small_proof_is_bit_locked_and_leak_free() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(4096);
-    let requested = std::env::var("FORGE3D_DD_TEST_OP").ok();
+    let requested = std::env::var("FORGE3D_DD_TEST_OP")
+        .ok()
+        .map(|name| DdOperation::parse(&name).expect("valid FORGE3D_DD_TEST_OP"));
+    assert!(generated > 0 || adversarial > 0, "DD proof needs inputs");
     for operation in [
         DdOperation::Add,
         DdOperation::Mul,
         DdOperation::Div,
         DdOperation::Sqrt,
     ] {
-        if requested
-            .as_deref()
-            .is_some_and(|name| DdOperation::parse(name).ok() != Some(operation))
-        {
+        if requested.is_some_and(|value| value != operation) {
             continue;
         }
         let report = harness_for_test(operation, generated, adversarial).expect("DD GPU proof");

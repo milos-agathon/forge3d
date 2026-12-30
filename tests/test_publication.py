@@ -341,8 +341,9 @@ def fake_render(monkeypatch):
         rgba = scene.recipe.layers[0].style.apply(scene.recipe.layers[0].data).rgba
         yy = np.arange(scene.recipe.output.height) * rgba.shape[0] // scene.recipe.output.height
         xx = np.arange(scene.recipe.output.width) * rgba.shape[1] // scene.recipe.output.width
-        frame = rgba[yy[:, None], xx].copy()
-        frame[..., :3] = np.rint(frame[..., :3] * observed.gain)
+        frame = rgba[yy[:, None], xx]
+        if observed.gain != 1.0:
+            frame[..., :3] = np.rint(frame[..., :3] * observed.gain)
         save_png(path, frame)
         scene.last_render_backend = "unit-test-fixture"
         scene.last_render_metadata = {"cache_argument": str(cache)}

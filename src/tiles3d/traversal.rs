@@ -243,6 +243,6 @@ mod tests {
         let traverser_high = TilesetTraverser::new(1000.0);
         let visible_high = traverser_high.visible_tiles(&tileset, camera, None);
 
-        assert!(visible_low.len() >= visible_high.len());
+        assert!(visible_low.len() > visible_high.len());
     }
 }

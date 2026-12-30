@@ -45,31 +45,23 @@ def test_reference_wrapper_forwards_obliqua_camera_contract(monkeypatch):
     assert kwargs["pixel_offset"] == (32, 0)
 
 
-@pytest.mark.parametrize("model", ["fisheye", "", "ORTHOGRAPHIC"])
-def test_reference_wrapper_rejects_unknown_camera_model(monkeypatch, model):
+@pytest.mark.parametrize("model,options", [
+    ({"model": "fisheye"}, {}),
+    ({"model": ""}, {}),
+    ({"model": "ORTHOGRAPHIC"}, {}),
+    ({}, {"camera_model": ""}),
+])
+def test_reference_wrapper_rejects_unknown_camera_model(monkeypatch, model, options):
     monkeypatch.setattr(_native, "NATIVE_MODULE", _CaptureNative())
     with pytest.raises(ValueError, match="camera model"):
         pt.hybrid_render_terrain_reference(
             np.zeros((2, 2), dtype=np.float32),
             8,
             8,
-            {"model": model},
+            model,
             min_frames=1,
             max_frames=1,
-        )
-
-
-def test_reference_wrapper_rejects_explicit_empty_camera_model(monkeypatch):
-    monkeypatch.setattr(_native, "NATIVE_MODULE", _CaptureNative())
-    with pytest.raises(ValueError, match="camera model"):
-        pt.hybrid_render_terrain_reference(
-            np.zeros((2, 2), dtype=np.float32),
-            8,
-            8,
-            {},
-            camera_model="",
-            min_frames=1,
-            max_frames=1,
+            **options,
         )
 
 

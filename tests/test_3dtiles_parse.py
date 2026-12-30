@@ -172,32 +172,25 @@ def _pnts_quantized_with_rtc() -> bytes:
 class TestBoundingVolume:
     """Tests for BoundingVolume parsing and methods."""
 
-    def test_parse_sphere(self):
-        data = {"sphere": [1.0, 2.0, 3.0, 10.0]}
-        bv = _parse_bounding_volume(data)
-        assert bv.volume_type == "sphere"
-        assert bv.data == [1.0, 2.0, 3.0, 10.0]
-
-    def test_parse_box(self):
-        data = {"box": [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]}
-        bv = _parse_bounding_volume(data)
-        assert bv.volume_type == "box"
-        assert len(bv.data) == 12
-
-    def test_parse_region(self):
-        data = {"region": [-1.0, -0.5, 1.0, 0.5, 0.0, 100.0]}
-        bv = _parse_bounding_volume(data)
-        assert bv.volume_type == "region"
-        assert len(bv.data) == 6
+    @pytest.mark.parametrize(
+        ("kind", "values"),
+        [
+            ("sphere", [1.0, 2.0, 3.0, 10.0]),
+            ("box", [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+            ("region", [-1.0, -0.5, 1.0, 0.5, 0.0, 100.0]),
+        ],
+        ids=["sphere", "box", "region"],
+    )
+    def test_parse_bounding_volume(self, kind, values):
+        bv = _parse_bounding_volume({kind: values.copy()})
+        assert bv.volume_type == kind
+        assert bv.data == values
 
     def test_sphere_center(self):
         bv = BoundingVolume("sphere", [10.0, 20.0, 30.0, 5.0])
         center = bv.center()
         assert center == (10.0, 20.0, 30.0)
-
-    def test_sphere_radius(self):
-        bv = BoundingVolume("sphere", [0.0, 0.0, 0.0, 15.0])
-        assert bv.radius() == 15.0
+        assert bv.radius() == 5.0
 
 
 class TestTileParsing:
@@ -486,56 +479,6 @@ def test_shared_tiles3d_projection_culling_and_picking_are_rebase_invariant():
     assert np.isnan(culled).all()
     assert _pick_tiles3d_projected([behind], camera, 640, 400, (0.0, 0.0)) is None
 
-
-class TestTileMetrics:
-    """Tests for tile tree metrics."""
-
-    def test_count_single_tile(self):
-        tile = Tile(
-            bounding_volume=BoundingVolume("sphere", [0, 0, 0, 10]),
-            geometric_error=10.0,
-        )
-        assert tile.count_tiles() == 1
-
-    def test_count_nested_tiles(self):
-        child1 = Tile(
-            bounding_volume=BoundingVolume("sphere", [-5, 0, 0, 5]),
-            geometric_error=5.0,
-        )
-        child2 = Tile(
-            bounding_volume=BoundingVolume("sphere", [5, 0, 0, 5]),
-            geometric_error=5.0,
-        )
-        parent = Tile(
-            bounding_volume=BoundingVolume("sphere", [0, 0, 0, 10]),
-            geometric_error=10.0,
-            children=[child1, child2],
-        )
-        assert parent.count_tiles() == 3
-
-    def test_max_depth_single(self):
-        tile = Tile(
-            bounding_volume=BoundingVolume("sphere", [0, 0, 0, 10]),
-            geometric_error=10.0,
-        )
-        assert tile.max_depth() == 1
-
-    def test_max_depth_nested(self):
-        grandchild = Tile(
-            bounding_volume=BoundingVolume("sphere", [0, 0, 0, 2]),
-            geometric_error=1.0,
-        )
-        child = Tile(
-            bounding_volume=BoundingVolume("sphere", [0, 0, 0, 5]),
-            geometric_error=5.0,
-            children=[grandchild],
-        )
-        parent = Tile(
-            bounding_volume=BoundingVolume("sphere", [0, 0, 0, 10]),
-            geometric_error=10.0,
-            children=[child],
-        )
-        assert parent.max_depth() == 3
 
 
 if __name__ == "__main__":

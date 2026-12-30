@@ -103,40 +103,26 @@ def test_allowlist_entries_not_expired_and_not_stale(allocation_scan):
         assert e["site"].rsplit(":", 1)[0] in live_files, f"stale allowlist entry: {e}"
 
 
-def test_gate_regex_excludes_tracked_wrapper():
-    """Regression test for the substring-match bug in the brief's original regex.
-
-    `create_buffer_init(` must still be caught when called raw (e.g. on
-    `device`), but must NOT be caught when called through the
-    `tracked_create_buffer_init(` wrapper.
-    """
-    assert RAW.search("let b = device.create_buffer_init(&desc);")
-    assert not RAW.search("let b = tracked_create_buffer_init(&device, &tracker, &desc);")
-    # Sanity: the other two raw-allocation patterns are unaffected.
-    assert RAW.search("let b = device.create_buffer(&desc);")
-    assert RAW.search("let t = device.create_texture(&desc);")
-    # Hardening (F-09): UFCS, DeviceExt::create_texture_with_data, and
-    # line-split calls are all caught; tracked wrappers still are not.
-    assert RAW.search("let b = wgpu::Device::create_buffer(&device, &desc);")
-    assert RAW.search("let t = wgpu::Device::create_texture(&device, &desc);")
-    assert RAW.search("let t = queue_ext.create_texture_with_data(&queue, &desc, data);")
-    assert not RAW.search("let t = tracked_create_texture_with_data(&device, &queue, &desc, data);")
-    assert not RAW.search("let t = tracked_create_texture(&device, &desc);")
-    split = re.sub(r"\s+", "", "device.\n    create_buffer(&desc)")
-    assert RAW.search(split)
-
-
 def test_allocation_filters_keep_line_numbers_and_split_calls():
     text = (
         "  // dev.create_texture(&desc);\n"
         "tracked_create_buffer_init(&dev, &desc);\n"
+        "tracked_create_texture_with_data(&dev, &queue, &desc, data);\n"
+        "tracked_create_texture(&dev, &desc);\n"
         "dev.create_buffer(&desc);\n"
+        "dev.create_buffer_init(&desc);\n"
+        "dev.create_texture(&desc);\n"
+        "wgpu::Device::create_buffer(&dev, &desc);\n"
         "wgpu::Device::create_texture(&dev, &desc);\n"
+        "queue_ext.create_texture_with_data(&queue, &desc, data);\n"
     )
-    assert list(_raw_lines(text)) == [3, 4]
-    split = "dev.crea // split within the name\n te_texture_with_data\t(&desc);"
-    assert not list(_raw_lines(split))
-    assert _has_flat_call(split)
+    assert list(_raw_lines(text)) == [5, 6, 7, 8, 9, 10]
+    for split in (
+        "dev.crea // split within the name\n te_texture_with_data\t(&desc);",
+        "device.\n    create_buffer(&desc);",
+    ):
+        assert not list(_raw_lines(split))
+        assert _has_flat_call(split)
     assert not _has_flat_call("// dev.create_buffer(&desc);\ntracked_create_buffer_init(&desc);")
 
 

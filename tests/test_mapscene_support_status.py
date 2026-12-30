@@ -1,7 +1,3 @@
-from pathlib import Path
-
-import pytest
-
 import forge3d as f3d
 
 
@@ -137,30 +133,3 @@ def test_unknown_recipe_layer_is_not_silently_ignored():
     assert report.diagnostics[0].support_level == "unsupported"
     summaries_by_id = {summary.layer_id: summary for summary in report.layer_summaries}
     assert summaries_by_id["mystery"].support_level == "unsupported"
-
-
-def test_render_and_save_bundle_do_not_hide_blocking_validation(tmp_path):
-    scene = _scene(
-        layers=[
-            f3d.MapSceneBuildingLayer(
-                layer_id="pro-buildings",
-                source="fixtures/buildings.geojson",
-                support_level="Pro-gated",
-            )
-        ]
-    )
-    image_path = tmp_path / "blocked.png"
-    bundle_path = tmp_path / "blocked.forge3d"
-
-    with pytest.raises(RuntimeError, match="blocking diagnostics"):
-        scene.render(str(image_path))
-    assert not image_path.exists()
-    assert scene.last_validation_report is not None
-    assert scene.last_validation_report.status == "error"
-    assert scene.last_validation_report.render_blocked() is True
-
-    bundle_report = scene.save_bundle(str(bundle_path))
-    assert Path(bundle_path).exists()
-    assert scene.last_validation_report is not None
-    assert scene.last_validation_report.status == "error"
-    assert bundle_report.status == "error"

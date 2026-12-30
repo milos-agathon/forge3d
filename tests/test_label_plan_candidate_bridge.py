@@ -1003,11 +1003,9 @@ class TestGeometryAuthorityProduction:
         return record
 
     def test_line_label_authority_is_produced_and_solved(self):
-        plan = lp.LabelPlan.compile(
-            labels=[self._line_record()],
-            camera={},
-            viewport=(100, 100),
-        )
+        kwargs = dict(labels=[self._line_record()], camera={}, viewport=(100, 100))
+        plan = lp.LabelPlan.compile(**kwargs)
+        assert lp.LabelPlan.compile(**kwargs).to_dict() == plan.to_dict()
         assert [label.label_id for label in plan.accepted] == ["road-1"]
         assert not any(
             diagnostic.code == "label_geometry_authority_missing"
@@ -1092,16 +1090,6 @@ class TestGeometryAuthorityProduction:
             viewport=(100, 100),
         )
         assert plan.rejected and plan.rejected[0].reason == "missing_geometry_authority"
-
-    def test_produced_plan_is_deterministic(self):
-        kwargs = dict(
-            labels=[self._line_record()],
-            camera={},
-            viewport=(100, 100),
-        )
-        first = lp.LabelPlan.compile(**kwargs).to_dict()
-        second = lp.LabelPlan.compile(**kwargs).to_dict()
-        assert first == second
 
     def test_native_producer_contract(self):
         native = f3d.layout_label_candidates

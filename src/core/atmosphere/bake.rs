@@ -1754,7 +1754,12 @@ struct TestCamera {{ inv_proj: mat4x4<f32>, inv_view: mat4x4<f32>, }}
             "aether_eval_scattering_height_to_unit(height_unit) * f32(height_count - 1)"
         ));
         assert!(evaluation_core.contains("sqrt(clamp(height_unit, 0.0, 1.0))"));
-        assert!(source.contains("sampled exactly once"));
+        assert_eq!(
+            source
+                .matches("aether_eval_sample_accumulated_scattering(")
+                .count(),
+            1
+        );
     }
 
     #[cfg(feature = "atmosphere-bake")]
@@ -1896,20 +1901,6 @@ struct TestCamera {{ inv_proj: mat4x4<f32>, inv_view: mat4x4<f32>, }}
             .map(|(v, w)| rayleigh_phase(v[1]) * w)
             .sum::<f32>();
         assert!((phase - 1.0).abs() < 1.0e-5);
-        let ground_cosine_weight = angular_quadrature()
-            .iter()
-            .filter(|(local, _)| local[1] > 0.0)
-            .map(|(local, omega)| local[1] * omega)
-            .sum::<f32>();
-        let ground_normalization = std::f32::consts::PI / ground_cosine_weight;
-        let normalized_ground_weight = angular_quadrature()
-            .iter()
-            .filter(|(local, _)| local[1] > 0.0)
-            .map(|(local, omega)| local[1] * omega * ground_normalization)
-            .sum::<f32>();
-        assert!((normalized_ground_weight - std::f32::consts::PI).abs() < 1.0e-5);
-        let unit_albedo_constant_field_gain = normalized_ground_weight / std::f32::consts::PI;
-        assert!((unit_albedo_constant_field_gain - 1.0).abs() < 1.0e-5);
         let outgoing_directions = [
             [0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0],

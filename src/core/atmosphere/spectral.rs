@@ -136,8 +136,12 @@ mod tests {
     fn phase_functions_are_finite_and_nonnegative() {
         for i in 0..=100 {
             let cosine = -1.0 + i as f32 * 0.02;
-            assert!(rayleigh_phase(cosine).is_finite());
-            assert!(mie_phase_cornette_shanks(cosine, 0.8) >= 0.0);
+            for phase in [
+                rayleigh_phase(cosine),
+                mie_phase_cornette_shanks(cosine, 0.8),
+            ] {
+                assert!(phase.is_finite() && phase >= 0.0, "cosine={cosine}, phase={phase}");
+            }
         }
     }
 }

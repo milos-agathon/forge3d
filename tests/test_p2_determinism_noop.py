@@ -41,7 +41,14 @@ def test_p2_validation_reports_are_deterministic_for_diagnostic_paths(tmp_path):
         diagnostics_policy={"large_scene_summary": True},
     )
 
-    assert scene.validate().to_dict() == scene.validate().to_dict()
+    reordered = _base_scene(
+        terrain_metadata={"virtual_texture": {"enabled": True, "families": ["normal", "albedo"]}},
+        layers=[layer],
+        diagnostics_policy={"large_scene_summary": True},
+    )
+    first = scene.validate()
+    assert first.diagnostics
+    assert first.to_dict() == reordered.validate().to_dict()
 
 
 def test_p2_noop_success_paths_block_render(tmp_path):

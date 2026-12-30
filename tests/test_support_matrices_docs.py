@@ -72,16 +72,22 @@ def _markdown_table_rows(path: Path):
             yield index + 1, cells
 
 
-def test_required_evidence_files_are_not_git_ignored():
-    ignored = []
-    for path in sorted(GIT_VISIBLE_EVIDENCE):
-        result = subprocess.run(
-            ["git", "check-ignore", "--quiet", path],
-            check=False,
-        )
-        if result.returncode == 0:
-            ignored.append(path)
-    assert ignored == []
+def test_required_evidence_files_are_not_git_ignored(tmp_path):
+    # Use this checkout's ignore rules without the developer's personal exclusions.
+    repo = Path(__file__).resolve().parents[1]
+    subprocess.run(["git", "init", "--quiet", "--template=", tmp_path], check=True)
+    result = subprocess.run(
+        [
+            "git", "-c", f"core.excludesFile={tmp_path / 'no-exclusions'}",
+            f"--git-dir={tmp_path / '.git'}", f"--work-tree={repo}",
+            "check-ignore", "--no-index", "--", *sorted(GIT_VISIBLE_EVIDENCE),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout or result.stderr
 
 
 def test_required_support_matrix_docs_exist_and_use_prd_terms():

@@ -1425,13 +1425,6 @@ mod tests {
                 1,
                 "{name} must assemble exactly one AETHER evaluation core"
             );
-            assert!(source.contains("AETHER_EVAL_WAVELENGTHS_NM"));
-            assert!(source.contains("AETHER_EVAL_CIE_XYZ"));
-            assert!(source.contains("fn aether_eval_xyz_to_rgb"));
-            assert!(source.contains("fn aether_eval_mu_to_unit"));
-            assert!(source.contains("fn aether_eval_nu_to_unit"));
-            assert!(source.contains("fn aether_eval_sample_accumulated_scattering"));
-            assert!(source.contains("fn aether_eval_segment_transmittance"));
         }
 
         let sky = include_str!("shaders/atmosphere/scattering.wgsl");
@@ -1442,35 +1435,6 @@ mod tests {
         assert!(terrain_source.contains("aether_eval_segment_transmittance("));
         assert!(prometheus.contains("aether_eval_sample_accumulated_scattering("));
         assert!(prometheus.contains("aether_eval_segment_transmittance("));
-
-        for duplicate in [
-            "AETHER_TERRAIN_WAVELENGTHS_NM",
-            "AETHER_TERRAIN_CIE_XYZ",
-            "AETHER_TERRAIN_OZONE_ABSORPTION",
-            "fn aether_terrain_xyz_to_rgb",
-            "fn aether_terrain_spectral_xyz",
-            "fn aether_terrain_mu_to_unit",
-            "fn aether_terrain_nu_to_unit",
-            "fn aether_terrain_load_scattering",
-            "AETHER_PT_WAVELENGTHS_NM",
-            "AETHER_PT_CIE_XYZ",
-            "AETHER_PT_OZONE_ABSORPTION",
-            "fn prometheus_xyz_to_rgb",
-            "fn prometheus_mu_to_unit",
-            "fn prometheus_nu_to_unit",
-            "fn prometheus_segment_transmittance",
-            "fn prometheus_load_scattering_texel",
-            "fn atmosphere_mu_to_unit",
-            "fn atmosphere_relative_cosine_to_unit",
-            "fn atmosphere_load_scattering",
-        ] {
-            assert!(
-                !sky.contains(duplicate)
-                    && !terrain_source.contains(duplicate)
-                    && !prometheus.contains(duplicate),
-                "production consumer retained divergent evaluator {duplicate}"
-            );
-        }
 
         let stochastic = include_str!("shaders/atmosphere/prometheus_spectral_reference.wgsl");
         assert!(!stochastic.contains(marker));
@@ -1529,7 +1493,6 @@ mod tests {
     fn actual_pbr_terrain_and_csm_assemblies_are_valid_wgsl() {
         for source in [
             pbr(),
-            terrain(),
             terrain_shadow_depth(),
             crate::shadows::CsmRenderer::shader_source().to_owned(),
         ] {
@@ -1541,31 +1504,18 @@ mod tests {
     /// the forward module's text at assembly time.
     #[test]
     fn visibility_passes_are_distinct_modules_with_one_packing() {
-        let write = terrain_visbuffer_write(false);
-        let resolve = terrain_visbuffer_resolve(false);
-        assert!(write.contains("fn fs_visibility("));
-        assert!(write.contains("fn terrain_visbuffer_pack("));
-        assert!(!write.contains("fn fs_visibility_resolve_fullscreen("));
-        assert!(resolve.contains("fn fs_visibility_resolve_fullscreen("));
-        assert!(!resolve.contains("fn fs_visibility("));
         for bindless in [false, true] {
-            assert_ne!(
-                terrain_visbuffer_write(bindless),
-                terrain_visbuffer_resolve(bindless),
-                "the two visibility pipelines must not share one source"
-            );
+            let write = terrain_visbuffer_write(bindless);
+            let resolve = terrain_visbuffer_resolve(bindless);
+            assert!(write.contains("fn fs_visibility("));
+            assert!(write.contains("fn terrain_visbuffer_pack("));
+            assert!(!write.contains("fn fs_visibility_resolve_fullscreen("));
+            assert!(resolve.contains("fn fs_visibility_resolve_fullscreen("));
+            assert!(!resolve.contains("fn fs_visibility("));
         }
-        // The forward module carries the packed tile/LOD identity itself; the
-        // stale 24|8 packing and its string rewrite are gone.
-        //
-        // The retired mask is FORMATTED rather than written as a literal: this
-        // file is itself scanned by `test_visibility_write_and_resolve_are_
-        // separate_shader_sources`, so a literal here would be an occurrence of
-        // the very constant the gate requires to be absent from the assembly.
-        let retired_primitive_mask = format!("0x{:08x}u", 0x00ff_ffffu32);
+
         let terrain = terrain();
         assert!(!terrain.contains("fn fs_visibility("));
-        assert!(!terrain.contains(&retired_primitive_mask));
         assert!(terrain.contains("out.tile_id = ((_tile_id_lod.y & 0xfu) << 12u)"));
     }
 

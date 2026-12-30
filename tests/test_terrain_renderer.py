@@ -91,7 +91,6 @@ def _build_config(overlay):
 def test_terrain_renderer_produces_rgba_frame():
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)
-    assert "TerrainRenderer" in repr(renderer)
 
     material_set = f3d.MaterialSet.terrain_default()
     cmap = f3d.Colormap1D.from_stops(
@@ -117,10 +116,6 @@ def test_terrain_renderer_produces_rgba_frame():
         heightmap=heightmap,
         target=None,
     )
-
-    # Frame should be a Frame object, not numpy array
-    assert hasattr(frame, 'to_numpy')
-    assert hasattr(frame, 'save')
 
     # Convert to numpy for validation
     arr = frame.to_numpy()

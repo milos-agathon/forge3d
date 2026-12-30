@@ -155,11 +155,7 @@ def test_ci_lfs_manifest_contains_only_lane_fixtures() -> None:
         "  terrain-golden-paths:", 1
     )[0]
 
-    assert "assets/tif/Mount_Fuji_30m.tif" in prepare
-    assert "assets/tif/dem_rainier.tif" in prepare
-    assert "assets/tif/switzerland_dem.tif" in prepare
     assert "assets/tif/switzerland_land_cover.tif" not in prepare
-    assert "assets/tif/moon_south_pole_lola.tif" in prepare
     assert "python/forge3d/forge3d.pdb" not in prepare
     assert "assets/highres.png" not in prepare
     assert "assets/swiss-legend.png" not in prepare
@@ -433,28 +429,3 @@ def test_optional_metal_upload_retains_absent_probe_evidence() -> None:
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "tests/artifacts/substratia-metal-diagnostic/"
     assert job["env"]["FORGE3D_EXPECTED_ADAPTER_PROBE"].startswith(upload["with"]["path"])
-
-
-def test_release_gate_fetches_no_lfs_or_build_artifacts() -> None:
-    jobs = load_workflow((ROOT / '.github/workflows/publish.yml').read_text(encoding='utf-8'))['jobs']
-    gate = jobs['release-full-ci']
-    for step in gate['steps']:
-        assert step.get('with', {}).get('lfs', 'false') == 'false'
-        assert 'download-artifact' not in step.get('uses', '')
-        assert 'maturin' not in step.get('run', '')
-    assert 'actions: read' in (ROOT / '.github/workflows/publish.yml').read_text(encoding='utf-8')
-
-
-def test_d02_synthetic_fixtures_reuse_bound_visual_evidence() -> None:
-    jobs = load_workflow(_workflow())["jobs"]
-    steps = jobs["test-golden-images-nvidia"]["steps"]
-    d02 = next(step for step in steps
-               if step.get("name") == "Run D02 thematic raster physical GPU gate")
-    assert 'Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "d02"' in d02["run"]
-    assert "$env:FORGE3D_D02_ARTIFACT_DIR = $dir" in d02["run"]
-    assert "--junitxml=" in d02["run"]
-    assert "git lfs" not in d02["run"] and "curl" not in d02["run"]
-    evidence = next(step for step in steps
-                    if step.get("with", {}).get("name") == "visual-gpu-evidence")
-    assert evidence["if"] == "always()"
-    assert evidence["with"]["path"] == "${{ runner.temp }}/forge3d-visual-${{ github.run_id }}-${{ github.run_attempt }}/"

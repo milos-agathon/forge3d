@@ -108,23 +108,6 @@ def test_material_from_tags_building_type():
     assert mat.roughness < 0.3
 
 
-def test_building_material_dataclass():
-    """Test BuildingMaterial dataclass."""
-    from forge3d.buildings import BuildingMaterial
-
-    mat = BuildingMaterial(
-        albedo=(0.5, 0.3, 0.2),
-        roughness=0.7,
-        metallic=0.1,
-    )
-
-    assert mat.albedo == (0.5, 0.3, 0.2)
-    assert mat.roughness == 0.7
-    assert mat.metallic == 0.1
-    assert mat.ior == 1.5  # Default
-    assert mat.emissive == 0.0  # Default
-
-
 def test_building_material_from_dict():
     """Test BuildingMaterial.from_dict()."""
     from forge3d.buildings import BuildingMaterial
@@ -136,27 +119,18 @@ def test_building_material_from_dict():
         "ior": 1.6,
         "emissive": 0.5,
     }
-    mat = BuildingMaterial.from_dict(d)
+    mat = BuildingMaterial.from_dict(d.copy())
 
-    assert mat.albedo == (0.8, 0.2, 0.1)
-    assert mat.roughness == 0.9
-    assert mat.emissive == 0.5
-
-
-def test_building_material_to_dict():
-    """Test BuildingMaterial.to_dict()."""
-    from forge3d.buildings import BuildingMaterial
-
-    mat = BuildingMaterial(
-        albedo=(0.6, 0.5, 0.4),
-        roughness=0.65,
-        metallic=0.2,
-    )
-    d = mat.to_dict()
-
-    assert d["albedo"] == (0.6, 0.5, 0.4)
-    assert d["roughness"] == 0.65
-    assert d["metallic"] == 0.2
+    assert mat.albedo == d["albedo"]
+    assert mat.emissive == d["emissive"]
+    assert mat.to_dict() == d
+    assert BuildingMaterial.from_dict({"roughness": 0.9}).to_dict() == {
+        "albedo": (0.7, 0.7, 0.7),
+        "roughness": 0.9,
+        "metallic": 0.0,
+        "ior": 1.5,
+        "emissive": 0.0,
+    }
 
 
 def test_material_differentiation():

@@ -283,11 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn one_byte_source_change_changes_hash() {
-        assert_ne!(hash("void main() {}"), hash("void main() {} "));
-    }
-
-    #[test]
     fn normalized_wgsl_hash_is_line_ending_independent_but_content_sensitive() {
         let lf = normalize_shader_source("@compute\nfn main() {}\n");
         let crlf = normalize_shader_source("@compute\r\nfn main() {}\r\n");

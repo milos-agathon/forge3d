@@ -270,29 +270,8 @@ def test_observation_routes_to_active_subprocess_viewer():
         sky._set_active_viewer(None)
 
 
-def test_observation_replays_when_viewer_opens_later():
-    sky.set_observation(
-        datetime(2026, 7, 26, 22, tzinfo=timezone.utc), 52.3676, 4.9041
-    )
-
-    class FakeViewer:
-        is_running = True
-
-        def __init__(self):
-            self.command = None
-
-        def send_ipc(self, command):
-            self.command = command
-
-    fake = FakeViewer()
-    try:
-        sky._set_active_viewer(fake)
-        assert fake.command["cmd"] == "set_observation"
-    finally:
-        sky._set_active_viewer(None)
-
-
-def test_observation_replay_survives_viewer_restart():
+@pytest.mark.parametrize("viewer_starts_late", [False, True])
+def test_observation_replay_survives_viewer_restart(viewer_starts_late):
     class FakeViewer:
         is_running = True
 
@@ -304,17 +283,24 @@ def test_observation_replay_survives_viewer_restart():
 
     first = FakeViewer()
     second = FakeViewer()
-    sky._set_active_viewer(first)
     try:
+        sky._set_active_viewer(None)
+        sky._clear_observation_replay()
+        if not viewer_starts_late:
+            sky._set_active_viewer(first)
         sky.set_observation(
             datetime(2026, 7, 26, 22, tzinfo=timezone.utc), 52.3676, 4.9041
         )
+        if viewer_starts_late:
+            sky._set_active_viewer(first)
+        assert first.command["cmd"] == "set_observation"
         sky._remove_active_viewer(first)
         first.is_running = False
         sky._set_active_viewer(second)
-        assert second.command["cmd"] == "set_observation"
+        assert second.command == first.command
     finally:
         sky._set_active_viewer(None)
+        sky._clear_observation_replay()
 
 
 def test_temporary_viewer_restores_previous_observation_target(monkeypatch):
@@ -377,11 +363,11 @@ def test_promoted_viewer_replay_failure_is_cleanup_safe_and_retryable(monkeypatc
         previous.fail = True
         sky._remove_active_viewer(temporary)
         assert sky._get_active_viewer() is previous
-        assert previous.commands[-1]["year"] == 2027
+        assert [command["year"] for command in previous.commands] == [2027]
 
         previous.fail = False
         sky._set_active_viewer(previous)
-        assert previous.commands[-1]["year"] == 2027
+        assert [command["year"] for command in previous.commands] == [2027, 2027]
     finally:
         sky._set_active_viewer(None)
         sky._clear_observation_replay()
@@ -807,11 +793,6 @@ def test_set_sun_handler_is_live_not_print_only():
     ).read_text(encoding="utf-8")
     arm = ipc.split("ViewerCmd::SetSunDirection", 1)[1].split("ViewerCmd::SetObservation", 1)[0]
     assert "viewer.apply_manual_sun(" in arm
-    # The exact shape of the old stub must be gone from this arm. (Other arms
-    # in this file legitimately print, so the check is arm-scoped.)
-    assert "let _dir" not in arm
-    assert "println!" not in arm
-    assert "Sun direction: azimuth" not in ipc
 
     frame_setup = (
         Path(__file__).parents[1]
@@ -943,14 +924,6 @@ def test_snapshot_sky_uses_dedicated_camera_and_motion_coverage_union():
     snapshot = (
         ROOT / "src" / "viewer" / "render" / "main_loop" / "snapshot_sky.rs"
     ).read_text(encoding="utf-8")
-    allocator = (
-        ROOT
-        / "src"
-        / "viewer"
-        / "state"
-        / "viewer_helpers"
-        / "snapshot_sky.rs"
-    ).read_text(encoding="utf-8")
     secondary = (
         ROOT / "src" / "viewer" / "render" / "main_loop" / "secondary.rs"
     ).read_text(encoding="utf-8")
@@ -961,7 +934,6 @@ def test_snapshot_sky_uses_dedicated_camera_and_motion_coverage_union():
         ROOT / "src" / "viewer" / "terrain" / "motion_blur_depth.rs"
     ).read_text(encoding="utf-8")
     assert "frame.projection(width, height)" in snapshot
-    assert "viewer.sky.snapshot.camera" in allocator
     assert "cache.camera" in snapshot and "self.sky_camera" not in snapshot
     assert "present_snapshot_sky" in secondary
     assert "self.snapshot_depth_texture = Some(coverage_depth)" in motion

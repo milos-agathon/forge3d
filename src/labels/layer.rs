@@ -481,25 +481,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_label_layer_creation() {
-        let config = LabelLayerConfig::default();
-        let layer = LabelLayer::new(1, "test", config);
-        assert_eq!(layer.feature_count(), 0);
-    }
-
-    #[test]
     fn test_feature_from_points() {
         let points = vec![
             (Vec3::new(0.0, 0.0, 0.0), "Point A".to_string()),
             (Vec3::new(10.0, 0.0, 0.0), "Point B".to_string()),
         ];
-        let features = features_from_points(&points, "name");
+        let features = features_from_points(&points, "display_name");
         assert_eq!(features.len(), 2);
+        for (feature, (point, label)) in features.iter().zip(&points) {
+            assert!(matches!(feature.geometry, FeatureGeometry::Point(pos) if pos == *point));
+            assert_eq!(feature.properties.get("display_name"), Some(label));
+        }
     }
 
     #[test]
     fn test_generate_labels() {
         let mut layer = LabelLayer::new(1, "test", LabelLayerConfig::default());
+        assert_eq!(layer.feature_count(), 0);
 
         let mut props = std::collections::HashMap::new();
         props.insert("name".to_string(), "Test Point".to_string());
@@ -511,6 +509,7 @@ mod tests {
             properties: props,
         });
 
+        assert_eq!(layer.feature_count(), 1);
         layer.generate_labels();
         assert_eq!(layer.label_count(), 1);
     }

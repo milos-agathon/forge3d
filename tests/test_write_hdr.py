@@ -44,11 +44,8 @@ def test_the_2x2_fixture_is_byte_exact(tmp_path):
     path = tmp_path / "fixture.hdr"
     pixel = np.array([180, 190, 205], dtype=np.float32) / 256.0
     write_hdr(path, np.broadcast_to(pixel, (2, 2, 3)))
-    assert path.read_bytes() == CANONICAL_2X2
-
-
-def test_the_header_constant_is_the_documented_one():
     assert RADIANCE_HEADER == b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n"
+    assert path.read_bytes() == CANONICAL_2X2
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.float16])

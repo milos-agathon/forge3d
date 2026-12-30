@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_material_from_name() {
-        let mat = material_from_name("brick");
+        let mat = material_from_name(" BrIcK ");
         assert_eq!(mat.albedo, MATERIAL_BRICK.albedo);
         assert_eq!(mat.roughness, MATERIAL_BRICK.roughness);
     }
@@ -398,10 +398,11 @@ mod tests {
 
     #[test]
     fn test_parse_hex_color() {
-        let rgb = parse_css_color("#ff0000").unwrap();
-        assert!(rgb[0] > 0.9);
-        assert!(rgb[1] < 0.1);
-        assert!(rgb[2] < 0.1);
+        let rgb = parse_css_color("#3366cc").unwrap();
+        let expected = [0.033_104_77, 0.132_868_32, 0.603_827_36];
+        for (actual, expected) in rgb.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{rgb:?}");
+        }
     }
 
     #[test]

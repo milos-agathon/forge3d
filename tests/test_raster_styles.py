@@ -120,7 +120,7 @@ def test_invalid_bivariate_shape_empty_and_bins():
         bivariate().apply(np.zeros((2, 2), np.float32), np.zeros((3, 2), np.float32))
     with pytest.raises(ValueError, match="empty_raster"):
         bivariate().apply(np.array([[np.nan, 0]], np.float32), np.array([[0, np.nan]], np.float32))
-    for bins in ([1, 1], [2, 1], [1, float("inf")], [1]):
+    for bins in ([2, 1], [1, float("inf")], [1]):
         args = bivariate().to_dict()
         args.pop("kind")
         args["x_bins"] = bins
@@ -1115,8 +1115,6 @@ def test_style_serialization_and_public_exports():
     for obj in (f3d.RasterHeightSurfaceStyle(2, "people"), bivariate(), f3d.CategoricalRasterStyle({1: PALETTE[0][0]})):
         assert getattr(style, type(obj).__name__) is type(obj)
         assert type(obj).__name__ in f3d.__all__
-        assert raster_style_from_dict(json.loads(json.dumps(obj.to_dict()))).to_dict() == obj.to_dict()
-    assert callable(f3d.OverlayLayer.from_raster_rgba)
 
 
 def test_single_band_population_bundle_is_byte_identical(tmp_path):

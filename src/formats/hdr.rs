@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn test_rgbe_to_rgb_zero() {
-        let (r, g, b) = rgbe_to_rgb(0, 0, 0, 0);
+        let (r, g, b) = rgbe_to_rgb(255, 128, 64, 0);
         assert_eq!(r, 0.0);
         assert_eq!(g, 0.0);
         assert_eq!(b, 0.0);

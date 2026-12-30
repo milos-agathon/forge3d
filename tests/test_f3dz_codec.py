@@ -85,7 +85,6 @@ def test_error_bound_stored_page_error_nan_and_determinism(name: str, eps: float
     decoded, info = decompress_dem(encoded)
 
     assert encoded == second
-    assert hashlib.sha256(encoded).digest() == hashlib.sha256(second).digest()
     assert info["codec"] == "f3dz/1"
     assert info["eps"] == float(np.float32(eps))
     assert not info["base_quality"]

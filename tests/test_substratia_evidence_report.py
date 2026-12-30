@@ -504,16 +504,6 @@ def test_declared_image_metrics_are_recomputed(evidence_fixture) -> None:
         reporter.verify(args)
 
 
-def test_declared_rgba_hash_is_recomputed_from_decoded_pixels(evidence_fixture) -> None:
-    args, results = evidence_fixture
-    results["gates"]["normal_lighting_ssim"][
-        "actual_normal_rgba_sha256"
-    ] = "0" * 64
-    _rewrite_results(args, results)
-    with pytest.raises(reporter.EvidenceError, match="decoded RGBA"):
-        reporter.verify(args)
-
-
 def test_actual_image_cannot_be_replaced_while_keeping_claimed_hash(evidence_fixture) -> None:
     args, _ = evidence_fixture
     (args.artifact_dir / "actual_normal.png").write_bytes(

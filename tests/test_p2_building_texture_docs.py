@@ -21,11 +21,8 @@ def test_building_texture_matrix_documents_prerequisites_and_fallbacks():
     assert "UV coordinates" in text
     assert "albedo texture path" in text
     assert "scalar fallback" in text
-
-
-def test_building_docs_do_not_present_scalar_fallback_as_textured_success():
-    text = (_doc("docs/guides/building_support_matrix.md") + "\n" + _doc("docs/guides/offline_3d_map_rendering.md")).lower()
-
-    assert "textured pbr buildings | `supported`" not in text
-    assert "scalar fallback is not textured pbr support" in text
-    assert "does not render textured pbr buildings end to end" in text
+    offline = _doc("docs/guides/offline_3d_map_rendering.md")
+    combined = (text + "\n" + offline).lower()
+    assert "textured pbr buildings | `supported`" not in combined
+    assert "scalar fallback is not textured pbr support" in combined
+    assert "does not render textured pbr buildings end to end" in combined

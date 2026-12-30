@@ -65,22 +65,3 @@ pub enum TextError {
     #[error("unsupported script {0}")]
     UnsupportedScript(String),
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Direction, ShapedRun};
-    use ttf_parser::Tag;
-
-    #[test]
-    fn shaped_run_preserves_distinct_resolved_levels() {
-        let run = ShapedRun {
-            text_range: 0..2,
-            glyphs: Vec::new(),
-            bidi_levels: vec![0, 2],
-            direction: Direction::LeftToRight,
-            script: Tag::from_bytes(b"latn"),
-            language: None,
-        };
-        assert_eq!(run.bidi_levels, vec![0, 2]);
-    }
-}

@@ -181,11 +181,9 @@ mod tests {
 
         // UV-sphere with s sectors and t stacks has:
         // V = (s+1)*(t+1) vertices
-        // F = 2*s*t triangles (after handling poles)
+        // F = 2*s*(t-1) triangles after omitting the degenerate pole faces.
         assert_eq!(v, 9 * 5, "vertex count should be (sectors+1)*(stacks+1)");
-
-        // Triangle count should be reasonable for 8x4 sphere
-        assert!(f > 0 && f <= 2 * 8 * 4, "face count should be reasonable");
+        assert_eq!(f, 48, "triangle count must exclude degenerate pole faces");
 
         // All indices should be valid
         for &idx in &indices {

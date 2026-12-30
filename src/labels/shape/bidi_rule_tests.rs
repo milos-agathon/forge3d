@@ -24,16 +24,7 @@ fn x1_x8_embeddings_overrides_and_isolates() {
 #[test]
 fn w1_nsm_inherits_previous_type() {
     assert_eq!(levels("א\u{0301}", 1), vec![1, 1]);
-}
-
-#[test]
-fn w2_en_after_al_becomes_an() {
-    assert_eq!(levels("ا1", 1), vec![1, 2]);
-}
-
-#[test]
-fn w3_al_becomes_r() {
-    assert_eq!(levels("ا", 1), vec![1]);
+    assert_eq!(levels("a\u{0301}", 1), vec![2, 2]);
 }
 
 #[test]
@@ -47,11 +38,6 @@ fn w5_terminator_run_adjacent_to_number_becomes_number() {
 }
 
 #[test]
-fn w6_remaining_separators_and_terminators_become_neutral() {
-    assert_eq!(levels("+", 0), vec![0]);
-}
-
-#[test]
 fn w7_en_after_l_becomes_l() {
     assert_eq!(levels("a1", 0), vec![0, 0]);
 }
@@ -59,11 +45,13 @@ fn w7_en_after_l_becomes_l() {
 #[test]
 fn n0_brackets_follow_enclosed_strong_type() {
     assert_eq!(levels("(a)", 1), vec![1, 2, 1]);
+    assert_eq!(levels("a(a)", 1), vec![2, 2, 2, 2]);
 }
 
 #[test]
 fn n1_neutral_between_matching_strong_types_matches_them() {
     assert_eq!(levels("א א", 1), vec![1, 1, 1]);
+    assert_eq!(levels("א א", 0), vec![1, 1, 1]);
 }
 
 #[test]

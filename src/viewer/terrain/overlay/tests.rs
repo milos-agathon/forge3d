@@ -47,8 +47,6 @@ fn premultiplied_drape_interpolation_keeps_coverage_and_discards_hidden_rgb() {
         layer.over(black).0[0]
     });
     assert_eq!(edge, [1.0, 0.75, 0.5, 0.25, 0.0]);
-    let midpoint = 1.055 * edge[2].powf(1.0 / 2.4) - 0.055;
-    assert_eq!((midpoint * 255.0).round(), 188.0);
 }
 
 #[test]

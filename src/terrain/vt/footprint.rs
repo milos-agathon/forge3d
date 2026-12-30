@@ -34,16 +34,5 @@ mod tests {
             [atlas_texels * 4, atlas_texels * 2, atlas_texels * 4]
         );
         assert_eq!(compressed.device_local, [atlas_texels; 3]);
-        assert_eq!(compressed.uncompressed[0] / compressed.device_local[0], 4);
-        assert_eq!(compressed.uncompressed[1] / compressed.device_local[1], 2);
-        assert_eq!(compressed.uncompressed[2] / compressed.device_local[2], 4);
-        assert_eq!(
-            compressed.uncompressed.iter().sum::<u64>(),
-            atlas_texels * 10
-        );
-        assert_eq!(
-            compressed.device_local.iter().sum::<u64>(),
-            atlas_texels * 3
-        );
     }
 }

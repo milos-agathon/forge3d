@@ -9,31 +9,6 @@ fn default_config_serializes_and_validates() {
 }
 
 #[test]
-fn parse_enums_from_strings() {
-    assert_eq!(
-        "directional".parse::<LightType>().unwrap(),
-        LightType::Directional
-    );
-    assert_eq!(
-        "cooktorrance-ggx".parse::<BrdfModel>().unwrap(),
-        BrdfModel::CookTorranceGGX
-    );
-    assert_eq!(
-        "pcf".parse::<ShadowTechnique>().unwrap(),
-        ShadowTechnique::Pcf
-    );
-    assert_eq!("ssao".parse::<GiMode>().unwrap(), GiMode::Ssao);
-    assert_eq!(
-        "hosek-wilkie".parse::<SkyModel>().unwrap(),
-        SkyModel::HosekWilkie
-    );
-    assert_eq!(
-        "hg".parse::<VolumetricPhase>().unwrap(),
-        VolumetricPhase::HenyeyGreenstein
-    );
-}
-
-#[test]
 fn light_type_all_variants_parse_and_round_trip() {
     let cases = vec![
         (LightType::Directional, "directional"),
@@ -47,8 +22,6 @@ fn light_type_all_variants_parse_and_round_trip() {
     for (variant, canonical) in cases {
         assert_eq!(variant.canonical(), canonical);
         assert_eq!(canonical.parse::<LightType>().unwrap(), variant);
-        let round_trip = variant.canonical().parse::<LightType>().unwrap();
-        assert_eq!(round_trip, variant);
     }
 }
 
@@ -88,8 +61,6 @@ fn brdf_model_all_variants_parse_and_round_trip() {
     for (variant, canonical) in cases {
         assert_eq!(variant.canonical(), canonical);
         assert_eq!(canonical.parse::<BrdfModel>().unwrap(), variant);
-        let round_trip = variant.canonical().parse::<BrdfModel>().unwrap();
-        assert_eq!(round_trip, variant);
     }
 }
 
@@ -138,8 +109,6 @@ fn shadow_technique_all_variants_parse_and_round_trip() {
     for (variant, canonical) in cases {
         assert_eq!(variant.canonical(), canonical);
         assert_eq!(canonical.parse::<ShadowTechnique>().unwrap(), variant);
-        let round_trip = variant.canonical().parse::<ShadowTechnique>().unwrap();
-        assert_eq!(round_trip, variant);
     }
 }
 
@@ -159,8 +128,6 @@ fn gi_mode_all_variants_parse_and_round_trip() {
     for (variant, canonical) in cases {
         assert_eq!(variant.canonical(), canonical);
         assert_eq!(canonical.parse::<GiMode>().unwrap(), variant);
-        let round_trip = variant.canonical().parse::<GiMode>().unwrap();
-        assert_eq!(round_trip, variant);
     }
 }
 
@@ -191,8 +158,6 @@ fn sky_model_all_variants_parse_and_round_trip() {
     for (variant, canonical) in cases {
         assert_eq!(variant.canonical(), canonical);
         assert_eq!(canonical.parse::<SkyModel>().unwrap(), variant);
-        let round_trip = variant.canonical().parse::<SkyModel>().unwrap();
-        assert_eq!(round_trip, variant);
     }
 }
 
@@ -215,8 +180,6 @@ fn volumetric_phase_all_variants_parse_and_round_trip() {
     for (variant, canonical) in cases {
         assert_eq!(variant.canonical(), canonical);
         assert_eq!(canonical.parse::<VolumetricPhase>().unwrap(), variant);
-        let round_trip = variant.canonical().parse::<VolumetricPhase>().unwrap();
-        assert_eq!(round_trip, variant);
     }
 }
 

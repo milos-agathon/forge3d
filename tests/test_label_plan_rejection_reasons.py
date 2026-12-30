@@ -179,6 +179,18 @@ def test_label_plan_retains_every_required_rejection_reason():
     payload = plan.to_dict()
     assert LabelPlan.from_dict(payload).to_dict() == payload
 
+    rejected_payload = {label["label_id"]: label for label in payload["rejected"]}
+
+    assert rejected_payload["collision-b"]["candidate_id"] == "collision-b:center"
+    assert rejected_payload["collision-b"]["details"]["collides_with"] == "collision-a"
+    assert rejected_payload["priority-low"]["candidate_id"] == "priority-low:center"
+    assert rejected_payload["priority-low"]["details"]["collides_with"] == "priority-high"
+    assert rejected_payload["keepout-label"]["candidate_id"] == "keepout-label:center"
+    assert rejected_payload["keepout-label"]["details"]["keepout_region_id"] == "legend"
+    assert rejected_payload["terrain-label"]["candidate_id"] == "terrain-label:center"
+    assert rejected_payload["terrain-label"]["details"]["terrain_sample"]["visible"] is False
+    assert plan.to_render_payload()["rejected"] == payload["rejected"]
+
 
 def test_shaping_rejection_reasons_are_structured(
     tmp_path, monkeypatch
@@ -215,18 +227,3 @@ def test_shaping_rejection_reasons_are_structured(
     assert reasons | set(BASE_REJECTION_REASONS) == set(REJECTION_REASONS)
     for rejected in (missing_chain, malformed, generic):
         assert rejected.details["diagnostics"] or rejected.reason == "shaping_failed"
-
-
-def test_rejected_labels_keep_candidate_identity_and_structured_details():
-    plan = _compile_reason_fixture()
-    rejected_payload = {label["label_id"]: label for label in plan.to_dict()["rejected"]}
-
-    assert rejected_payload["collision-b"]["candidate_id"] == "collision-b:center"
-    assert rejected_payload["collision-b"]["details"]["collides_with"] == "collision-a"
-    assert rejected_payload["priority-low"]["candidate_id"] == "priority-low:center"
-    assert rejected_payload["priority-low"]["details"]["collides_with"] == "priority-high"
-    assert rejected_payload["keepout-label"]["candidate_id"] == "keepout-label:center"
-    assert rejected_payload["keepout-label"]["details"]["keepout_region_id"] == "legend"
-    assert rejected_payload["terrain-label"]["candidate_id"] == "terrain-label:center"
-    assert rejected_payload["terrain-label"]["details"]["terrain_sample"]["visible"] is False
-    assert plan.to_render_payload()["rejected"] == plan.to_dict()["rejected"]

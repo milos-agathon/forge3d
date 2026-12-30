@@ -353,13 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_roof_type_explicit() {
-        let mut tags = HashMap::new();
-        tags.insert("building:roof:shape".to_string(), "gabled".to_string());
-        assert_eq!(infer_roof_type(&tags), RoofType::Gabled);
-    }
-
-    #[test]
     fn test_infer_roof_type_from_building_type() {
         let mut tags = HashMap::new();
         tags.insert("building".to_string(), "house".to_string());

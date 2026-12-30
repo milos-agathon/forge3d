@@ -163,52 +163,6 @@ class TestSunVisibility:
         
         return renderer, material_set, ibl
 
-    def test_sun_vis_disabled_produces_valid_frame(self, renderer_setup):
-        """Test that rendering with sun_visibility disabled produces a valid frame."""
-        renderer, material_set, ibl = renderer_setup
-        
-        config = _build_config(sun_visibility=SunVisibilitySettings(enabled=False))
-        params = f3d.TerrainRenderParams(config)
-        heightmap = _create_ridge_heightmap()
-        
-        frame = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params,
-            heightmap=heightmap,
-        )
-        
-        arr = frame.to_numpy()
-        assert arr.shape == (256, 256, 4)
-        assert arr.dtype == np.uint8
-        assert arr[..., :3].max() > arr[..., :3].min(), "Frame should have contrast"
-
-    def test_sun_vis_enabled_produces_valid_frame(self, renderer_setup):
-        """Test that rendering with sun_visibility enabled produces a valid frame."""
-        renderer, material_set, ibl = renderer_setup
-        
-        config = _build_config(sun_visibility=SunVisibilitySettings(
-            enabled=True,
-            mode="hard",
-            samples=1,
-            steps=24,
-            max_distance=1.0,  # Proportional to terrain_span (2.0)
-        ))
-        params = f3d.TerrainRenderParams(config)
-        heightmap = _create_ridge_heightmap()
-        
-        frame = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params,
-            heightmap=heightmap,
-        )
-        
-        arr = frame.to_numpy()
-        assert arr.shape == (256, 256, 4)
-        assert arr.dtype == np.uint8
-        assert arr[..., :3].max() > arr[..., :3].min(), "Frame should have contrast"
-
     def test_sun_vis_on_vs_off_produces_measurable_delta(self, renderer_setup):
         """Test that sun_vis on vs off produces measurable luminance difference.
         
@@ -269,42 +223,16 @@ class TestSunVisibility:
         # B.M4 acceptance criteria:
         # - Measurable delta (>10% in shadowed regions per plan.md)
         # - SSIM drop (images should differ)
-        assert arr_off.shape == arr_on.shape
+        for pixels in (arr_off, arr_on):
+            assert pixels.shape == (256, 256, 4)
+            assert pixels.dtype == np.uint8
+            assert np.ptp(pixels[..., :3]) > 0, "Frame should have contrast"
         assert np.any(arr_off != arr_on), "Sun_vis on/off should produce different output"
         
         # Check that sun_vis darkens (or at least changes) the image
         # With the ridge scene and low sun angle, we expect shadowing
         assert lum_delta_pct >= 0 or ssim < 0.999, \
             f"Sun_vis should have measurable effect: delta={lum_delta_pct:.2f}%, SSIM={ssim:.4f}"
-
-    def test_sun_vis_soft_shadows(self, renderer_setup):
-        """Test that soft shadows mode produces valid output."""
-        renderer, material_set, ibl = renderer_setup
-        heightmap = _create_ridge_heightmap()
-        
-        # Render with soft shadows
-        config = _build_config(sun_visibility=SunVisibilitySettings(
-            enabled=True,
-            mode="soft",
-            samples=4,
-            steps=24,
-            max_distance=1.0,
-            softness=1.0,
-            resolution_scale=1.0,
-        ))
-        params = f3d.TerrainRenderParams(config)
-        
-        frame = renderer.render_terrain_pbr_pom(
-            material_set=material_set,
-            env_maps=ibl,
-            params=params,
-            heightmap=heightmap,
-        )
-        
-        arr = frame.to_numpy()
-        assert arr.shape == (256, 256, 4)
-        assert arr.dtype == np.uint8
-        assert arr[..., :3].max() > arr[..., :3].min(), "Frame should have contrast"
 
     def test_sun_vis_hard_mode_ignores_softness_and_samples(self, renderer_setup):
         """Hard mode should force binary occlusion regardless of softness/samples."""
@@ -392,6 +320,9 @@ class TestSunVisibility:
 
         arr_hard = frame_hard.to_numpy()
         arr_soft = frame_soft.to_numpy()
+        assert arr_soft.shape == (256, 256, 4)
+        assert arr_soft.dtype == np.uint8
+        assert np.ptp(arr_soft[..., :3]) > 0, "Soft shadow frame should have contrast"
         diff = float(
             np.mean(np.abs(arr_hard[..., :3].astype(np.float32) - arr_soft[..., :3].astype(np.float32)))
         )
@@ -405,18 +336,6 @@ class TestSunVisibility:
 
 def test_sun_visibility_dataclass_validation():
     """Test SunVisibilitySettings dataclass validation."""
-    # Valid settings
-    sv = SunVisibilitySettings(enabled=True, mode="hard", samples=4, steps=24)
-    assert sv.enabled is True
-    assert sv.mode == "hard"
-    assert sv.samples == 4
-    assert sv.steps == 24
-    
-    # Valid soft mode
-    sv_soft = SunVisibilitySettings(enabled=True, mode="soft", softness=2.0)
-    assert sv_soft.mode == "soft"
-    assert sv_soft.softness == 2.0
-    
     # Invalid mode
     with pytest.raises(ValueError):
         SunVisibilitySettings(mode="invalid")

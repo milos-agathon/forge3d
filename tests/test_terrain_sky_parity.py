@@ -207,7 +207,6 @@ def test_sky_enabled_changes_output(terrain_sky_env):
         ),
     )
 
-    assert _image_hash(baseline) != _image_hash(enabled), "Sky-enabled terrain output must differ from the baseline"
     assert _mean_abs_diff(baseline, enabled) > 0.25
 
 
@@ -261,7 +260,6 @@ def test_sky_parameters_change_output(terrain_sky_env, base_kwargs, variant_kwar
         sky=SkySettings(enabled=True, aerial_density=2.5, **variant_kwargs),
     )
 
-    assert _image_hash(base) != _image_hash(variant), f"{label} is still dead plumbing in the terrain renderer"
     assert _mean_abs_diff(base, variant) > 0.15, f"{label} change is not observable enough to be trustworthy"
 
 

@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
+from tests._rust_blocks import function_spans as _function_spans, production_text as _production_text
 
 import pytest
 
@@ -91,19 +91,6 @@ LOCAL_NON_VIEWER_JUSTIFICATIONS = {
     ("src/tiles3d/renderer.rs", "add_buildings"): "standalone CityJSON renderer helper",
     ("src/tiles3d/renderer.rs", "from_buildings"): "standalone CityJSON renderer helper",
 }
-
-
-def _strip(text: str) -> str:
-    return re.sub(
-        r"//[^\n]*|/\*.*?\*/|r#*\".*?\"#*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
-        lambda match: " " * len(match.group(0)),
-        text,
-        flags=re.S,
-    )
-
-
-def _production_text(text: str) -> str:
-    return mask_test_modules(_strip(text))
 
 
 # Each rule has a required literal. Masking only replaces characters with

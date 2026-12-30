@@ -324,10 +324,13 @@ def test_corrupt_cached_frame_is_never_published(recipe, tmp_path):
         data = bytearray(path.read_bytes())
         data[len(data) // 2] ^= 0xFF
         path.write_bytes(data)
+    destination = tmp_path / "again"
     try:
-        again = recipe.render_series([PAGE], tmp_path / "again", cache=cache)[0]
+        again = recipe.render_series([PAGE], destination, cache=cache)[0]
     except (RuntimeError, ValueError, OSError):
-        return  # Refusing corrupt storage is valid; publishing from it is not.
+        assert not list(destination.glob("*.png"))
+        assert not list(destination.glob("*.json"))
+        return
     assert again["output"]["pixel_sha256"] == first["output"]["pixel_sha256"]
 
 

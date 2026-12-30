@@ -521,7 +521,6 @@ mod exact_ternary_tests {
 
     #[test]
     fn accepted_range_has_equal_ternary_buckets() {
-        assert_eq!(u128::from(u64::MAX) % 3, 0);
         for (bits, expected) in [
             (0, 0),
             (1, 1),

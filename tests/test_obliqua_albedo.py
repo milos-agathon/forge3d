@@ -1,6 +1,5 @@
 import hashlib
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -238,19 +237,3 @@ def test_offscreen_material_edit_does_not_change_visible_pixels():
     )
     assert np.array_equal(changed["albedo"], baseline["albedo"])
     assert np.array_equal(changed["rgba"], baseline["rgba"])
-
-
-def test_restir_mapped_material_and_seamless_camera_guards():
-    # Mapped terrain is shaded through the spectral-residual ReSTIR path (the
-    # receiver material enters the estimator, not a G-buffer tag); texels with
-    # alpha < 1 fall back to the constant albedo; seamless/global-camera
-    # renders skip reservoir reweighting and spatial neighbours so tiles match
-    # the monolithic frame.
-    shaders = Path(__file__).parents[1] / "src" / "shaders"
-    terrain = (shaders / "hybrid_terrain_traversal.wgsl").read_text()
-    spatial = (shaders / "pt_restir_spatial.wgsl").read_text()
-    assert "terrain_spectral_restir_enabled()" in terrain
-    assert "select(terrain.albedo_pad.rgb, c.rgb, mapped)" in terrain
-    assert "if (uniforms.camera_flags == 0u && prev_valid)" in terrain
-    assert "reuse_w = clamp(prev_r.weight, 0.0, TERRAIN_RESTIR_W_CAP)" in terrain
-    assert "if (uniforms.camera_flags == 0u)" in spatial

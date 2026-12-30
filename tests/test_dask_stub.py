@@ -48,7 +48,10 @@ def test_local_dask_stub_exports_xarray_compat_surface():
     assert stub.__forge3d_stub__ is True
     assert stub.is_dask_collection is base.is_dask_collection
     assert stub.is_dask_collection([1, 2, 3]) is False
-    assert base.tokenize({"a": 1}, mode="r") == base.tokenize({"a": 1}, mode="r")
+    token = base.tokenize({"a": 1}, mode="r")
+    assert token == base.tokenize({"a": 1}, mode="r")
+    assert token != base.tokenize({"a": 2}, mode="r")
+    assert token != base.tokenize({"a": 1}, mode="w")
     assert list(base.flatten([[("a", 1)], [("b", 2)]])) == [("a", 1), ("b", 2)]
     assert base.replace_name_in_key(("old", 1, 2), {"old": "new"}) == ("new", 1, 2)
     assert base.get_scheduler() is None

@@ -201,9 +201,19 @@ fn malformed_layout_offsets_are_rejected() {
 }
 
 #[test]
-fn version_one_one_requires_feature_variations_field_and_nonzero_lists() {
-    let truncated = [0, 1, 0, 1, 0, 0, 0, 0, 0, 0];
-    assert!(LayoutTable::parse(&truncated).is_err());
+fn version_one_one_requires_expanded_header() {
+    let v1_0 = [0, 1, 0, 0, 0, 10, 0, 12, 0, 14, 0, 0, 0, 0, 0, 0];
+    assert!(LayoutTable::parse(&v1_0).is_ok());
+
+    let mut legacy_offsets = v1_0;
+    legacy_offsets[3] = 1;
+    assert!(LayoutTable::parse(&legacy_offsets).is_err());
+
+    let v1_1 = [
+        0, 1, 0, 1, 0, 14, 0, 16, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(LayoutTable::parse(&v1_1).is_ok());
+    assert!(LayoutTable::parse(&v1_1[..13]).is_err());
 }
 
 #[test]

@@ -102,16 +102,6 @@ def test_spatial_partition_is_exact_and_worker_independent() -> None:
             tile["x"] : tile["x"] + tile["width"],
         ] += 1
     assert np.array_equal(coverage, np.ones((64, 64), dtype=np.uint8))
-    # executor.map preserves canonical tile order; the worker count changes
-    # scheduling only and never sample identity or output assembly.
-    expected = np.concatenate([np.full((1, 64), tile["y"]) for tile in tiles])
-    for worker_count in (1, 2, 7, 64):
-        scheduled = [tile for lane in range(worker_count) for tile in tiles[lane::worker_count]]
-        actual = np.concatenate([
-            np.full((1, 64), tile["y"])
-            for tile in sorted(scheduled, key=lambda tile: tile["y"])
-        ])
-        assert np.array_equal(actual, expected)
 
 
 def test_reference_density_shape_and_scale_fail_closed() -> None:

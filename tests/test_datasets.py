@@ -50,29 +50,18 @@ def test_fetch_returns_bundled_path_for_bundled_dataset():
     assert datasets.fetch("mini_dem") == datasets.mini_dem_path()
 
 
-def test_fetch_dem_prefers_local_asset_checkout():
-    """Large DEM samples should resolve locally inside the repo checkout when present."""
-    path = datasets.fetch_dem("rainier")
-
-    assert path.exists()
-    assert path.suffix.lower() in (".tif", ".tiff")
-    assert path.name == "dem_rainier.tif"
-
-
-def test_fetch_cityjson_prefers_local_asset_checkout():
-    """CityJSON samples should resolve locally when the repo assets are present."""
-    path = datasets.fetch_cityjson("sample-buildings")
-
-    assert path.exists()
-    assert path.suffix.lower() == ".json"
-
-
-def test_fetch_copc_prefers_local_asset_checkout():
-    """Point cloud samples should resolve locally when the repo assets are present."""
-    path = datasets.fetch_copc("mt-st-helens")
-
-    assert path.exists()
-    assert path.suffix.lower() == ".laz"
+@pytest.mark.parametrize(("fetch", "name", "asset"), [
+    (datasets.fetch_dem, "rainier", "tif/dem_rainier.tif"),
+    (datasets.fetch_cityjson, "sample-buildings", "geojson/sample_buildings.city.json"),
+    (datasets.fetch_copc, "mt-st-helens", "lidar/MtStHelens.laz"),
+])
+def test_fetch_dem_prefers_local_asset_checkout(tmp_path, monkeypatch, fetch, name, asset):
+    expected = tmp_path / "assets" / asset
+    expected.parent.mkdir(parents=True)
+    expected.touch()
+    monkeypatch.setenv("FORGE3D_REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(datasets, "_download_dataset", lambda *args: pytest.fail("downloaded local asset"))
+    assert fetch(name) == expected
 
 
 def test_fetch_rejects_unknown_dataset():
@@ -85,13 +74,6 @@ def test_fetch_kind_validation_rejects_wrong_registry_kind():
     """Kind-specific helpers should reject datasets from the wrong category."""
     with pytest.raises(ValueError, match="expected 'dem'"):
         datasets.fetch_dem("sample-buildings")
-
-
-def test_default_dataset_base_url_uses_live_repository_path():
-    """The fallback download base URL should use the live GitHub repository."""
-
-    assert "milos-agathon/forge3d" in datasets._DEFAULT_DATASET_BASE_URL
-    assert "github.com/forge3d/forge3d" not in datasets._DEFAULT_DATASET_BASE_URL
 
 
 def test_default_dataset_base_url_uses_github_lfs_media_endpoint():

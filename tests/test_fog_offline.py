@@ -21,19 +21,6 @@ class TestFogConfig:
         assert fog.base_height is None
         assert fog.inscatter == (1.0, 1.0, 1.0)
 
-    def test_fog_enabled_with_density(self):
-        """Test enabling fog with custom density."""
-        fog = FogSettings(
-            density=0.1,
-            height_falloff=0.01,
-            base_height=1000.0,
-            inscatter=(0.8, 0.85, 0.9),
-        )
-        assert fog.density == 0.1
-        assert fog.height_falloff == 0.01
-        assert fog.base_height == 1000.0
-        assert fog.inscatter == (0.8, 0.85, 0.9)
-
     def test_fog_density_validation(self):
         """Test that negative density raises error."""
         with pytest.raises(ValueError, match="density must be >= 0"):
@@ -73,7 +60,8 @@ class TestFogInTerrainParams:
         fog = FogSettings(
             density=0.1,
             height_falloff=0.01,
-            inscatter=(0.7, 0.8, 0.9),
+            base_height=1000.0,
+            inscatter=(0.8, 0.85, 0.9),
         )
         params = make_terrain_params_config(
             size_px=(256, 256),
@@ -87,6 +75,9 @@ class TestFogInTerrainParams:
         )
         assert params.fog is not None
         assert params.fog.density == 0.1
+        assert params.fog.height_falloff == 0.01
+        assert params.fog.base_height == 1000.0
+        assert params.fog.inscatter == (0.8, 0.85, 0.9)
 
 
 if __name__ == "__main__":

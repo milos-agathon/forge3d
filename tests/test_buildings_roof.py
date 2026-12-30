@@ -7,12 +7,6 @@ Tests inference of roof types from OSM tags and building attributes.
 import pytest
 
 
-def test_infer_roof_type_import():
-    """Test that roof type inference can be imported."""
-    from forge3d.buildings import infer_roof_type
-    assert callable(infer_roof_type)
-
-
 def test_infer_roof_type_explicit_tag():
     """Test inference from explicit roof:shape tag."""
     from forge3d.buildings import infer_roof_type
@@ -20,12 +14,6 @@ def test_infer_roof_type_explicit_tag():
     assert infer_roof_type({"building:roof:shape": "gabled"}) == "gabled"
     assert infer_roof_type({"roof:shape": "hipped"}) == "hipped"
     assert infer_roof_type({"roof_shape": "flat"}) == "flat"
-
-
-def test_infer_roof_type_case_insensitive():
-    """Test that roof type inference is case-insensitive."""
-    from forge3d.buildings import infer_roof_type
-
     assert infer_roof_type({"roof:shape": "GABLED"}) == "gabled"
     assert infer_roof_type({"roof:shape": "Hipped"}) == "hipped"
     assert infer_roof_type({"roof:shape": "PYRAMIDAL"}) == "pyramidal"
@@ -43,6 +31,10 @@ def test_infer_roof_type_from_building_type():
     # Industrial/commercial typically have flat roofs
     assert infer_roof_type({"building": "warehouse"}) == "flat"
     assert infer_roof_type({"building": "industrial"}) == "flat"
+    assert infer_roof_type({"building": "apartments"}) == "hipped"
+    assert infer_roof_type({"building": "commercial"}) == "flat"
+    assert infer_roof_type({"building": "retail"}) == "flat"
+    assert infer_roof_type({"building": "church"}) == "gabled"
 
 
 def test_infer_roof_type_default():
@@ -98,34 +90,16 @@ def test_infer_roof_type_priority():
         "building:roof:shape": "hipped",
         "roof:shape": "gabled"
     }
-    result = infer_roof_type(tags)
-    # Could be either, but should be consistent
-    assert result in ("hipped", "gabled")
-
-
-def test_infer_roof_apartments():
-    """Test apartment building roof inference."""
-    from forge3d.buildings import infer_roof_type
-
-    assert infer_roof_type({"building": "apartments"}) == "hipped"
+    assert infer_roof_type(tags) == "hipped"
 
 
 def test_infer_roof_shed_building():
-    """Test shed building roof inference."""
+    """The native OSM shed mapping extends the minimal fallback's categories."""
+    from forge3d._native import get_native_symbol
     from forge3d.buildings import infer_roof_type
 
-    # Shed buildings typically have shed roofs
-    result = infer_roof_type({"building": "shed"})
-    # Could be shed or flat depending on implementation
-    assert result in ("shed", "flat")
-
-
-def test_infer_roof_commercial():
-    """Test commercial building roof inference."""
-    from forge3d.buildings import infer_roof_type
-
-    assert infer_roof_type({"building": "commercial"}) == "flat"
-    assert infer_roof_type({"building": "retail"}) == "flat"
+    expected = "shed" if get_native_symbol("infer_roof_type_py") is not None else "flat"
+    assert infer_roof_type({"building": "shed"}) == expected
 
 
 def test_infer_roof_unknown_value():
@@ -143,14 +117,6 @@ def test_infer_roof_numeric_value():
     # Should handle numeric values gracefully
     tags = {"height": 10.0, "building": "house"}
     assert infer_roof_type(tags) == "gabled"
-
-
-def test_infer_roof_church():
-    """Test church building roof inference."""
-    from forge3d.buildings import infer_roof_type
-
-    # Churches typically have gabled roofs
-    assert infer_roof_type({"building": "church"}) == "gabled"
 
 
 if __name__ == "__main__":

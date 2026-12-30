@@ -25,11 +25,6 @@ def test_terrain_data_revision_default_none() -> None:
     assert params.terrain_data_revision is None
 
 
-def test_terrain_data_revision_can_be_set() -> None:
-    params = _make_params(terrain_data_revision=42)
-    assert params.terrain_data_revision == 42
-
-
 def test_terrain_data_revision_rejects_negative_values() -> None:
     with pytest.raises(ValueError, match="terrain_data_revision must be >= 0"):
         _make_params(terrain_data_revision=-1)

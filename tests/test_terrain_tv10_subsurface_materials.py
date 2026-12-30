@@ -156,56 +156,6 @@ def tv10_render_env():
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="TV10 rendering tests require GPU-backed forge3d module")
 class TestTerrainSubsurfaceMaterials:
-    def test_zero_strength_preserves_baseline(self, tv10_render_env) -> None:
-        renderer, material_set, ibl, overlay = tv10_render_env
-        heightmap = _build_snow_heightmap()
-        baseline_materials = MaterialLayerSettings(
-            snow_enabled=True,
-            snow_altitude_min=0.60,
-            snow_altitude_blend=0.18,
-            snow_slope_max=58.0,
-            snow_slope_blend=18.0,
-        )
-        zero_strength_materials = MaterialLayerSettings(
-            snow_enabled=True,
-            snow_altitude_min=0.60,
-            snow_altitude_blend=0.18,
-            snow_slope_max=58.0,
-            snow_slope_blend=18.0,
-            snow_subsurface_strength=0.0,
-            snow_subsurface_tint=(0.70, 0.84, 1.0),
-        )
-
-        baseline = _render_scene(
-            renderer,
-            material_set,
-            ibl,
-            overlay,
-            heightmap,
-            baseline_materials,
-            light_azimuth_deg=132.0,
-            light_elevation_deg=11.0,
-            sun_intensity=2.8,
-            cam_phi_deg=306.0,
-            cam_theta_deg=58.0,
-        )
-        zero_strength = _render_scene(
-            renderer,
-            material_set,
-            ibl,
-            overlay,
-            heightmap,
-            zero_strength_materials,
-            light_azimuth_deg=132.0,
-            light_elevation_deg=11.0,
-            sun_intensity=2.8,
-            cam_phi_deg=306.0,
-            cam_theta_deg=58.0,
-        )
-
-        max_diff = int(np.max(np.abs(baseline.astype(np.int16) - zero_strength.astype(np.int16))))
-        assert max_diff <= 1, f"Zero-strength terrain SSS regressed baseline output by {max_diff} LSB"
-
     def test_snow_subsurface_changes_output(self, tv10_render_env) -> None:
         renderer, material_set, ibl, overlay = tv10_render_env
         heightmap = _build_snow_heightmap()

@@ -811,11 +811,20 @@ mod tests {
             glam::vec4(0.0, 0.0, 0.5, 1.0),
             glam::vec4(0.0, 0.0, 0.25, 0.0),
         );
-        let position = glam::vec4(0.125, -0.25, 0.5, 1.0);
-
-        let staged = deterministic_mat4_mul_vec4(proj, deterministic_mat4_mul_vec4(view, position));
-        let expected = glam::vec4(0.5625, -1.5, 0.875, 1.25);
-        assert_eq!(staged, expected);
+        let (mesh, _) = build_clipped_raster_mesh(
+            &[[0.125, 0.0, 0.5], [-0.125, 0.0, 0.5], [0.125, 0.25, 0.5]],
+            None,
+            &[[0, 1, 2]],
+            &[(7, 11)],
+            view,
+            proj,
+            (20, 20),
+        )
+        .unwrap();
+        assert_eq!(
+            mesh.vertices,
+            [[14.5, 18.0, 0.7], [11.5, 18.0, 0.7], [14.5, 14.0, 0.7]]
+        );
     }
 }
 

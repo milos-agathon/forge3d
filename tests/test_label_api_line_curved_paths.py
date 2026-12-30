@@ -1,6 +1,6 @@
 import math
 
-from forge3d.viewer import LabelOperationResult, ViewerHandle
+from forge3d.viewer import ViewerHandle
 
 
 def _fake_viewer():
@@ -48,19 +48,3 @@ def test_line_label_fixtures_emit_ordered_glyph_instances_with_tangent_rotation(
         "add_line_label",
         "add_line_label",
     ]
-
-
-def test_curved_label_returns_experimental_diagnostic_instead_of_success():
-    viewer, commands = _fake_viewer()
-
-    result = viewer.add_curved_label(
-        "River",
-        [(0.0, 0.0, 0.0), (20.0, 0.0, 10.0), (40.0, 0.0, 0.0)],
-    )
-
-    assert isinstance(result, LabelOperationResult)
-    assert result.ok is False
-    assert commands == []
-    assert [diag.code for diag in result.diagnostics] == ["experimental_feature"]
-    assert result.diagnostics[0].support_level == "experimental"
-    assert result.diagnostics[0].details["feature"] == "curved labels"

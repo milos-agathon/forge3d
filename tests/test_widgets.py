@@ -19,7 +19,7 @@ ipywidgets = pytest.importorskip("ipywidgets")
 
 from forge3d import widgets as widgets_module
 from forge3d.datasets import mini_dem
-from forge3d.widgets import ViewerWidget, widgets_available
+from forge3d.widgets import ViewerWidget
 
 
 class _DummyHandle:
@@ -67,11 +67,6 @@ class _DummyHandle:
     def close(self):
         self.closed = True
         self.commands.append(("close",))
-
-
-def test_widgets_available_reflects_optional_dependency():
-    """The widgets module should detect the installed ipywidgets dependency."""
-    assert widgets_available() is True
 
 
 def test_inline_preview_can_render_png_bytes():
@@ -169,16 +164,18 @@ def test_viewer_widget_delegates_to_handle_methods(tmp_path):
 
 def test_viewer_widget_snapshot_uses_inline_fallback(tmp_path):
     """ViewerWidget should be able to snapshot from the inline fallback preview."""
+    assert widgets_module.widgets_available() is True
     widget = ViewerWidget(auto_launch=False, fallback_to_render=True)
     widget._fallback = widgets_module._InlinePreview(src=mini_dem(), width=200, height=140, auto_render=False)
 
     output_path = widget.snapshot(path=tmp_path / "fallback.png", width=200, height=140)
 
     assert output_path == tmp_path / "fallback.png"
-    assert output_path.exists()
+    png = output_path.read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert png[12:16] == b"IHDR"
+    assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (200, 140)
 
 
 def test_widgets_module_only_exports_public_widget_surface():
-    """The module-level public surface should hide the old RenderView API."""
     assert widgets_module.__all__ == ["ViewerWidget", "widgets_available"]
-    assert not hasattr(widgets_module, "RenderView")

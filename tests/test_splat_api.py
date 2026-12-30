@@ -77,7 +77,6 @@ def test_load_gaussian_splats_fixture_fields():
     assert isinstance(cloud, splat.GaussianSplatCloud)
     assert cloud.count == n == len(cloud)
     assert cloud.sh_degree == 1
-    assert "GaussianSplatCloud(count=3500" in repr(cloud)
     for name, shape in (
         ("positions", (n, 3)),
         ("scales", (n, 3)),
@@ -703,7 +702,7 @@ def test_render_fused_emits_a_signed_certificate(tmp_path):
     assert [entry["label"] for entry in written["passes"]] == [
         entry["label"] for entry in live["passes"]
     ]
-    assert cert_module.payload_sha256(written)
+    assert cert_module.verify(path, written["signature"]["pubkey"])
 
 
 def test_signed_inputs_identify_the_env_map_without_leaking_the_path(tmp_path):

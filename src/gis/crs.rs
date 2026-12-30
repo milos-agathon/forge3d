@@ -1027,13 +1027,6 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_input_is_rejected() {
-        let src = spec("EPSG:4326");
-        let dst = spec("EPSG:3857");
-        assert!(transform_point(f64::NAN, 2.0, &src, &dst).is_err());
-    }
-
-    #[test]
     fn identity_transform_returns_input() {
         let s = spec("EPSG:3857");
         assert_eq!(
@@ -1182,6 +1175,8 @@ mod tests {
         // Non-finite input is rejected, never projected.
         assert!(transform_point(f64::INFINITY, 0.0, &wgs84, &utm33n).is_err());
         assert!(transform_point(0.0, f64::NAN, &wgs84, &utm33n).is_err());
+        let web_mercator = spec("EPSG:3857");
+        assert!(transform_point(f64::NAN, 2.0, &wgs84, &web_mercator).is_err());
 
         // An out-of-zone longitude (30 deg from the central meridian) still
         // yields a finite, distorted result rather than NaN or a panic.
@@ -1219,12 +1214,16 @@ mod tests {
                     if lat.abs() > 89.5 {
                         continue;
                     }
-                    if let Ok((e, n)) = transform_point(lon, lat, &wgs84, &proj) {
-                        if let Ok((rlon, rlat)) = transform_point(e, n, &proj, &wgs84) {
-                            let dm = (rlon - lon).abs().max((rlat - lat).abs()) * DEG_TO_M * 1000.0;
-                            worst_mm = worst_mm.max(dm);
-                        }
-                    }
+                    let (e, n) = transform_point(lon, lat, &wgs84, &proj).unwrap_or_else(|error| {
+                        panic!("{code} forward transform at ({lon}, {lat}): {error}")
+                    });
+                    let (rlon, rlat) = transform_point(e, n, &proj, &wgs84).unwrap_or_else(|error| {
+                        panic!("{code} inverse transform at ({e}, {n}): {error}")
+                    });
+                    let dlon = (rlon - lon).abs();
+                    let dlat = (rlat - lat).abs();
+                    assert!(dlon.is_finite() && dlat.is_finite(), "{code} at ({lon}, {lat})");
+                    worst_mm = worst_mm.max(dlon.max(dlat) * DEG_TO_M * 1000.0);
                 }
             }
             println!("{code}: worst round-trip residual {worst_mm:.6e} mm");

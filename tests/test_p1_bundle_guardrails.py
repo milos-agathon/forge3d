@@ -68,26 +68,3 @@ def test_p1_bundle_persists_asset_layers_label_sources_and_diagnostics(tmp_path)
     loaded = f3d.MapScene.load_bundle(first)
     assert loaded.last_validation_report is not None
     assert loaded.recipe.layers[0].layer_id == "labels.cities"
-
-
-def test_p1_bundle_missing_external_assets_remain_diagnostic_bearing(tmp_path):
-    import forge3d as f3d
-
-    scene = f3d.MapScene(
-        terrain=f3d.TerrainSource(path=None, crs="EPSG:4326", metadata={"source_id": "synthetic-dem"}),
-        camera=f3d.OrbitCamera(),
-        lighting=f3d.LightingPreset(),
-        layers=[
-            f3d.RasterOverlay(
-                layer_id="raster.missing",
-                path=str(tmp_path / "missing.tif"),
-                crs="EPSG:4326",
-            )
-        ],
-        output=f3d.OutputSpec(width=64, height=64),
-    )
-
-    report = scene.save_bundle(tmp_path / "missing-assets.forge3d")
-    codes = [diagnostic.code for diagnostic in report.diagnostics]
-    assert "missing_external_asset" in codes
-    assert report.unsupported_features["raster.asset"] == "unsupported"

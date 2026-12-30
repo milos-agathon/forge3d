@@ -20,9 +20,7 @@ def test_load_dem_from_array():
     assert dem.data.dtype == np.float32
     assert dem.domain[0] < dem.domain[1]
     assert dem.stats is not None
-    assert "min" in dem.stats
-    assert "max" in dem.stats
-    assert "mean" in dem.stats
+    assert {"min", "max", "mean", "std", "median", "p01", "p99"} <= dem.stats.keys()
 
 
 def test_load_dem_from_array_with_domain():
@@ -96,21 +94,6 @@ def test_fill_nodata_no_missing():
     np.testing.assert_array_equal(filled, data)
 
 
-def test_dem_data_stats_auto_calculation():
-    """Test that stats are automatically calculated on DEMData creation."""
-    data = np.random.rand(64, 64).astype(np.float32) * 500.0
-
-    dem = f3d.io.load_dem_from_array(data)
-
-    # Stats should be auto-populated
-    assert dem.stats is not None
-    assert "mean" in dem.stats
-    assert "std" in dem.stats
-    assert "median" in dem.stats
-    assert "p01" in dem.stats
-    assert "p99" in dem.stats
-
-
 def test_dem_data_invalid_shape():
     """Test that 1D or 3D arrays are rejected."""
     # 1D array
@@ -120,52 +103,6 @@ def test_dem_data_invalid_shape():
     # 3D array
     with pytest.raises(ValueError, match="DEM data must be 2D"):
         f3d.io.load_dem_from_array(np.random.rand(10, 10, 3))
-
-
-def test_dem_synthetic_procedural():
-    """Test creating procedural synthetic DEM."""
-    # Create a simple terrain with a hill in the center
-    size = 256
-    x = np.linspace(-1, 1, size)
-    y = np.linspace(-1, 1, size)
-    X, Y = np.meshgrid(x, y)
-
-    # Gaussian hill
-    data = 1000.0 * np.exp(-(X**2 + Y**2) / 0.5)
-    data = data.astype(np.float32)
-
-    dem = f3d.io.load_dem_from_array(data)
-
-    assert dem.data.shape == (size, size)
-    assert dem.stats["max"] > dem.stats["min"]
-    assert 0 <= dem.stats["mean"] <= 1000.0
-
-
-@pytest.mark.skipif(
-    True,  # Skip by default as it requires rasterio
-    reason="Requires rasterio and test GeoTIFF file"
-)
-def test_load_dem_from_geotiff():
-    """Test loading DEM from GeoTIFF file."""
-    # This test requires a test GeoTIFF file
-    # Skip in CI unless test data is available
-    dem = f3d.io.load_dem("test_data/elevation.tif", fill_nodata_values=True)
-
-    assert dem is not None
-    assert dem.data.ndim == 2
-    assert dem.domain[0] < dem.domain[1]
-    assert dem.crs is not None
-    assert dem.transform is not None
-
-
-def test_dem_data_repr():
-    """Test DEMData string representation."""
-    data = np.random.rand(64, 64).astype(np.float32) * 1000.0
-    dem = f3d.io.load_dem_from_array(data)
-
-    # Should not raise
-    repr_str = repr(dem)
-    assert "DEMData" in repr_str or "data=" in repr_str
 
 
 if __name__ == "__main__":

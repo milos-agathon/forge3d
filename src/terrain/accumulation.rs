@@ -390,14 +390,8 @@ mod tests {
     fn test_seeded_jitter_nonaliasing_adjacent_frames() {
         let jit0 = JitterSequence::new(8, Some(frame_seed(0, 0)));
         let jit1 = JitterSequence::new(8, Some(frame_seed(0, 1)));
-        let offsets0 = jit0.offsets.clone();
-        let offsets1 = jit1.offsets.clone();
         assert_ne!(
-            offsets0, offsets1,
-            "adjacent frame seeds must produce distinct jitter phases"
-        );
-        assert_ne!(
-            offsets0[0], offsets1[0],
+            jit0.offsets[0], jit1.offsets[0],
             "first R2 offset must differ for adjacent frame seeds"
         );
     }

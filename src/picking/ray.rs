@@ -132,18 +132,17 @@ mod tests {
 
     #[test]
     fn test_ray_point_at() {
-        let ray = Ray::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
-        let point = ray.point_at(5.0);
-        assert!((point[0] - 5.0).abs() < 1e-6);
-        assert!(point[1].abs() < 1e-6);
-        assert!(point[2].abs() < 1e-6);
+        let ray = Ray::new([1.0, -3.0, 2.0], [-2.0, 0.5, 1.0]);
+        assert_eq!(ray.point_at(4.0), [-7.0, -1.0, 6.0]);
     }
 
     #[test]
     fn test_normalize() {
         let v = normalize([3.0, 4.0, 0.0]);
-        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        assert!((len - 1.0).abs() < 1e-6);
+        assert!((v[0] - 0.6).abs() < 1e-6);
+        assert!((v[1] - 0.8).abs() < 1e-6);
+        assert_eq!(v[2], 0.0);
+        assert_eq!(normalize([0.0; 3]), [0.0, 0.0, 1.0]);
     }
 
     #[test]

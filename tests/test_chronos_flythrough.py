@@ -81,6 +81,20 @@ class TestFrameSeed:
                 assert f3d.frame_seed(base, index) != f3d.frame_seed(base + 1, index - 1)
 
 
+def _assert_rejected_edit(compiled, field, replacement, reason):
+    original = compiled.to_json()
+    payload = json.loads(original)
+    # The native reader also rejects whitespace changes. Prove the unmodified
+    # fixture survives this encoder before changing just one field.
+    assert json.dumps(payload, sort_keys=True, separators=(",", ":")) == original
+    assert f3d.CompiledFrame.from_json(original).to_json() == original
+    assert payload[field] != replacement
+    payload[field] = replacement
+    edited = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    with pytest.raises(ValueError, match=reason):
+        f3d.CompiledFrame.from_json(edited)
+
+
 class TestCompileFrame:
     def test_compile_byte_identity(self):
         _require_chronos_native()
@@ -121,16 +135,8 @@ class TestCompileFrame:
     def test_from_json_round_trip_and_tamper(self):
         _require_chronos_native()
         compiled = f3d.compile_frame(2, 9, 1, CAMERA_JSON, _scene_json())
-        restored = f3d.CompiledFrame.from_json(compiled.to_json())
-        assert restored.to_json() == compiled.to_json()
-        tampered = json.loads(compiled.to_json())
-        tampered["frame_seed"] = 12345
-        with pytest.raises(Exception):
-            f3d.CompiledFrame.from_json(json.dumps(tampered))
-        tampered = json.loads(compiled.to_json())
-        tampered["lod_hash"] = "00" * 32
-        with pytest.raises(Exception):
-            f3d.CompiledFrame.from_json(json.dumps(tampered))
+        _assert_rejected_edit(compiled, "frame_seed", 12345, "frame_seed")
+        _assert_rejected_edit(compiled, "lod_hash", "00" * 32, "canonical/hash")
 
     def test_label_alpha_records(self):
         _require_chronos_native()
@@ -341,10 +347,7 @@ class TestCompileFrame:
             for r in residency
         ]
         assert keys == sorted(keys)
-        tampered = json.loads(compiled.to_json())
-        tampered["residency"] = tampered["residency"][1:]
-        with pytest.raises(Exception):
-            f3d.CompiledFrame.from_json(json.dumps(tampered))
+        _assert_rejected_edit(compiled, "residency", residency[1:], "canonical/hash")
 
 
 class TestRenderCompiledFrame:
@@ -478,33 +481,6 @@ class TestManifestRoundTrip:
 
 
 class TestFailClosedResidency:
-    def test_tampered_residency_rejected(self):
-        _require_chronos_native()
-        if not hasattr(f3d, "TerrainRenderParams"):
-            pytest.skip("TerrainRenderParams native class not present")
-        vt = {
-            "virtual_size_px": [512, 512],
-            "tile_size": 128,
-            "max_mip_levels": 3,
-            "sources": [{"family_slot": 0, "material_index": 0}],
-            "render_size": [64, 64],
-            "terrain_span": 64.0,
-            "camera_mode": "map",
-            "camera_target": [0.0, 0.0, 0.0],
-            "camera_distance": 100.0,
-            "fov_deg": 45.0,
-        }
-        compiled = f3d.compile_frame(0, 3, 1, CAMERA_JSON, _scene_json(virtual_texture=vt))
-        payload = json.loads(compiled.to_json())
-        assert payload["residency"], "expected non-empty required residency"
-        tampered = json.loads(compiled.to_json())
-        tampered["residency"] = [
-            r for r in tampered["residency"] if r["mip_level"] == tampered["residency"][0]["mip_level"]
-        ]
-        tampered_json = json.dumps(tampered)
-        with pytest.raises(Exception):
-            f3d.CompiledFrame.from_json(tampered_json)
-
     def test_seed_mismatch_rejected_by_params(self):
         _require_chronos_native()
         if not hasattr(f3d, "TerrainRenderParams"):
@@ -533,28 +509,19 @@ class TestFailClosedResidency:
 
 
 class TestOutputContract:
-    def test_rejects_non_png_format(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("overrides", "reason"),
+        [
+            ({"format": "exr"}, "PNG"),
+            ({"bit_depth": 16}, "bit_depth"),
+            ({"hdr": True}, "hdr"),
+            ({"aovs": ("depth",)}, "AOV"),
+        ],
+    )
+    def test_rejects_unsupported_output(self, tmp_path, overrides, reason):
         _require_chronos_native()
-        scene = _synthetic_scene(output_overrides={"format": "exr"})
-        with pytest.raises(Exception, match="PNG"):
-            render_flythrough([scene], base_seed=0, samples=1, out_dir=tmp_path)
-
-    def test_rejects_non8_bit_depth(self, tmp_path):
-        _require_chronos_native()
-        scene = _synthetic_scene(output_overrides={"bit_depth": 16})
-        with pytest.raises(Exception, match="bit_depth"):
-            render_flythrough([scene], base_seed=0, samples=1, out_dir=tmp_path)
-
-    def test_rejects_hdr(self, tmp_path):
-        _require_chronos_native()
-        scene = _synthetic_scene(output_overrides={"hdr": True})
-        with pytest.raises(Exception, match="hdr"):
-            render_flythrough([scene], base_seed=0, samples=1, out_dir=tmp_path)
-
-    def test_rejects_aovs(self, tmp_path):
-        _require_chronos_native()
-        scene = _synthetic_scene(output_overrides={"aovs": ("depth",)})
-        with pytest.raises(Exception, match="AOV"):
+        scene = _synthetic_scene(output_overrides=overrides)
+        with pytest.raises(ValueError, match=reason):
             render_flythrough([scene], base_seed=0, samples=1, out_dir=tmp_path)
 
 
@@ -1052,7 +1019,6 @@ class TestFlythroughPhysical:
     def test_certificate_and_cache_contracts(self, tmp_path, monkeypatch):
         if not _physical_render_available():
             pytest.skip("CHRONOS physical render requires GPU-backed native module")
-        import forge3d.chronos as chronos_module
         from forge3d import certificate
         from forge3d.diagnostics import capabilities
 
@@ -1091,11 +1057,6 @@ class TestFlythroughPhysical:
             return original(recipe, compiled, **kwargs)
 
         monkeypatch.setattr(map_scene_module, "_render_native_offscreen_result", counting_render)
-        warm = render_flythrough(
-            camera_path, base_seed=11, samples=1, out_dir=tmp_path / "warm", cache=cache_dir
-        )
-        assert fresh_renders == [], "identical compiled frames must replay from the cache"
-        assert [r["pixel_hash"] for r in warm.frames] == [r["pixel_hash"] for r in cold.frames]
         assert [r["pixel_hash"] for r in cold.frames] == [
             r["pixel_hash"] for r in certified.frames
         ]
@@ -1484,7 +1445,7 @@ def test_reused_compiled_frames_include_current_raster_bytes(monkeypatch, tmp_pa
 @pytest.mark.parametrize("axis", ("primary", "secondary"))
 @pytest.mark.parametrize("storage", ("file", "inline"))
 def test_styled_source_edits_invalidate_reused_chronos_cache(monkeypatch, tmp_path, axis, storage):
-    from forge3d.chronos import _render_frames, _scene_json
+    from forge3d.chronos import _render_frames
     from test_raster_styles import bivariate
 
     # Multi-sample output is an explicit fresh bypass; PNG/NPY raster

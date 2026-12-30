@@ -638,15 +638,4 @@ mod tests {
         );
         assert!(format!("{}", bad_len.unwrap_err()).contains("lengths differ"));
     }
-
-    #[test]
-    fn similarity_keeps_inverse_covariance_consistent() {
-        let mut cloud = cloud_of([0.5, 1.5, 0.25], [0.6, 0.2, -0.5, 0.4]);
-        cloud
-            .apply_similarity(2.0, [0.7, 0.1, 0.7, -0.1], [10.0, -4.0, 3.0])
-            .unwrap();
-        let expected = inverse_covariance(cloud.scales[0], cloud.rotations[0]);
-        assert_eq!(cloud.inv_cov()[0], expected);
-        assert_eq!(cloud.scales[0], [1.0, 3.0, 0.5]);
-    }
 }

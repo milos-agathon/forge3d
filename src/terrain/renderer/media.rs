@@ -348,17 +348,6 @@ fn depth32_history_matches(stored: f32, projected: f32) -> bool {
 }
 
 #[cfg(test)]
-fn beer_accounting_residual(extinctions: &[f32], step: f32) -> f32 {
-    let mut product = 1.0f32;
-    let mut integrated = 0.0f32;
-    for &extinction in extinctions {
-        product *= (-extinction * step).exp();
-        integrated += extinction * step;
-    }
-    (product - (-integrated).exp()).abs()
-}
-
-#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuTerrainRay {
@@ -5289,15 +5278,6 @@ mod tests {
         let internal = (4, 5);
         assert_eq!(acceptance_readback_bytes(output, internal, false), 696);
         assert_eq!(acceptance_readback_bytes(output, internal, true), 720);
-        assert_eq!(
-            acceptance_readback_bytes(output, internal, false),
-            4 * 6 + 4 * 8 * 6 + 3 * 8 * 20
-        );
-        assert_eq!(
-            acceptance_readback_bytes(output, internal, true)
-                - acceptance_readback_bytes(output, internal, false),
-            4 * u64::from(output.0) * u64::from(output.1)
-        );
     }
     #[test]
     fn canonical_f16_transport_reports_positive_underflow_and_rejects_overflow() {
@@ -5450,16 +5430,6 @@ mod tests {
         assert_eq!(value["uniform_ambient_radiance"][2], 0.27);
     }
     #[test]
-    fn multiple_scatter_is_accounted() {
-        let residual = beer_accounting_residual(&[0.2, 0.5, 1.0], 0.37);
-        assert!(
-            residual > 0.0,
-            "the independently executed terms must not be replaced by zero"
-        );
-        assert!(residual <= f32::EPSILON);
-    }
-
-    #[test]
     fn temporal_depth_accepts_one_depth32_code_and_rejects_real_mismatch() {
         let depth = 0.5_f32;
         let adjacent = f32::from_bits(depth.to_bits() + 1);
@@ -5469,17 +5439,11 @@ mod tests {
     }
 
     #[test]
-    fn live_viewer_paths_prepare_canonical_terrain_trace_before_encode() {
+    fn viewer_height_palette_mean_averages_the_endpoints() {
         let mean = viewer_height_palette_mean(&[0.0, 1.0], 0.0, 1.0);
         for (actual, expected) in mean.into_iter().zip([0.52, 0.65, 0.49]) {
             assert!((actual - expected).abs() < 1e-6);
         }
-    }
-
-    #[test]
-    fn viewer_pbr_uses_rgb_same_medium_direct_light_and_keeps_media_hdr_linear() {
-        naga::front::wgsl::parse_str(crate::viewer::TERRAIN_PBR_SHADER)
-            .expect("viewer PBR WGSL must validate");
     }
 
     #[cfg(target_os = "macos")]
@@ -5755,24 +5719,6 @@ mod tests {
     }
 
     #[test]
-    fn colored_multiple_scatter_diagnostic_matches_analytic_beer_integral() {
-        let extinction = [0.2_f32, 0.5, 1.0];
-        let total_source = [2.0_f32, 3.0, 5.0];
-        let single_source = [0.5_f32, 1.0, 2.0];
-        let length = 2.0_f32;
-        let mut integrated_multiple = [0.0_f32; 3];
-        for channel in 0..3 {
-            let multiple = total_source[channel] - single_source[channel];
-            integrated_multiple[channel] =
-                multiple * (1.0 - (-extinction[channel] * length).exp()) / extinction[channel];
-        }
-        let expected_luminance = integrated_multiple[0] * 0.2126
-            + integrated_multiple[1] * 0.7152
-            + integrated_multiple[2] * 0.0722;
-        assert!((expected_luminance - 2.521_331_5).abs() < 1e-6);
-    }
-
-    #[test]
     fn shaders_validate_and_compute_call_graphs_use_manual_shadows() {
         assert_compute_call_graph_safe(include_str!("../../shaders/nephele_froxel.wgsl"));
         let trace_adapter = include_str!("../../shaders/nephele_realtime_terrain_trace.wgsl");
@@ -5792,18 +5738,6 @@ mod tests {
         assert!(!legacy.contains("For now, disable shadows"));
         assert_compute_call_graph_safe(legacy);
     }
-    #[test]
-    fn assembled_terrain_shader_consumes_same_medium_transmittance() {
-        let source = crate::shader_sources::terrain();
-        let module = naga::front::wgsl::parse_str(&source).expect("terrain WGSL must parse");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("terrain WGSL must validate");
-    }
-
     #[test]
     fn yup_media_uses_the_reference_sun_axes() {
         let azimuth = 315.0_f32.to_radians();

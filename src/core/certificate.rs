@@ -971,10 +971,13 @@ mod tests {
     #[test]
     fn finish_without_begin_does_not_panic() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // No matching begin_render_capture: must not panic, and the report
-        // (if any prior state exists) must still be serializable.
+        assert_eq!(CAPTURE_DEPTH.get(), 0);
+        assert!(LAST_ON_THREAD.replace(None).is_none());
         finish_render_capture();
-        let _ = execution_report_json();
+
+        let json = calling_thread_execution_report_json().unwrap();
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(report["passes"].as_array().map(Vec::len), Some(0));
     }
 
     #[test]

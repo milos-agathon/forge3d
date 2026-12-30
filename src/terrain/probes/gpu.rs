@@ -94,13 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn test_zeroed_gpu_probe_data() {
-        let z = GpuProbeData::zeroed();
-        let bytes = bytemuck::bytes_of(&z);
-        assert!(bytes.iter().all(|&b| b == 0));
-    }
-
-    #[test]
     fn test_sh_packing_roundtrip() {
         let mut sh = SHL2 {
             coeffs: [[0.0; 3]; 9],

@@ -167,7 +167,7 @@ def test_style_diagnostics_before_geometry(section, field, value, parsed):
     if parsed:
         layer = parse_style({"version": 8, "layers": [layer]}).layers[0]
     with pytest.raises(VectorLineStyleError) as caught:
-        VectorLineLayer.from_style(layer, PATH)
+        VectorLineLayer.from_style(layer, [])
     diagnostic = caught.value.diagnostics[0]
     assert diagnostic.code == "unsupported_style_field"
     assert diagnostic.layer_id == "road"

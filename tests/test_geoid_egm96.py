@@ -7,7 +7,6 @@
 #                 tests/data/egm96_test_values.txt
 
 import hashlib
-import math
 import platform
 from pathlib import Path
 import struct
@@ -140,12 +139,6 @@ def test_scalar_height_conversions_are_exact_inverses():
 
 
 # --- MENSURA M-03: EGM96 boundary cases -------------------------------------
-
-
-def test_egm96_poles_and_equator_are_finite():
-    # The poles and the equator evaluate to finite undulations (no NaN/Inf).
-    for lat in (90.0, -90.0, 0.0):
-        assert math.isfinite(forge3d.geoid_undulation(lat, 0.0))
 
 
 def test_egm96_pole_undulation_is_longitude_independent():

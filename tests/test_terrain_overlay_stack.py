@@ -12,16 +12,6 @@ from forge3d.terrain_params import (
 )
 
 
-class TestOverlayBlendMode:
-    """Tests for OverlayBlendMode constants."""
-
-    def test_blend_mode_values(self):
-        """Verify blend mode constants have expected string values."""
-        assert OverlayBlendMode.NORMAL == "normal"
-        assert OverlayBlendMode.MULTIPLY == "multiply"
-        assert OverlayBlendMode.OVERLAY == "overlay"
-
-
 class TestOverlayLayerConfig:
     """Tests for OverlayLayerConfig dataclass."""
 
@@ -35,24 +25,6 @@ class TestOverlayLayerConfig:
         assert layer.blend_mode == "normal"
         assert layer.visible is True
         assert layer.z_order == 0
-
-    def test_custom_values(self):
-        """Verify custom values are accepted."""
-        layer = OverlayLayerConfig(
-            name="satellite",
-            source="satellite.png",
-            extent=(0.1, 0.2, 0.8, 0.9),
-            opacity=0.7,
-            blend_mode="multiply",
-            visible=False,
-            z_order=5,
-        )
-        assert layer.name == "satellite"
-        assert layer.extent == (0.1, 0.2, 0.8, 0.9)
-        assert layer.opacity == 0.7
-        assert layer.blend_mode == "multiply"
-        assert layer.visible is False
-        assert layer.z_order == 5
 
     def test_empty_name_rejected(self):
         """Verify empty name raises ValueError."""
@@ -77,12 +49,6 @@ class TestOverlayLayerConfig:
             OverlayLayerConfig(name="test", source="test.png", blend_mode="invalid")
         with pytest.raises(ValueError, match="blend_mode must be one of"):
             OverlayLayerConfig(name="test", source="test.png", blend_mode="add")
-
-    def test_valid_blend_modes_accepted(self):
-        """Verify all valid blend modes are accepted."""
-        for mode in ["normal", "multiply", "overlay"]:
-            layer = OverlayLayerConfig(name="test", source="test.png", blend_mode=mode)
-            assert layer.blend_mode == mode
 
     def test_extent_validation(self):
         """Verify extent validation."""
@@ -110,11 +76,7 @@ class TestOverlaySettings:
         assert settings.global_opacity == 1.0
         assert settings.layers == []
         assert settings.resolution_scale == 1.0
-
-    def test_enabled_can_be_set(self):
-        """Verify enabled can be explicitly set."""
-        settings = OverlaySettings(enabled=True)
-        assert settings.enabled is True
+        assert OverlaySettings(layers=None).layers == []
 
     def test_global_opacity_validation(self):
         """Verify global_opacity must be in [0, 1]."""
@@ -135,33 +97,17 @@ class TestOverlaySettings:
         assert settings_min.resolution_scale == 0.1
         assert settings_max.resolution_scale == 2.0
 
-    def test_layers_default_empty(self):
-        """Verify layers defaults to empty list when None."""
-        settings = OverlaySettings(layers=None)
-        assert settings.layers == []
-
-    def test_has_visible_layers_empty(self):
-        """Verify has_visible_layers is False when no layers."""
-        settings = OverlaySettings()
-        assert settings.has_visible_layers is False
-
-    def test_has_visible_layers_with_visible_layer(self):
-        """Verify has_visible_layers is True when visible layers exist."""
-        layer = OverlayLayerConfig(name="test", source="test.png", visible=True, opacity=0.5)
-        settings = OverlaySettings(layers=[layer])
-        assert settings.has_visible_layers is True
-
-    def test_has_visible_layers_hidden_layer(self):
-        """Verify has_visible_layers is False when all layers hidden."""
-        layer = OverlayLayerConfig(name="test", source="test.png", visible=False)
-        settings = OverlaySettings(layers=[layer])
-        assert settings.has_visible_layers is False
-
-    def test_has_visible_layers_zero_opacity(self):
-        """Verify has_visible_layers is False when opacity is zero."""
-        layer = OverlayLayerConfig(name="test", source="test.png", visible=True, opacity=0.0)
-        settings = OverlaySettings(layers=[layer])
-        assert settings.has_visible_layers is False
+    @pytest.mark.parametrize(("visible", "opacity", "expected"), [
+        (None, 1.0, False),
+        (False, 1.0, False),
+        (True, 0.0, False),
+        (True, 0.5, True),
+    ])
+    def test_has_visible_layers_with_visible_layer(self, visible, opacity, expected):
+        layers = [] if visible is None else [
+            OverlayLayerConfig(name="test", source="test.png", visible=visible, opacity=opacity),
+        ]
+        assert OverlaySettings(layers=layers).has_visible_layers is expected
 
     def test_layer_count(self):
         """Verify layer_count property."""
@@ -172,25 +118,6 @@ class TestOverlaySettings:
         layer2 = OverlayLayerConfig(name="layer2", source="b.png")
         settings = OverlaySettings(layers=[layer1, layer2])
         assert settings.layer_count == 2
-
-
-class TestOverlayLayerOrdering:
-    """Tests for overlay layer z-ordering."""
-
-    def test_z_order_sorting(self):
-        """Verify layers can be sorted by z_order."""
-        layers = [
-            OverlayLayerConfig(name="top", source="top.png", z_order=10),
-            OverlayLayerConfig(name="middle", source="mid.png", z_order=5),
-            OverlayLayerConfig(name="bottom", source="bot.png", z_order=0),
-        ]
-        sorted_layers = sorted(layers, key=lambda l: l.z_order)
-        assert [l.name for l in sorted_layers] == ["bottom", "middle", "top"]
-
-    def test_negative_z_order(self):
-        """Verify negative z_order values work."""
-        layer = OverlayLayerConfig(name="behind", source="behind.png", z_order=-5)
-        assert layer.z_order == -5
 
 
 class TestTerrainRenderParamsOverlay:
@@ -217,7 +144,15 @@ class TestTerrainRenderParamsOverlay:
             enabled=True,
             global_opacity=0.8,
             layers=[
-                OverlayLayerConfig(name="satellite", source="sat.png", opacity=0.9),
+                OverlayLayerConfig(
+                    name="satellite",
+                    source="satellite.png",
+                    extent=(0.1, 0.2, 0.8, 0.9),
+                    opacity=0.7,
+                    blend_mode="multiply",
+                    visible=False,
+                    z_order=-5,
+                ),
             ],
         )
         params = make_terrain_params_config(
@@ -233,7 +168,14 @@ class TestTerrainRenderParamsOverlay:
         assert params.overlay.enabled is True
         assert params.overlay.global_opacity == 0.8
         assert params.overlay.layer_count == 1
-        assert params.overlay.layers[0].name == "satellite"
+        layer = params.overlay.layers[0]
+        assert layer.name == "satellite"
+        assert layer.source == "satellite.png"
+        assert layer.extent == (0.1, 0.2, 0.8, 0.9)
+        assert layer.opacity == 0.7
+        assert layer.blend_mode == "multiply"
+        assert layer.visible is False
+        assert layer.z_order == -5
 
 
 class TestOverlayBlendModes:

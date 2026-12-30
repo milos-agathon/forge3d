@@ -710,49 +710,6 @@ fn current_determinism_lemmas_are_proved_through_ir() {
 }
 
 #[test]
-#[ignore]
-fn inspect_deterministic_kernel_ir_shape() {
-    let module =
-        naga::front::wgsl::parse_str(include_str!("../../shaders/includes/determinism.wgsl"))
-            .unwrap();
-    let mut summaries = Vec::new();
-    for (_, function) in module.functions.iter().filter(|(_, function)| {
-        matches!(
-            function.name.as_deref(),
-            Some("det_rcp" | "det_inverse_sqrt")
-        )
-    }) {
-        let binary = function
-            .expressions
-            .iter()
-            .filter(|(_, expression)| matches!(expression, naga::Expression::Binary { .. }))
-            .count();
-        let bitcast = function
-            .expressions
-            .iter()
-            .filter(|(_, expression)| {
-                matches!(expression, naga::Expression::As { convert: None, .. })
-            })
-            .count();
-        let math = function
-            .expressions
-            .iter()
-            .filter(|(_, expression)| matches!(expression, naga::Expression::Math { .. }))
-            .count();
-        let calls = function
-            .body
-            .iter()
-            .filter(|statement| matches!(statement, naga::Statement::Call { .. }))
-            .count();
-        summaries.push(format!(
-            "{} binary={binary} bitcast={bitcast} math={math} calls={calls}",
-            function.name.as_deref().unwrap()
-        ));
-    }
-    panic!("{}", summaries.join("\n"));
-}
-
-#[test]
 fn nested_array_field_writes_preserve_types_and_reject_unsafe_values() {
     let parsed = parse_contract(
         r#"

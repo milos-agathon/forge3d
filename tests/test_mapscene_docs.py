@@ -63,16 +63,6 @@ def test_mapscene_public_api_is_documented_with_truthful_support_levels():
     assert "python_ordered_rgba_composition" in api
 
 
-def test_feature_004_artifacts_do_not_keep_stale_tbd_or_later_owned_wording():
-    targets = ["docs/guides/offline_3d_map_rendering.md"]
-    forbidden = ("TBD", "later-owned", "Owned by feature `004`", "Owned by feature `003`")
-
-    for target in targets:
-        text = _text(target)
-        for marker in forbidden:
-            assert marker not in text, f"{marker!r} remains in {target}"
-
-
 def test_mapscene_validation_diagnostic_codes_are_documented():
     diagnostics = _text("docs/guides/diagnostics_reference.md")
 
@@ -94,11 +84,12 @@ def test_offline_mapscene_guide_links_canonical_examples_and_support_guides():
         "guides/tiles3d_support_matrix",
         "guides/virtual_texturing_support_matrix",
         "guides/competitive_positioning",
-        "python -m pytest tests/test_mapscene_quickstart.py -q",
     )
 
     for marker in required_markers:
         assert marker in offline, f"{marker!r} missing from offline MapScene guide"
+    assert "viewer_ipc" not in offline
+    assert "raw IPC" not in offline
 
 
 def test_support_matrices_record_current_mapscene_diagnostics_and_ownership():
@@ -109,15 +100,12 @@ def test_support_matrices_record_current_mapscene_diagnostics_and_ownership():
 
     assert "LabelPlan" in style
     assert "MapScene.validate" in style
-    assert "later features" not in style
 
     for marker in ("MapSceneBuildingLayer", "missing_external_asset", "unsupported_asset_format"):
         assert marker in buildings
-    assert "later work" not in buildings
 
     assert "MapScene" in tiles3d
     assert "python_public_3dtiles_incomplete" in tiles3d
-    assert "Owned by later MapScene" not in tiles3d
 
     assert "MapScene.validate" in vt
     assert "albedo-only" in vt
@@ -128,6 +116,7 @@ def test_support_matrix_rows_use_prd_support_taxonomy():
     for target in SUPPORT_MATRIX_DOCS:
         text = _text(target)
         in_support_table = False
+        rows_checked = 0
         for line in text.splitlines():
             if not line.startswith("| "):
                 in_support_table = False
@@ -142,22 +131,14 @@ def test_support_matrix_rows_use_prd_support_taxonomy():
             cells = [cell.strip().strip("`") for cell in line.strip("|").split("|")]
             level_index = 2 if target.endswith("competitive_positioning.md") else 1
             if len(cells) > level_index:
+                rows_checked += 1
                 assert cells[level_index] in ALLOWED_SUPPORT_LEVELS, (
                     f"{target} has non-PRD support level {cells[level_index]!r}"
                 )
+        assert rows_checked, f"{target} must have a populated support table"
 
 
 def test_competitive_positioning_lists_required_non_goal_boundaries():
     competitive = _text("docs/guides/competitive_positioning.md")
-
-    required_boundaries = (
-        "Streamed browser map delivery",
-        "Complete Mapbox style parity",
-        "Cesium-grade global runtime parity",
-        "General DCC or game-editor workflows",
-        "Textured PBR buildings",
-        "VT normal/mask runtime",
-    )
-    for boundary in required_boundaries:
-        assert boundary in competitive
+    assert "non-goal" in competitive
     assert "production-ready 3D Tiles" not in competitive

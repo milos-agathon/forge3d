@@ -39,12 +39,9 @@ def test_parse_osm_numeric_handles_units_and_commas():
 
 
 def test_infer_building_height_prefers_explicit_height_and_clamps():
-    assert osm_city_demo.infer_building_height({"height": "120"}) == 80.0
+    assert osm_city_demo.infer_building_height({"height": "120", "building:levels": "3"}) == 80.0
     assert osm_city_demo.infer_building_height({"height": "9.5"}) == 9.5
-
-
-def test_infer_building_height_falls_back_to_levels_and_default():
-    assert abs(osm_city_demo.infer_building_height({"building:levels": "3"}) - 9.6) < 1e-6
+    assert osm_city_demo.infer_building_height({"building:levels": "3"}) == pytest.approx(9.6)
     assert osm_city_demo.infer_building_height({}) == 12.0
 
 

@@ -236,31 +236,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_format_registry_creation() {
-        let registry = TextureFormatRegistry::new();
-        assert!(registry
-            .get_format_info(TextureFormat::Rgba8Unorm)
-            .is_some());
-        assert!(registry
-            .get_format_info(TextureFormat::Bc1RgbaUnorm)
-            .is_some());
-        assert!(registry
-            .get_format_info(TextureFormat::Etc2Rgb8Unorm)
-            .is_some());
-    }
-
-    #[test]
-    fn test_compressed_size_calculation() {
-        let registry = TextureFormatRegistry::new();
-        let bc1_info = registry
-            .get_format_info(TextureFormat::Bc1RgbaUnorm)
-            .unwrap();
-        assert_eq!(bc1_info.calculate_size(16, 16), 4 * 4 * 8);
-        let rgba8_info = registry.get_format_info(TextureFormat::Rgba8Unorm).unwrap();
-        assert_eq!(rgba8_info.calculate_size(16, 16), 16 * 16 * 4);
-    }
-
-    #[test]
     fn test_format_suitability() {
         let registry = TextureFormatRegistry::new();
         let bc5 = registry.get_format_info(TextureFormat::Bc5RgUnorm).unwrap();
@@ -277,7 +252,9 @@ mod tests {
 
     #[test]
     fn test_format_family_detection() {
-        let registry = TextureFormatRegistry::new();
+        let registry = global_format_registry();
+        let rgba = registry.get_format_info(TextureFormat::Rgba8Unorm).unwrap();
+        assert_eq!(rgba.bytes_per_pixel, 4);
         assert_eq!(
             registry.get_format_family(TextureFormat::Bc1RgbaUnorm),
             "BC"
@@ -287,16 +264,8 @@ mod tests {
             "ETC2"
         );
         assert_eq!(
-            registry.get_format_family(TextureFormat::Rgba8Unorm),
+            registry.get_format_family(rgba.format),
             "Uncompressed"
         );
-    }
-
-    #[test]
-    fn test_global_registry_access() {
-        let registry = global_format_registry();
-        assert!(registry
-            .get_format_info(TextureFormat::Rgba8Unorm)
-            .is_some());
     }
 }

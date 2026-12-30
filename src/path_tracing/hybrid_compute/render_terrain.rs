@@ -2192,15 +2192,6 @@ mod tests {
     }
 
     #[test]
-    fn default_warm_white_matches_legacy_literals() {
-        let i = 2.5f32;
-        let (direct, restir_intensity, restir_color) = factor_sun_lighting(i, [1.0, 0.97, 0.92]);
-        assert_eq!(direct, [i, i * 0.97, i * 0.92]);
-        assert_eq!(restir_color, [1.0, 0.97, 0.92]);
-        assert_eq!(restir_intensity, i.max(1e-6));
-    }
-
-    #[test]
     fn zero_colour_disables_sun_but_clamps_restir_intensity() {
         let (direct, restir_intensity, restir_color) = factor_sun_lighting(2.5, [0.0, 0.0, 0.0]);
         assert_eq!(direct, [0.0, 0.0, 0.0]);

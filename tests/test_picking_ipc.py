@@ -20,7 +20,6 @@ from forge3d.viewer_ipc import (
     poll_pick_events,
     set_lasso_mode,
     get_lasso_state,
-    clear_selection,
 )
 
 
@@ -98,36 +97,20 @@ class TestVectorOverlayFeatureIds:
         )
         
         assert resp.get("ok", False), f"Failed to add vector overlay: {resp}"
-        # The response should contain the overlay ID
-        assert "id" in resp or resp.get("ok"), "Expected overlay ID in response"
 
 
 class TestLassoMode:
     """Test lasso selection mode."""
     
     def test_lasso_mode_toggle(self, viewer_connection):
-        """Test enabling and disabling lasso mode."""
+        """Check the committed lasso state after each toggle."""
         sock, _ = viewer_connection
-        
-        # Enable lasso mode
-        resp = set_lasso_mode(sock, True)
-        assert resp.get("ok", False), f"Failed to enable lasso mode: {resp}"
-        
-        # Check lasso state
-        resp = get_lasso_state(sock)
-        assert resp.get("ok", False), f"Failed to get lasso state: {resp}"
-        # State should be "active" or similar
-        
-        # Disable lasso mode
-        resp = set_lasso_mode(sock, False)
-        assert resp.get("ok", False), f"Failed to disable lasso mode: {resp}"
-    
-    def test_clear_selection(self, viewer_connection):
-        """Test clearing selection."""
-        sock, _ = viewer_connection
-        
-        resp = clear_selection(sock)
-        assert resp.get("ok", False), f"Failed to clear selection: {resp}"
+        for enabled, state in ((True, "active"), (False, "inactive")):
+            response = set_lasso_mode(sock, enabled)
+            assert response["ok"], response
+            response = get_lasso_state(sock)
+            assert response["ok"], response
+            assert response["lasso_state"] == state
 
 
 class TestPickEventPolling:
@@ -139,41 +122,12 @@ class TestPickEventPolling:
         
         resp = poll_pick_events(sock)
         assert resp.get("ok", False), f"Failed to poll pick events: {resp}"
-        # Events list may be empty if no clicks happened
-        events = resp.get("pick_events", [])
-        assert isinstance(events, list), "Expected pick_events to be a list"
+        assert resp["pick_events"] == []
 
 
 class TestVertexFormat:
-    """Test that vertex format with 8 components is accepted."""
-    
-    def test_8_component_vertices(self, viewer_connection):
-        """Test that vertices with 8 components (including feature_id) are accepted."""
-        sock, _ = viewer_connection
-        
-        dem_path = _required_dem_path()
-        resp = send_ipc(sock, {"cmd": "load_terrain", "path": str(dem_path)})
-        assert resp.get("ok", False), f"Failed to load terrain: {resp}"
+    """Check rejection of overlay vertices with a missing feature ID."""
 
-        # Try adding overlay - should not fail with parse error
-        vertices = [
-            [138.72, 4000.0, 35.36, 1.0, 0.0, 0.0, 1.0, 42.0],  # feature_id = 42
-            [138.73, 4000.0, 35.35, 1.0, 0.0, 0.0, 1.0, 42.0],
-            [138.71, 4000.0, 35.35, 1.0, 0.0, 0.0, 1.0, 42.0],
-        ]
-        indices = [0, 1, 2]
-        
-        resp = add_vector_overlay(
-            sock,
-            "Feature ID Test",
-            vertices,
-            indices,
-            primitive="triangles",
-        )
-        
-        # Should succeed without JSON parse error
-        assert resp.get("ok", False), f"8-component vertex format rejected: {resp}"
-    
     def test_7_component_vertices_should_fail(self, viewer_connection):
         """Test that vertices with only 7 components are rejected."""
         sock, _ = viewer_connection

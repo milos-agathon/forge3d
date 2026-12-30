@@ -1,14 +1,6 @@
 use super::{allocator::AtlasAllocator, *};
 
 #[test]
-fn test_tile_id_creation() {
-    let tile = TileId::new(10, 20, 2);
-    assert_eq!(tile.x, 10);
-    assert_eq!(tile.y, 20);
-    assert_eq!(tile.mip_level, 2);
-}
-
-#[test]
 fn test_tile_id_parent() {
     let tile = TileId::new(10, 20, 2);
     let parent = tile.parent().unwrap();
@@ -117,14 +109,21 @@ fn test_cache_stats() {
 
 #[test]
 fn test_reference_counting() {
-    let mut cache = TileCache::new(5);
+    let mut cache = TileCache::new(1);
+    cache.configure_atlas(64, 64, 64);
     let tile = TileId::new(0, 0, 0);
+    let replacement = TileId::new(1, 0, 0);
 
-    cache.allocate_tile(tile);
-
+    assert!(cache.allocate_tile(tile).is_some());
     assert!(cache.add_ref(&tile));
     assert!(cache.add_ref(&tile));
+    assert!(cache.allocate_tile(replacement).is_none());
     assert!(cache.release(&tile));
+    assert!(cache.allocate_tile(replacement).is_none());
     assert!(cache.release(&tile));
-    assert!(cache.release(&tile));
+    assert!(cache.allocate_tile(replacement).is_some());
+    assert!(!cache.is_resident(&tile));
+    assert!(!cache.release(&tile));
+    assert!(cache.release(&replacement));
+    assert!(cache.allocate_tile(tile).is_some());
 }

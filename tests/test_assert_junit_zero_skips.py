@@ -350,128 +350,118 @@ def test_preflight_uses_evaluated_state_without_weakening_source_provenance():
     )
     trusted_base_ref = "${{ steps.policy-base.outputs.sha }}"
     assert checkout_refs == [live_base_ref, trusted_base_ref]
-    if checkout_refs == ["${{ github.sha }}"]:
-        run_blocks = "\n".join(
-            step.get("run", "")
-            for step in preflight["steps"]
-            if isinstance(step, dict)
-        )
-        assert 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in run_blocks
-    else:
-        assert checkout_refs == [live_base_ref, trusted_base_ref]
-        steps = preflight["steps"]
-        base_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Checkout live policy base"
-        )
-        manual_base_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Resolve protected policy base for manual acceptance"
-        )
-        snapshot_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Snapshot live policy base"
-        )
-        trusted_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Checkout trusted CI contracts"
-        )
-        merge_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Materialize current-base candidate tree"
-        )
-        manual_merge_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Materialize manual-dispatch candidate tree"
-        )
-        setup_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("uses") == "actions/setup-python@v5"
-        )
-        validate_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Validate workflow and cost-control contracts"
-        )
-        assert (
-            base_index
-            < manual_base_index
-            < snapshot_index
-            < trusted_index
-            < merge_index
-            < manual_merge_index
-            < setup_index
-            < validate_index
-        )
-        base_checkout = steps[base_index]
-        assert base_checkout["with"] == {
-            "ref": live_base_ref,
-            "fetch-depth": "0",
-        }
-        manual_base_step = steps[manual_base_index]
-        assert manual_base_step["if"] == "github.event_name == 'workflow_dispatch'"
-        assert manual_base_step["env"] == {
-            "POLICY_BRANCH": "${{ github.event.repository.default_branch }}"
-        }
-        assert 'refs/remotes/origin/${POLICY_BRANCH}' in manual_base_step["run"]
-        snapshot_step = steps[snapshot_index]
-        assert snapshot_step["id"] == "policy-base"
-        assert 'sha=$(git rev-parse HEAD)' in snapshot_step["run"]
-        trusted_checkout = steps[trusted_index]
-        assert trusted_checkout["with"] == {
-            "ref": trusted_base_ref,
-            "path": ".ci-contracts",
-        }
-        merge_step = steps[merge_index]
-        assert merge_step["if"] == "github.event_name == 'pull_request'"
-        assert merge_step["env"] == {
-            "POLICY_BASE_SHA": trusted_base_ref,
-            "PR_NUMBER": "${{ github.event.pull_request.number }}",
-            "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-        }
-        merge_run = merge_step["run"]
-        assert 'test "$(git rev-parse HEAD)" = "$POLICY_BASE_SHA"' in merge_run
-        assert (
-            "+refs/pull/${PR_NUMBER}/head:refs/remotes/pull/${PR_NUMBER}/head"
-            in merge_run
-        )
-        assert (
-            'test "$(git rev-parse refs/remotes/pull/${PR_NUMBER}/head)" = '
-            '"$PR_HEAD_SHA"' in merge_run
-        )
-        assert 'git config --local user.name "github-actions[bot]"' in merge_run
-        assert (
-            'git config --local user.email '
-            '"41898282+github-actions[bot]@users.noreply.github.com"' in merge_run
-        )
-        assert 'git merge --no-commit --no-ff "$PR_HEAD_SHA"' in merge_run
-        assert 'test "$(git rev-parse HEAD)" = "$POLICY_BASE_SHA"' in merge_run
-        assert 'test "$(git rev-parse MERGE_HEAD)" = "$PR_HEAD_SHA"' in merge_run
-        manual_merge_step = steps[manual_merge_index]
-        assert manual_merge_step["if"] == "github.event_name == 'workflow_dispatch'"
-        assert manual_merge_step["env"] == {
-            "POLICY_BASE_SHA": trusted_base_ref,
-            "CANDIDATE_HEAD_SHA": "${{ github.sha }}",
-        }
-        manual_merge_run = manual_merge_step["run"]
-        assert 'git fetch --no-tags origin "$CANDIDATE_HEAD_SHA"' in manual_merge_run
-        assert 'test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_HEAD_SHA"' in manual_merge_run
-        assert 'git merge --no-commit --no-ff "$CANDIDATE_HEAD_SHA"' in manual_merge_run
-        assert 'test "$(git rev-parse MERGE_HEAD)" = "$CANDIDATE_HEAD_SHA"' in manual_merge_run
-        validate_step = steps[validate_index]
-        assert validate_step["working-directory"] == ".ci-contracts"
-        assert validate_step["env"] == {
-            "FORGE3D_NO_BOOTSTRAP": "1",
-            "FORGE3D_CI_CONTRACT_ROOT": "${{ github.workspace }}",
-            "PYTHONPATH": "${{ github.workspace }}/.ci-contracts",
-        }
+    steps = preflight["steps"]
+    base_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Checkout live policy base"
+    )
+    manual_base_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Resolve protected policy base for manual acceptance"
+    )
+    snapshot_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Snapshot live policy base"
+    )
+    trusted_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Checkout trusted CI contracts"
+    )
+    merge_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Materialize current-base candidate tree"
+    )
+    manual_merge_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Materialize manual-dispatch candidate tree"
+    )
+    setup_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("uses") == "actions/setup-python@v5"
+    )
+    validate_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Validate workflow and cost-control contracts"
+    )
+    assert (
+        base_index
+        < manual_base_index
+        < snapshot_index
+        < trusted_index
+        < merge_index
+        < manual_merge_index
+        < setup_index
+        < validate_index
+    )
+    base_checkout = steps[base_index]
+    assert base_checkout["with"] == {
+        "ref": live_base_ref,
+        "fetch-depth": "0",
+    }
+    manual_base_step = steps[manual_base_index]
+    assert manual_base_step["if"] == "github.event_name == 'workflow_dispatch'"
+    assert manual_base_step["env"] == {
+        "POLICY_BRANCH": "${{ github.event.repository.default_branch }}"
+    }
+    assert 'refs/remotes/origin/${POLICY_BRANCH}' in manual_base_step["run"]
+    snapshot_step = steps[snapshot_index]
+    assert snapshot_step["id"] == "policy-base"
+    assert 'sha=$(git rev-parse HEAD)' in snapshot_step["run"]
+    trusted_checkout = steps[trusted_index]
+    assert trusted_checkout["with"] == {
+        "ref": trusted_base_ref,
+        "path": ".ci-contracts",
+    }
+    merge_step = steps[merge_index]
+    assert merge_step["if"] == "github.event_name == 'pull_request'"
+    assert merge_step["env"] == {
+        "POLICY_BASE_SHA": trusted_base_ref,
+        "PR_NUMBER": "${{ github.event.pull_request.number }}",
+        "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    }
+    merge_run = merge_step["run"]
+    assert 'test "$(git rev-parse HEAD)" = "$POLICY_BASE_SHA"' in merge_run
+    assert (
+        "+refs/pull/${PR_NUMBER}/head:refs/remotes/pull/${PR_NUMBER}/head"
+        in merge_run
+    )
+    assert (
+        'test "$(git rev-parse refs/remotes/pull/${PR_NUMBER}/head)" = '
+        '"$PR_HEAD_SHA"' in merge_run
+    )
+    assert 'git config --local user.name "github-actions[bot]"' in merge_run
+    assert (
+        'git config --local user.email '
+        '"41898282+github-actions[bot]@users.noreply.github.com"' in merge_run
+    )
+    assert 'git merge --no-commit --no-ff "$PR_HEAD_SHA"' in merge_run
+    assert 'test "$(git rev-parse MERGE_HEAD)" = "$PR_HEAD_SHA"' in merge_run
+    manual_merge_step = steps[manual_merge_index]
+    assert manual_merge_step["if"] == "github.event_name == 'workflow_dispatch'"
+    assert manual_merge_step["env"] == {
+        "POLICY_BASE_SHA": trusted_base_ref,
+        "CANDIDATE_HEAD_SHA": "${{ github.sha }}",
+    }
+    manual_merge_run = manual_merge_step["run"]
+    assert 'git fetch --no-tags origin "$CANDIDATE_HEAD_SHA"' in manual_merge_run
+    assert 'test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_HEAD_SHA"' in manual_merge_run
+    assert 'git merge --no-commit --no-ff "$CANDIDATE_HEAD_SHA"' in manual_merge_run
+    assert 'test "$(git rev-parse MERGE_HEAD)" = "$CANDIDATE_HEAD_SHA"' in manual_merge_run
+    validate_step = steps[validate_index]
+    assert validate_step["working-directory"] == ".ci-contracts"
+    assert validate_step["env"] == {
+        "FORGE3D_NO_BOOTSTRAP": "1",
+        "FORGE3D_CI_CONTRACT_ROOT": "${{ github.workspace }}",
+        "PYTHONPATH": "${{ github.workspace }}/.ci-contracts",
+    }
 
     pr_head_ref = "${{ github.event.pull_request.head.sha || github.sha }}"
     for job_name, job in jobs.items():

@@ -638,13 +638,18 @@ mod tests {
     }
 
     #[test]
-    fn atlas_metadata_drives_rgb_renderer_mode() {
-        let json = r#"{
-            "channels": 3,
-            "glyphs": {"65": {"x": 0, "y": 0, "w": 8, "h": 8, "adv": 7}}
-        }"#;
-        let (_, _, _, _, _, channels) = MsdfAtlas::parse_metrics(json, 8, 8).unwrap();
-        assert_eq!(renderer_channels_from_atlas(channels), 3);
+    fn atlas_metadata_drives_renderer_channel_mode() {
+        for expected in [1, 3] {
+            let json = format!(
+                r#"{{
+                    "channels": {expected},
+                    "glyphs": {{"65": {{"x": 0, "y": 0, "w": 8, "h": 8, "adv": 7}}}}
+                }}"#
+            );
+            let (_, _, _, _, _, channels) = MsdfAtlas::parse_metrics(&json, 8, 8).unwrap();
+            assert_eq!(channels, expected);
+            assert_eq!(renderer_channels_from_atlas(channels), expected);
+        }
     }
 
     #[test]

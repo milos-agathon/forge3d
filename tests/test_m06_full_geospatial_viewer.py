@@ -533,13 +533,6 @@ def test_m06_metric_and_precision_negative_controls() -> None:
     warp_metrics = _metrics(asymmetric, warped)
     assert not _parity_passes(warp_metrics), warp_metrics
 
-    earth_x = 6_378_137.0
-    unanchored_delta = float(np.float32(earth_x + 0.001) - np.float32(earth_x))
-    anchored_delta = float(np.float32((earth_x + 0.001) - earth_x))
-    assert unanchored_delta == 0.0
-    assert anchored_delta == pytest.approx(0.001, abs=1.0e-7)
-    co_located = np.asarray([[20.0, 30.0], [20.0, 30.0]])
-    assert float(np.linalg.norm(np.diff(co_located, axis=0))) < 1.0
     compatible = {
         "name": "NVIDIA RTX",
         "vendor": 0x10DE,
@@ -566,9 +559,6 @@ def test_m06_metric_and_precision_negative_controls() -> None:
         {
             "backend": os.environ.get("WGPU_BACKEND"),
             "half_pixel_warp": warp_metrics,
-            "unanchored_earth_mm_delta": unanchored_delta,
-            "anchored_earth_mm_delta": anchored_delta,
-            "zero_distance_px": 0.0,
         },
     )
 

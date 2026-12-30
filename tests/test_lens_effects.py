@@ -23,19 +23,6 @@ class TestLensEffectsSettings:
         assert settings.vignette_radius == 0.7
         assert settings.vignette_softness == 0.3
 
-    def test_lens_effects_settings_enabled(self):
-        """LensEffectsSettings can be enabled with custom parameters."""
-        settings = LensEffectsSettings(
-            enabled=True,
-            distortion=0.1,
-            chromatic_aberration=0.02,
-            vignette_strength=0.5,
-        )
-        assert settings.enabled is True
-        assert settings.distortion == 0.1
-        assert settings.chromatic_aberration == 0.02
-        assert settings.vignette_strength == 0.5
-
     def test_lens_effects_has_distortion_property(self):
         """has_distortion property returns correct values."""
         # No distortion
@@ -171,55 +158,5 @@ class TestTerrainRenderParamsWithLensEffects:
         assert params.lens_effects is not None
         assert params.lens_effects.enabled is True
         assert params.lens_effects.distortion == 0.1
-
-
-class TestLensEffectsPhysics:
-    """Tests for lens effects physics and optics."""
-
-    def test_distortion_types(self):
-        """Test barrel and pincushion distortion types."""
-        # Barrel distortion (positive - edges curve inward)
-        barrel = LensEffectsSettings(distortion=0.15)
-        assert barrel.distortion > 0
-        assert barrel.has_distortion is True
-
-        # Pincushion distortion (negative - edges curve outward)
-        pincushion = LensEffectsSettings(distortion=-0.1)
-        assert pincushion.distortion < 0
-        assert pincushion.has_distortion is True
-
-    def test_chromatic_aberration_range(self):
-        """Test typical chromatic aberration values."""
-        # Subtle CA (typical for good lenses)
-        subtle = LensEffectsSettings(chromatic_aberration=0.005)
-        assert subtle.has_chromatic_aberration is True
-
-        # Strong CA (cheap or artistic)
-        strong = LensEffectsSettings(chromatic_aberration=0.05)
-        assert strong.has_chromatic_aberration is True
-
-    def test_vignette_configurations(self):
-        """Test typical vignette configurations."""
-        # Subtle vignette
-        subtle = LensEffectsSettings(
-            vignette_strength=0.2,
-            vignette_radius=0.8,
-            vignette_softness=0.4,
-        )
-        assert subtle.has_vignette is True
-
-        # Strong vignette (artistic)
-        strong = LensEffectsSettings(
-            vignette_strength=0.8,
-            vignette_radius=0.5,
-            vignette_softness=0.2,
-        )
-        assert strong.has_vignette is True
-
-        # Hard edge vignette
-        hard = LensEffectsSettings(
-            vignette_strength=1.0,
-            vignette_radius=0.6,
-            vignette_softness=0.05,
-        )
-        assert hard.has_vignette is True
+        assert params.lens_effects.chromatic_aberration == 0.02
+        assert params.lens_effects.vignette_strength == 0.5

@@ -34,18 +34,6 @@ _requires_gpu = pytest.mark.skipif(
 GPU_AVAILABLE = terrain_rendering_available()
 
 
-def test_material_layer_settings_accepts_texture_map_paths() -> None:
-    settings = MaterialLayerSettings(
-        normal_path="rock-normal.png",
-        roughness_path="rock-roughness.png",
-        mask_path="rock-mask.png",
-    )
-
-    assert settings.normal_path == "rock-normal.png"
-    assert settings.roughness_path == "rock-roughness.png"
-    assert settings.mask_path == "rock-mask.png"
-
-
 def test_material_layer_settings_rejects_empty_texture_map_path() -> None:
     with pytest.raises(ValueError, match="normal_path"):
         MaterialLayerSettings(normal_path="")

@@ -18,6 +18,9 @@ class TestLodSelectionBasics:
         config = ClipmapConfig(ring_count=4, ring_resolution=32)
         mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
 
+        indices = mesh.indices()
+        assert 0 < indices.size and indices.max() < mesh.vertex_count
+
         morph_data = mesh.morph_data()
         ring_indices = morph_data[:, 1]
 
@@ -49,45 +52,19 @@ class TestScreenSpaceError:
     """Screen-space error based LOD selection tests."""
 
     def test_near_tiles_use_fine_lod(self):
-        """Tiles near camera should use fine (low) LOD levels."""
+        """Check that ring indices increase from the center to the outer mesh."""
         from forge3d import ClipmapConfig, clipmap_generate_py
 
         config = ClipmapConfig(ring_count=6, ring_resolution=64)
         mesh = clipmap_generate_py(config, (0.0, 0.0), 10000.0)
+        rings = mesh.morph_data()[:, 1]
+        radius = np.linalg.norm(mesh.positions(), axis=1)
+        near = rings[(radius < 100) & (rings >= 0)]
+        far = rings[(radius > 5000) & (rings >= 0)]
 
-        morph_data = mesh.morph_data()
-        positions = mesh.positions()
-
-        # Center vertices (near camera at center) should be ring 0
-        center_mask = (positions[:, 0]**2 + positions[:, 1]**2) < 100**2
-        center_rings = morph_data[center_mask, 1]
-
-        if len(center_rings) > 0:
-            # Most center vertices should be from ring 0 or center block
-            mean_ring = np.mean(center_rings[center_rings >= 0])
-            assert mean_ring < 2, f"Expected low ring index near center, got {mean_ring}"
-
-    def test_far_tiles_use_coarse_lod(self):
-        """Tiles far from camera should use coarse (high) LOD levels."""
-        from forge3d import ClipmapConfig, clipmap_generate_py
-
-        config = ClipmapConfig(ring_count=6, ring_resolution=64)
-        mesh = clipmap_generate_py(config, (0.0, 0.0), 10000.0)
-
-        morph_data = mesh.morph_data()
-        positions = mesh.positions()
-
-        # Far vertices should be from outer rings
-        distance = np.sqrt(positions[:, 0]**2 + positions[:, 1]**2)
-        far_mask = distance > 5000
-        far_rings = morph_data[far_mask, 1]
-
-        if len(far_rings) > 0:
-            far_rings_valid = far_rings[far_rings >= 0]
-            if len(far_rings_valid) > 0:
-                mean_ring = np.mean(far_rings_valid)
-                # Far vertices should be from higher ring indices
-                assert mean_ring > 1, f"Expected higher ring index for far vertices, got {mean_ring}"
+        assert near.size and far.size
+        assert np.mean(near) < 2
+        assert np.mean(far) > 1
 
 
 class TestFrustumCulling:
@@ -139,6 +116,7 @@ class TestTriangleBudget:
         config = ClipmapConfig(ring_count=4, ring_resolution=64)
         mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
 
+        assert 1_000 < mesh.triangle_count < 1_000_000
         reduction = mesh.triangle_reduction_percent
 
         assert reduction >= 40.0, (
@@ -163,23 +141,6 @@ class TestTriangleBudget:
                 f"Reduction decreased significantly: {reductions}"
             )
 
-    def test_triangle_count_reasonable(self):
-        """Total triangle count should be reasonable for real-time rendering."""
-        from forge3d import ClipmapConfig, clipmap_generate_py
-
-        config = ClipmapConfig(ring_count=4, ring_resolution=64)
-        mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
-
-        # Should be manageable for real-time (< 1M triangles)
-        assert mesh.triangle_count < 1_000_000, (
-            f"Triangle count {mesh.triangle_count} too high for real-time"
-        )
-
-        # But should have enough for reasonable detail (> 1K)
-        assert mesh.triangle_count > 1_000, (
-            f"Triangle count {mesh.triangle_count} too low for detail"
-        )
-
 
 class TestLodResolution:
     """LOD resolution and quality tests."""
@@ -197,36 +158,19 @@ class TestLodResolution:
         assert mesh_high.vertex_count > mesh_low.vertex_count
 
     def test_center_resolution_independent(self):
-        """Center resolution can be set independently from ring resolution."""
         from forge3d import ClipmapConfig, clipmap_generate_py
 
-        config = ClipmapConfig(
-            ring_count=4,
-            ring_resolution=32,
-            center_resolution=64
-        )
-        mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
+        low = ClipmapConfig(ring_count=4, ring_resolution=32, center_resolution=32)
+        high = ClipmapConfig(ring_count=4, ring_resolution=32, center_resolution=64)
+        low_mesh = clipmap_generate_py(low, (0.0, 0.0), 1000.0)
+        high_mesh = clipmap_generate_py(high, (0.0, 0.0), 1000.0)
 
-        assert mesh.vertex_count > 0
-        assert mesh.triangle_count > 0
+        assert high_mesh.vertex_count > low_mesh.vertex_count
+        assert high_mesh.triangle_count > low_mesh.triangle_count
 
 
 class TestLodTransitions:
     """Test smooth LOD transitions."""
-
-    def test_adjacent_rings_connect(self):
-        """Adjacent LOD rings should connect without gaps."""
-        from forge3d import ClipmapConfig, clipmap_generate_py
-
-        config = ClipmapConfig(ring_count=4, ring_resolution=32)
-        mesh = clipmap_generate_py(config, (0.0, 0.0), 1000.0)
-
-        indices = mesh.indices()
-
-        # All indices should reference valid vertices
-        assert indices.max() < mesh.vertex_count, (
-            f"Index {indices.max()} >= vertex count {mesh.vertex_count}"
-        )
 
     def test_triangle_winding_consistent(self):
         """All triangles should have consistent winding."""
@@ -257,9 +201,6 @@ class TestLodTransitions:
 
         # Most triangles should have consistent winding (either CCW or CW)
         total = ccw_count + cw_count
-        if total > 0:
-            dominant_ratio = max(ccw_count, cw_count) / total
-            assert dominant_ratio > 0.9, (
-                f"Inconsistent winding: {ccw_count} CCW, {cw_count} CW "
-                f"({dominant_ratio*100:.1f}% dominant)"
-            )
+        assert total > 0, "The first triangles have no area"
+        dominant_ratio = max(ccw_count, cw_count) / total
+        assert dominant_ratio > 0.9, f"Inconsistent winding: {ccw_count} CCW, {cw_count} CW"

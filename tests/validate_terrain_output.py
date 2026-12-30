@@ -161,40 +161,6 @@ def validate_brightness_range(image_path: Path, min_mean: float = 50.0, max_mean
     return True
 
 
-def validate_buffer_size(image_path: Path) -> bool:
-    """
-    Validate that the saved image has correct dimensions (no padding artifacts in file).
-
-    Args:
-        image_path: Path to the image file
-
-    Returns:
-        True if validation passes, False otherwise
-    """
-    print(f"\nValidating buffer size for: {image_path}")
-
-    img = Image.open(image_path)
-    w, h = img.size
-
-    # For PNG, check file size is reasonable
-    file_size = image_path.stat().st_size
-    expected_min = w * h * 3  # At least 3 bytes per pixel uncompressed
-    expected_max = w * h * 4 * 2  # At most 4 bytes per pixel * 2 for compression overhead
-
-    print(f"  Dimensions: {w}×{h}")
-    print(f"  File size: {file_size:,} bytes")
-    print(f"  Expected range: {expected_min:,} to {expected_max:,} bytes")
-
-    # Just verify the image can be loaded and has expected shape
-    arr = np.array(img)
-    if arr.shape[0] != h or arr.shape[1] != w:
-        print(f"  [FAIL] Array shape {arr.shape} doesn't match dimensions {h}x{w}")
-        return False
-
-    print(f"  [PASS] Buffer size is correct")
-    return True
-
-
 def main():
     """Run all validators on specified image."""
     if len(sys.argv) < 2:
@@ -218,7 +184,6 @@ def main():
     results['row_uniqueness'] = validate_row_uniqueness(image_path)
     results['no_gray_bands'] = validate_no_gray_bands(image_path)
     results['brightness_range'] = validate_brightness_range(image_path)
-    results['buffer_size'] = validate_buffer_size(image_path)
 
     # Summary
     print("\n" + "=" * 70)

@@ -34,8 +34,6 @@ def test_intensity_normalization(value, expected):
 def test_invalid_intensity_fails_wherever_it_is_read(value):
     recipe = flat_recipe(hdr_path=None, ibl_intensity=value)
     with pytest.raises(ValueError, match="intensity"):
-        map_scene._normalized_ibl_intensity(value)
-    with pytest.raises(ValueError, match="intensity"):
         map_scene._recipe_ibl_intensity(recipe)
     with pytest.raises(ValueError, match="intensity"):
         map_scene._mapscene_ibl_intensity({"intensity": value}, ("ibl",))
@@ -79,8 +77,8 @@ def test_cache_key_is_content_and_intensity(tmp_path, caplog):
     resources = _fake_resources(calls)
     hdr = ramp_hdr(tmp_path / "env.hdr")
     caplog.set_level(logging.DEBUG, logger="forge3d.map_scene")
-    first = resources.env_maps(str(hdr), intensity=1.0)
-    off = resources.env_maps(str(hdr), intensity=0.0)
+    first = resources.env_maps(str(hdr))
+    off = resources.env_maps(str(hdr), intensity=0)
     again = resources.env_maps(str(hdr), intensity=1.0)
     off_again = resources.env_maps(str(hdr), intensity=-0.0)
     assert calls == [(str(hdr), 1.0), (str(hdr), 0.0)]
@@ -90,15 +88,6 @@ def test_cache_key_is_content_and_intensity(tmp_path, caplog):
     assert sum("ibl build" in m for m in messages) == 2
     assert sum("ibl reuse" in m for m in messages) == 2
     assert any("intensity=0.0" in m for m in messages) and any("intensity=1.0" in m for m in messages)
-
-
-def test_default_intensity_is_one_and_explicit_zero_is_kept(tmp_path):
-    calls = []
-    resources = _fake_resources(calls)
-    hdr = ramp_hdr(tmp_path / "env.hdr")
-    assert resources.env_maps(str(hdr)).intensity == 1.0
-    assert resources.env_maps(str(hdr), intensity=0).intensity == 0.0
-    assert [c[1] for c in calls] == [1.0, 0.0]
 
 
 def test_same_path_size_and_mtime_with_new_bytes_rebuilds(tmp_path):

@@ -218,18 +218,6 @@ def test_every_enabled_subset_has_live_ordered_gpu_passes(effects, monkeypatch):
     assert np.isfinite(result.rgba).all() and np.any(result.rgba[...,:3])
 
 
-def test_mixed_frame_preserves_compiled_labels_and_full_resolution():
-    require_gpu()
-    result=render(scene())
-    assert result.rgba.shape==(192,256,4)
-    pipeline=result.metadata["native_pipeline"]
-    labels=[entry["label"] for entry in pipeline["execution_report"]["passes"]]
-    assert pipeline["vector_batches"]>0
-    assert labels.index("concordia.temporal")<labels.index("concordia.output_transform")<labels.index("concordia.vectors")
-    if pipeline["label_batches"]:
-        assert labels.index("concordia.output_transform")<labels.index("concordia.labels")
-
-
 @pytest.mark.parametrize("alpha,edl", [(0,False),(128,False),(128,True)])
 def test_transparent_points_preserve_opaque_depth(alpha, edl):
     base = scene(effects=("taa",), cartography=False, height_ao=False)
@@ -476,6 +464,10 @@ def test_public_render_exercises_mixed_native_frame(tmp_path, monkeypatch, compo
     if compositing_mode == "linear_light":
         assert labels.index("concordia.furniture") < labels.index("concordia.cartography.publish")
     assert pipeline["point_edl_layers"] == 1
+    assert pipeline["vector_batches"] > 0 and pipeline["label_batches"] > 0
+    output_transform = labels.index("concordia.output_transform")
+    assert labels.index("concordia.temporal") < output_transform < labels.index("concordia.vectors")
+    assert output_transform < labels.index("concordia.labels")
     from forge3d import _forge3d as native
     assert pipeline["execution_report"] == json.loads(native.render_execution_report())
     recorded = json.loads(pipeline["execution_report"]["inputs"]["concordia.pipeline"])

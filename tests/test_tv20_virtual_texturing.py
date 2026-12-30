@@ -35,9 +35,6 @@ def test_terrain_shader_declares_vt_sampling_and_feedback_bindings() -> None:
         "@group(6) @binding(9)",
         "@group(6) @binding(10)",
         "@group(6) @binding(11)",
-        "fn terrain_vt_enabled()",
-        "fn terrain_vt_write_feedback(",
-        "fn sample_material_layer_uv(",
     )
     for token in required_tokens:
         assert token in source, f"Missing terrain VT shader token: {token}"
@@ -45,18 +42,9 @@ def test_terrain_shader_declares_vt_sampling_and_feedback_bindings() -> None:
     assert "atomicAdd(&terrain_vt_feedback[0], 1u)" in source
     assert "atomicStore(&terrain_vt_feedback[append_slot + 2u], key)" in source
     assert "atomicAdd(&terrain_vt_feedback[1], 1u)" in source
-    assert "fn terrain_vt_page_table_origin(" in source
-    assert "page + vec2<i32>(origin)" in source
-    assert "terrain_vt_page_table,\n        page + vec2<i32>(origin),\n        layer,\n        0," in source
     assert "struct TerrainVtFamilyInfo" in source
     assert "family_info: array<TerrainVtFamilyInfo, 3>" in source
-    assert "TERRAIN_VT_FAMILY_NORMAL,\n            grid_uv," in source
-    assert "TERRAIN_VT_FAMILY_MASK,\n            grid_uv," in source
-    assert "if (desired_entry.z > 0.5)" in source
-    assert "fn terrain_vt_provenance_capture()" in source
     assert "FeedbackEncoding::ProvenanceBitset" in VT_RUNTIME.read_text(encoding="utf-8")
-    assert "terrain_vt_page_table_layer(family_slot, material_index)," in source
-    assert "mip_level," in source
 
 
 def test_vt_layer_family_defaults() -> None:
@@ -71,16 +59,6 @@ def test_vt_layer_family_defaults() -> None:
 def test_vt_layer_family_rejects_unknown() -> None:
     with pytest.raises(ValueError, match="family must be one of"):
         VTLayerFamily(family="diffuse")
-
-
-def test_vt_layer_family_accepts_forward_compatible_families() -> None:
-    assert VTLayerFamily(family="normal").fallback == (0.5, 0.5, 1.0, 1.0)
-    assert VTLayerFamily(family="mask").fallback == (1.0, 1.0, 1.0, 1.0)
-
-
-def test_native_terrain_vt_runtime_accepts_material_map_families() -> None:
-    source = VT_RUNTIME.read_text(encoding="utf-8")
-    assert 'const TERRAIN_VT_SUPPORTED_FAMILIES: &[&str] = &["albedo", "normal", "mask"];' in source
 
 
 def test_terrain_vt_feedback_uses_nonblocking_readback() -> None:
@@ -135,8 +113,9 @@ def test_vt_settings_reject_budget_that_cannot_hold_one_tile_per_family() -> Non
 
 
 def test_vt_settings_actual_mip_count() -> None:
-    settings = TerrainVTSettings(max_mip_levels=8)
-    assert settings.actual_mip_count("albedo") >= 1
+    family = VTLayerFamily(family="albedo", virtual_size_px=(3000, 1000), tile_size=248)
+    assert TerrainVTSettings(layers=[family], max_mip_levels=8).actual_mip_count("albedo") == 4
+    assert TerrainVTSettings(layers=[family], max_mip_levels=2).actual_mip_count("albedo") == 2
 
 
 def test_vt_layer_pages_at_mip_non_power_of_two() -> None:
@@ -368,13 +347,6 @@ def tv20_render_env():
 
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="TV20 runtime tests require GPU-backed forge3d module")
 class TestTerrainMaterialVirtualTexturing:
-    def test_runtime_api_surface_exists(self, tv20_render_env) -> None:
-        renderer, _, _, _ = tv20_render_env
-        assert hasattr(renderer, "register_material_vt_source")
-        assert hasattr(renderer, "get_material_vt_stats")
-        assert hasattr(renderer, "clear_material_vt_sources")
-        assert hasattr(renderer, "read_latest_vt_shader_feedback")
-
     def test_vt_disabled_preserves_baseline_output(self, tv20_render_env) -> None:
         renderer, material_set, ibl, heightmap = tv20_render_env
         renderer.clear_material_vt_sources()

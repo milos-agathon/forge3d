@@ -279,6 +279,8 @@ fn readback_ticket_does_not_reuse_submitted_slot() {
     );
 
     let second = tickets.stage(LodSelectionProvenance(2)).unwrap();
+    assert_eq!(first.provenance, LodSelectionProvenance(1));
+    assert_eq!(second.provenance, LodSelectionProvenance(2));
     assert!(tickets.mark_submitted(second));
     assert_ne!(first.slot, second.slot);
     assert!(tickets.stage(LodSelectionProvenance(3)).is_none());
@@ -288,6 +290,7 @@ fn readback_ticket_does_not_reuse_submitted_slot() {
     let third = tickets.stage(LodSelectionProvenance(3)).unwrap();
     assert_eq!(third.slot, first.slot);
     assert!(third.id > second.id);
+    assert_eq!(third.provenance, LodSelectionProvenance(3));
 }
 
 #[test]
@@ -351,15 +354,6 @@ fn exact_submission_leaves_an_abandoned_ticket_cancelable() {
     assert_eq!(replacement.slot, abandoned.slot);
     assert_ne!(replacement.id, abandoned.id);
     assert!(!tickets.mark_submitted(abandoned));
-}
-
-#[test]
-fn staged_ticket_retains_its_originating_provenance() {
-    let mut tickets = SelectionReadbackTickets::default();
-    let frame_a = tickets.stage(LodSelectionProvenance(100)).unwrap();
-    let _frame_b = tickets.stage(LodSelectionProvenance(200)).unwrap();
-
-    assert_eq!(frame_a.provenance, LodSelectionProvenance(100));
 }
 
 #[test]
@@ -476,7 +470,8 @@ fn oracle_selection_prefers_exact_submitted_tiles_without_recomputing() {
 #[test]
 fn test_tile_id_packing() {
     let (lod, x, y) = (3, 100, 200);
-    let packed = TileInfo::pack_id(lod, x, y);
+    let packed = 0x0306_40c8;
+    assert_eq!(TileInfo::pack_id(lod, x, y), packed);
     let (l, xx, yy) = TileInfo::unpack_id(packed);
     assert_eq!((l, xx, yy), (lod, x, y));
 }
@@ -494,32 +489,6 @@ fn test_frustum_planes_extraction() {
 }
 
 #[test]
-fn test_cpu_lod_selection() {
-    let tiles = vec![
-        TileInfo::new(0, 0, 0, Vec2::new(0.0, 0.0), Vec2::new(256.0, 256.0)),
-        TileInfo::new(0, 1, 0, Vec2::new(256.0, 0.0), Vec2::new(512.0, 256.0)),
-    ];
-
-    let view = Mat4::look_at_rh(
-        Vec3::new(128.0, 100.0, 128.0),
-        Vec3::new(128.0, 0.0, 128.0),
-        Vec3::Y,
-    );
-    let proj = Mat4::perspective_rh(45.0_f32.to_radians(), 1.0, 1.0, 10000.0);
-    let config = GpuLodConfig::default();
-    let result = cpu_lod_select(
-        &tiles,
-        proj * view,
-        Vec3::new(128.0, 100.0, 128.0),
-        &config,
-        (0.0, 1000.0),
-    );
-
-    assert!(!result.visible_tiles.is_empty());
-    assert!(result.total_triangles > 0);
-}
-
-#[test]
 fn test_lod_selection_distance_based() {
     let config = GpuLodConfig {
         pixel_error_budget: 2.0,
@@ -531,9 +500,10 @@ fn test_lod_selection_distance_based() {
     };
 
     let lod_close = select_lod_cpu(100.0, &config);
-    let lod_far = select_lod_cpu(10000.0, &config);
+    let lod_far = select_lod_cpu(1_000_000.0, &config);
 
-    assert!(lod_far >= lod_close, "Far tiles should use coarser LOD");
+    assert_eq!(lod_close, 0);
+    assert_eq!(lod_far, 2);
 }
 
 #[test]

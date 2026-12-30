@@ -242,17 +242,4 @@ mod tests {
         assert_eq!(allocator.free_blocks.len(), 1);
         assert_eq!(allocator.free_blocks[0], (64, 128));
     }
-
-    #[test]
-    fn test_index_calculation() {
-        let block = BigBufferBlock {
-            offset: 128,
-            size: 64,
-            index: 2,
-            allocator: Weak::new(),
-        };
-
-        assert_eq!(calculate_dynamic_offset(&block), 128);
-        assert_eq!(calculate_index_address(&block), 2);
-    }
 }

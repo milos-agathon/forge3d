@@ -64,7 +64,6 @@ def test_refresh_lifecycle_and_legacy_import_compatibility(native_runtime):
     assert native.native_import_error() is None
     assert native.get_native_symbol("feature") is marker
     assert sys.modules["python.forge3d._forge3d"] is module
-    assert NATIVE_AVAILABLE is False  # An explicit by-value import is a snapshot.
 
     replacement = ModuleType("forge3d._forge3d")
     assert refresh(replacement) is replacement
@@ -99,7 +98,6 @@ def test_legacy_consumer_names_are_importable_and_capabilities_stay_live(native_
     assert mesh._HAS_TBN is True
     from forge3d.mesh import _HAS_TBN as refreshed_tbn
     assert refreshed_tbn is True
-    assert _HAS_TBN is False
     refresh()
     assert mesh._HAS_TBN is False
 
@@ -420,11 +418,12 @@ check_absent(modules)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_an_extension_without_the_required_contracts_is_refused(native_runtime):
+@pytest.mark.parametrize("contracts", [(), ("mesh-gpu-camera/1",)])
+def test_an_extension_without_the_required_contracts_is_refused(native_runtime, contracts):
     native, state, refresh = native_runtime
     stale = ModuleType("forge3d._forge3d")
     stale.__version__ = native._package_version()
-    stale.__contracts__ = ("mesh-gpu-camera/1",)
+    stale.__contracts__ = contracts
     with pytest.raises(native.NativeExtensionMismatch, match="sky-hdri/1") as caught:
         refresh(stale)
     assert isinstance(caught.value, ImportError)
@@ -438,15 +437,6 @@ def test_an_extension_from_another_version_is_refused(native_runtime):
     foreign.__contracts__ = native.REQUIRED_NATIVE_CONTRACTS
     with pytest.raises(native.NativeExtensionMismatch, match="0.0.0-foreign"):
         refresh(foreign)
-
-
-def test_an_extension_predating_the_contract_handshake_is_refused(native_runtime):
-    native, state, refresh = native_runtime
-    legacy = ModuleType("forge3d._forge3d")
-    legacy.__version__ = native._package_version()
-    legacy.__contracts__ = ()
-    with pytest.raises(native.NativeExtensionMismatch, match="missing"):
-        refresh(legacy)
 
 
 def test_the_installed_extension_exports_every_required_contract():

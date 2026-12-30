@@ -81,13 +81,10 @@ class TestPlacementDeterminism:
         assert first.dtype == np.float32
         assert first.shape == (24, 16)
         assert np.array_equal(first, second)
-
-    def test_seeded_random_changes_with_seed(self) -> None:
-        source = _scatter_source()
-        filters = TerrainScatterFilters(max_slope_deg=50.0)
-        first = seeded_random_transforms(source, count=16, seed=17, filters=filters)
-        second = seeded_random_transforms(source, count=16, seed=23, filters=filters)
-        assert not np.array_equal(first, second)
+        other_seed = seeded_random_transforms(
+            source, count=24, seed=23, filters=filters, scale_range=(0.8, 1.2)
+        )
+        assert not np.array_equal(first, other_seed)
 
     def test_grid_jitter_is_reproducible(self) -> None:
         source = _scatter_source()
@@ -378,24 +375,6 @@ class TestBatchSerialization:
         assert viewer.calls[0][0] == "set"
         assert viewer.calls[1] == ("clear", None)
 
-    def test_batch_default_wind_is_disabled(self):
-        batch = TerrainScatterBatch(
-            levels=[TerrainScatterLevel(mesh=_simple_mesh())],
-            transforms=np.eye(4, dtype=np.float32).reshape(1, 16),
-        )
-        assert batch.wind.enabled is False
-        assert batch.wind.amplitude == 0.0
-
-    def test_batch_with_explicit_wind(self):
-        wind = ts.ScatterWindSettings(enabled=True, amplitude=1.5, rigidity=0.3)
-        batch = TerrainScatterBatch(
-            levels=[TerrainScatterLevel(mesh=_simple_mesh())],
-            transforms=np.eye(4, dtype=np.float32).reshape(1, 16),
-            wind=wind,
-        )
-        assert batch.wind.enabled is True
-        assert batch.wind.amplitude == 1.5
-
     def test_native_dict_includes_wind(self):
         wind = ts.ScatterWindSettings(enabled=True, amplitude=2.0, direction_deg=45.0)
         batch = TerrainScatterBatch(
@@ -427,7 +406,10 @@ class TestBatchSerialization:
         )
         d = batch.to_native_dict()
         assert "wind" in d
+        assert batch.wind.enabled is False
+        assert batch.wind.amplitude == 0.0
         assert d["wind"]["enabled"] is False
+        assert d["wind"]["amplitude"] == 0.0
 
 
 _TERRAIN_RUNTIME_AVAILABLE = terrain_rendering_available()
@@ -495,9 +477,8 @@ class TestNativeScatterIntegration:
         )
         params = f3d.TerrainRenderParams(config)
 
-        renderer.render_terrain_pbr_pom(material_set, ibl, params, heightmap).to_numpy()
         apply_to_renderer(renderer, [batch])
-        renderer.render_terrain_pbr_pom(material_set, ibl, params, heightmap).to_numpy()
+        renderer.render_terrain_pbr_pom(material_set, ibl, params, heightmap)
 
         stats = renderer.get_scatter_stats()
         memory = renderer.get_scatter_memory_report()
@@ -599,11 +580,6 @@ class TestScatterWindSettings:
         assert s.fade_start == 0.0
         assert s.fade_end == 0.0
 
-    def test_enabled_with_amplitude(self):
-        s = ts.ScatterWindSettings(enabled=True, amplitude=2.0)
-        assert s.enabled is True
-        assert s.amplitude == 2.0
-
     def test_speed_rejects_negative(self):
         with pytest.raises(ValueError, match="speed"):
             ts.ScatterWindSettings(speed=-1.0)
@@ -646,7 +622,8 @@ class TestScatterWindSettings:
         with pytest.raises(ValueError, match="fade_end"):
             ts.ScatterWindSettings(fade_end=-1.0)
 
-    def test_numpy_types_normalized_to_python(self):
+    def test_numpy_wind_serializes_as_json(self):
+        import json
         s = ts.ScatterWindSettings(
             enabled=np.bool_(True),
             speed=np.float32(2.5),
@@ -657,14 +634,6 @@ class TestScatterWindSettings:
         assert type(s.speed) is float
         assert type(s.amplitude) is float
         assert type(s.direction_deg) is float
-
-    def test_numpy_wind_serializes_as_json(self):
-        import json
-        s = ts.ScatterWindSettings(
-            enabled=np.bool_(True),
-            speed=np.float32(2.5),
-            amplitude=np.float64(1.0),
-        )
         batch = TerrainScatterBatch(
             levels=[TerrainScatterLevel(mesh=_simple_mesh())],
             transforms=np.eye(4, dtype=np.float32).reshape(1, 16),
@@ -672,7 +641,7 @@ class TestScatterWindSettings:
         )
         payload = batch.to_viewer_payload()
         # Must not raise TypeError from numpy types
-        json.dumps(payload["wind"])
+        assert json.loads(json.dumps(payload["wind"]))["direction_deg"] == 45.0
 
     def test_non_finite_fields_rejected(self):
         with pytest.raises(ValueError, match="finite"):

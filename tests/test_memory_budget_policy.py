@@ -11,22 +11,17 @@ def test_default_budget_policy_is_enforce():
     assert memory.BUDGET_POLICY == "enforce"
 
 
-def test_set_budget_policy_validates_values():
+@pytest.mark.parametrize("method", ["set_budget_policy", "budget_policy"])
+def test_set_budget_policy_validates_values(method):
     mem = importlib.import_module("forge3d.mem")
 
-    assert mem.set_budget_policy("warn") == "warn"
-    assert mem.set_budget_policy("enforce") == "enforce"
+    set_policy = getattr(mem, method)
+
+    assert set_policy("warn") == "warn"
+    assert set_policy("enforce") == "enforce"
 
     with pytest.raises(ValueError, match="budget policy"):
-        mem.set_budget_policy("ignore")
-
-
-def test_budget_policy_alias_delegates_to_set_budget_policy():
-    mem = importlib.import_module("forge3d.mem")
-
-    # Spec-named opt-in alias mirrors set_budget_policy.
-    assert mem.budget_policy("warn") == "warn"
-    assert mem.budget_policy("enforce") == "enforce"
+        set_policy("ignore")
 
 
 def test_fallback_enforce_policy_raises_when_budget_exceeded(monkeypatch):

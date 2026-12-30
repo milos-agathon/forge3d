@@ -1,4 +1,4 @@
-from forge3d.viewer import LabelOperationResult, ViewerHandle
+from forge3d.viewer import ViewerHandle
 
 
 def _fake_viewer():
@@ -29,19 +29,3 @@ def test_reverse_line_label_applies_upside_down_avoidance():
     assert abs(glyph["rotation"]) < 1e-6
     assert glyph["upside_down_adjusted"] is True
     assert [cmd["cmd"] for cmd in commands] == ["add_line_label"]
-
-
-def test_terrain_elevated_line_label_returns_diagnostic_when_sampling_unavailable():
-    viewer, commands = _fake_viewer()
-
-    result = viewer.add_line_label(
-        "Trail",
-        [(0.0, 0.0, 0.0), (10.0, 0.0, 10.0)],
-        terrain_mode="sample",
-    )
-
-    assert isinstance(result, LabelOperationResult)
-    assert result.ok is False
-    assert commands == []
-    assert [diag.code for diag in result.diagnostics] == ["experimental_feature"]
-    assert result.diagnostics[0].details["feature"] == "terrain-elevated line labels"

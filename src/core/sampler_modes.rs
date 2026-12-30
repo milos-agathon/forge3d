@@ -386,21 +386,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sampler_config_creation() {
-        let config = SamplerConfig::new(
-            AddressMode::Clamp,
-            FilterMode::Linear,
-            FilterMode::Linear,
-            FilterMode::Nearest,
-        );
-
-        assert_eq!(config.address_mode_u, AddressMode::Clamp);
-        assert_eq!(config.mag_filter, FilterMode::Linear);
-        assert_eq!(config.min_filter, FilterMode::Linear);
-        assert_eq!(config.mipmap_filter, FilterMode::Nearest);
-    }
-
-    #[test]
     fn test_sampler_matrix_generation() {
         let matrix = SamplerModeMatrix::generate_reduced();
 
@@ -415,9 +400,21 @@ mod tests {
     #[test]
     fn test_sampler_matrix_full() {
         let matrix = SamplerModeMatrix::generate_full();
-
-        // Should have 3 × 2 × 2 × 2 = 24 combinations
         assert_eq!(matrix.len(), 24);
+
+        let mut combinations = std::collections::HashSet::new();
+        for index in 0..matrix.len() {
+            let config = matrix.get_config_by_index(index).unwrap();
+            assert!(combinations.insert((
+                config.address_mode_u,
+                config.mag_filter,
+                config.min_filter,
+                config.mipmap_filter,
+            )));
+            assert_eq!(config.address_mode_v, config.address_mode_u);
+            assert_eq!(config.address_mode_w, config.address_mode_u);
+            assert_eq!(matrix.get_config(&config.name()), Some(config));
+        }
     }
 
     #[test]

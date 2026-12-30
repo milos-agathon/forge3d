@@ -58,9 +58,6 @@ def test_coverage_matches_scalar_reference(dst, src, coverage):
 def test_half_coverage_and_legacy_baseline():
     rgba = np.array([[[0, 0, 0, 255]]], dtype=np.uint8)
     white = (255, 255, 255, 255)
-    working = _working(rgba)
-    _blend_region(working, [[0.5]], white)
-    assert tuple(to_srgb8(working).data[0, 0]) == (188, 188, 188, 255)
     _blend_region(rgba, [[0.5]], white)
     assert tuple(rgba[0, 0]) == (127, 127, 127, 255)
 

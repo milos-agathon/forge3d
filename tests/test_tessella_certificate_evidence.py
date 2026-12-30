@@ -51,7 +51,8 @@ def test_certificate_degradations_are_recorded_as_evidence():
 
     probe = f3d.device_probe()
     certificate = render_certificate(sign=False)
-    degradations = certificate.get("degradations", [])
+    degradations = certificate["degradations"]
+    assert isinstance(degradations, list)
     names = sorted({str(entry["name"]) for entry in degradations})
 
     # Not an assertion that the list is empty: on a partially capable adapter
