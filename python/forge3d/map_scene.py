@@ -3141,13 +3141,17 @@ def _composite_python_precise_vector_layers(
     clip_to_geometry: bool = False,
     fallback_rgb: tuple[int, int, int] | None = None,
     linear_light: bool = False,
+    drape_canvas: Any = None,
 ) -> tuple[Any, bool]:
     """Composite precise styles; native coverage authoring clips each primitive's support."""
 
     import numpy as np
 
     tagged_base = isinstance(base, RgbaLayer)
-    if linear_light:
+    if drape_canvas is not None:
+        out = drape_canvas
+        clip_to_geometry = True
+    elif linear_light:
         if tagged_base:
             working = to_linear_premultiplied(base)
             out = RgbaLayer(working.data.copy(), "linear", "premultiplied")
