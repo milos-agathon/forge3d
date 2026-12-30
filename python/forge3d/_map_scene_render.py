@@ -121,11 +121,15 @@ def _blend_region(image: Any, mask: Any, color: tuple[int, int, int, float]) -> 
         coverage = np.clip(np.asarray(mask, dtype=np.float64), 0.0, 1.0)
         if not np.any(coverage):
             return
-        paint = RgbaLayer(np.asarray(color, dtype=np.float64) / 255.0, "srgb", "straight")
-        source = to_linear_premultiplied(paint, coverage=coverage)
-        image.data[...] = over(source, image).data
+        _blend_linear_coverage(image, coverage, color)
         return
     _blend_region_legacy(image, mask, color)
+
+
+def _blend_linear_coverage(image, coverage, color):
+    paint = RgbaLayer(np.asarray(color, dtype=np.float64) / 255.0, "srgb", "straight")
+    source = to_linear_premultiplied(paint, coverage=coverage)
+    image.data[...] = over(source, image).data
 
 
 def _blend_region_legacy(
@@ -137,6 +141,10 @@ def _blend_region_legacy(
         coverage = np.clip(coverage, 0.0, 1.0)
         if not np.any(coverage > 0.0):
             return
+    _blend_byte_coverage(image, coverage, color, text_mask=text_mask)
+
+
+def _blend_byte_coverage(image, coverage, color, *, text_mask=False):
     # Text masks retain their coverage and round the output bytes.
     minimum_alpha, rounding = (0.0, 0.5) if text_mask else (1.0e-6, 0.0)
     source_alpha = coverage[..., None] * (float(color[3]) / 255.0)
@@ -541,6 +549,9 @@ def _polygon_coverage(rings, left, top, right, bottom):
     return samples.sum(axis=(1, 3), dtype=np.float32) / 16
 
 
+_POLYGON_BAND_PIXELS = 256 * 1024
+
+
 def _draw_polygon_fill(
     image: Any, points: Sequence[Any], color: tuple[int, int, int, float],
     *, clip_to_geometry: bool = False,
@@ -552,7 +563,29 @@ def _draw_polygon_fill(
     image, left, top, right, bottom = _geometry_region(image,
         (min(p[0] for p in vertices) - 0.5, min(p[1] for p in vertices) - 0.5,
          max(p[0] for p in vertices) + 0.5, max(p[1] for p in vertices) + 0.5), clip_to_geometry)
-    _blend_region(image, _polygon_coverage(rings, left, top, right, bottom), color)
+    height, width = bottom - top, right - left
+    if height * width <= _POLYGON_BAND_PIXELS or type(image) not in (np.ndarray, RgbaLayer):
+        _blend_region(image, _polygon_coverage(rings, left, top, right, bottom), color)
+        return
+
+    # Keep one f32 coverage per pixel. The 16 subpixel samples and the
+    # floating-point blend intermediates only need one band of rows at a time.
+    rows = max(1, _POLYGON_BAND_PIXELS // width)
+    coverage = np.empty((height, width), dtype=np.float32)
+    for y in range(0, height, rows):
+        coverage[y:y + rows] = _polygon_coverage(
+            rings, left, top + y, right, min(top + y + rows, bottom))
+
+    # Empty masks do nothing. If any sample is covered, the byte compositor
+    # also rounds the untouched rows. Test once for the whole region.
+    if not coverage.any():
+        return
+    for y in range(0, height, rows):
+        band = slice(y, y + rows)
+        if isinstance(image, RgbaLayer):
+            _blend_linear_coverage(image.region(band, slice(None)), coverage[band].astype(np.float64), color)
+        else:
+            _blend_byte_coverage(image[band], coverage[band], color)
 
 
 def _geometry_points(geometry: Mapping[str, Any]) -> list[Sequence[Any]]:

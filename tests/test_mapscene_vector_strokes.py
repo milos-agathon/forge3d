@@ -108,6 +108,33 @@ def test_polygon_coverage_matches_independent_subpixel_queries() -> None:
             np.testing.assert_array_equal(actual, expected)
 
 
+def test_polygon_bands_preserve_holes_tied_edges_and_empty_row_rounding(monkeypatch):
+    from forge3d import _map_scene_render as draw
+    from forge3d._rgba_composite import RgbaLayer
+
+    # Force boundaries through exact sample centers and completely empty rows.
+    rng = np.random.default_rng(42)
+    outer = [(1.125, 9.875), (34.375, 10.125), (35.625, 27.125), (1.125, 26.875)]
+    hole = [(4.125, 11.125), (28.625, 11.125), (13.5, 23.625)]
+    cases = [[outer], [outer, hole], [outer, outer], [outer[::-1], hole[::-1]]]
+    for linear in (False, True):
+        initial = rng.integers(0, 256, size=(41, 39, 4), dtype=np.uint8)
+        initial[:4, :, 3] = 0
+        if linear:
+            initial = initial.astype(np.float64) / 255.0
+            initial[..., :3] *= initial[..., 3:]
+        for rings in cases:
+            for clip in (False, True):
+                results = []
+                for limit in (100_000, 3 * 39, 1):
+                    monkeypatch.setattr(draw, "_POLYGON_BAND_PIXELS", limit)
+                    image = initial.copy()
+                    canvas = RgbaLayer(image, "linear", "premultiplied") if linear else image
+                    _draw_polygon_fill(canvas, rings, (18, 193, 231, 173), clip_to_geometry=clip)
+                    results.append(image.tobytes())
+                assert results[0] == results[1] == results[2]
+
+
 def test_polygon_batches_separate_fill_depth_from_stroke_depth(monkeypatch) -> None:
     from types import SimpleNamespace
     from forge3d import _map_scene_projection as projection
