@@ -113,6 +113,7 @@ def test_installed_build_reproduces_its_own_assembly_hashes(tmp_path):
     shutil.copytree(ROOT / rdc.CERTIFICATES, certs)
     _, coverage = rdc.shader_problems(certs, hashes)
     assert coverage["covered"]["terrain.shadow_depth.shader"] >= 1
+    assert coverage["covered"]["concordia.taa.shader"] >= 2
 
 
 # The geometry shader the CONCORDIA certificate records, and one include it
