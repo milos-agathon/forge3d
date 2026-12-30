@@ -531,12 +531,12 @@ work remains inside `SequenceResult.elapsed_seconds`. Capacity pressure,
 existing keys and non-appendable indexes retain the ordinary per-pass path,
 including LRU and protected reads.
 
-Digest-only reference runs without callbacks or custom executors publish
-completed passes in order, in batches of up to 128. This applies to new stores
-and to incremental writes with an appendable index and the default
-`reference_work_factor=0`. If a calculation raises, the writer also attempts
-to publish the completed tail. An abrupt process exit can leave the last
-batch unpublished. The next run rebuilds any derived entries it needs.
-Incremental reference runs with extra work keep synchronous per-pass writes.
+New reference stores publish completed passes in batches of up to 128.
+When extending an appendable store with the default `reference_work_factor=0`,
+the built-in reference executor reuses the locked files for up to 128 passes.
+It flushes each payload and its index entry before computing the next digest.
+This keeps completed work visible after a process exit. It does not guarantee
+durability after power loss. Cache pressure, existing keys and incremental
+reference runs with extra work retain the ordinary per-pass writer.
 External callbacks and custom executors also keep synchronous writes so they
 can observe earlier results in the same sequence.

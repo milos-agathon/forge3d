@@ -1,4 +1,5 @@
 """Public cache publication, interruption and callback observability."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -92,6 +93,14 @@ def test_interrupted_reference_extension_keeps_the_completed_tail(tmp_path, monk
 
     def interrupt(*args, **kwargs):
         nonlocal completed
+        if completed in (1, 63, 127, 128, 129, 137):
+            # Inspect the live bytes before cleanup or exception unwinding.
+            records = json.loads((root / cache._Store.INDEX).read_bytes())["entries"]
+            assert len(records) == len(first.pass_keys) + completed
+            last = records[next(reversed(records))]
+            payload = (root / cache._Store.DATA).read_bytes()[last["offset"]:]
+            assert len(payload) == last["length"]
+            assert hashlib.sha256(payload).hexdigest() == last["metadata"]["self_hash"]
         if completed == 137:
             raise RuntimeError("interrupted extension")
         blob = original(*args, **kwargs)
@@ -104,6 +113,26 @@ def test_interrupted_reference_extension_keeps_the_completed_tail(tmp_path, monk
             _reference(root, 40)
     assert cache.verify(root)["valid"] == len(first.pass_keys) + completed
     assert _reference(root, 40).frame_blobs == _reference(None, 40).frame_blobs
+
+
+def test_reference_window_detects_a_changed_index_before_releasing_lock(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    _reference(root, 2)
+    original = cache._ReferenceFiles.finish
+
+    def interfere(files):
+        # Simulate an uncoordinated writer between close and the final check.
+        with (root / cache._Store.INDEX).open("ab") as stream:
+            stream.write(b" ")
+        original(files)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache._ReferenceFiles, "finish", interfere)
+        with pytest.raises(RuntimeError, match="packed store changed"):
+            _reference(root, 4)
+    assert not (root / cache._LAST_MANIFEST).exists()
+    assert _reference(root, 4).frame_blobs == _reference(None, 4).frame_blobs
+    assert not _reference(root, 4).observed_recompute
 
 
 def test_interrupted_calculation_keeps_every_completed_pass(tmp_path, monkeypatch):
