@@ -8,7 +8,7 @@ import math
 import numpy as np
 
 from ._checks import reject_if as _reject_if
-from .dem_audit import _cell_runs, _surface
+from .dem_audit import _cell_runs, _median, _surface
 from .preparation import PreparationError
 
 
@@ -178,6 +178,49 @@ def apply_repair(dem, operation, *, region, **parameters):
         raise _invalid(str(exc)) from exc
 
 
+# Four float64 pair estimates per target use at most 512 KiB per block.
+_SPARSE_BLOCK = 16_384
+
+
+def _sparse_surface(original, valid, rows, cols):
+    """Evaluate the same opposing pairs as _surface at scattered cells."""
+
+    def sample(y, x):
+        return np.where(valid[y, x], original[y, x], np.nan).astype(np.float64, copy=False)
+
+    h, w = original.shape
+    pairs = np.full((4, rows.size), np.nan)
+    for i, (dy, dx) in enumerate(((1, 1), (1, 0), (1, -1), (0, 1))):
+        # A pair that crosses the actual grid boundary has no support.
+        keep = (rows >= dy) & (rows < h - dy) & (cols >= abs(dx)) & (cols < w - abs(dx))
+        y, x = rows[keep], cols[keep]
+        pairs[i, keep] = (sample(y - dy, x - dx) + sample(y + dy, x + dx)) / 2
+    estimates = _median(pairs, axis=0)
+    if min(h, w) >= 2:
+        corners = ((rows == 0) | (rows == h - 1)) & ((cols == 0) | (cols == w - 1))
+        for i in np.flatnonzero(corners):
+            r, c = rows[i], cols[i]
+            y, x = (1 if r == 0 else h - 2), (1 if c == 0 else w - 2)
+            estimates[i] = sample(y, c) + sample(r, x) - sample(y, x)
+    return estimates
+
+
+def _sparse_values(original, valid, target, step):
+    """Return estimates in mask order and clear unsupported targets."""
+    rows, cols = np.nonzero(target)
+    values = np.empty(rows.size, dtype=np.float64)
+    # Each block reads the unmodified source, even at adjacent selections.
+    for start in range(0, rows.size, _SPARSE_BLOCK):
+        part = slice(start, start + _SPARSE_BLOCK)
+        values[part] = _sparse_surface(original, valid, rows[part], cols[part])
+    if step is not None:
+        local = original[rows, cols].astype(np.float64)
+        values = local + np.clip(values - local, -step / 2, step / 2)
+    supported = np.isfinite(values)
+    target[rows[~supported], cols[~supported]] = False
+    return values[supported]
+
+
 def _interpolate_selected(z, target, step=None):
     """Interpolate selected cells in the private float64 working copy."""
     rows = np.flatnonzero(target.any(axis=1))
@@ -200,6 +243,28 @@ def _interpolate_selected(z, target, step=None):
     return z
 
 
+def _replacement_values(original, valid, target, operation, parameters):
+    """Keep only supported targets and return their heights in mask order."""
+    if operation == "dequantize" and original.dtype.kind != "f":
+        raise ValueError("dequantize requires a floating DEM and a positive height step")
+    step = parameters.get("step")
+    interpolate = operation in ("remove_spikes", "dequantize")
+    # A few targets can span the whole raster. Use coordinate arrays only
+    # when they are small relative to a full float64 working grid.
+    if interpolate and np.count_nonzero(target) * 16 < target.size:
+        return _sparse_values(original, valid, target, step)
+
+    z = np.where(valid, original, np.nan).astype(np.float64)
+    if interpolate:
+        grid = _interpolate_selected(z, target, step)
+    elif operation == "notch_filter":
+        grid = _notch(z, target, **parameters)
+    else:
+        raise ValueError(f"unknown operation or parameters for {operation!r}")
+    target &= np.isfinite(grid)
+    return grid[target]
+
+
 def _apply(dem, operation, region, parameters):
     a = np.ma.asarray(dem)
     if a.ndim != 2 or a.dtype.kind not in "iuf":
@@ -210,7 +275,6 @@ def _apply(dem, operation, region, parameters):
     target = _selection(original.shape, region)
     out = original.copy()
     after = valid.copy()
-    z = np.where(valid, original, np.nan).astype(np.float64)
     if operation == "fill_missing":
         target &= ~valid
         if target.any():
@@ -226,22 +290,9 @@ def _apply(dem, operation, region, parameters):
             after[target] = True
     else:
         target &= valid
-        if operation == "remove_spikes":
-            candidate = _interpolate_selected(z, target)
-        elif operation == "notch_filter":
-            candidate = _notch(z, target, **parameters)
-        elif operation == "dequantize":
-            step = parameters["step"]
-            if original.dtype.kind != "f":
-                raise ValueError(
-                    "dequantize requires a floating DEM and a positive height step"
-                )
-            candidate = _interpolate_selected(z, target, step)
-        else:
-            raise ValueError(f"unknown operation or parameters for {operation!r}")
-        target &= np.isfinite(candidate)
+        candidate = _replacement_values(original, valid, target, operation, parameters)
         if original.dtype.kind in "iu":
-            if np.any(np.abs(candidate[target]) > _EXACT_INTEGER):
+            if np.any(np.abs(candidate) > _EXACT_INTEGER):
                 raise _invalid(
                     "Replacement exceeds the consecutive integer range of float64."
                 )
@@ -250,7 +301,7 @@ def _apply(dem, operation, region, parameters):
                 np.iinfo(original.dtype).min,
                 np.iinfo(original.dtype).max,
             )
-        out[target] = candidate[target]
+        out[target] = candidate
         if not np.all(np.isfinite(out[target])):
             raise ValueError("repair exceeds representable elevation range")
     changed = target & ((after != valid) | (out != original))
