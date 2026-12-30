@@ -4,6 +4,28 @@ from forge3d.bench import run_benchmark, run_vt_frame_time_comparison
 from forge3d.diagnostics import memory_budget_validation_report, memory_tracking_completeness_report
 
 
+def test_cpu_patterns_preserve_integer_edges_and_gradient_truncation():
+    import numpy as np
+    import forge3d as f3d
+    from forge3d import path_tracing
+
+    for width, height in ((0, 3), (3, 0), (1, 1), (7, 9), (24, 16), (19, 27), (255, 17), (510, 5)):
+        triangle = np.empty((height, width, 4), dtype=np.uint8)
+        gradient = np.empty_like(triangle)
+        cx, cy = width // 2, height // 2
+        size = min(width, height) // 4
+        for y in range(height):
+            for x in range(width):
+                inside = abs(x - cx) + abs(y - cy) < size and y > cy - size // 2
+                triangle[y, x] = (128, 64, 32, 255) if inside else (16, 16, 24, 255)
+                gradient[y, x] = (int(x / width * 255), int(y / height * 255), 128, 255)
+
+        actual = f3d.Renderer(width, height).render_triangle_rgba()
+        np.testing.assert_array_equal(actual, triangle)
+        np.testing.assert_array_equal(path_tracing.render_rgba(width, height), gradient)
+        np.testing.assert_array_equal(path_tracing.render_rgba(width=width, height=height), gradient)
+
+
 def test_benchmark_result_includes_memory_and_timing_sections():
     result = run_benchmark("numpy_to_png", 4, 4, iterations=1, warmup=0)
 
