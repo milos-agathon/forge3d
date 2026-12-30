@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+from functools import lru_cache as _lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -117,6 +118,9 @@ def _point_to_pixel(point: Sequence[Any], width: int, height: int) -> tuple[int,
 
 
 def _blend_region(image: Any, mask: Any, color: tuple[int, int, int, float]) -> None:
+    if isinstance(image, _LegacyStrokeRegion):
+        image.blend(mask, color)
+        return
     if isinstance(image, RgbaLayer):
         coverage = np.clip(np.asarray(mask, dtype=np.float64), 0.0, 1.0)
         if not np.any(coverage):
@@ -150,7 +154,81 @@ def _blend_region_legacy(
     image[..., 3] = np.clip(output_alpha[..., 0] * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
 
 
+@_lru_cache(maxsize=1)
+def _zero_coverage_steps() -> np.ndarray | None:
+    """Tabulate legacy quantization under repeated zero coverage, up to convergence."""
+    # Each RGB channel depends only on itself and alpha. A covered extra row
+    # keeps the original compositor from eliding the entirely empty mask.
+    pixels = np.zeros((257, 256, 4), dtype=np.uint8)
+    pixels[:256, :, :3] = np.arange(256, dtype=np.uint8)[None, :, None]
+    pixels[:256, :, 3] = np.arange(256, dtype=np.uint8)[:, None]
+    mask = np.zeros((257, 256), dtype=np.float32)
+    mask[-1, 0] = 1
+    alpha = pixels[:256, :, 3].copy()
+    steps = [pixels[:256, :, 0].copy()]
+    _blend_region_legacy(pixels, mask, (0, 0, 0, 255))
+    if not np.array_equal(alpha, pixels[:256, :, 3]):
+        return None
+    once = pixels[:256, :, 0]
+    # Compose the single-step map, stopping at a fixed point (16 passes on
+    # x86). Fall back to the original path if the table would exceed 2 MiB.
+    for _ in range(32):
+        following = once[alpha, steps[-1]]
+        if np.array_equal(steps[-1], following):
+            table = np.stack(steps)
+            table.flags.writeable = False
+            return table
+        steps.append(following)
+    return None
+
+
+class _LegacyStrokes:
+    """Account for full-frame rounding while rasterizing only the stroke bounds."""
+
+    def __init__(self, image: np.ndarray, steps: np.ndarray, max_masks: int) -> None:
+        self.image = image
+        self.shape = image.shape
+        self.steps = steps
+        # A nonempty mask increments the counter once. Most paths need
+        # only one or two bytes per pixel, including the final increment.
+        self.last = np.zeros(self.shape[:2], dtype=np.min_scalar_type(max_masks))
+        self.count = 0
+        self.drawing_joins = False
+
+    def advance(self, region: slice | tuple[slice, slice]) -> None:
+        # A nonempty mask affects the *entire* byte image. Catch this region
+        # up with all preceding masks before blending the current one.
+        pixels = self.image[region]
+        pending = np.minimum(self.count - self.last[region], len(self.steps) - 1)
+        for channel in range(3):
+            pixels[..., channel] = self.steps[pending, pixels[..., 3], pixels[..., channel]]
+
+    def finish(self) -> None:
+        if self.count:
+            for y in range(0, self.shape[0], 128):
+                self.advance(slice(y, y + 128))
+
+
+class _LegacyStrokeRegion:
+    def __init__(self, strokes: _LegacyStrokes, region: tuple[slice, slice]) -> None:
+        self.strokes = strokes
+        self.region = region
+        self.shape = strokes.image[region].shape
+
+    def blend(self, mask: np.ndarray, color: tuple[int, int, int, float]) -> None:
+        # Empty masks never touched even a single pixel in the original loop.
+        if not np.any(np.asarray(mask, dtype=np.float32) > 0):
+            return
+        strokes = self.strokes
+        strokes.advance(self.region)
+        _blend_region_legacy(strokes.image[self.region], mask, color)
+        strokes.count += 1
+        strokes.last[self.region] = strokes.count
+
+
 def _image_region(image: Any, y: slice, x: slice) -> Any:
+    if isinstance(image, _LegacyStrokes):
+        return _LegacyStrokeRegion(image, (y, x))
     return image.region(y, x) if isinstance(image, RgbaLayer) else image[y, x]
 
 
@@ -194,6 +272,10 @@ def _geometry_region(image: Any, bounds: tuple[float, float, float, float], clip
     top = max(0, min(height, math.floor(y0)))
     right = max(left, min(width, math.ceil(x1) + 1))
     bottom = max(top, min(height, math.ceil(y1) + 1))
+    if isinstance(image, _LegacyStrokes) and image.drawing_joins:
+        # The legacy odd-even test perturbs nearly horizontal edges with an
+        # epsilon in the denominator. Preserve the entire scanline for joins.
+        left, right = 0, width
     return _image_region(image, slice(top, bottom), slice(left, right)), left, top, right, bottom
 
 
@@ -429,6 +511,35 @@ def _resolve_line_width_px(layer: Any, line_paint: Mapping[str, Any], recipe: An
     return max(1.0, _number(None, 2.0))
 
 
+def _can_defer_stroke_rounding(
+    image: Any, points: Sequence[tuple[int, int]], color: tuple[int, int, int, float],
+    width: float, segment_count: int,
+) -> bool:
+    """Keep short paths on the original compositor and bound the stroke counter."""
+    if type(image) is not np.ndarray or image.dtype != np.uint8 or image.ndim != 3:
+        return False
+    if image.shape[2] != 4 or not image.flags.c_contiguous or not image.flags.writeable:
+        return False
+    if image.size < 4 * 256 * 256 or segment_count < 8:
+        return False
+    if segment_count + 2 * len(points) >= 2**31:
+        return False
+    # Ordinary in-frame pixel coordinates leave ample precision for the
+    # float32 distance fields and subpixel offsets used to bound the masks.
+    height, columns = image.shape[:2]
+    return (
+        0 < width <= 4096 and max(height, columns) < 2**20
+        and type(color) is tuple and len(color) == 4
+        and all(type(c) is int and 0 <= c <= 255 for c in color)
+        and all(
+            type(p) in (tuple, list) and len(p) == 2
+            and type(p[0]) is int and type(p[1]) is int
+            and 0 <= p[0] < columns and 0 <= p[1] < height
+            for p in points
+        )
+    )
+
+
 def _draw_polyline(
     image: Any,
     points: Sequence[tuple[int, int]],
@@ -447,6 +558,18 @@ def _draw_polyline(
     cap_key = str(cap or "butt").lower()
     join_key = str(join or "miter").lower()
     radius = max(0.5, float(width_px) * 0.5)
+    if (
+        not clip_to_geometry and cap_key == "butt" and join_key == "miter"
+        and miter_limit == 4.0
+        and _can_defer_stroke_rounding(image, points, color, float(width_px), len(segments))
+    ):
+        steps = _zero_coverage_steps()
+        if steps is not None:
+            # One mask per butt-capped segment and at most one polygon on
+            # each side of an interior join. Dashes suppress joins entirely.
+            max_masks = len(segments) + (0 if dash_array else 2 * (len(points) - 2))
+            image = _LegacyStrokes(image, steps, max_masks)
+            clip_to_geometry = True
     for start, end in segments:
         _draw_line(
             image,
@@ -460,9 +583,10 @@ def _draw_polyline(
         if cap_key == "round":
             _draw_disc(image, start[0], start[1], color, radius, clip_to_geometry=clip_to_geometry)
             _draw_disc(image, end[0], end[1], color, radius, clip_to_geometry=clip_to_geometry)
-    if dash_array:
-        return
-    for previous, point, next_point in zip(points, points[1:], points[2:]):
+    if isinstance(image, _LegacyStrokes):
+        image.drawing_joins = True
+    joins = () if dash_array else zip(points, points[1:], points[2:])
+    for previous, point, next_point in joins:
         _draw_polyline_join(
             image,
             previous,
@@ -474,6 +598,8 @@ def _draw_polyline(
             miter_limit=miter_limit,
             clip_to_geometry=clip_to_geometry,
         )
+    if isinstance(image, _LegacyStrokes):
+        image.finish()
 
 
 def _is_point_like(value: Any) -> bool:
