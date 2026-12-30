@@ -461,10 +461,22 @@ def _wrapper_for(path:Path,relative:str,text:str,spans:list[dict[str,Any]],posit
 
 def _repeat_calls_arguments(body:str,function:str)->list[list[str]]|None:
     """Argument lists that `repeat_calls! { bind|run [function NAME]; ... }` passes to NAME."""
-    header=re.match(r"\s*(bind|run)\s*\[\s*function\s+"+re.escape(function)+r"\s*\]\s*;",body)
+    header = re.match(r"\s*(bind|run)\s*\[\s*function\s+(?:[A-Za-z_]\w*::)*" + re.escape(function) + r"\b", body)
     if not header: return None
+    cursor = header.end()
+    shared = {"before": [], "after": []}
+    options = re.match(r"\s*;", body[cursor:])
+    if options:
+        cursor += options.end()
+        for side in shared:
+            section = re.match(r"\s*" + side + r"\s*\(", body[cursor:])
+            if section:
+                arguments, cursor = _balanced(body, cursor + section.end() - 1)
+                shared[side] = _split_args(arguments)
+    tail = re.match(r"\s*\]\s*;", body[cursor:])
+    if not tail: return None
     calls=[]
-    for item in _split_top(body[header.end():],","):
+    for item in _split_top(body[cursor + tail.end():],","):
         if not item: continue
         if header.group(1)=="bind":
             entry=re.match(r"[A-Za-z_]\w*\s*(?::[^=]+)?=>\s*\(",item)
@@ -474,7 +486,7 @@ def _repeat_calls_arguments(body:str,function:str)->list[list[str]]|None:
             if not item.startswith("("): return None
             arguments,end=_balanced(item,0)
         if item[end:].strip(): return None
-        calls.append(_split_args(arguments))
+        calls.append([*shared["before"], *_split_args(arguments), *shared["after"]])
     return calls
 
 def _macro_arguments(matcher:str,invocation:str,variable:str)->list[str]|None:
@@ -560,9 +572,32 @@ def _wrapper_calls(spec:dict[str,Any],rust:dict[Path,str],repo_root:Path,test_ra
         return calls
     defined=len(_RUST_FUNCTIONS.get(name,[]))
     candidate_paths=list(rust) if name=="create_labeled_shader_module" or defined==1 else [spec["path"]]
+    repeated = re.compile(
+        r"\brepeat_calls!\s*([({])\s*(?:bind|run)\s*\[\s*function\s+(?:[A-Za-z_]\w*::)*"
+        + re.escape(name) + r"\b"
+    )
     for path in candidate_paths:
         if path.stem.endswith("tests"): continue
         text=rust[path]; ranges=test_ranges(text)
+        for use in repeated.finditer(text):
+            position = use.start()
+            if any(start <= position < end for start, end in ranges):
+                continue
+            label = label_at(path, text, position, "repeat_calls!")
+            opening = use.start(1)
+            left = use[1]
+            try:
+                body, _ = _balanced(text, opening, left, ")" if left == "(" else "}")
+                arguments = _repeat_calls_arguments(_strip_comments(body), name)
+            except ValueError:
+                arguments = None
+            if not arguments:
+                calls.append((path, text, position, label, f"{name} in an unreadable repeat_calls! form"))
+                continue
+            index = spec["source_parameter_index"]
+            for number, values in enumerate(arguments):
+                source = [values[index]] if index < len(values) else "missing wrapper source argument"
+                calls.append((path, text, position, f"{label}#{number}", source))
         for use in re.finditer(r"\b"+re.escape(name)+r"\s*\(",text):
             if any(a<=use.start()<b for a,b in ranges): continue
             if re.search(r"\bfn\s+$",text[max(0,use.start()-12):use.start()]): continue
