@@ -81,8 +81,6 @@
       "src/terrain/renderer/constructor.rs:670": 1024,
       "src/terrain/renderer/constructor.rs:671": 1,
       "src/terrain/renderer/constructor.rs:672": 4,
-      "src/terrain/renderer/constructor.rs:673": 1048576,
-      "src/terrain/renderer/constructor.rs:674": 1048576,
       "src/terrain/renderer/constructor.rs:679": 4,
       "src/terrain/renderer/constructor.rs:684": 16,
       "src/terrain/renderer/constructor.rs:685": 8,
@@ -153,8 +151,8 @@
       "terrain.sky.fallback": 4,
       "terrain.vt.frame_counters": 16,
       "terrain.water_mask_fallback": 1,
-      "terrain.water_reflection.depth": 49152,
-      "terrain.water_reflection.texture": 49152,
+      "terrain.water_reflection.depth": 4,
+      "terrain.water_reflection.texture": 4,
       "terrain.water_reflection.uniform_buffer": 160,
       "text_dummy_atlas": 4,
       "text_overlay_instances": 720,
@@ -177,7 +175,7 @@
       "vt_page_table_fallback": 64,
       "vt_uniforms": 160
     },
-    "peak_device_local_bytes": 64406038,
+    "peak_device_local_bytes": 62210590,
     "peak_host_visible_bytes": 1044
   },
   "capabilities": {
@@ -216,8 +214,8 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "6c55d37bceb2",
-    "version": "1.53.1",
+    "git_sha": "30ca01455a57",
+    "version": "1.54.0",
     "wgsl_module_hashes": {
       "concordia.ao_filter.shader": "b78182a96a1e3913a29f7d6af1baf83a00b1ccceee6109b6c67cfc6a3e08c8ad",
       "concordia.atmosphere.shader": "0b24cdca25789bc85c57359be7d0b2c2589cfb1fe4a0164d33cc9583c8f1add5",
@@ -230,7 +228,7 @@
       "concordia.hzb.shader": "2f04dffe097070463bad16139fb185f7383135dabdb67f2aa37285be69f3e990",
       "concordia.overlays.shader": "41d814fc4acc0f958e55590900b17c25db93e31122b04dce85ce15f9ba8efff7",
       "concordia.scatter.shader": "faf850b8309b51c8b1b1dc10227f8c4a11afa4d958749ae85825a36ce3c9f0a4",
-      "concordia.taa.shader": "59e5f02dc3e1d9cd81ea10076170c4cc36179e8fa22a36efaa0d81e5ed6cd925",
+      "concordia.taa.shader": "0f9db4afa0c28eb1ed3fecadd97d2e4ce1d557009021434ccab24cfc817fc52a",
       "terrain.offline.tonemap.pipeline": "621a5f156ac352a671a78e65d7599e5ef974efdc8426829f8975d16af668fe7a",
       "terrain.shadow_depth.shader": "8e9a74fc50117eed6bb829391598c8ca2a2bbb9c7d569056f2c94a672aea6173",
       "text_overlay_shader": "9d830aa2ca5a432f06e4376ac365ded9e7a475ac4061d6be2909957f8dd1fa83"
@@ -246,37 +244,37 @@
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 0.08499199897050858,
+      "gpu_ms": 0.04915200173854828,
       "label": "concordia.resources"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.08191999793052673,
+      "gpu_ms": 0.04608000069856644,
       "label": "concordia.cloud_shadows"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.27852800488471985,
+      "gpu_ms": 0.14847999811172485,
       "label": "concordia.shadows"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 10.907648086547852,
+      "gpu_ms": 2.787328004837036,
       "label": "concordia.geometry"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 5.513216018676758,
+      "gpu_ms": 1.4335999488830566,
       "label": "concordia.cartography_depth"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0010239999974146485,
       "label": "terrain.sky"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 5.437439918518066,
+      "gpu_ms": 1.3987840414047241,
       "label": "terrain.main"
     },
     {
@@ -286,72 +284,72 @@
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 5.3442559242248535,
+      "gpu_ms": 1.3281279802322388,
       "label": "terrain.main"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.20479999482631683,
+      "gpu_ms": 0.707584023475647,
       "label": "concordia.depth_pyramid"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.22732800245285034,
+      "gpu_ms": 0.11980800330638885,
       "label": "concordia.ao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.16793599724769592,
+      "gpu_ms": 0.09113600105047226,
       "label": "p5.ssao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.19968000054359436,
+      "gpu_ms": 0.09318400174379349,
       "label": "concordia.ssgi"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.15564799308776855,
+      "gpu_ms": 0.07884799689054489,
       "label": "p5.ssgi"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.19353599846363068,
+      "gpu_ms": 0.4259839951992035,
       "label": "concordia.ssr"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.1658879965543747,
+      "gpu_ms": 0.08499199897050858,
       "label": "p5.ssr"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.035840000957250595,
+      "gpu_ms": 0.01945599913597107,
       "label": "concordia.atmosphere"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.10444799810647964,
+      "gpu_ms": 0.05119999870657921,
       "label": "concordia.froxels"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.03379200026392937,
+      "gpu_ms": 0.016383999958634377,
       "label": "concordia.temporal"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.027648000046610832,
+      "gpu_ms": 0.015359999611973763,
       "label": "concordia.output_transform"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.04915200173854828,
+      "gpu_ms": 0.010239999741315842,
       "label": "concordia.vectors"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "concordia.labels"
     }
   ],
@@ -359,7 +357,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "10f0bef598897d213f3a3e810555152040ef3b55a188cd925a1fec9878634a8f4588639d643c8d5fc177ca5c75779ef0880600b139c93e6c359655dd50404d0e",
+    "sig": "5ee9e1b62ad4326e0297c9e14a6c5146c547d544619f9d752b82a7daa1b32a9fa7041ebe426e591aa31e830e15a3847a6fa9855b21a8f6b3abc816e0b900f400",
     "signed_fields": [
       "adapter",
       "allocations",
