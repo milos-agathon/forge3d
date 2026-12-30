@@ -41,13 +41,3 @@ fn atmosphere_params_has_correct_defaults() {
     assert!(params.hdr_path.is_none());
     assert!(params.volumetric.is_none());
 }
-
-#[test]
-fn renderer_config_has_correct_defaults() {
-    let config = RendererConfig::default();
-    assert!(!config.lighting.lights.is_empty());
-    assert_eq!(config.shading.brdf, BrdfModel::CookTorranceGGX);
-    assert!(config.shadows.enabled);
-    assert_eq!(config.gi.modes, vec![GiMode::None]);
-    assert!(config.atmosphere.enabled);
-}

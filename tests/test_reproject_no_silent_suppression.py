@@ -34,6 +34,9 @@ SUPPRESSION = re.compile(
 def test_no_silent_transform_suppression(path):
     assert path.exists(), f"reprojection source missing: {path}"
     text = path.read_text(encoding="utf-8")
+    assert "transform_point(" in text
+    if path.name == "warp.rs":
+        assert "inverse_apply(" in text
     hits = SUPPRESSION.findall(text)
     assert not hits, (
         f"{path.name}: a coordinate-transform result (transform_point/"
@@ -41,10 +44,3 @@ def test_no_silent_transform_suppression(path):
         f"raise/nodata policy is bypassed. Match it (count failures) or "
         f"propagate with `?`."
     )
-
-
-def test_transform_primitives_are_actually_exercised():
-    # Guard against the gate passing vacuously if the call sites are renamed.
-    joined = "".join(p.read_text(encoding="utf-8") for p in REPROJECTION_SOURCES)
-    assert "transform_point(" in joined
-    assert "inverse_apply(" in joined

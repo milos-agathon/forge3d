@@ -365,9 +365,14 @@ mod tests {
 
     #[test]
     fn test_generate_rounded_rect() {
-        let (verts, indices) =
-            generate_rounded_rect_vertices(0.0, 0.0, 100.0, 50.0, 5.0, [1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(verts.len(), 4);
-        assert_eq!(indices.len(), 6);
+        let (vertices, indices) =
+            generate_rounded_rect_vertices(10.0, 20.0, 100.0, 50.0, 30.0, [1.0; 4]);
+        let corners: Vec<_> = vertices.iter().map(|vertex| vertex.position).collect();
+        assert_eq!(
+            corners,
+            [[10.0, 20.0], [110.0, 20.0], [110.0, 70.0], [10.0, 70.0]]
+        );
+        assert!(vertices.iter().all(|vertex| vertex.corner_radius == 25.0));
+        assert_eq!(indices, [0, 1, 2, 0, 2, 3]);
     }
 }

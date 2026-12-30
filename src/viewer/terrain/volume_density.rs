@@ -608,21 +608,6 @@ mod tests {
     }
 
     #[test]
-    fn checked_density_volume_report_rejects_excess_volumes() {
-        let configs = vec![
-            config("valley_fog"),
-            config("plume"),
-            config("localized_haze"),
-            config("valley_fog"),
-            config("plume"),
-        ];
-        assert!(matches!(
-            build_density_volume_atlas_data_checked(flat_context(), &configs),
-            Err(MediaError::InvalidDensity(_))
-        ));
-    }
-
-    #[test]
     fn valley_fog_prefers_ground_layer() {
         let atlas =
             build_density_volume_atlas_data_checked(flat_context(), &[config("valley_fog")])

@@ -16,6 +16,7 @@ from forge3d.style import (
     paint_to_vector_style,
     layout_to_label_style,
     apply_style,
+    VectorStyle,
     StyleLayer,
     PaintProps,
     LayoutProps,
@@ -145,15 +146,6 @@ def test_symbol_layout_props():
     assert labels.layout.text_size == 14.0
 
 
-def test_filter_extraction():
-    """Extract filter expression."""
-    spec = parse_style(MINIMAL_STYLE)
-    roads = spec.layer_by_id("roads")
-    
-    assert roads.filter is not None
-    assert roads.filter == ["==", "class", "motorway"]
-
-
 def test_invalid_version():
     """Reject unsupported style version."""
     invalid = {"version": 7, "layers": []}
@@ -245,6 +237,8 @@ def test_filter_evaluation_equality():
     spec = parse_style(MINIMAL_STYLE)
     roads = spec.layer_by_id("roads")
     
+    assert roads.filter == ["==", "class", "motorway"]
+
     # Should match motorway
     props_match = {"class": "motorway", "name": "Highway 1"}
     assert roads.matches_filter(props_match)
@@ -305,8 +299,10 @@ def test_apply_style_to_features():
     assert len(result) == 2
     
     # First feature should match roads layer (white)
-    _, style1 = result[0]
-    assert abs(style1.stroke_color[0] - 1.0) < 0.01  # white
+    _, road = result[0]
+    _, fallback = result[1]
+    assert road.stroke_color == (1.0, 1.0, 1.0, 1.0)
+    assert fallback == VectorStyle()
 
 
 def test_layers_for_source_layer():
@@ -334,9 +330,3 @@ def test_zoom_range_filter():
     assert layer.in_zoom_range(10.0)
     assert not layer.in_zoom_range(3.0)
     assert not layer.in_zoom_range(20.0)
-
-
-def test_style_spec_layer_count():
-    """Verify layer count matches expected."""
-    spec = parse_style(MINIMAL_STYLE)
-    assert len(spec.layers) >= 5  # At least 5 layers

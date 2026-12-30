@@ -244,7 +244,7 @@ jobs:
               print(f"args={args}", file=output)
 
           reasons = (
-              f"AUTOCHIRON: {cinema} (44 cases) runs in required NVIDIA Vulkan acceptance with zero skips and unchanged safety, framing, motion and replay assertions.",
+              f"AUTOCHIRON: {cinema} runs in required NVIDIA Vulkan acceptance with zero skips and unchanged safety, framing, motion and replay assertions.",
               f"MapScene: {', '.join(mapscene)} run in required NVIDIA Vulkan acceptance with zero skips and unchanged assertions.",
           )
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:

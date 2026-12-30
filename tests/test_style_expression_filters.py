@@ -6,12 +6,7 @@ def test_expression_matches_legacy(value):
     props={"class":value}
     assert _evaluate_filter(["==",["get","class"],"motorway"],props) == _evaluate_filter(["==","class","motorway"],props)
 
-def test_malformed_expression_is_diagnostic():
-    with pytest.warns(RuntimeWarning,match="Invalid style filter"):
-        assert not _evaluate_filter(["==",["get"],"motorway"],{})
-
-
-@pytest.mark.parametrize("expression", [[["bad"],["get","class"]], ["==",["get",[]],"x"], ["==",["get","class"]]])
+@pytest.mark.parametrize("expression", [[["bad"],["get","class"]], ["==",["get",[]],"x"], ["==",["get","class"]], ["==",["get"],"motorway"]])
 def test_malformed_expression_structure_is_diagnostic(expression):
     with pytest.warns(RuntimeWarning,match="Invalid style filter"):
         assert not _evaluate_filter(expression,{})

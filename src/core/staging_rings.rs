@@ -352,40 +352,17 @@ mod tests {
     use crate::core::gpu::staging_test_device as create_test_device;
 
     #[tokio::test]
-    async fn test_staging_ring_creation() {
-        let Some((device, queue)) = create_test_device().await else {
-            return;
-        };
-        let ring = StagingRing::new(device, queue, 3, 1024).expect("alloc");
-
-        let stats = ring.stats();
-        assert_eq!(stats.ring_count, 3);
-        assert_eq!(stats.buffer_size, 1024);
-        assert_eq!(stats.current_ring_index, 0);
-        assert_eq!(stats.bytes_in_flight, 0);
-    }
-
-    #[tokio::test]
-    async fn test_staging_allocation() {
-        let Some((device, queue)) = create_test_device().await else {
-            return;
-        };
-        let mut ring = StagingRing::new(device, queue, 3, 1024).expect("alloc");
-
-        // Test allocation
-        let result = ring.allocate(256);
-        assert!(result.is_some());
-
-        let stats = ring.stats();
-        assert_eq!(stats.bytes_in_flight, 256);
-    }
-
-    #[tokio::test]
     async fn test_multiple_allocations_share_current_ring() {
         let Some((device, queue)) = create_test_device().await else {
             return;
         };
         let mut ring = StagingRing::new(device, queue, 3, 1024).expect("alloc");
+
+        let initial_stats = ring.stats();
+        assert_eq!(initial_stats.ring_count, 3);
+        assert_eq!(initial_stats.buffer_size, 1024);
+        assert_eq!(initial_stats.current_ring_index, 0);
+        assert_eq!(initial_stats.bytes_in_flight, 0);
 
         let first_offset = ring.allocate(128).map(|(_, offset)| offset);
         let second_offset = ring.allocate(256).map(|(_, offset)| offset);
@@ -404,15 +381,11 @@ mod tests {
         };
         let mut ring = StagingRing::new(device, queue, 3, 512).expect("alloc");
 
-        // Fill current buffer
-        let _alloc1 = ring.allocate(512);
-        assert!(_alloc1.is_some());
-
-        // This should try to advance to next buffer
-        let allocated = ring.allocate(256).is_some();
+        assert_eq!(ring.allocate(512).map(|(_, offset)| offset), Some(0));
+        assert_eq!(ring.allocate(256).map(|(_, offset)| offset), Some(0));
 
         let stats = ring.stats();
-        // Should have attempted to advance (may fail due to fence not being ready)
-        assert!(stats.buffer_stalls > 0 || allocated);
+        assert_eq!(stats.current_ring_index, 1);
+        assert_eq!(stats.buffer_stalls, 0);
     }
 }

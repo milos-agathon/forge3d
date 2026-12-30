@@ -115,27 +115,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_create_leader() {
-        let leader = create_leader_line([0.0, 0.0], [100.0, 50.0], [0.0, 0.0, 0.0, 1.0], 2.0);
-        assert_eq!(leader.start, [0.0, 0.0]);
-        assert_eq!(leader.end, [100.0, 50.0]);
-    }
-
-    #[test]
     fn test_generate_vertices() {
-        let leaders = vec![create_leader_line(
-            [0.0, 0.0],
-            [100.0, 0.0],
-            [1.0, 1.0, 1.0, 1.0],
-            2.0,
-        )];
-        let verts = generate_leader_vertices(&leaders);
-        assert_eq!(verts.len(), 6 * 6); // 6 vertices, 6 floats each
+        let color = [0.25, 0.5, 0.75, 1.0];
+        let leader = create_leader_line([10.0, 20.0], [13.0, 24.0], color, 10.0);
+        let verts = generate_leader_vertices(&[leader]);
+        // The 3-4-5 segment has a perpendicular half-width of (-4, 3).
+        let corners = [[6.0, 23.0], [14.0, 17.0], [9.0, 27.0], [17.0, 21.0]];
+        assert_eq!(verts.len(), 6 * 6);
+        for (vertex, corner) in verts.chunks_exact(6).zip([0, 1, 2, 1, 3, 2]) {
+            assert_eq!(vertex[..2], corners[corner]);
+            assert_eq!(vertex[2..], color);
+        }
     }
 
     #[test]
     fn test_elbow_leader() {
         let path = compute_elbow_leader([0.0, 0.0], [100.0, 50.0], 60.0, 20.0);
-        assert!(!path.is_empty());
+        assert_eq!(path, [[0.0, 0.0], [0.0, 50.0], [66.0, 50.0]]);
     }
 }

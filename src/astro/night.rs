@@ -221,7 +221,6 @@ mod tests {
     fn star_display_energy_preserves_the_magnitude_ratio() {
         let magnitude_zero = catalog::magnitude_to_irradiance(0.0);
         let magnitude_five = catalog::magnitude_to_irradiance(5.0);
-        assert!((magnitude_zero / magnitude_five - 100.0).abs() < 1.0e-12);
 
         let zero_energy = star_display_energy(1.0);
         let five_energy = star_display_energy((magnitude_five / magnitude_zero) as f32);

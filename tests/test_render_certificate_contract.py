@@ -148,6 +148,7 @@ CACHE_EXCLUSIONS = {
 
 
 def test_public_render_entrypoints_expose_anamnesis_cache_keyword() -> None:
+    assert CACHE_EXCLUSIONS.keys() <= RENDER_ENTRYPOINTS.keys()
     missing = [
         name
         for name, entrypoint in RENDER_ENTRYPOINTS.items()
@@ -155,14 +156,6 @@ def test_public_render_entrypoints_expose_anamnesis_cache_keyword() -> None:
         and "cache" not in inspect.signature(entrypoint).parameters
     ]
     assert not missing, f"render entrypoints missing cache= contract: {missing}"
-
-
-def test_cache_exclusions_are_still_certificate_bearing() -> None:
-    """An entrypoint may opt out of the cache, never out of the certificate."""
-
-    for name in CACHE_EXCLUSIONS:
-        entrypoint = RENDER_ENTRYPOINTS[name]
-        assert "certificate" in inspect.signature(entrypoint).parameters, name
 
 
 def test_brdf_tile_emits_a_live_certified_pass() -> None:
@@ -425,18 +418,24 @@ def test_native_smoke_certificate_uses_cpu_identity():
         }
 
 
-def test_fallback_renderer_discloses_cpu_degradation():
+def test_fallback_renderer_discloses_cpu_degradation(tmp_path):
     from forge3d.diagnostics import render_certificate
 
-    rgba = f3d.Renderer(8, 8).render_triangle_rgba(certificate=True)
+    renderer = f3d.Renderer(32, 24)
+    rgba = renderer.render_triangle_rgba(certificate=True)
     cert = render_certificate(sign=False)
 
-    assert rgba.shape == (8, 8, 4)
+    assert rgba.shape == (24, 32, 4)
+    assert rgba.dtype == np.uint8
     assert [entry["label"] for entry in cert["passes"]] == ["renderer.cpu_triangle"]
     assert cert["adapter"]["backend"] == "cpu"
     assert {(entry["kind"], entry["name"]) for entry in cert["degradations"]} == {
         ("cpu_fallback", "renderer.triangle")
     }
+
+    output = tmp_path / "triangle.png"
+    renderer.render_triangle_png(output)
+    np.testing.assert_array_equal(f3d.png_to_numpy(output), rgba)
 
 
 def test_instanced_mesh_certificate_names_only_the_instancing_shader():

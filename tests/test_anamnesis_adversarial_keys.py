@@ -74,6 +74,61 @@ def test_sequence_descriptor_templates_preserve_exact_canonical_bytes(tmp_path):
         assert bytes.fromhex(material["pipeline_descriptor_hex"]) == expected
 
 
+def test_callback_uniforms_preserve_canonical_bytes_across_frames(tmp_path, monkeypatch):
+    from forge3d import anamnesis
+    from forge3d._canonical_json import canonical_json_bytes
+
+    encodings = 0
+
+    def record(value, *, error_context):
+        nonlocal encodings
+        if isinstance(value, dict) and "opaque_pixel_recipe" in value:
+            encodings += 1
+        return canonical_json_bytes(value, error_context=error_context)
+
+    monkeypatch.setattr(anamnesis, "canonical_json_bytes", record)
+    frames = [-12, 0, 5, 100000]
+    inputs = {"frame": None, "values": [0.0, "α", {"frame": 5}], "label": '{"frame":null}'}
+    recipe = {"unknown": inputs, "output": {"width": 64, "filename": "file.png"}}
+    calls = []
+
+    def draw(_recipe, frame):
+        calls.append(frame)
+        return str(frame).encode()
+
+    options = dict(
+        cache=tmp_path, render_frame=draw, render_frame_fingerprint=b"test-v1",
+        render_frame_context=b"inputs", capabilities={"backend": "test-cpu"},
+    )
+    cold = render_sequence(recipe, frames, **options)
+    assert calls == frames
+    assert encodings == 1
+    expected_recipe = {"unknown": inputs, "output": {"width": 64}}
+    entries = metadata_entries(tmp_path)
+    for frame in frames:
+        key = cold.pass_keys[f"{frame}:frame.output"]
+        material = entries[key]["derivation"]["material"]
+        expected = canonical_json_bytes(
+            {"frame": frame, "opaque_pixel_recipe": expected_recipe, "state": {"output": {"width": 64}}},
+            error_context="test",
+        )
+        assert bytes.fromhex(material["uniform_hex"]) == expected
+
+    calls.clear()
+    recipe["output"]["filename"] = "elsewhere.png"
+    warm = render_sequence(recipe, frames, **options)
+    assert not calls
+    assert warm.pass_keys == cold.pass_keys
+    assert warm.frame_blobs == cold.frame_blobs
+    inputs["frame"] = 1
+    changed = render_sequence(recipe, frames, **options)
+    assert calls == frames
+    assert encodings == 3
+    for frame in frames:
+        name = f"{frame}:frame.output"
+        assert changed.pass_keys[name] != cold.pass_keys[name]
+
+
 def test_corrupt_blob_is_quarantined_then_recomputed(tmp_path):
     recipe = {"terrain": {"dem": [0, 1]}, "output": {"samples": 1}}
     render_sequence(recipe, frames=[0], cache=tmp_path, reference_only=True)
@@ -134,17 +189,14 @@ def test_complete_store_footprint_is_hard_bounded(tmp_path):
 
 
 def test_tiny_budget_rejects_unrepresentable_self_describing_entry(tmp_path):
-    try:
+    with pytest.raises(ValueError, match="complete on-disk footprint exceeds max_bytes"):
         render_sequence(
             {"terrain": {"dem": [0, 1]}},
             frames=[0],
-            cache=tmp_path,
-            max_bytes=1024,
-         reference_only=True)
-    except ValueError as error:
-        assert "max_bytes" in str(error) or "footprint" in str(error)
-    else:
-        assert _complete_footprint(tmp_path) <= 1024
+            cache=tmp_path / "store",
+            max_bytes=1,
+            reference_only=True,
+        )
 
 
 def test_semantic_input_role_swap_changes_key():

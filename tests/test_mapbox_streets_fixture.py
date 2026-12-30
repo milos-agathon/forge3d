@@ -25,36 +25,11 @@ def mapbox_streets():
     return load_style(FIXTURE_PATH)
 
 
-def test_mapbox_streets_version(mapbox_streets):
-    """Mapbox Streets has version 8."""
-    assert mapbox_streets.version == 8
-
-
-def test_mapbox_streets_has_name(mapbox_streets):
-    """Mapbox Streets has a name."""
-    assert mapbox_streets.name != ""
-    assert "Streets" in mapbox_streets.name or "Mapbox" in mapbox_streets.name
-
-
-def test_mapbox_streets_has_layers(mapbox_streets):
-    """Mapbox Streets has multiple layers."""
-    assert len(mapbox_streets.layers) > 5, "Should have multiple layers"
-
-
-def test_mapbox_streets_has_fill_layers(mapbox_streets):
-    """Mapbox Streets has fill layers (water, land, buildings)."""
-    fill_layers = mapbox_streets.fill_layers()
-    assert len(fill_layers) >= 1, "Should have at least one fill layer"
-    
-    # Check for common layer types
-    layer_ids = [l.id for l in fill_layers]
-    assert any("water" in lid for lid in layer_ids), "Should have water layer"
-
-
 def test_mapbox_streets_water_style(mapbox_streets):
     """Water layer produces blue-ish style."""
     water_layer = mapbox_streets.layer_by_id("water")
     assert water_layer is not None, "Should have 'water' layer"
+    assert water_layer in mapbox_streets.fill_layers()
     
     style = layer_to_vector_style(water_layer)
     
@@ -65,60 +40,38 @@ def test_mapbox_streets_water_style(mapbox_streets):
 
 
 def test_mapbox_streets_road_style(mapbox_streets):
-    """Road layers produce visible line styles."""
-    # Find a road layer
-    road_layer = None
-    for layer in mapbox_streets.line_layers():
-        if "road" in layer.id:
-            road_layer = layer
-            break
-    
-    assert road_layer is not None, "Should have a road layer"
-    style = layer_to_vector_style(road_layer)
-    
-    # Road should have positive stroke width
-    assert style.stroke_width > 0, "Road should have visible stroke width"
+    road = mapbox_streets.layer_by_id("road-primary")
+    assert road in mapbox_streets.line_layers()
+    assert road.matches_filter({"class": "primary"})
+    assert not road.matches_filter({"class": "secondary"})
+    assert layer_to_vector_style(road).stroke_width == 4
 
 
 def test_mapbox_streets_label_style(mapbox_streets):
-    """Symbol layers produce label styles."""
-    # Find a label layer
-    label_layer = None
-    for layer in mapbox_streets.symbol_layers():
-        if "label" in layer.id.lower() or "place" in layer.id.lower():
-            label_layer = layer
-            break
-    
-    if label_layer is None and mapbox_streets.symbol_layers():
-        label_layer = mapbox_streets.symbol_layers()[0]
-    
-    assert label_layer is not None, "Should have a symbol layer"
-    style = layer_to_label_style(label_layer)
-    
-    # Label should have positive size
-    assert style.size > 0, "Label should have positive size"
-
-
-def test_mapbox_streets_has_source(mapbox_streets):
-    """Mapbox Streets has sources defined."""
-    assert len(mapbox_streets.sources) >= 1, "Should have at least one source"
-
-
-def test_mapbox_streets_has_sprite(mapbox_streets):
-    """Mapbox Streets has sprite URL."""
-    assert mapbox_streets.sprite is not None, "Should have sprite URL"
-    assert "sprite" in mapbox_streets.sprite or "mapbox" in mapbox_streets.sprite
-
-
-def test_mapbox_streets_has_glyphs(mapbox_streets):
-    """Mapbox Streets has glyphs URL."""
-    assert mapbox_streets.glyphs is not None, "Should have glyphs URL"
-    assert "font" in mapbox_streets.glyphs or "glyph" in mapbox_streets.glyphs
+    road_labels = mapbox_streets.layer_by_id("road-labels")
+    assert road_labels in mapbox_streets.symbol_layers()
+    assert road_labels.minzoom == 12
+    style = layer_to_label_style(road_labels)
+    assert style.size == 12
+    assert style.halo_width == 1.5
 
 
 def test_mapbox_streets_all_layers_valid(mapbox_streets):
-    """All layers can be parsed without errors."""
-    for layer in mapbox_streets.layers:
-        assert layer.id != "", f"Layer should have ID"
-        assert layer.layer_type in ("background", "fill", "line", "symbol", "circle", "raster", "fill-extrusion"), \
-            f"Unknown layer type: {layer.layer_type}"
+    assert mapbox_streets.version == 8
+    assert mapbox_streets.name == "Mapbox Streets v8 (Simplified)"
+    assert mapbox_streets.sources["mapbox-streets-v8"]["type"] == "vector"
+    assert mapbox_streets.sprite == "mapbox://sprites/mapbox/streets-v12"
+    assert mapbox_streets.glyphs == "mapbox://fonts/mapbox/{fontstack}/{range}.pbf"
+    assert [(layer.id, layer.layer_type) for layer in mapbox_streets.layers] == [
+        ("background", "background"),
+        ("water", "fill"),
+        ("landuse-park", "fill"),
+        ("landuse-residential", "fill"),
+        ("landuse-industrial", "fill"),
+        ("building", "fill"),
+        ("road-secondary", "line"),
+        ("road-primary", "line"),
+        ("road-motorway", "line"),
+        ("place-labels", "symbol"),
+        ("road-labels", "symbol"),
+    ]

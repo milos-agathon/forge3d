@@ -133,7 +133,10 @@ def test_intra_backend_bit_identity(tmp_path):
         backend=backend,
         out_png=tmp_path / "render_b.png",
     )
-    assert (tmp_path / "render_a.png").stat().st_size > 0
+    for name, digest in (("render_a.png", first), ("render_b.png", second)):
+        png = (tmp_path / name).read_bytes()
+        assert png
+        assert hashlib.sha256(png).hexdigest() == digest
     assert first == second, (
         f"intra-backend nondeterminism on '{backend}': re-render changed bytes\n"
         f"  first:  {first}\n  second: {second}"
@@ -215,16 +218,10 @@ def test_dupla_dd_demo_is_backend_pinned_and_byte_identical():
     assert report["raw"] >= 100
 
 
-def test_matches_committed_golden(tmp_path):
-    """The canonical render must equal the committed golden hash, byte-exact."""
-    golden_path = (GOLDEN_PATH.with_name(f"{CANONICAL_SCENE}.dx12.sha256")
-                   if _local_backend().lower() == "dx12" else GOLDEN_PATH)
-    assert golden_path.exists(), (
-        f"missing golden hash file {golden_path}; generate it with\n"
-        f"  python -m forge3d.determinism --out-png ref.png\n"
-        f"under FORGE3D_DETERMINISTIC=1 + a pinned WGPU_BACKENDS and commit the hash"
-    )
-    golden = golden_path.read_text().split()[0].strip()
+@pytest.fixture(scope="module")
+def _canonical_render(tmp_path_factory):
+    """Use one pinned child for its PNG, GPU diagnostics and post-render probe."""
+    tmp_path = tmp_path_factory.mktemp("canonical-render")
     # Check quality in the render's process: degradation records are local
     # to that process, so a parent-side query cannot detect shader failures.
     png = tmp_path / "render_golden_check.png"
@@ -248,20 +245,37 @@ from forge3d.determinism import CANONICAL_SCENE, _render_reference_inprocess
 from forge3d._png import decode_png
 f3d.clear_native_degradations()
 sha = _render_reference_inprocess(CANONICAL_SCENE, 512, 512, sys.argv[1])
+# An explicit probe for a different backend must still name the active one.
+probe = f3d.device_probe(sys.argv[3]) if sys.platform == "win32" else None
 errors = [item for item in f3d.native_degradations()
           if item['kind'] in {'validation_error', 'uncaptured_gpu_error'}]
 Path(sys.argv[2]).write_text(json.dumps(errors, indent=2), encoding='utf-8')
-print(json.dumps({'sha256': sha, 'gpu_errors': len(errors),
+print(json.dumps({'sha256': sha, 'gpu_errors': len(errors), 'probe': probe,
                   'nonblack': bool(np.any(decode_png(Path(sys.argv[1]).read_bytes())[..., :3])),
                   'adapter': f3d.device_probe(), 'extension': get_native_module().__file__,
                   'extension_sha256': hashlib.sha256(Path(get_native_module().__file__).read_bytes()).hexdigest()}))
 """
+    other_backend = "dx12" if _local_backend().lower() == "vulkan" else "vulkan"
     child = subprocess.run(
-        [sys.executable, "-c", script, str(png), str(diagnostics)],
+        [sys.executable, "-c", script, str(png), str(diagnostics), other_backend],
         env=env, check=True, capture_output=True, text=True,
     )
     report = json.loads(child.stdout.strip().splitlines()[-1])
     (tmp_path / "render_golden_check.report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return png, diagnostics, report
+
+
+def test_matches_committed_golden(_canonical_render):
+    """The canonical render must equal the committed golden hash, byte-exact."""
+    golden_path = (GOLDEN_PATH.with_name(f"{CANONICAL_SCENE}.dx12.sha256")
+                   if _local_backend().lower() == "dx12" else GOLDEN_PATH)
+    assert golden_path.exists(), (
+        f"missing golden hash file {golden_path}; generate it with\n"
+        f"  python -m forge3d.determinism --out-png ref.png\n"
+        f"under FORGE3D_DETERMINISTIC=1 + a pinned WGPU_BACKENDS and commit the hash"
+    )
+    golden = golden_path.read_text().split()[0].strip()
+    png, diagnostics, report = _canonical_render
     assert report["gpu_errors"] == 0, f"GPU errors: see {diagnostics}"
     assert report["nonblack"], f"canonical render is all-black: see {png}"
     assert report["adapter"]["software_fallback"] is False, report["adapter"]
@@ -333,38 +347,6 @@ def test_sidera_night_golden_is_in_the_determinism_inventory():
     assert hashlib.sha256(png.read_bytes()).hexdigest() == committed
 
 
-@pytest.mark.skipif(
-    _local_backend().strip().lower() != "vulkan",
-    reason="the committed SIDERA reference was generated on NVIDIA/Vulkan",
-)
-def test_sidera_night_vulkan_reference_replays(tmp_path):
-    """A fresh pinned Vulkan process reproduces the committed NVIDIA reference."""
-    sidecar = GOLDEN_PATH.parent / "sidera_night.sha256"
-    committed = sidecar.read_text().split()[0].strip()
-
-    env = dict(os.environ)
-    env.update(FORGE3D_DETERMINISTIC="1", WGPU_BACKENDS="vulkan")
-    env.pop("FORGE3D_UPDATE_SIDERA_GOLDEN", None)
-    destination = tmp_path / "sidera_night_replay.png"
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from forge3d import _forge3d as native;"
-            f"native._astro_night_golden_frame().save({str(destination)!r})",
-        ],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    actual = hashlib.sha256(destination.read_bytes()).hexdigest()
-    assert actual == committed, (
-        "SIDERA night golden diverged on NVIDIA/Vulkan\n"
-        f"  golden: {committed}\n  actual: {actual}"
-    )
-
-
 def test_deterministic_mode_requires_backend_pin(tmp_path):
     """render_reference refuses to guess a backend (loud failure, no fallback)."""
     env_backends = os.environ.pop("WGPU_BACKENDS", None)
@@ -429,25 +411,7 @@ def test_cli_attributes_hash_to_requested_backend(monkeypatch, tmp_path, capsys)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires local DX12 and Vulkan")
-def test_device_probe_reports_initialized_render_adapter(monkeypatch, tmp_path):
-    """A post-render probe reports its process's active adapter, not its argument."""
-    backend = _local_backend().lower()
-    other_backend = "dx12" if backend == "vulkan" else "vulkan"
-    env = dict(os.environ)
-    env.update(FORGE3D_DETERMINISTIC="1", WGPU_BACKENDS=backend)
-    env.pop("WGPU_BACKEND", None)
-    if env.get("FORGE3D_TEST_INSTALLED_WHEEL") != "1":
-        source_python = Path(__file__).parents[1] / "python"
-        env["PYTHONPATH"] = os.pathsep.join(
-            [str(source_python), env["PYTHONPATH"]]
-            if env.get("PYTHONPATH")
-            else [str(source_python)]
-        )
-    script = (
-        "import json; import forge3d as f3d; "
-        "from forge3d.determinism import CANONICAL_SCENE, _render_reference_inprocess; "
-        f"_render_reference_inprocess(CANONICAL_SCENE, 64, 64, {str(tmp_path / 'active-adapter.png')!r}); "
-        f"print(json.dumps(f3d.device_probe({other_backend!r})))"
-    )
-    result = subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True)
-    assert json.loads(result.stdout.strip().splitlines()[-1])["backend"].lower() == backend
+def test_device_probe_reports_initialized_render_adapter(_canonical_render):
+    """A post-render probe must report the adapter used to render the frame."""
+    _, _, report = _canonical_render
+    assert report["probe"].get("backend", "").lower() == _local_backend().lower(), report

@@ -68,6 +68,10 @@ def test_traffic_daily_vehicle_count_prefers_official_kavl_total():
 def test_traffic_hour_share_has_commuter_peak_shape():
     assert helsinki.traffic_hour_share(8 * 3600) > helsinki.traffic_hour_share(3 * 3600)
     assert helsinki.traffic_hour_share(16 * 3600) > helsinki.traffic_hour_share(22 * 3600)
+    midnight = helsinki.traffic_hour_share(0)
+    late_evening = helsinki.traffic_hour_share(23 * 3600)
+    assert helsinki.traffic_hour_share(23.5 * 3600) == pytest.approx((late_evening + midnight) / 2)
+    assert helsinki.traffic_hour_share(24 * 3600) == midnight
 
 
 def test_active_car_flow_positions_are_count_scaled_and_capped():

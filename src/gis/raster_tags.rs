@@ -714,8 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn every_rejected_scale_tiepoint_shape_leaves_resource_ledger_exactly_stable() {
-        let before = crate::core::resource_tracker::ledger_snapshot();
+    fn rejects_malformed_scale_and_tiepoint_values() {
         let cases: &[(Option<&[f64]>, Option<&[f64]>)] = &[
             (Some(&[1.0, 1.0]), Some(&[0.0; 6])),
             (Some(&[1.0, 1.0, 0.0, 9.0]), Some(&[0.0; 6])),
@@ -727,17 +726,11 @@ mod tests {
         ];
         for (pixel_scale, tiepoint) in cases {
             let mut decoder = decoder_with_tags(*pixel_scale, *tiepoint, None, None);
-            assert!(read_transform(&mut decoder).is_err());
-            let after = crate::core::resource_tracker::ledger_snapshot();
-            assert_eq!(
-                after.current_host_visible_bytes,
-                before.current_host_visible_bytes
+            let result = read_transform(&mut decoder);
+            assert!(
+                matches!(result, Err(super::GisError::InvalidTransform(_))),
+                "pixel scale {pixel_scale:?}, tiepoint {tiepoint:?}: {result:?}"
             );
-            assert_eq!(
-                after.current_device_local_bytes,
-                before.current_device_local_bytes
-            );
-            assert_eq!(after.by_label, before.by_label);
         }
     }
 

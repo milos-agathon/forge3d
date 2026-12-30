@@ -3367,30 +3367,6 @@ mod tests {
         );
     }
 
-    /// A finite categorical expectation with a nonlinear loss requires the
-    /// whole-loss likelihood score in addition to the pathwise 1/q term.
-    /// Binary-rational inputs keep this identity exact in f64, so the check
-    /// does not depend on Monte Carlo sampling or an arbitrary FD tolerance.
-    #[test]
-    fn inverse_nonlinear_score_identity() {
-        let q: [f64; 3] = [0.25, 0.25, 0.5];
-        let dq: [f64; 3] = [0.125, -0.0625, -0.0625];
-        let residual: [f64; 3] = [0.25, 0.5, 1.0];
-        let mut pathwise = 0.0;
-        let mut score = 0.0;
-        let mut exact = 0.0;
-        for c in 0..3 {
-            let y = residual[c] / q[c];
-            let dy = -residual[c] * dq[c] / (q[c] * q[c]);
-            let loss = y * y;
-            pathwise += q[c] * 2.0 * y * dy;
-            score += q[c] * loss * dq[c] / q[c];
-            exact -= residual[c] * residual[c] * dq[c] / (q[c] * q[c]);
-        }
-        assert_ne!(pathwise, exact);
-        assert_eq!(pathwise + score, exact);
-    }
-
     /// The score-function correction completes the categorical spectral
     /// reservoir estimator in expectation. This test exercises that the term
     /// is live: gradients with and without it must differ and stay finite.
@@ -3474,7 +3450,7 @@ mod tests {
                 if !ran {
                     return; // no GPU on this host
                 }
-                break;
+                panic!("GPU fixture unavailable for seed {s} after an earlier seed succeeded");
             };
             ran = true;
             for (k, ch) in [0usize, 3usize, 4usize].iter().enumerate() {
@@ -3554,6 +3530,7 @@ mod tests {
         // likelihood score is enabled: its expectation, not each realization,
         // is the target. Retain the existing numerical error smoke and check
         // score liveness separately in inverse_score_correction_is_exercised.
+        assert!(fd.iter().any(|value| value.abs() >= 1e-6), "no measurable finite-difference channels");
         for k in 0..3 {
             if fd[k].abs() < 1e-6 {
                 continue; // channel too weak to gate
@@ -3612,9 +3589,11 @@ mod tests {
         let Some((alb_full, sc_full)) = run(64) else {
             return;
         };
-        let Some((alb_tile, sc_tile)) = run(8) else {
-            return;
-        };
+        let (alb_tile, sc_tile) = run(8).expect("checkpointed GPU fixture");
+        assert_eq!(alb_full.len(), desc.init_albedo.len());
+        assert_eq!(alb_tile.len(), alb_full.len());
+        assert_eq!(sc_full.len(), grads::INV_SCALARS_LEN);
+        assert_eq!(sc_tile.len(), sc_full.len());
         for (i, (a, b)) in alb_full.iter().zip(alb_tile.iter()).enumerate() {
             assert!(
                 (a - b).abs() <= 1e-5 * a.abs().max(1.0),

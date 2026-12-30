@@ -1063,37 +1063,19 @@ mod tests {
     fn srgb_decode_matches_the_lidar_byte_path() {
         for byte in 0..=255u8 {
             let c = f32::from(byte) / 255.0;
-            assert_eq!(srgb_to_linear(c), super::super::stream::srgb_byte_to_linear(byte));
+            let linear = super::super::stream::srgb_byte_to_linear(byte);
+            assert_eq!(srgb_to_linear(c), linear);
+            // Both the encoded splat and re-encoded LiDAR sample must survive
+            // the 21-bit hit pack, even for the first byte above black.
+            for encoded in [c, linear_to_srgb(linear)] {
+                let hit = srgb_to_linear(hit_color_round_trip(encoded));
+                assert!((hit - linear).abs() <= 1e-3 * linear + 1e-7, "byte {byte}");
+            }
         }
         // The ticket's worked examples: 0.5 -> 0.214, 0.2 -> 0.033.
         assert!((srgb_to_linear(0.5) - 0.214).abs() < 1e-3);
         assert!((srgb_to_linear(0.2) - 0.0331).abs() < 1e-3);
         assert!(srgb_to_linear(1.2) > 1.0 && srgb_to_linear(-0.5) == 0.0);
-    }
-
-    /// Splat and LiDAR colours of the same sRGB byte reach shading as the
-    /// same linear albedo, down to byte 1 (a linear 16-bit pack was 20 % off
-    /// there), because both are packed sRGB-encoded at 21 bits.
-    #[test]
-    fn splat_and_lidar_hit_colours_agree_down_to_black() {
-        const SH_C0: f32 = 0.282_094_8;
-        for byte in 0..=255u8 {
-            let want = super::super::stream::srgb_byte_to_linear(byte);
-            // Splat: the SH DC that evaluates to byte / 255, as the kernel does.
-            let dc = (f32::from(byte) / 255.0 - 0.5) / SH_C0;
-            let display = (SH_C0 * dc + 0.5).max(0.0);
-            let splat = srgb_to_linear(hit_color_round_trip(display));
-            // LiDAR: host decode, kernel re-encode, pack, decode.
-            let lidar = srgb_to_linear(hit_color_round_trip(linear_to_srgb(want)));
-            let tolerance = 1e-3 * want + 1e-7;
-            assert!((splat - want).abs() <= tolerance, "splat byte {byte}: {splat} vs {want}");
-            assert!((lidar - want).abs() <= tolerance, "LiDAR byte {byte}: {lidar} vs {want}");
-            assert!((splat - lidar).abs() <= tolerance, "byte {byte}: {splat} vs {lidar}");
-        }
-        // The former linear 16-bit pack: byte 1 came back 20 % low.
-        let old = |linear: f32| ((linear / 8.0) * 65535.0 + 0.5).floor() * (8.0 / 65535.0);
-        let one = super::super::stream::srgb_byte_to_linear(1);
-        assert!((old(one) / one - 0.8).abs() < 0.01);
     }
 
     #[test]
@@ -1106,24 +1088,25 @@ mod tests {
         // Smallest visible emitter at the highest exposure stays normal.
         let d = 0.5_f32 / 255.0;
         assert!(d / (1.0 - d) / hi >= f32::MIN_POSITIVE);
-        // The CPU mirror inverts exactly across the range.
-        let mut exposure = lo;
-        while exposure <= hi {
-            for byte in [1u8, 2, 3, 40, 128, 200, 254, 255] {
-                let shown_in = f32::from(byte) / 255.0;
-                let (_, emitted) = splat_shading(SplatColorMode::Captured, 1.0, shown_in, exposure);
-                let exposed = emitted * exposure;
-                let shown = exposed / (1.0 + exposed);
-                assert_eq!((shown.clamp(0.0, 1.0) * 255.0 + 0.5) as u8, byte, "exposure {exposure:e}");
-            }
-            exposure *= 10.0;
-        }
         let captured = FusionParams {
             splat_color: SplatColorMode::Captured,
             ..FusionParams::default()
         };
-        assert!(check_captured_exposure(&captured, lo).is_ok());
-        assert!(check_captured_exposure(&captured, hi).is_ok());
+        for exposure in [lo, 2.5, hi] {
+            assert!(check_captured_exposure(&captured, exposure).is_ok());
+            for byte in [0u8, 1, 128, 254, 255] {
+                let display = f32::from(byte) / 255.0;
+                let (albedo, emitted) = splat_shading(SplatColorMode::Captured, 1.0, display, exposure);
+                assert_eq!(albedo, 0.0);
+                let exposed = emitted * exposure;
+                let shown = exposed / (1.0 + exposed);
+                assert_eq!((shown * 255.0).round() as u8, byte, "exposure {exposure:e}");
+            }
+        }
+        let (albedo, emitted) = splat_shading(SplatColorMode::Captured, 0.25, 0.5, 2.0);
+        assert!((albedo - 0.75 * srgb_to_linear(0.5)).abs() < 1e-7);
+        assert!((emitted - 0.125).abs() < 1e-7);
+        assert_eq!(splat_shading(SplatColorMode::Legacy, 1.0, 0.5, 1.0), (0.5, 0.0));
         for bad in [1e-21, 9e-12, 2e30, f32::MAX] {
             let message = format!("{}", check_captured_exposure(&captured, bad).unwrap_err());
             assert!(message.contains("needs an exposure"), "{message}");
@@ -1135,23 +1118,5 @@ mod tests {
         };
         assert!(check_captured_exposure(&zero, 1e-21).is_ok());
         assert!(check_captured_exposure(&FusionParams::default(), 1e-21).is_ok());
-    }
-
-    #[test]
-    fn captured_emission_inverts_the_display_transform() {
-        for exposure in [0.5_f32, 1.0, 2.5] {
-            for byte in [0u8, 1, 20, 64, 128, 200, 254, 255] {
-                let d = f32::from(byte) / 255.0;
-                let (albedo, emitted) = splat_shading(SplatColorMode::Captured, 1.0, d, exposure);
-                assert_eq!(albedo, 0.0);
-                let exposed = emitted * exposure;
-                let shown = exposed / (1.0 + exposed);
-                assert_eq!((shown.clamp(0.0, 1.0) * 255.0 + 0.5) as u8, byte);
-            }
-        }
-        let (albedo, emitted) = splat_shading(SplatColorMode::Captured, 0.25, 0.5, 1.0);
-        assert!((albedo - 0.75 * srgb_to_linear(0.5)).abs() < 1e-7);
-        assert!((emitted - 0.25).abs() < 1e-7);
-        assert_eq!(splat_shading(SplatColorMode::Legacy, 1.0, 0.5, 1.0), (0.5, 0.0));
     }
 }

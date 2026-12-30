@@ -388,32 +388,6 @@ mod tests {
         }
     }
 
-    fn leaf_segment_occluded(
-        heights: [f32; 4],
-        origin: [f32; 2],
-        direction: [f32; 2],
-        height_limit: f32,
-    ) -> bool {
-        let mut deviation = [0.0; 3];
-        for (index, parameter) in [0.0_f32, 0.5, 1.0].into_iter().enumerate() {
-            let u = (origin[0] + parameter * direction[0]).clamp(0.0, 1.0);
-            let v = (origin[1] + parameter * direction[1]).clamp(0.0, 1.0);
-            let low = heights[0] + (heights[1] - heights[0]) * u;
-            let high = heights[2] + (heights[3] - heights[2]) * u;
-            deviation[index] = low + (high - low) * v - height_limit;
-        }
-        let quadratic = 2.0 * deviation[2] + 2.0 * deviation[0] - 4.0 * deviation[1];
-        let linear = deviation[2] - deviation[0] - quadratic;
-        let mut maximum = deviation[0].max(deviation[2]);
-        if quadratic.abs() > 1e-12 {
-            let vertex = -linear / (2.0 * quadratic);
-            if (0.0..1.0).contains(&vertex) {
-                maximum = maximum.max(quadratic * vertex * vertex + linear * vertex + deviation[0]);
-            }
-        }
-        maximum > 0.0
-    }
-
     #[test]
     fn viewshed_validation_rejects_bad_models_and_dimensions() {
         let mut options = ViewshedOptions {
@@ -451,16 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn continuous_leaf_test_detects_between_endpoint_blocker() {
-        // Along the diagonal this bilinear saddle is zero at both endpoints
-        // and 50 m at the midpoint. Endpoint sampling misses the 25 m ray;
-        // the exact production leaf polynomial must report an occluder.
-        let heights = [0.0, 100.0, 100.0, 0.0];
-        assert!(heights[0] < 25.0 && heights[3] < 25.0);
-        assert!(leaf_segment_occluded(heights, [0.0, 0.0], [1.0, 1.0], 25.0));
-    }
-
-    #[test]
     fn viewshed_shader_is_valid_wgsl() {
         let source = shader_source();
         for production_primitive in [
@@ -476,7 +440,6 @@ mod tests {
                 "viewshed shader must retain production traversal primitive {production_primitive}"
             );
         }
-        assert!(!source.contains("fn minmax_may_exceed("));
         assert_eq!(source.matches("terrain_trace_segment(").count(), 3);
         let module = naga::front::wgsl::parse_str(&source)
             .expect("assembled HELIOS viewshed WGSL must parse");

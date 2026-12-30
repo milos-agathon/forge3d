@@ -127,18 +127,12 @@ def test_compiled_label_reports_insufficient_packaged_atlas_range():
     assert diagnostic["required_px_range"] == float(np.float32(16 * (2 + np.sqrt(0.5))))
 
 
-def test_default_bake_is_deterministic_and_uses_committed_font():
-    first = bake_atlas(charset="Map", font_size=18, px_range=4, padding=2)
-    second = bake_atlas(charset="Map", font_size=18, px_range=4, padding=2)
-
-    assert first.image.tobytes() == second.image.tobytes()
-    assert first.metrics["font_source"] == "forge3d/data/fonts/NotoSansLatin-subset.ttf"
-    assert (default_latin_atlas_paths()[0].parent / "NotoSansLatin-subset.ttf").exists()
-
-
 def test_independent_atlas_saves_are_byte_identical(tmp_path):
     first = bake_atlas(charset="Map", font_size=18, px_range=4, padding=2)
     second = bake_atlas(charset="Map", font_size=18, px_range=4, padding=2)
+
+    assert first.metrics["font_source"] == "forge3d/data/fonts/NotoSansLatin-subset.ttf"
+    assert (default_latin_atlas_paths()[0].parent / "NotoSansLatin-subset.ttf").exists()
 
     first_png, first_json = save_atlas(first, tmp_path / "first.png", tmp_path / "first.json")
     second_png, second_json = save_atlas(second, tmp_path / "second.png", tmp_path / "second.json")
@@ -158,12 +152,6 @@ def test_shaped_atlas_rejects_a_different_supplied_font_chain():
         f3d.text.bake_msdf_atlas([str(arabic)], shaped, 18.0)
 
     assert caught.value.diagnostics[0]["reason"] == "atlas_font_mismatch"
-
-
-def test_text_atlas_has_no_bitmap_or_optional_dependency_tokens():
-    source = Path("python/forge3d/text_atlas.py").read_text(encoding="utf-8")
-    for token in ("PIL", "ImageFont", "ImageDraw", "scipy", "_sdf", "bitmap-mask"):
-        assert token not in source
 
 
 def test_label_layer_accepts_fontatlas_binding():

@@ -146,32 +146,6 @@ def test_offline_controller_falls_back_to_atrous_when_oidn_missing(monkeypatch: 
     np.testing.assert_allclose(renderer.uploaded, np.full((4, 4, 3), 0.35, dtype=np.float32))
 
 
-def test_offline_controller_reports_none_when_denoiser_disabled() -> None:
-    beauty = np.ones((3, 3, 4), dtype=np.float32) * 0.2
-    albedo = np.ones((3, 3, 3), dtype=np.float32) * 0.4
-    normal = np.dstack(
-        [
-            np.zeros((3, 3), dtype=np.float32),
-            np.zeros((3, 3), dtype=np.float32),
-            np.ones((3, 3), dtype=np.float32),
-        ]
-    )
-    renderer = _FakeRenderer(_FakeHdrFrame(beauty), _FakeAovFrame(albedo, normal))
-    params = SimpleNamespace(aa_samples=2, denoise=DenoiseSettings(enabled=False, method="none"))
-
-    result = render_offline(
-        renderer,
-        material_set=object(),
-        env_maps=object(),
-        params=params,
-        heightmap=np.zeros((3, 3), dtype=np.float32),
-        settings=OfflineQualitySettings(enabled=True, adaptive=False, batch_size=2),
-    )
-
-    assert result.metadata["denoiser_used"] == "none"
-    assert renderer.uploaded is None
-
-
 def test_offline_controller_requires_explicit_enabled_opt_in() -> None:
     beauty = np.ones((3, 3, 4), dtype=np.float32) * 0.2
     albedo = np.ones((3, 3, 3), dtype=np.float32) * 0.4

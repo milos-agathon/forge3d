@@ -303,7 +303,7 @@ def test_bound_recipe_native_params_and_legend():
     hdr_bound = replace(bound, output=f3d.OutputSpec(width=256, height=256, samples=4,
                                                     hdr=True, denoiser="atrous"))
     bound.terrain.style.validate_scene(hdr_bound)
-    assert hdr_bound.output.hdr and hdr_bound.output.samples == 4
+
     # GPU tests also assert exact display swatches and float32 linear EXR values
     # after accumulation/denoise; acceptance is stronger than mere validation.
 

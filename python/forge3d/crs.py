@@ -145,6 +145,26 @@ def transform_coords(
     # unsupported/unregistered CRS raises rather than silently falling back to
     # pyproj. This is the same native-only path as ``reproject_geom``.
     transformer = _crs_transform(from_crs, to_crs, always_xy=always_xy)
+    batch = getattr(transformer, "_transform_xy_inplace", None)
+    if batch is not None:
+        # A private copy keeps read-only, strided and unaligned inputs safe,
+        # including when projection fails partway through the coordinates.
+        result = coords.copy(order="K")
+        # Return to Python between bounded calls so large projections don't
+        # hold the GIL for the entire array. Row slices of Fortran-order
+        # results need a contiguous temporary and a copy back.
+        block_size = 16384
+        for start in range(0, len(result), block_size):
+            block = result[start:start + block_size]
+            if block.flags.c_contiguous or block.flags.f_contiguous:
+                batch(block)
+            else:
+                temp = block.copy()
+                batch(temp)
+                block[:] = temp
+        return result
+
+    # Older extensions provide the same native engine one point at a time.
     result = np.empty_like(coords)
     for i in range(coords.shape[0]):
         tx, ty = transformer.transform_point(float(coords[i, 0]), float(coords[i, 1]))
@@ -181,6 +201,7 @@ def reproject_geom(
     >>> pt_utm = reproject_geom(pt_wgs84, "EPSG:4326", "EPSG:32654")
     """
     try:
+        import shapely
         from shapely import ops as shapely_ops
     except ImportError as e:
         raise ImportError("shapely is required for geometry reprojection") from e
@@ -188,6 +209,21 @@ def reproject_geom(
     # Skip if same CRS
     if _crs_equal(from_crs, to_crs):
         return geom
+
+    # Shapely 2 can extract and rebuild a whole point collection. The generic
+    # walker constructs a new Python geometry for each point. Preserve its
+    # handling of mixed dimensions and empty parts instead of dropping them.
+    if (
+        type(geom) is getattr(shapely, "MultiPoint", None)
+        and hasattr(shapely, "get_parts")
+        and type(from_crs) is str and type(to_crs) is str
+        and not geom.is_empty
+    ):
+        dimensions = shapely.get_coordinate_dimension(shapely.get_parts(geom))
+        if np.all(dimensions == 2):
+            xy = shapely.get_coordinates(geom)
+            if len(xy) == len(dimensions):
+                return shapely.multipoints(transform_coords(xy, from_crs, to_crs))
 
     # MENSURA: reproject through the built-in pure-Rust engine only (no pyproj).
     transformer = _crs_transform(from_crs, to_crs, always_xy=True)

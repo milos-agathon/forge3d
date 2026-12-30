@@ -455,16 +455,15 @@ mod tests {
             "middle".to_string(),
             "zeta".to_string(),
         ];
-        let permutations = [
-            ["zeta", "alpha", "middle"],
-            ["middle", "zeta", "alpha"],
+        for permutation in [
             ["alpha", "middle", "zeta"],
-        ];
-        for index in 0..100 {
-            assert_eq!(
-                independent_plan(&permutations[index % permutations.len()]),
-                expected
-            );
+            ["alpha", "zeta", "middle"],
+            ["middle", "alpha", "zeta"],
+            ["middle", "zeta", "alpha"],
+            ["zeta", "alpha", "middle"],
+            ["zeta", "middle", "alpha"],
+        ] {
+            assert_eq!(independent_plan(&permutation), expected);
         }
     }
 

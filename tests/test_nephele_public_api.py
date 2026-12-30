@@ -327,12 +327,6 @@ def test_media_aov_settings_execute() -> None:
         AovSettings(format="jpeg")
 
 def test_media_public_inventory_stubs_and_aov_methods_are_complete() -> None:
-    module = ast.parse((ROOT / "python/forge3d/media.py").read_text(encoding="utf-8"))
-    classes = {node.name for node in module.body if isinstance(node, ast.ClassDef)}
-    functions = {node.name for node in module.body if isinstance(node, ast.FunctionDef)}
-    assert {"Medium", "MediaError"} <= classes
-    assert "render_volumetric_reference" in functions
-
     stubs = (ROOT / "python/forge3d/__init__.pyi").read_text(encoding="utf-8")
     viewer_stubs = (ROOT / "python/forge3d/viewer.pyi").read_text(encoding="utf-8")
     media_stubs = (ROOT / "python/forge3d/media.pyi").read_text(encoding="utf-8")

@@ -470,11 +470,6 @@ def test_workflow_builds_native_gate_and_verifies_exact_head() -> None:
     result_guard = verifier["steps"][-1]
     assert result_guard["name"] == "Require every runner evidence leg to succeed"
     assert result_guard["if"] == "always()"
-    assert result_guard == next(
-        step
-        for step in verifier["steps"]
-        if step.get("name") == "Require every runner evidence leg to succeed"
-    )
     assert result_guard["shell"] == "bash"
     assert "needs.runner-evidence.result" in result_guard["run"]
     assert "= success" in result_guard["run"]

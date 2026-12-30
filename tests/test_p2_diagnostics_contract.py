@@ -23,7 +23,6 @@ def _summary(report, layer_id: str):
 
 def test_p2_feature_local_diagnostic_factories_are_structured_and_serializable():
     from forge3d.diagnostics import (
-        Diagnostic,
         P2_FEATURE_DIAGNOSTIC_CODES,
         ValidationReport,
         experimental_feature_diagnostic,
@@ -72,7 +71,6 @@ def test_p2_feature_local_diagnostic_factories_are_structured_and_serializable()
     ]
 
     assert {diagnostic.code for diagnostic in diagnostics}.issuperset(P2_FEATURE_DIAGNOSTIC_CODES)
-    assert all(isinstance(diagnostic, Diagnostic) for diagnostic in diagnostics)
     assert all(diagnostic.severity in {"info", "warning", "error", "fatal"} for diagnostic in diagnostics)
     assert all(diagnostic.message for diagnostic in diagnostics)
     assert all(diagnostic.remediation for diagnostic in diagnostics)

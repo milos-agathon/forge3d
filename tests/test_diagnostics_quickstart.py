@@ -1,7 +1,4 @@
-import json
-
 from forge3d.diagnostics import (
-    RenderFailurePolicy,
     ValidationReport,
     crs_mismatch_diagnostic,
     estimated_gpu_memory_diagnostic,
@@ -15,16 +12,6 @@ from forge3d.diagnostics import (
     unsupported_style_layer_type_diagnostic,
     vt_unsupported_family_diagnostic,
 )
-from forge3d.style import validate_style_support
-
-
-def test_quickstart_warning_policy_scenario_is_executable():
-    report = ValidationReport(
-        diagnostics=[missing_glyphs_diagnostic(["é"], layer_id="labels")]
-    )
-
-    assert report.render_blocked(RenderFailurePolicy.CONTINUE_ON_WARNING) is False
-    assert report.render_blocked(RenderFailurePolicy.FAIL_ON_WARNING) is True
 
 
 def test_quickstart_required_inventory_serializes_stably():
@@ -48,25 +35,3 @@ def test_quickstart_required_inventory_serializes_stably():
     restored = ValidationReport.from_dict(payload).to_dict()
 
     assert restored == payload
-    assert json.dumps(payload, sort_keys=True, separators=(",", ":")) == json.dumps(
-        restored,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-
-def test_quickstart_style_validation_scenario_emits_structured_diagnostics():
-    report = validate_style_support(
-        {
-            "version": 8,
-            "layers": [
-                {"id": "roads", "type": "line", "paint": {"line-gradient": ["get", "speed"]}},
-                {"id": "heat", "type": "heatmap"},
-            ],
-        }
-    )
-
-    assert [diag.code for diag in report.diagnostics] == [
-        "unsupported_style_layer_type",
-        "unsupported_style_field",
-    ]

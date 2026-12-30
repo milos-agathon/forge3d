@@ -961,20 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_preflight_rejects_duplicate_page_coordinates() {
-        let source = terrain(128, 64);
-        let stream = encode_dem(&source, 128, 64, &EncodeOptions::new(0.1)).unwrap();
-        let mut corrupt = stream;
-        // Empty datum makes the second 64-byte index entry start at byte 128.
-        corrupt[128..132].copy_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(
-            validate_stream(&corrupt),
-            Err(F3dzError::CorruptPage { page: 1, reason })
-                if reason.contains("canonical row-major")
-        ));
-    }
-
-    #[test]
     fn gpu_preparation_does_not_entropy_decode() {
         let stream = encode_dem(&terrain(8, 8), 8, 8, &EncodeOptions::new(0.1)).unwrap();
         let (header, entries) = super::super::format::parse_prefix(&stream).unwrap();

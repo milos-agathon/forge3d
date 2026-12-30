@@ -1,9 +1,9 @@
 """Tests for non-blocking viewer IPC functionality.
 
 These tests validate:
-- NDJSON request formatting (Python client)
-- READY line parsing (Python client)
-- Command enum mapping (unit tests, no GUI required)
+- READY line parsing and launcher selection
+- Viewer handle validation and command helpers
+- NDJSON request and response transport for both Python clients
 
 No actual viewer window is opened in these tests.
 """
@@ -38,13 +38,6 @@ import forge3d._viewer_entry as viewer_entry_module
 class TestReadyLineParsing:
     """Test READY line parsing."""
 
-    def test_ready_pattern_matches_valid_line(self):
-        """READY pattern matches valid FORGE3D_VIEWER_READY line."""
-        line = "FORGE3D_VIEWER_READY port=12345"
-        match = _READY_PATTERN.search(line)
-        assert match is not None
-        assert match.group(1) == "12345"
-
     def test_ready_pattern_extracts_port(self):
         """READY pattern extracts port number correctly."""
         test_cases = [
@@ -71,343 +64,6 @@ class TestReadyLineParsing:
             assert match is None, f"Should not match: {line}"
 
 
-class TestCommandFormatting:
-    """Test IPC command JSON formatting."""
-
-    def test_load_obj_format(self):
-        """load_obj command is formatted correctly."""
-        cmd = {"cmd": "load_obj", "path": "/path/to/model.obj"}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "load_obj"
-        assert parsed["path"] == "/path/to/model.obj"
-
-    def test_load_gltf_format(self):
-        """load_gltf command is formatted correctly."""
-        cmd = {"cmd": "load_gltf", "path": "/path/to/model.glb"}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "load_gltf"
-        assert parsed["path"] == "/path/to/model.glb"
-
-    def test_cam_lookat_format(self):
-        """cam_lookat command is formatted correctly."""
-        cmd = {
-            "cmd": "cam_lookat",
-            "eye": [0.0, 5.0, 10.0],
-            "target": [0.0, 0.0, 0.0],
-            "up": [0.0, 1.0, 0.0],
-        }
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "cam_lookat"
-        assert parsed["eye"] == [0.0, 5.0, 10.0]
-        assert parsed["target"] == [0.0, 0.0, 0.0]
-        assert parsed["up"] == [0.0, 1.0, 0.0]
-
-    def test_set_fov_format(self):
-        """set_fov command is formatted correctly."""
-        cmd = {"cmd": "set_fov", "deg": 60.0}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "set_fov"
-        assert parsed["deg"] == 60.0
-
-    def test_lit_sun_format(self):
-        """lit_sun command is formatted correctly."""
-        cmd = {"cmd": "lit_sun", "azimuth_deg": 45.0, "elevation_deg": 30.0}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "lit_sun"
-        assert parsed["azimuth_deg"] == 45.0
-        assert parsed["elevation_deg"] == 30.0
-
-    def test_lit_ibl_format(self):
-        """lit_ibl command is formatted correctly."""
-        cmd = {"cmd": "lit_ibl", "path": "/path/to/env.hdr", "intensity": 1.5}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "lit_ibl"
-        assert parsed["path"] == "/path/to/env.hdr"
-        assert parsed["intensity"] == 1.5
-
-    def test_set_z_scale_format(self):
-        """set_z_scale command is formatted correctly."""
-        cmd = {"cmd": "set_z_scale", "value": 2.5}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "set_z_scale"
-        assert parsed["value"] == 2.5
-
-    def test_snapshot_format(self):
-        """snapshot command is formatted correctly."""
-        cmd = {"cmd": "snapshot", "path": "/path/to/out.png", "width": 3840, "height": 2160}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "snapshot"
-        assert parsed["path"] == "/path/to/out.png"
-        assert parsed["width"] == 3840
-        assert parsed["height"] == 2160
-
-    def test_snapshot_without_size(self):
-        """snapshot command without size is formatted correctly."""
-        cmd = {"cmd": "snapshot", "path": "/path/to/out.png"}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "snapshot"
-        assert parsed["path"] == "/path/to/out.png"
-        assert "width" not in parsed
-        assert "height" not in parsed
-
-    def test_close_format(self):
-        """close command is formatted correctly."""
-        cmd = {"cmd": "close"}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "close"
-
-    def test_get_terrain_volumetrics_report_format(self):
-        """get_terrain_volumetrics_report command is formatted correctly."""
-        cmd = {"cmd": "get_terrain_volumetrics_report"}
-        parsed = json.loads(json.dumps(cmd))
-        assert parsed["cmd"] == "get_terrain_volumetrics_report"
-        assert len(parsed) == 1
-
-    def test_set_terrain_scatter_format(self):
-        """set_terrain_scatter command is JSON-safe and preserves nested mesh payloads."""
-        cmd = {
-            "cmd": "set_terrain_scatter",
-            "batches": [
-                {
-                    "name": "trees",
-                    "color": [0.2, 0.6, 0.3, 1.0],
-                    "max_draw_distance": 180.0,
-                    "terrain_blend": {"enabled": True, "bury_depth": 0.5, "fade_distance": 2.0},
-                    "terrain_contact": {
-                        "enabled": True,
-                        "distance": 1.5,
-                        "strength": 0.3,
-                        "vertical_weight": 0.75,
-                    },
-                    "transforms": [[1.0, 0.0, 0.0, 3.0, 0.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0, 0.0, 1.0]],
-                    "levels": [
-                        {
-                            "positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                            "normals": [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
-                            "indices": [0, 1, 2],
-                            "max_distance": 90.0,
-                        }
-                    ],
-                    "wind": {
-                        "enabled": True,
-                        "direction_deg": 45.0,
-                        "speed": 1.0,
-                        "amplitude": 2.0,
-                        "rigidity": 0.3,
-                        "bend_start": 0.0,
-                        "bend_extent": 1.0,
-                        "gust_strength": 0.5,
-                        "gust_frequency": 0.3,
-                        "fade_start": 100.0,
-                        "fade_end": 200.0,
-                    },
-                }
-            ],
-        }
-        parsed = json.loads(json.dumps(cmd))
-        assert parsed["cmd"] == "set_terrain_scatter"
-        assert parsed["batches"][0]["name"] == "trees"
-        assert parsed["batches"][0]["terrain_blend"]["enabled"] is True
-        assert parsed["batches"][0]["terrain_contact"]["vertical_weight"] == 0.75
-        assert parsed["batches"][0]["transforms"][0][3] == 3.0
-        assert parsed["batches"][0]["levels"][0]["indices"] == [0, 1, 2]
-        wind = parsed["batches"][0]["wind"]
-        assert wind["enabled"] is True
-        assert wind["direction_deg"] == 45.0
-        assert wind["speed"] == 1.0
-        assert wind["amplitude"] == 2.0
-        assert wind["rigidity"] == 0.3
-        assert wind["bend_start"] == 0.0
-        assert wind["bend_extent"] == 1.0
-        assert wind["gust_strength"] == 0.5
-        assert wind["gust_frequency"] == 0.3
-        assert wind["fade_start"] == 100.0
-        assert wind["fade_end"] == 200.0
-
-    def test_clear_terrain_scatter_format(self):
-        """clear_terrain_scatter command is formatted correctly."""
-        cmd = {"cmd": "clear_terrain_scatter"}
-        parsed = json.loads(json.dumps(cmd))
-        assert parsed["cmd"] == "clear_terrain_scatter"
-
-    def test_set_scene_review_state_format(self):
-        """set_scene_review_state preserves nested TV16 payloads."""
-        cmd = {
-            "cmd": "set_scene_review_state",
-            "state": {
-                "base_state": {"labels": [{"text": "Base", "kind": "point", "world_pos": [0.0, 0.0, 0.0]}]},
-                "review_layers": [{"id": "notes", "labels": [{"text": "Note", "kind": "point", "world_pos": [1.0, 0.0, 0.0]}]}],
-                "variants": [{"id": "review", "active_layer_ids": ["notes"], "preset": {"exposure": 2.0}}],
-                "active_variant_id": "review",
-            },
-        }
-        parsed = json.loads(json.dumps(cmd))
-        assert parsed["cmd"] == "set_scene_review_state"
-        assert parsed["state"]["variants"][0]["id"] == "review"
-        assert parsed["state"]["review_layers"][0]["id"] == "notes"
-
-    def test_scene_review_query_formats(self):
-        """TV16 query and mutation commands serialize with the expected keys."""
-        commands = [
-            {"cmd": "list_scene_variants"},
-            {"cmd": "list_review_layers"},
-            {"cmd": "get_active_scene_variant"},
-            {"cmd": "apply_scene_variant", "variant_id": "review"},
-            {"cmd": "set_review_layer_visible", "layer_id": "notes", "visible": True},
-        ]
-        parsed = [json.loads(json.dumps(cmd)) for cmd in commands]
-        assert parsed[0] == {"cmd": "list_scene_variants"}
-        assert parsed[1] == {"cmd": "list_review_layers"}
-        assert parsed[2] == {"cmd": "get_active_scene_variant"}
-        assert parsed[3] == {"cmd": "apply_scene_variant", "variant_id": "review"}
-        assert parsed[4] == {"cmd": "set_review_layer_visible", "layer_id": "notes", "visible": True}
-
-    def test_set_transform_format(self):
-        """set_transform command is formatted correctly."""
-        cmd = {
-            "cmd": "set_transform",
-            "translation": [1.0, 2.0, 3.0],
-            "rotation_quat": [0.0, 0.0, 0.0, 1.0],
-            "scale": [1.0, 1.0, 1.0],
-        }
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "set_transform"
-        assert parsed["translation"] == [1.0, 2.0, 3.0]
-        assert parsed["rotation_quat"] == [0.0, 0.0, 0.0, 1.0]
-        assert parsed["scale"] == [1.0, 1.0, 1.0]
-
-    def test_set_transform_partial(self):
-        """set_transform command works with partial fields."""
-        # Only translation
-        cmd1 = {"cmd": "set_transform", "translation": [1.0, 0.0, 0.0]}
-        parsed1 = json.loads(json.dumps(cmd1))
-        assert parsed1["cmd"] == "set_transform"
-        assert parsed1["translation"] == [1.0, 0.0, 0.0]
-        assert "rotation_quat" not in parsed1
-        assert "scale" not in parsed1
-
-        # Only rotation
-        cmd2 = {"cmd": "set_transform", "rotation_quat": [0.0, 0.707, 0.0, 0.707]}
-        parsed2 = json.loads(json.dumps(cmd2))
-        assert parsed2["rotation_quat"] == [0.0, 0.707, 0.0, 0.707]
-
-        # Only scale
-        cmd3 = {"cmd": "set_transform", "scale": [2.0, 2.0, 2.0]}
-        parsed3 = json.loads(json.dumps(cmd3))
-        assert parsed3["scale"] == [2.0, 2.0, 2.0]
-
-
-class TestResponseParsing:
-    """Test IPC response parsing."""
-
-    def test_success_response(self):
-        """Success response is parsed correctly."""
-        response_json = '{"ok":true}'
-        response = json.loads(response_json)
-        assert response["ok"] is True
-        assert "error" not in response
-
-    def test_error_response(self):
-        """Error response is parsed correctly."""
-        response_json = '{"ok":false,"error":"Something went wrong"}'
-        response = json.loads(response_json)
-        assert response["ok"] is False
-        assert response["error"] == "Something went wrong"
-
-
-class TestGetStatsFormatParse:
-    """Test get_stats command formatting and response parsing."""
-
-    def test_get_stats_command_format(self):
-        """get_stats command is formatted correctly."""
-        cmd = {"cmd": "get_stats"}
-        json_str = json.dumps(cmd)
-        parsed = json.loads(json_str)
-        assert parsed["cmd"] == "get_stats"
-        assert len(parsed) == 1  # Only cmd field
-
-    def test_get_stats_response_before_load(self):
-        """get_stats response before load has correct structure."""
-        # Simulate response when no mesh is loaded
-        response_json = (
-            '{"ok":true,"stats":{'
-            '"vb_ready":false,"vertex_count":0,"index_count":0,"scene_has_mesh":false}}'
-        )
-        response = json.loads(response_json)
-        assert response["ok"] is True
-        stats = response["stats"]
-        assert stats["vb_ready"] is False
-        assert stats["vertex_count"] == 0
-        assert stats["index_count"] == 0
-        assert stats["scene_has_mesh"] is False
-
-    def test_get_stats_response_after_load(self):
-        """get_stats response after load has correct structure."""
-        # Simulate response when mesh is loaded
-        response_json = (
-            '{"ok":true,"stats":{'
-            '"vb_ready":true,"vertex_count":1234,"index_count":5678,"scene_has_mesh":true}}'
-        )
-        response = json.loads(response_json)
-        assert response["ok"] is True
-        stats = response["stats"]
-        assert stats["vb_ready"] is True
-        assert stats["vertex_count"] == 1234
-        assert stats["index_count"] == 5678
-        assert stats["scene_has_mesh"] is True
-
-    def test_get_stats_response_validates_required_fields(self):
-        """get_stats response must have all required fields."""
-        response_json = '{"ok":true,"stats":{"vb_ready":true}}'
-        response = json.loads(response_json)
-        stats = response.get("stats", {})
-        # Check that we can access fields (they may be missing in malformed responses)
-        required_fields = ["vb_ready", "vertex_count", "index_count", "scene_has_mesh"]
-        for field in required_fields:
-            # A well-formed response should have all fields
-            if field == "vb_ready":
-                assert field in stats, f"Missing required field: {field}"
-
-    def test_get_stats_ndjson_roundtrip(self):
-        """get_stats command/response roundtrip works correctly."""
-        # Command
-        cmd = {"cmd": "get_stats"}
-        request_line = json.dumps(cmd) + "\n"
-        assert request_line.endswith("\n")
-        
-        # Parse command back
-        parsed_cmd = json.loads(request_line.strip())
-        assert parsed_cmd["cmd"] == "get_stats"
-        
-        # Response
-        response = {
-            "ok": True,
-            "stats": {
-                "vb_ready": True,
-                "vertex_count": 100,
-                "index_count": 300,
-                "scene_has_mesh": True,
-            }
-        }
-        response_line = json.dumps(response) + "\n"
-        
-        # Parse response back
-        parsed_response = json.loads(response_line.strip())
-        assert parsed_response["ok"] is True
-        assert parsed_response["stats"]["vertex_count"] == 100
-
-
 class TestViewerHandleValidation:
     """Test ViewerHandle input validation."""
 
@@ -419,20 +75,23 @@ class TestViewerHandleValidation:
     def test_prepare_terrain_path_converts_npy(self, tmp_path):
         """A .npy terrain path is converted to a temporary TIFF for the viewer."""
         import numpy as np
+        from PIL import Image
 
         src = tmp_path / "terrain.npy"
-        np.save(src, np.arange(64, dtype=np.float32).reshape(8, 8))
+        elevations = np.arange(60, dtype=np.float32).reshape(6, 10)
+        np.save(src, elevations)
 
         prepared, cleanup_paths = _prepare_terrain_path(src)
-
-        assert prepared is not None
-        prepared_path = Path(prepared)
-        assert prepared_path.suffix.lower() in (".tif", ".tiff")
-        assert prepared_path.exists()
-        assert cleanup_paths == [prepared_path]
-
-        for path in cleanup_paths:
-            path.unlink(missing_ok=True)
+        try:
+            assert prepared is not None
+            prepared_path = Path(prepared)
+            assert prepared_path.suffix.lower() in (".tif", ".tiff")
+            assert cleanup_paths == [prepared_path]
+            with Image.open(prepared_path) as image:
+                np.testing.assert_array_equal(np.asarray(image), elevations)
+        finally:
+            for path in cleanup_paths:
+                path.unlink(missing_ok=True)
 
     def test_find_viewer_binary_prefers_newest_build(self, tmp_path, monkeypatch):
         """The helper picks the newest built viewer binary instead of blindly preferring release."""
@@ -849,31 +508,6 @@ class TestViewerEntryPoint:
         monkeypatch.setattr(viewer_entry_module, "_get_native_module", lambda: None)
 
         assert viewer_entry_module.main() == 1
-
-
-class TestNDJSONProtocol:
-    """Test NDJSON protocol compliance."""
-
-    def test_newline_delimited(self):
-        """Commands are newline-delimited."""
-        cmd = {"cmd": "close"}
-        request = json.dumps(cmd) + "\n"
-        assert request.endswith("\n")
-        assert request.count("\n") == 1
-
-    def test_multiple_commands_format(self):
-        """Multiple commands are properly delimited."""
-        cmds = [
-            {"cmd": "set_fov", "deg": 45.0},
-            {"cmd": "cam_lookat", "eye": [0, 1, 2], "target": [0, 0, 0], "up": [0, 1, 0]},
-            {"cmd": "snapshot", "path": "out.png"},
-        ]
-        ndjson = "\n".join(json.dumps(c) for c in cmds) + "\n"
-        lines = ndjson.strip().split("\n")
-        assert len(lines) == 3
-        for i, line in enumerate(lines):
-            parsed = json.loads(line)
-            assert parsed["cmd"] == cmds[i]["cmd"]
 
 
 class _ScriptedSocket:

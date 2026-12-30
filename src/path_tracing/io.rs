@@ -213,25 +213,31 @@ mod tests {
 
     #[test]
     fn test_aov_data_creation() {
-        let width = 4;
-        let height = 4;
+        let width = 3;
+        let height = 2;
         let pixel_count = (width * height) as usize;
 
         // Test RGBA float data
         let rgba_data = vec![0.5f32; pixel_count * 4];
-        let aov = AovData::from_rgba_f32(AovKind::Albedo, width, height, rgba_data).unwrap();
-        assert_eq!(aov.width, width);
-        assert_eq!(aov.height, height);
+        let aov =
+            AovData::from_rgba_f32(AovKind::Albedo, width, height, rgba_data.clone()).unwrap();
+        assert_eq!((aov.kind, aov.width, aov.height), (AovKind::Albedo, width, height));
+        assert!(matches!(aov.data, AovDataType::Float32(values) if values == rgba_data));
+        assert!(AovData::from_rgba_f32(AovKind::Albedo, width, height, vec![0.5; pixel_count]).is_err());
 
         // Test single channel float data
         let depth_data = vec![1.0f32; pixel_count];
-        let aov = AovData::from_r_f32(AovKind::Depth, width, height, depth_data).unwrap();
-        assert_eq!(aov.width, width);
+        let aov = AovData::from_r_f32(AovKind::Depth, width, height, depth_data.clone()).unwrap();
+        assert_eq!((aov.kind, aov.width, aov.height), (AovKind::Depth, width, height));
+        assert!(matches!(aov.data, AovDataType::Float32Single(values) if values == depth_data));
+        assert!(AovData::from_r_f32(AovKind::Depth, width, height, vec![1.0; pixel_count - 1]).is_err());
 
         // Test single channel uint8 data
         let vis_data = vec![255u8; pixel_count];
-        let aov = AovData::from_r_u8(AovKind::Visibility, width, height, vis_data).unwrap();
-        assert_eq!(aov.width, width);
+        let aov = AovData::from_r_u8(AovKind::Visibility, width, height, vis_data.clone()).unwrap();
+        assert_eq!((aov.kind, aov.width, aov.height), (AovKind::Visibility, width, height));
+        assert!(matches!(aov.data, AovDataType::Uint8Single(values) if values == vis_data));
+        assert!(AovData::from_r_u8(AovKind::Visibility, width, height, vec![255; pixel_count + 1]).is_err());
     }
 
     #[test]

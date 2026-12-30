@@ -21,21 +21,6 @@ class TestBloomConfig:
         assert bloom.intensity == 0.3
         assert bloom.radius == 1.0
 
-    def test_bloom_enabled(self):
-        """Test enabling bloom with custom values."""
-        bloom = BloomSettings(
-            enabled=True,
-            threshold=2.0,
-            softness=0.8,
-            intensity=0.5,
-            radius=1.5,
-        )
-        assert bloom.enabled is True
-        assert bloom.threshold == 2.0
-        assert bloom.softness == 0.8
-        assert bloom.intensity == 0.5
-        assert bloom.radius == 1.5
-
     def test_bloom_threshold_validation(self):
         """Test that negative threshold raises error."""
         with pytest.raises(ValueError, match="threshold must be >= 0"):

@@ -351,16 +351,9 @@ def test_green_run_for_a_different_commit_is_not_readiness(dist, monkeypatch):
     calls = []
     result = ready(monkeypatch, github, green=lambda repo, run, sha: calls.append(sha) or sha == OTHER)
     assert calls == [SHA] and any("no green full-scope summary" in b for b in result["blockers"])
+    assert result["artifact_id"] is None
     # Asking for the other commit finds nothing at all.
     assert ready(monkeypatch, github, sha=OTHER)["blockers"]
-
-
-def test_bundle_without_green_summary_or_from_failed_run_is_not_ready(dist, monkeypatch):
-    produce(dist, run_id=503)
-    github = FakeGitHub()
-    github.add_run(503, dist)
-    result = ready(monkeypatch, github, green=lambda *a: False)
-    assert result["blockers"] and result["artifact_id"] is None
 
 
 def test_expired_artifact_and_tampered_download_are_rejected(dist, monkeypatch):

@@ -102,6 +102,7 @@ def test_incomplete_candidate_reports_blockers_before_any_tag(monkeypatch, tmp_p
 
 def test_check_mode_makes_no_changes(monkeypatch, tmp_path):
     fake = Fake(monkeypatch)
+    assert rel.live_request_errors(rel.parse_args(["--version", VERSION, "--check"])) == []
     code, record = release("--check")
     assert code == 0 and record["would"] == "create tag"
     assert fake.writes == []
@@ -140,13 +141,6 @@ def test_conflicting_tag_stops_before_any_write(monkeypatch, tag):
     code, record = release()
     assert code == 3 and fake.writes == []
     assert record["blockers"]
-
-
-def test_different_published_digest_stops_before_tagging(monkeypatch):
-    fake = Fake(monkeypatch, before={"github": {}, "pypi": {FILES[1]["name"]: "f" * 64}})
-    code, record = release()
-    assert code == 3 and fake.writes == []
-    assert record["blockers"][0].startswith("destination conflict: pypi")
 
 
 def test_slow_release_alerts_records_a_breach_and_still_finishes(monkeypatch):
@@ -237,7 +231,9 @@ def test_conflict_or_unreadable_destination_never_reruns_or_tags(monkeypatch, be
     for tag in (MATCHING, None):
         fake = Fake(monkeypatch, tag=tag, runs=[[FAILED]], before=before)
         code, record = release()
-        assert code == 3 and fake.writes == [] and record["blockers"]
+        assert code == 3 and fake.writes == []
+        prefix = str(before) if isinstance(before, rel.rb.LookupFailed) else "destination conflict: pypi"
+        assert record["blockers"][0].startswith(prefix)
 
 
 def test_check_reports_the_rerun_without_writing(monkeypatch):
@@ -348,7 +344,9 @@ def test_subsecond_release_time_is_kept(monkeypatch, extra, status):
     code, record = release("--candidate-first-push-utc", "2026-12-12T12:00:00Z")
     assert code == 0 and record["clocks"]["target_a_status"] == status
     assert rel.rt.parse_time(record["verified_utc"]) == START + timedelta(seconds=600) + extra
-    assert record["clocks"]["target_a_seconds"] == (timedelta(seconds=600) + extra).total_seconds()
+    assert record["clocks"]["target_a_seconds"] == record["elapsed_seconds"]
+    assert record["elapsed_seconds"] == (timedelta(seconds=600) + extra).total_seconds()
+    assert record["breached"] is (status == "missed")
     problems = release_rehearsal.evidence_problems(record, set())
     assert (problems == []) == (status == "met"), problems
 
@@ -525,16 +523,6 @@ def test_blocked_request_inside_the_budget_is_not_a_breach(monkeypatch):
     assert record["clocks"]["target_a_status"] == "unknown"
 
 
-def test_verified_release_breach_uses_the_verification_time(monkeypatch):
-    # The final tag read ends exactly at 600 s: met, even though the clock is read after it.
-    fake = Fake(monkeypatch, step=timedelta(seconds=0))
-    fake.tag_delay = timedelta(seconds=300)
-    code, record = release()
-    assert code == 0
-    assert record["clocks"]["target_a_seconds"] == record["elapsed_seconds"] <= 600
-    assert record["breached"] is (record["elapsed_seconds"] > 600)
-
-
 @pytest.mark.parametrize(("argv", "message"), [
     ([], "--record"),
     (["--record", "{record}"], "--candidate-first-push-utc"),
@@ -549,22 +537,12 @@ def test_live_command_needs_a_record_and_the_first_push(monkeypatch, tmp_path, c
     assert fake.writes == [] and not (tmp_path / "timing.json").exists()
 
 
-def test_live_retry_reuses_the_recorded_first_push_and_check_needs_neither(monkeypatch, tmp_path):
-    path = tmp_path / "timing.json"
-    Fake(monkeypatch, blockers=["bundle expired"])
-    assert rel.main(["--version", VERSION, "--repository", REPO, "--record", str(path),
-                     "--candidate-first-push-utc", "2026-12-12T12:00:00Z"]) == 2
-    Fake(monkeypatch, blockers=["bundle expired"])
-    assert rel.live_request_errors(rel.parse_args(["--version", VERSION, "--repository", REPO,
-                                                   "--record", str(path)])) == []
-    assert rel.live_request_errors(rel.parse_args(["--version", VERSION, "--check"])) == []
-
-
 def test_a_retry_cannot_move_the_target_b_start(monkeypatch, tmp_path):
     path = tmp_path / "timing.json"
     Fake(monkeypatch, blockers=["not yet"])
     first = "2026-12-12T12:00:00Z"
-    code, _ = release("--candidate-first-push-utc", first, record=path)
+    code = rel.main(["--version", VERSION, "--repository", REPO, "--record", str(path),
+                     "--candidate-first-push-utc", first])
     assert code == 2
     args = rel.parse_args(["--version", VERSION, "--record", str(path),
                            "--candidate-first-push-utc", "2026-12-11T12:00:00Z"])

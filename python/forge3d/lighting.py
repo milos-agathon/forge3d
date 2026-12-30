@@ -238,6 +238,8 @@ class RestirDI:
         self.config = config or RestirConfig()
         self._lights: List[LightSample] = []
         self._light_weights: Optional[np.ndarray] = None
+        self._owned_weights = None
+        self._sampling_table = None
         # Bind native operations to the module that owns this native handle.
         self._native_module = get_native_module()
         self._native_restir = None
@@ -291,13 +293,19 @@ class RestirDI:
 
         self._lights.append(light_sample)
 
-        # Update weights array
+        # Both operations allocate a fresh weight array.
         if self._light_weights is None:
-            self._light_weights = np.array([weight], dtype=np.float32)
+            weights = np.array([weight], dtype=np.float32)
         else:
-            self._light_weights = np.append(self._light_weights, weight)
+            weights = np.append(self._light_weights, weight)
+        self._set_weights(weights, owned=type(weight) in (float, int, np.float32, np.float64))
 
         return len(self._lights) - 1
+
+    def _set_weights(self, weights, *, owned):
+        self._light_weights = weights
+        self._owned_weights = weights if owned else None
+        self._sampling_table = None
 
     def set_lights(self,
                    lights: List[LightSample],
@@ -311,12 +319,13 @@ class RestirDI:
         self._lights = lights.copy()
 
         if weights is None:
-            self._light_weights = np.ones(len(lights), dtype=np.float32)
+            self._set_weights(np.ones(len(lights), dtype=np.float32), owned=True)
         else:
             weights_array = np.asarray(weights, dtype=np.float32)
             if len(weights_array) != len(lights):
                 raise ValueError(f"Number of weights ({len(weights_array)}) must match number of lights ({len(lights)})")
-            self._light_weights = weights_array
+            # np.asarray can retain the caller's storage, including views.
+            self._set_weights(weights_array, owned=type(weights) in (list, tuple))
 
         # Update native implementation if available
         if self._native_restir is not None and hasattr(self._native_module, "restir_set_lights"):
@@ -326,13 +335,27 @@ class RestirDI:
     def clear_lights(self):
         """Remove all lights from the scene."""
         self._lights.clear()
-        self._light_weights = None
+        self._set_weights(None, owned=False)
 
         if self._native_restir is not None and hasattr(self._native_module, "restir_clear_lights"):
             self._native_module.restir_clear_lights(self._native_restir)
 
+    def _can_reuse_distribution(self, weights, total, cumulative):
+        # Borrowed arrays and weights exposed to native code can change.
+        if self._owned_weights is not weights or self._native_restir is not None:
+            return False
+        if (type(weights) is not np.ndarray or weights.ndim != 1
+                or weights.dtype not in (np.float32, np.float64)):
+            return False
+        # Re-evaluate exceptional arithmetic under each call's np.errstate.
+        # For nonnegative weights the first positive partial sum is the
+        # smallest quotient at risk of underflow. Leading zeros divide exactly.
+        if not np.isfinite(total) or not np.isfinite(cumulative[-1]) or np.any(weights < 0):
+            return False
+        return cumulative[np.argmax(weights > 0)] > np.finfo(weights.dtype).tiny
+
     def sample_light(self, u1: float, u2: float) -> Optional[Tuple[int, float]]:
-        """Sample a light using the alias table.
+        """Sample a light using the native sampler or the CPU weight distribution.
 
         Args:
             u1, u2: Random numbers in [0, 1]
@@ -346,21 +369,27 @@ class RestirDI:
         if self._native_restir is not None and hasattr(self._native_module, "restir_sample_light"):
             return self._native_module.restir_sample_light(self._native_restir, u1, u2)
 
-        # Fallback CPU implementation
-        if self._light_weights is None:
+        weights = self._light_weights
+        if weights is None:
             return None
 
-        # Simple weighted sampling
-        total_weight = np.sum(self._light_weights)
-        if total_weight <= 0:
-            return None
-
-        # Convert u1 to cumulative distribution
-        cumulative = np.cumsum(self._light_weights) / total_weight
+        table = self._sampling_table
+        if table is not None and table[0] is weights:
+            _, total_weight, cumulative = table
+        else:
+            total_weight = np.sum(weights)
+            if total_weight <= 0:
+                return None
+            cumulative = np.cumsum(weights) / total_weight
+            if self._can_reuse_distribution(weights, total_weight, cumulative):
+                # Python float queries otherwise widen the entire float32
+                # table on every search. Widen only after normalization.
+                cumulative = cumulative.astype(np.float64, copy=False)
+                self._sampling_table = weights, total_weight, cumulative
         light_idx = np.searchsorted(cumulative, u1)
         light_idx = min(light_idx, len(self._lights) - 1)
 
-        pdf = self._light_weights[light_idx] / total_weight
+        pdf = weights[light_idx] / total_weight
         return light_idx, pdf
 
     def render_frame(self,

@@ -270,8 +270,6 @@ default_from_constructor!(CsgTree => new());
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdf::primitives::SdfPrimitive;
-    use glam::Vec3;
 
     #[test]
     fn test_csg_union() {
@@ -320,6 +318,10 @@ mod tests {
         // Subtraction: max(a, -b) = max(0.5, -1.0) = 0.5
         assert_eq!(result.distance, 0.5);
         assert_eq!(result.material_id, 1);
+
+        let cut = cpu_eval::subtraction(a, CsgResult { distance: -1.0, ..b });
+        assert_eq!(cut.distance, 1.0);
+        assert_eq!(cut.material_id, 2);
     }
 
     #[test]
@@ -333,33 +335,9 @@ mod tests {
             material_id: 2,
         };
 
-        let result = cpu_eval::smooth_union(a, b, 0.1);
-        // Should be between min and smooth blend
-        assert!(result.distance <= 0.5);
-        assert!(result.distance >= 0.4); // Approximate smooth result
-    }
-
-    #[test]
-    fn test_csg_tree() {
-        let mut tree = CsgTree::new();
-
-        // Add two sphere primitives
-        let sphere1 = SdfPrimitive::sphere(Vec3::new(-0.5, 0.0, 0.0), 1.0, 1);
-        let sphere2 = SdfPrimitive::sphere(Vec3::new(0.5, 0.0, 0.0), 1.0, 2);
-
-        let prim1_idx = tree.add_primitive(sphere1);
-        let prim2_idx = tree.add_primitive(sphere2);
-
-        // Add leaf nodes
-        let leaf1_idx = tree.add_leaf(prim1_idx, 1);
-        let leaf2_idx = tree.add_leaf(prim2_idx, 2);
-
-        // Add union operation
-        let union_idx = tree.add_operation(CsgOperation::Union, leaf1_idx, leaf2_idx, 0.0, 0);
-
-        // Evaluate at origin (should be inside both spheres, union should be negative)
-        let result = tree.evaluate(Vec3::ZERO, union_idx);
-        assert!(result.distance < 0.0);
+        assert_eq!(cpu_eval::smooth_union(a, b, 0.1).distance, 0.5);
+        let result = cpu_eval::smooth_union(a, a, 0.25);
+        assert_eq!(result.distance, 0.4375);
     }
 
     #[test]

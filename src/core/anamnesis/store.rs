@@ -1262,14 +1262,23 @@ mod tests {
     fn lru_eviction_respects_bound() {
         let root = scratch("lru");
         let store = ContentStore::new(&root, 64 * 1024, false).unwrap();
-        let (a, da) = derivation("a", b"aaaa");
-        store.put(a, b"aaaa", da).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
         let (b, db) = derivation("b", b"bbbb");
         store.put(b, b"bbbb", db).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+        let (a, da) = derivation("a", b"aaaa");
+        store.put(a, b"aaaa", da).unwrap();
         let (c, dc) = derivation("c", b"cccc");
         store.put(c, b"cccc", dc).unwrap();
+
+        let (mut index, data) = store.load().unwrap();
+        for (key, timestamp) in [(a, 10), (b, 20), (c, 30)] {
+            let record = index.entries.get_mut(&key.to_hex()).unwrap();
+            assert_eq!(
+                record.metadata.last_access_unix_ms,
+                record.metadata.created_unix_ms
+            );
+            record.metadata.last_access_unix_ms = timestamp;
+        }
+        store.publish(&index, &data).unwrap();
         fs::write(
             root.join("last_manifest.json"),
             format!("{{\"entries\":{{\"0:a\":\"{a}\"}}}}"),
@@ -1325,20 +1334,6 @@ mod tests {
 
         assert!(store.get(a).unwrap().is_some());
         assert!(store.get(b).unwrap().is_none());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn complete_footprint_never_exceeds_bound() {
-        let root = scratch("hard-bound");
-        let max_bytes = 64 * 1024;
-        let store = ContentStore::new(&root, max_bytes, false).unwrap();
-        for index in 0..8 {
-            let blob = vec![index; 256];
-            let (key, material) = derivation(&format!("pass-{index}"), &blob);
-            store.put(key, &blob, material).unwrap();
-            assert!(tree_bytes(&root).unwrap() <= max_bytes);
-        }
         fs::remove_dir_all(root).unwrap();
     }
 

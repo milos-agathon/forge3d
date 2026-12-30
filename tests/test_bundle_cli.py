@@ -34,34 +34,14 @@ def _load_terrain_demo() -> types.ModuleType:
     return mod
 
 
-def test_save_bundle_flag_exists():
-    """--save-bundle flag is recognized by argparse."""
+@pytest.mark.parametrize("flag", ["save", "load"])
+def test_save_bundle_flag_exists(flag, monkeypatch, tmp_path):
+    """Both bundle CLI flags yield a Path from the real parser."""
     mod = _load_terrain_demo()
-    # Create a minimal parser and check the flag exists
-    import sys
-    
-    # Temporarily modify sys.argv
-    original_argv = sys.argv
-    try:
-        sys.argv = ["terrain_demo.py", "--save-bundle", "/tmp/test.forge3d"]
-        args = mod._parse_args()
-        assert args.save_bundle == Path("/tmp/test.forge3d")
-    finally:
-        sys.argv = original_argv
-
-
-def test_load_bundle_flag_exists():
-    """--load-bundle flag is recognized by argparse."""
-    mod = _load_terrain_demo()
-    import sys
-    
-    original_argv = sys.argv
-    try:
-        sys.argv = ["terrain_demo.py", "--load-bundle", "/tmp/test.forge3d"]
-        args = mod._parse_args()
-        assert args.load_bundle == Path("/tmp/test.forge3d")
-    finally:
-        sys.argv = original_argv
+    path = tmp_path / "test.forge3d"
+    monkeypatch.setattr(sys, "argv", ["terrain_demo.py", f"--{flag}-bundle", str(path)])
+    args = mod._parse_args()
+    assert getattr(args, f"{flag}_bundle") == path
 
 
 def test_was_cli_set_detects_explicit_flags():
@@ -89,15 +69,14 @@ def test_bundle_directory_structure():
     with tempfile.TemporaryDirectory() as tmpdir:
         bundle_path = Path(tmpdir) / "structure_test"
         
-        save_bundle(
+        bundle = save_bundle(
             bundle_path,
             name="structure_test",
             preset={"test": True},
         )
         
         # Check expected directories exist
-        assert bundle_path.with_suffix(".forge3d").exists()
-        bundle = bundle_path.with_suffix(".forge3d")
+        assert bundle == bundle_path.with_suffix(".forge3d")
         assert (bundle / "manifest.json").exists()
         assert (bundle / "terrain").is_dir()
         assert (bundle / "overlays").is_dir()
@@ -121,16 +100,3 @@ def test_manifest_has_current_version():
 
         assert manifest["version"] == BUNDLE_VERSION
         assert manifest["version"] == 3
-
-
-def test_bundle_extension_added_if_missing():
-    """save_bundle adds .forge3d extension if not present."""
-    from forge3d.bundle import save_bundle
-    
-    with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_path = Path(tmpdir) / "no_extension"
-        
-        result = save_bundle(bundle_path, name="no_extension")
-        
-        assert result.suffix == ".forge3d"
-        assert result.exists()

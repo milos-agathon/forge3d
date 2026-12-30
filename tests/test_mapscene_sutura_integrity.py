@@ -25,7 +25,6 @@ import forge3d.map_scene as map_scene
 import forge3d._map_scene_compiler as scene_compiler
 from forge3d import recipe_manifest as rm
 from forge3d._map_scene_validation import (
-    classify_layer,
     diagnostic_block,
     probe_native_capability,
 )
@@ -100,16 +99,7 @@ def test_diagnostic_block_shape_and_capability_probe():
         "reason": "native point-cloud compositing unavailable",
         "required_native": "vector_render_oit_py",
     }
-    for kind in ("terrain", "raster", "vector", "labels", "buildings", "point_cloud", "tiles3d"):
-        assert isinstance(probe_native_capability(kind), bool)
     assert probe_native_capability("definitely-not-a-kind") is False
-
-
-def test_classify_layer_returns_native_or_diagnostic_block(tmp_path):
-    scene = build_scene("all_layers", tmp_path)
-    for layer in scene.recipe.layers:
-        assert classify_layer(layer) in {"native", "diagnostic_block"}
-    assert classify_layer(object()) == "diagnostic_block"
 
 
 def test_pointcloud_layer_support_level():
@@ -274,7 +264,8 @@ def test_mutable_label_inspection_view_cannot_change_frozen_plan(tmp_path, resto
     assert scene.compiled_label_plans["labels"].to_dict() == frozen
 
 
-def test_failed_compilation_does_not_publish_partial_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["compile_plan", "validate"])
+def test_failed_compilation_does_not_publish_partial_state(tmp_path, monkeypatch, operation):
     scene = build_scene("terrain_raster_labels_buildings", tmp_path)
     compiled = scene.compile_plan()
     report = scene.last_validation_report
@@ -286,7 +277,7 @@ def test_failed_compilation_does_not_publish_partial_state(tmp_path, monkeypatch
 
     monkeypatch.setattr(scene_compiler, "_atlas_glyph_set", failed_validation)
     with pytest.raises(ValueError, match="label validation failed"):
-        scene.compile_plan()
+        getattr(scene, operation)()
     assert scene.compiled_plan is compiled
     assert scene.last_validation_report is report
     assert scene.compiled_label_plans is labels
@@ -391,37 +382,14 @@ def test_public_compiled_labels_cannot_mutate_frozen_decisions(tmp_path, restore
     assert scene._compiled_plan_for_current_recipe() is compiled
 
 
-def test_failed_validation_preserves_all_previous_state(tmp_path, monkeypatch):
-    scene = build_scene("terrain_raster_labels_buildings", tmp_path)
-    original = scene.compile_plan()
-    original_report = scene.last_validation_report
-    original_labels = scene.compiled_label_plans
-    scene.recipe.camera.azimuth_deg += 1.0
-
-    def failed_validation(*_args, **_kwargs):
-        raise ValueError("label validation failed")
-
-    monkeypatch.setattr(scene_compiler, "_atlas_glyph_set", failed_validation)
-    with pytest.raises(ValueError, match="label validation failed"):
-        scene.validate()
-    assert scene.compiled_plan is original
-    assert scene.last_validation_report is original_report
-    assert scene.compiled_label_plans is original_labels
-    with pytest.raises(ValueError, match="label validation failed"):
-        scene._compiled_plan_for_current_recipe()
-
-
 def test_last_validation_report_has_one_compiler_owner(tmp_path):
     scene = build_scene("terrain_raster_labels_buildings", tmp_path)
     assert scene.last_validation_report is None
     report = scene.validate()
-    assert scene._compiler.report is report
     assert scene.last_validation_report is report
-    assert "last_validation_report" not in vars(scene)
     saved_report = scene.save_bundle(tmp_path / "report_owner")
-    assert scene._compiler.report is saved_report
+    assert scene.last_validation_report is saved_report
     loaded = f3d.MapScene.load_bundle(Path(scene.last_bundle_path))
-    assert loaded.last_validation_report is loaded._compiler.report
     assert _report_bytes(loaded.last_validation_report) == _report_bytes(saved_report)
 
 

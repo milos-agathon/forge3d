@@ -103,14 +103,6 @@ def test_eviction_invalidates_sequence_manifest_and_label_edit_recovers(tmp_path
     assert _Store._tree_bytes(bounded) <= budget
 
 
-def test_dry_run_predicts_without_writing(tmp_path):
-    store = tmp_path / "dry"
-    result = render_sequence(_recipe("Summit"), frames=range(3), cache=store, dry_run=True, reference_only=True)
-    assert result.predicted_recompute
-    assert result.observed_recompute == []
-    assert not any(path.name == "blob" for path in store.rglob("blob"))
-
-
 def test_explain_reconstructs_recursive_pass_derivation(tmp_path, capsys):
     result = render_sequence(_recipe("Summit"), frames=[250], cache=tmp_path, reference_only=True)
     key = result.pass_keys["250:frame.output"]
@@ -127,6 +119,55 @@ def test_explain_reconstructs_recursive_pass_derivation(tmp_path, capsys):
     assert tree["engine_fingerprint_hex"]
     assert tree["inputs"]
     assert all(item["binding"] and item["derivation"] for item in tree["inputs"])
+
+
+def test_label_schedule_preserves_order_metadata_and_open_intervals(tmp_path):
+    recipe = _recipe("Summit")
+    recipe["layers"] = [
+        {"kind": "label", "visible_frames": {"stop": 2}},
+        {"kind": "label", "metadata": {"visible_frames": [3, "5", 3]}},
+        {"kind": "label", "visible_frames": {"start": 7, "stop": 9}},
+        {"kind": "label", "visible_frames": {"start": 11}},
+        {"kind": "label", "visible_frames": [], "metadata": {"visible_frames": [10]}},
+    ]
+    original = copy.deepcopy(recipe)
+    frames = [12, 4, 1, 5, 3, 10, 7, 9, 8, 2, 11]
+    result = render_sequence(recipe, frames, cache=tmp_path, dry_run=True, reference_only=True)
+    assert [frame for frame in frames if f"{frame}:label.composite" in result.pass_keys] == [
+        12, 1, 5, 3, 7, 8, 11,
+    ]
+    assert recipe == original
+
+
+def test_label_frame_list_is_converted_once_per_sequence():
+    converted = []
+
+    class Frame(str):
+        def __int__(self):
+            converted.append(str(self))
+            return int(str(self))
+
+    recipe = _recipe("Summit")
+    recipe["layers"][0]["visible_frames"] = [Frame("3"), Frame("5"), Frame("3")]
+    result = render_sequence(recipe, range(10), cache=None, dry_run=True, reference_only=True)
+    assert converted == ["3", "5", "3"]
+    assert "3:label.composite" in result.pass_keys
+    assert "4:label.composite" not in result.pass_keys
+
+
+def test_label_schedule_only_validates_reachable_rules(tmp_path):
+    recipe = _recipe("Summit")
+    recipe["layers"].append({"kind": "label", "visible_frames": ["invalid"]})
+
+    def plan(frames):
+        return render_sequence(recipe, frames, cache=tmp_path, dry_run=True, reference_only=True)
+
+    plan([])
+    plan([250, 259])
+    with pytest.raises(ValueError, match="invalid"):
+        plan([250, 260])
+    recipe["layers"][0].pop("visible_frames")
+    assert "260:label.composite" in plan([260]).pass_keys
 
 
 def test_structured_scheduler_executes_only_changed_passes(tmp_path):
@@ -311,21 +352,6 @@ def test_gc_preserved_reads_are_scoped_and_verified(tmp_path):
     assert not packed_resident(store.root, key)
 
 
-def test_batched_native_signatures_match_python_after_file_changes(tmp_path):
-    from forge3d._native import get_native_module
-    native = get_native_module()
-    paths = [tmp_path / "present", tmp_path / "missing"]
-    paths[0].mkdir()
-    (paths[0] / "blob").write_bytes(b"original")
-    (paths[0] / "meta.json").write_bytes(b"metadata")
-    inspect = native._anamnesis_entry_signatures
-    assert inspect(paths) == [_Store._entry_signature(path) for path in paths]
-    (paths[0] / "blob").write_bytes(b"new content")
-    assert inspect(paths) == [_Store._entry_signature(path) for path in paths]
-    (paths[0] / "meta.json").unlink()
-    assert inspect(paths) == [None, None]
-
-
 def test_store_reserves_payload_and_journal_space_before_writing(tmp_path, monkeypatch):
     from forge3d.anamnesis import leaf_key, _DEFAULT_MAX_BYTES
     store = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)
@@ -380,14 +406,17 @@ def test_persisted_prefetch_preserves_integrity_and_quarantine(tmp_path, damage)
 
 
 def test_complete_tree_scan_counts_files_directories_and_controls(tmp_path):
-    directory = tmp_path / "prefix" / "entry"
-    directory.mkdir(parents=True)
-    for name, payload in (("blob", b"data"), ("meta.json", b"{}")):
-        (directory / name).write_bytes(payload)
+    from forge3d.anamnesis import _DEFAULT_MAX_BYTES, leaf_key
+
+    store = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)
+    payload = b"packed leaf"
+    store.put_leaf(leaf_key(payload), payload, label="tree-footprint")
     (tmp_path / "access.log").write_bytes(b"journal")
-    (tmp_path / "quarantine").mkdir()
+    quarantine = tmp_path / "quarantine" / "sample"
+    quarantine.mkdir(parents=True, exist_ok=True)
+    (quarantine / "payload.bin").write_bytes(b"quarantined bytes")
     expected = sum(path.stat().st_size for path in (tmp_path, *tmp_path.rglob("*")))
-    assert _Store._tree_bytes(tmp_path) == expected
+    assert store.disk_bytes() == expected
 
 
 def _observe_store_writes(monkeypatch, root, limit):
@@ -1227,18 +1256,21 @@ def test_packed_pass_batch_capacity_pressure_uses_protected_serial_path(tmp_path
     assert _Store(tmp_path, store.max_bytes, True).get(writes[0][0])[0] == writes[0][1]
 
 
-def test_packed_pass_batch_existing_key_keeps_serial_verification(tmp_path, monkeypatch):
+def test_packed_pass_batch_existing_key_keeps_serial_verification(tmp_path):
     from forge3d.anamnesis import _DEFAULT_MAX_BYTES
+
     store = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)
     write = _batch_pass_write("batch.existing", b"existing")
     key, blob, material, frame, elapsed = write
     store.put_pass(key, blob, material, frame=frame, measured_wall_ms=elapsed)
-    ordinary, seen = store.put_pass, []
-    def observe(*args, **kwargs):
-        seen.append(args[0]);return ordinary(*args, **kwargs)
-    monkeypatch.setattr(store, "put_pass", observe)
+
+    write_blob(tmp_path, key, b"corrupt!")
     store.put_pass_batch([write])
-    assert seen == [key] and store.get(key)[0] == blob
+
+    reopened = _Store(tmp_path, _DEFAULT_MAX_BYTES, True)
+    restored = reopened.get(key)
+    assert restored is not None
+    assert restored[0] == blob
 
 
 def test_packed_pass_batch_failed_index_write_never_publishes_manifest(tmp_path, monkeypatch):

@@ -142,12 +142,11 @@ def test_scene_allocations_ignore_unrelated_live_scene():
     scene.render_rgba()
     baseline = render_certificate(sign=False)["allocations"]
 
-    unrelated = f3d.Scene(8, 8)
+    _unrelated = f3d.Scene(8, 8)
     scene.render_rgba()
     with_unrelated = render_certificate(sign=False)["allocations"]
 
     assert with_unrelated == baseline
-    assert unrelated is not None
 
 
 def test_scene_allocations_include_lazily_enabled_feature():

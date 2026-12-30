@@ -41,11 +41,8 @@ class TestBloomSceneRoundTrip:
     def scene(self):
         return _native.Scene(64, 64)
 
-    def test_bloom_default_disabled(self, scene):
-        """Scene starts with bloom disabled."""
-        assert scene.is_bloom_enabled() is False
-
     def test_bloom_enable_disable_cycle(self, scene):
+        assert scene.is_bloom_enabled() is False
         scene.enable_bloom()
         assert scene.is_bloom_enabled() is True
         scene.disable_bloom()

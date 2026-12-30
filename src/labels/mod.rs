@@ -1185,7 +1185,9 @@ mod tests {
 
     #[test]
     fn label_manager_layout_writes_to_staged_collision_before_commit() {
-        let source = include_str!("mod.rs");
+        let (source, _) = include_str!("mod.rs")
+            .split_once("#[cfg(test)]")
+            .expect("test module must follow production layout");
         let persistent_insert = ["self.collision_rtree", ".try_insert"].concat();
 
         assert!(

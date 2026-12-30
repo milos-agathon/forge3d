@@ -131,8 +131,8 @@ mod output_mask_tests {
             (640, 360)
         );
         assert_eq!(
-            resolved_media_capture_dimensions((640, 360), (640, 360), false),
-            (640, 360)
+            resolved_media_capture_dimensions((320, 180), (640, 360), false),
+            (320, 180)
         );
     }
 

@@ -47,12 +47,15 @@ class TestSimplifyMesh:
     def test_simplify_preserves_normals(self):
         sphere = primitive_mesh("sphere", rings=12, radial_segments=24)
         simplified = simplify_mesh(sphere, 0.5)
-        assert simplified.normals.shape[0] == simplified.positions.shape[0]
+        assert simplified.vertex_count < sphere.vertex_count
+        assert simplified.normals.shape == simplified.positions.shape
+        np.testing.assert_allclose(np.linalg.norm(simplified.normals, axis=1), 1.0, atol=1e-5)
 
     def test_simplify_ratio_one_unchanged(self):
         box_mesh = primitive_mesh("box")
         result = simplify_mesh(box_mesh, 1.0)
-        assert result.triangle_count == box_mesh.triangle_count
+        for name in ("positions", "normals", "uvs", "indices"):
+            np.testing.assert_array_equal(getattr(result, name), getattr(box_mesh, name))
 
     @pytest.mark.parametrize("ratio", [0.5, 1.0])
     def test_simplify_rejects_out_of_bounds_indices(self, ratio):
@@ -83,10 +86,13 @@ class TestGenerateLodChain:
         assert len(chain) == 1  # only LOD 0 survives
 
     def test_deduplication_drops_identical_levels(self):
-        box_mesh = primitive_mesh("box")  # 12 tris
-        chain = generate_lod_chain(box_mesh, [1.0, 0.9, 0.8])
-        for i in range(1, len(chain)):
-            assert chain[i].triangle_count < chain[i - 1].triangle_count
+        mesh = primitive_mesh("box")
+        first, second = 0.81, 0.80
+        reduced = simplify_mesh(mesh, first)
+        assert 8 <= reduced.triangle_count < mesh.triangle_count
+        assert simplify_mesh(mesh, second).triangle_count == reduced.triangle_count
+        chain = generate_lod_chain(mesh, [1.0, first, second])
+        assert [level.triangle_count for level in chain] == [mesh.triangle_count, reduced.triangle_count]
 
     def test_ratios_must_start_with_one(self):
         sphere = primitive_mesh("sphere")
@@ -108,8 +114,7 @@ class TestAutoLodLevels:
         assert len(levels) >= 2
         assert all(isinstance(l, TerrainScatterLevel) for l in levels)
         assert levels[-1].max_distance is None
-        if len(levels) >= 2:
-            assert levels[0].max_distance is not None
+        assert all(level.max_distance is not None for level in levels[:-1])
 
     def test_explicit_distances(self):
         sphere = primitive_mesh("sphere", rings=16, radial_segments=32)
@@ -130,7 +135,9 @@ class TestAutoLodLevels:
             ratios=[1.0, 0.3, 0.05],
             draw_distance=200.0,
         )
-        assert levels[0].mesh.triangle_count >= levels[1].mesh.triangle_count
+        defaults = auto_lod_levels(sphere, lod_count=3, draw_distance=200.0)
+        assert levels[0].mesh.triangle_count == sphere.triangle_count
+        assert levels[1].mesh.triangle_count > defaults[1].mesh.triangle_count
 
     def test_lod_count_six_works(self):
         sphere = primitive_mesh("sphere", rings=16, radial_segments=32)
@@ -159,18 +166,13 @@ class TestAutoLodLevels:
 class TestHLODPolicy:
     """TV13.3 — HLODPolicy dataclass and serialization."""
 
-    def test_hlod_policy_creation(self):
-        policy = HLODPolicy(hlod_distance=200.0, cluster_radius=50.0)
-        assert policy.hlod_distance == 200.0
-        assert policy.cluster_radius == 50.0
-        assert policy.simplify_ratio == 0.1
-
-    def test_hlod_in_native_dict(self):
+    @pytest.mark.parametrize(("kwargs", "ratio"), [({}, 0.1), ({"simplify_ratio": 0.2}, 0.2)])
+    def test_hlod_in_native_dict(self, kwargs, ratio):
         cone = primitive_mesh("cone", radial_segments=16)
         transforms = np.array([
             [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 5, 0, 0, 0, 1],
         ], dtype=np.float32)
-        policy = HLODPolicy(hlod_distance=100.0, cluster_radius=30.0, simplify_ratio=0.2)
+        policy = HLODPolicy(hlod_distance=100.0, cluster_radius=30.0, **kwargs)
         batch = TerrainScatterBatch(
             levels=[TerrainScatterLevel(mesh=cone)],
             transforms=transforms,
@@ -181,7 +183,7 @@ class TestHLODPolicy:
         assert "hlod" in d
         assert d["hlod"]["hlod_distance"] == 100.0
         assert d["hlod"]["cluster_radius"] == 30.0
-        assert d["hlod"]["simplify_ratio"] == 0.2
+        assert d["hlod"]["simplify_ratio"] == ratio
 
     def test_hlod_none_omitted_from_dict(self):
         cone = primitive_mesh("cone", radial_segments=16)
@@ -395,69 +397,3 @@ class TestHLODRendering:
         assert report["hlod_cluster_count"] > 0
         assert report["hlod_buffer_bytes"] > 0
         assert report["total_buffer_bytes"] >= report["hlod_buffer_bytes"]
-
-
-class TestEndToEndImageOutput:
-    """TV13 end-to-end: auto-LOD scatter renders to PNG with real content."""
-
-    @pytest.fixture
-    def gpu_session(self):
-        # `has_gpu()` is true for hosted WARP/paravirtual adapters that cannot
-        # complete this terrain readback.  Require the same terrain-safe probe
-        # used by the visual lanes so those environments skip honestly.
-        if not terrain_rendering_available():
-            pytest.skip("terrain-safe GPU not available")
-        return f3d.Session(window=False)
-
-    def test_auto_lod_scatter_produces_nonempty_image(self, gpu_session):
-        from pathlib import Path
-
-        heightmap = np.random.default_rng(42).uniform(0, 100, (64, 64)).astype(np.float32)
-        renderer = f3d.TerrainRenderer(gpu_session)
-        material_set = f3d.MaterialSet.terrain_default()
-
-        with tempfile.NamedTemporaryFile(suffix=".hdr", delete=False) as tmp:
-            hdr_path = tmp.name
-        with open(hdr_path, "wb") as fh:
-            fh.write(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n")
-            fh.write(bytes([128, 128, 180, 128] * 32))
-        try:
-            ibl = f3d.IBL.from_hdr(hdr_path, intensity=1.0)
-        finally:
-            os.unlink(hdr_path)
-
-        config = make_terrain_params_config(
-            size_px=(256, 160),
-            render_scale=1.0,
-            terrain_span=64.0,
-            msaa_samples=1,
-            z_scale=1.0,
-            exposure=1.0,
-            domain=(float(heightmap.min()), float(heightmap.max())),
-            camera_mode="mesh",
-            cam_radius=80.0,
-        )
-        params = f3d.TerrainRenderParams(config)
-
-        cone = primitive_mesh("cone", radial_segments=16)
-        levels = auto_lod_levels(cone, lod_count=2, draw_distance=50.0)
-        transforms = np.array([
-            [1, 0, 0, 20, 0, 1, 0, 50, 0, 0, 1, 20, 0, 0, 0, 1],
-            [1, 0, 0, 40, 0, 1, 0, 50, 0, 0, 1, 40, 0, 0, 0, 1],
-        ], dtype=np.float32)
-
-        batch = TerrainScatterBatch(
-            levels=levels, transforms=transforms, name="e2e_test",
-            color=(0.8, 0.2, 0.2, 1.0), max_draw_distance=100.0,
-        )
-        ts.apply_to_renderer(renderer, [batch])
-
-        frame = renderer.render_terrain_pbr_pom(material_set, ibl, params, heightmap)
-
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            png_path = tmp.name
-        frame.save(png_path)
-        try:
-            assert Path(png_path).stat().st_size > 100, "PNG should be non-trivial"
-        finally:
-            Path(png_path).unlink(missing_ok=True)

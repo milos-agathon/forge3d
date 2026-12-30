@@ -30,19 +30,21 @@ def _vt_summary(report: f3d.ValidationReport) -> f3d.LayerSummary:
     return next(summary for summary in report.layer_summaries if summary.layer_id == "terrain.vt")
 
 
-def test_albedo_only_vt_scene_validates_and_renders(tmp_path):
-    scene = _scene_with_vt(["albedo"])
+@pytest.mark.parametrize("families", [["albedo"], ["albedo", "normal"]])
+def test_albedo_only_vt_scene_validates_and_renders(tmp_path, families):
+    scene = _scene_with_vt(families)
 
     report = scene.validate()
 
     assert report.status == "ok"
     assert report.diagnostics == ()
-    assert report.supported_features["vt.albedo"] == "supported"
+    for family in families:
+        assert report.supported_features[f"vt.{family}"] == "supported"
     assert "vt.normal" not in report.unsupported_features
     summary = _vt_summary(report)
     assert summary.support_level == "supported"
-    assert summary.details["families"] == ["albedo"]
-    assert summary.details["native_supported_families"] == ["albedo"]
+    assert summary.details["families"] == families
+    assert summary.details["native_supported_families"] == families
 
     # The fixture DEM has no renderable heightmap: render must block with a
     # structured diagnostic instead of writing a CPU placeholder.
@@ -74,18 +76,3 @@ def test_non_albedo_vt_families_are_deterministic_supported_families():
     assert first.supported_features["vt.mask"] == "supported"
     assert first.supported_features["vt.normal"] == "supported"
     assert first.unsupported_features == {}
-
-
-def test_non_albedo_vt_request_does_not_block_validation(tmp_path):
-    scene = _scene_with_vt(["albedo", "normal"])
-    output_path = tmp_path / "silently-skipped-normal.png"
-
-    # Non-albedo VT families no longer block validation; rendering itself is
-    # blocked only because the fixture terrain has no native heightmap.
-    with pytest.raises(f3d.MapSceneNativeUnavailable):
-        scene.render(str(output_path))
-
-    assert not output_path.exists()
-    assert scene.last_validation_report is not None
-    assert scene.last_validation_report.status == "ok"
-    assert "vt.normal" not in scene.last_validation_report.unsupported_features

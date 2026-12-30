@@ -171,24 +171,14 @@ def _write_recovery_artifacts(
 
 
 def test_inverse_solve_registered():
-    """`inverse_solve` is a registered native symbol and listed in the
-    API contract surface (EXPECTED_FUNCTIONS)."""
-    from test_api_contracts import TestNativeModuleSymbols
+    import forge3d._native as native
 
-    assert "inverse_solve" in TestNativeModuleSymbols.EXPECTED_FUNCTIONS
-    assert "inverse_render_primal" in TestNativeModuleSymbols.EXPECTED_FUNCTIONS
-    import forge3d._native as _nat
-
-    mod = _nat.get_native_module()
-    if mod is None:
-        pytest.skip("native extension not built")
-    if not hasattr(mod, "inverse_solve"):
-        pytest.skip("native extension built without enable-inverse-pt")
-    assert callable(mod.inverse_solve)
-    assert callable(mod.inverse_render_primal)
-    # Package-level wrappers are importable regardless of native availability.
     assert callable(f3d.recover_scene)
     assert isinstance(f3d.RecoveredScene, type)
+    mod = native.get_native_module()
+    if mod is not None and hasattr(mod, "inverse_solve"):
+        assert callable(mod.inverse_solve)
+        assert callable(mod.inverse_render_primal)
 
 
 def test_primal_parity():

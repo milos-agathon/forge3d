@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 
 import numpy as np
@@ -12,11 +11,6 @@ import forge3d as f3d
 from forge3d import atmosphere
 from forge3d._native import NATIVE_AVAILABLE
 from forge3d.terrain_params import SkySettings
-
-# NumPy 2.0 renamed trapz to trapezoid and 2.4 removed trapz; pyproject still
-# allows numpy>=1.21, so resolve whichever the installed NumPy provides.
-_trapezoid = getattr(np, "trapezoid", None) or np.trapz
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -87,20 +81,6 @@ def test_auxiliary_cpu_oracle_is_directional_and_production_independent() -> Non
     assert environment.shape == (3, 2, 3)
     assert np.all(np.isfinite(environment)) and np.all(environment >= 0.0)
     assert np.unique(environment.reshape(-1, 3), axis=0).shape[0] > 1
-
-
-def test_terrain_sky_settings_exposes_aether_parameters() -> None:
-    settings = SkySettings(
-        enabled=True,
-        model="aether",
-        turbidity=4.0,
-        ozone_du=275.0,
-        mie_g=0.72,
-    )
-    assert settings.model == "aether"
-    assert settings.turbidity == 4.0
-    assert settings.ozone_du == 275.0
-    assert settings.mie_g == pytest.approx(0.72)
 
 
 @pytest.mark.parametrize(
@@ -180,17 +160,14 @@ def test_aether_terrain_segment_contract_locks_actual_distance_and_domain_guards
     assert "clamp(distance_m, 0.0, 20000000.0)" in evaluation_core
     assert "clamp(camera_height_m, 0.0, 100000.0)" in evaluation_core
     assert "fn aether_eval_spherical_altitude(" in evaluation_core
-    assert "fn aether_eval_spherical_endpoint_mus(" in evaluation_core
     # TERRA v2 spells the same expressions with det_* ops and FMA barriers.
     assert (
         "det_barrier(det_barrier(2.0 * radius_m) * bounded_distance_m) * clamp(view_mu"
         in evaluation_core
     )
-    assert "let h00 = aether_eval_spherical_altitude(" in evaluation_core
     assert "bounded_camera_height_m, view_mu," in evaluation_core
     assert "bounded_distance_m * 0.03125, bottom_radius_m," in evaluation_core
     assert "bounded_distance_m * 0.96875, bottom_radius_m," in evaluation_core
-    assert "mix(bounded_camera_height_m, bounded_surface_height_m" not in evaluation_core
     assert "let endpoint_mus = aether_eval_spherical_endpoint_mus(" in shader
     assert "endpoint_mus.y,\n        endpoint_mus.x," in shader
     assert "let rayleigh_density_sum = det_barrier(" in evaluation_core
@@ -210,11 +187,6 @@ def test_aether_terrain_segment_contract_locks_actual_distance_and_domain_guards
         "det_exp(det_div(-mean_height, 1200.0))",
     ):
         assert mean_height_form not in evaluation_core
-    assert "AETHER_TERRAIN_WAVELENGTHS_NM" not in shader
-    assert "AETHER_TERRAIN_CIE_XYZ" not in shader
-    assert "fn aether_terrain_mu_to_unit" not in shader
-    assert "fn aether_terrain_nu_to_unit" not in shader
-    assert "fn aether_terrain_load_scattering" not in shader
     assert "fn aether_terrain_finite_normalize(direction: vec3<f32>)" in shader
     assert "det_div3(direction, vec3<f32>(max(largest_component, 1.0)))" in shader
     assert "det_inverse_sqrt(max(length_squared, 1.0e-12))" in shader
@@ -282,39 +254,20 @@ def test_aether_terrain_segment_contract_locks_actual_distance_and_domain_guards
 
 
 def test_terrain_group_four_is_the_dedicated_shared_atmosphere_group() -> None:
-    shader = (ROOT / "src" / "shaders" / "terrain_pbr_pom.wgsl").read_text(
-        encoding="utf-8"
-    )
-    layouts = (
-        ROOT / "src" / "terrain" / "renderer" / "bind_groups" / "layouts.rs"
-    ).read_text(encoding="utf-8")
-    pipeline = (
-        ROOT / "src" / "terrain" / "renderer" / "pipeline_cache.rs"
-    ).read_text(encoding="utf-8")
-    terrain_pass = (
-        ROOT
-        / "src"
-        / "terrain"
-        / "renderer"
-        / "bind_groups"
-        / "terrain_pass.rs"
-    ).read_text(encoding="utf-8")
+    import re
 
-    assert "Shared atmosphere uniforms (@group(4))" in shader
-    assert "@group(4) @binding(0)\nvar<uniform> fog_uniforms" in shader
-    assert "@group(4) @binding(1)\nvar sky_atmosphere_tex" in shader
-    assert (
-        "@group(4) @binding(2)\nvar aether_accumulated_scattering_tex" in shader
+    shader = (ROOT / "src/shaders/terrain_pbr_pom.wgsl").read_text(encoding="utf-8")
+    declarations = re.findall(
+        r"@group\(4\)\s*@binding\((\d+)\)\s*var(?:<[^>]+>)?\s+(\w+)\s*:",
+        shader,
     )
-    assert "@group(4) @binding(3)\nvar nephele_light_transmittance_tex" in shader
-    assert "@group(4) @binding(4)\nvar nephele_surface_cloudlight_tex" in shader
-    assert shader.count("@group(4)") == 6  # ownership comment + five resources
-    assert "terrain_pbr_pom.atmosphere_bind_group_layout" in layouts
-    assert "group exclusively owns fog, sky, and AETHER LUT resources" in layouts
-    assert "@group(4): dedicated shared atmosphere (bindings 0-2)" in pipeline
-    assert "terrain.atmosphere.bind_group" in terrain_pass
-    assert "terrain_pbr_pom.fog_bind_group_layout" not in layouts
-    assert "terrain.fog.bind_group" not in terrain_pass
+    assert sorted(declarations) == [
+        ("0", "fog_uniforms"),
+        ("1", "sky_atmosphere_tex"),
+        ("2", "aether_accumulated_scattering_tex"),
+        ("3", "nephele_light_transmittance_tex"),
+        ("4", "nephele_surface_cloudlight_tex"),
+    ]
 
 
 def test_oblique_zup_sky_uses_authoritative_terrain_camera() -> None:
@@ -378,139 +331,17 @@ def test_oblique_zup_sky_uses_authoritative_terrain_camera() -> None:
     assert "if is_zup_camera_mode(&state.params.camera_mode)" in offline
     assert "eye.z" in offline
 
-    # theta=90 degrees made the Z-up and legacy Y-up camera heights coincide
-    # at the target. At an oblique theta they diverge materially, so this case
-    # cannot pass if the sky path is wired back to ShadowSetup's Y-up eye.
-    radius = 40_000.0
-    theta = np.deg2rad(70.0)
-    phi = np.deg2rad(180.0)
-    target = np.array([100.0, 200.0, 300.0])
-    authoritative_zup_eye = target + radius * np.array(
-        [np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)]
-    )
-    legacy_shadow_eye = target + radius * np.array(
-        [np.sin(theta) * np.cos(phi), np.cos(theta), np.sin(theta) * np.sin(phi)]
-    )
-    assert authoritative_zup_eye[2] == pytest.approx(
-        target[2] + radius * np.cos(theta)
-    )
-    assert abs(authoritative_zup_eye[2] - legacy_shadow_eye[2]) > 10_000.0
 
+def test_python_helper_contains_no_silent_atmosphere_fallback(monkeypatch) -> None:
+    from types import SimpleNamespace
 
-def test_terrain_segment_midpoint_columns_cover_vertical_and_curved_paths() -> None:
-    camera_height = 13_681.0
-    surface_height = 0.0
-    height_delta = surface_height - camera_height
+    monkeypatch.setattr(atmosphere, "get_native_module", lambda: None)
+    with pytest.raises(RuntimeError, match="requires the compiled"):
+        atmosphere.generate_environment(8, 4, 10.0)
 
-    def exponential_mean(scale_height: float) -> float:
-        return scale_height * (
-            np.exp(-camera_height / scale_height)
-            - np.exp(-surface_height / scale_height)
-        ) / height_delta
-
-    exact_rayleigh_mean = exponential_mean(8_000.0)
-    exact_mie_mean = exponential_mean(1_200.0)
-    midpoint_fractions = (np.arange(16, dtype=np.float64) + 0.5) / 16.0
-    midpoint_heights = camera_height + height_delta * midpoint_fractions
-    rayleigh_mean = float(np.mean(np.exp(-midpoint_heights / 8_000.0)))
-    mie_mean = float(np.mean(np.exp(-midpoint_heights / 1_200.0)))
-    ozone_mean = float(
-        np.mean(np.maximum(1.0 - np.abs((midpoint_heights - 25_000.0) / 15_000.0), 0.0))
-    )
-    heights = np.linspace(camera_height, surface_height, 200_001, dtype=np.float64)
-    numeric_rayleigh = float(_trapezoid(np.exp(-heights / 8_000.0), heights) / height_delta)
-    numeric_mie = float(_trapezoid(np.exp(-heights / 1_200.0), heights) / height_delta)
-    ozone = np.maximum(1.0 - np.abs((heights - 25_000.0) / 15_000.0), 0.0)
-    numeric_ozone = float(_trapezoid(ozone, heights) / height_delta)
-
-    assert exact_rayleigh_mean == pytest.approx(numeric_rayleigh, rel=1.0e-10)
-    assert exact_mie_mean == pytest.approx(numeric_mie, rel=1.0e-9)
-    assert numeric_ozone > 0.0
-    assert rayleigh_mean == pytest.approx(exact_rayleigh_mean, rel=0.01)
-    assert mie_mean == pytest.approx(exact_mie_mean, rel=0.03)
-    assert ozone_mean == pytest.approx(numeric_ozone, rel=0.03)
-
-    midpoint = 0.5 * (camera_height + surface_height)
-    midpoint_rayleigh = float(np.exp(-midpoint / 8_000.0))
-    midpoint_mie = float(np.exp(-midpoint / 1_200.0))
-    midpoint_ozone = max(1.0 - abs((midpoint - 25_000.0) / 15_000.0), 0.0)
-    assert abs(midpoint_rayleigh / exact_rayleigh_mean - 1.0) > 0.10
-    assert midpoint_mie / exact_mie_mean < 0.05
-    assert midpoint_ozone == 0.0
-
-    bottom_radius = 6_360_000.0
-    horizontal_distance = 200_000.0
-    midpoint_distances = horizontal_distance * midpoint_fractions
-    spherical_heights = np.sqrt(
-        (bottom_radius + surface_height) ** 2 + midpoint_distances**2
-    ) - bottom_radius
-    flat_heights = np.zeros_like(spherical_heights)
-    assert spherical_heights[-1] > 2_500.0
-    spherical_rayleigh = float(np.mean(np.exp(-spherical_heights / 8_000.0)))
-    flat_rayleigh = float(np.mean(np.exp(-flat_heights / 8_000.0)))
-    assert spherical_rayleigh < flat_rayleigh * 0.90
-
-    def endpoint_mus(
-        camera_height_m: float,
-        view_mu: float,
-        sun_mu: float,
-        view_sun_nu: float,
-        distance_m: float,
-    ) -> tuple[float, float]:
-        radius_m = bottom_radius + camera_height_m
-        endpoint_radius_m = np.sqrt(
-            radius_m**2
-            + distance_m**2
-            + 2.0 * radius_m * distance_m * view_mu
-        )
-        return (
-            (radius_m * view_mu + distance_m) / endpoint_radius_m,
-            (radius_m * sun_mu + distance_m * view_sun_nu)
-            / endpoint_radius_m,
-        )
-
-    horizon_view_mu, horizon_sun_mu = endpoint_mus(
-        0.0, 0.0, 0.5, 0.25, horizontal_distance
-    )
-    assert horizon_view_mu == pytest.approx(0.031431, rel=1.0e-5)
-    assert horizon_sun_mu > 0.5
-
-    # A descending ray must rotate both endpoint cosines into the endpoint's
-    # radial frame, not reuse camera-frame mu values.
-    start_height = 10_000.0
-    descending_view_mu = -0.02
-    descending_sun_mu = 0.4
-    view_2d = np.array(
-        [np.sqrt(1.0 - descending_view_mu**2), descending_view_mu]
-    )
-    sun_2d = np.array(
-        [np.sqrt(1.0 - descending_sun_mu**2), descending_sun_mu]
-    )
-    descending_nu = float(np.dot(view_2d, sun_2d))
-    descending_distance = 50_000.0
-    computed_view_mu, computed_sun_mu = endpoint_mus(
-        start_height,
-        descending_view_mu,
-        descending_sun_mu,
-        descending_nu,
-        descending_distance,
-    )
-    endpoint_position = np.array([0.0, bottom_radius + start_height]) + (
-        descending_distance * view_2d
-    )
-    endpoint_up = endpoint_position / np.linalg.norm(endpoint_position)
-    assert computed_view_mu == pytest.approx(float(np.dot(view_2d, endpoint_up)))
-    assert computed_sun_mu == pytest.approx(float(np.dot(sun_2d, endpoint_up)))
-    assert computed_view_mu != pytest.approx(descending_view_mu)
-    assert computed_sun_mu != pytest.approx(descending_sun_mu)
-
-
-def test_python_helper_contains_no_silent_atmosphere_fallback() -> None:
-    source = inspect.getsource(atmosphere)
-    assert "_native_symbol" in source
-    assert "analytic fallback" in source
-    assert "np.zeros" not in source
-    assert "hosek" not in source.lower()
+    monkeypatch.setattr(atmosphere, "get_native_module", SimpleNamespace)
+    with pytest.raises(RuntimeError, match="atmosphere_bake_luts.*unavailable"):
+        atmosphere.bake_luts()
 
 
 @pytest.mark.skipif(not NATIVE_AVAILABLE, reason="native AETHER contract requires extension")

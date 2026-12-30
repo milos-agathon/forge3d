@@ -62,9 +62,6 @@ fn same_layer_shared_edges_resolve_to_one_without_a_seam() {
     let geometry = builder.finish().unwrap();
     let coverage = rasterize_coverage_cpu(&geometry);
     let resolved = resolve_coverage_cpu(&geometry, &coverage);
-    let max_deviation = resolved
-        .iter()
-        .map(|pixel| (1.0 - pixel[3]).abs())
-        .fold(0.0_f32, f32::max);
-    assert_eq!(max_deviation, 0.0);
+    assert_eq!(resolved.len(), 100);
+    assert!(resolved.iter().all(|pixel| pixel[3] == 1.0));
 }

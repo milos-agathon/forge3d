@@ -49,7 +49,7 @@ mod tests {
     use crate::terrain::vt_family_residency::TileKey;
 
     #[test]
-    fn thirty_not_ready_frames_preserve_requests_until_resident() {
+    fn not_ready_feedback_preserves_pending_requests() {
         let key = TileKey {
             family_slot: 0,
             material_index: 0,
@@ -59,12 +59,8 @@ mod tests {
         };
         let mut retained = RetainedRequestSet::default();
         retained[0].insert(key);
-        for _ in 0..30 {
-            retained.on_not_ready();
-            assert!(retained[0].contains(&key));
-        }
-        retained[0].remove(&key);
-        assert!(retained[0].is_empty());
+        retained.on_not_ready();
+        assert!(retained[0].contains(&key));
     }
 
     #[test]

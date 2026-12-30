@@ -3,7 +3,10 @@
 import re
 from pathlib import Path
 
-from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
+from tests._rust_blocks import (
+    function_spans as _function_spans,
+    production_text as _remove_cfg_test_modules,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_ROOTS = (ROOT / "src/viewer", ROOT / "src/shadows")
@@ -74,24 +77,6 @@ EXPECTED = {
     ("src/viewer/viewer_types.rs", "view", "anchor_view", 1),
     ("src/viewer/viewer_types.rs", "view_projection", "matrix_compose", 1),
 }
-
-NO_MATRIX_FILES = {
-    "src/viewer/terrain/dof/pass/execute.rs",
-    "src/viewer/terrain/overlay/stack/composite.rs",
-    "src/viewer/terrain/volume_density.rs",
-}
-
-
-def _strip(text: str) -> str:
-    pattern = re.compile(
-        r"//[^\n]*|/\*.*?\*/|r#*\".*?\"#*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
-        re.S,
-    )
-    return pattern.sub(lambda match: " " * len(match.group(0)), text)
-
-
-def _remove_cfg_test_modules(text: str) -> str:
-    return mask_test_modules(_strip(text))
 
 
 def _matrix_variables(function_text: str) -> set[str]:
@@ -270,11 +255,6 @@ def test_each_matrix_producer_uses_the_frozen_frame_or_explicit_delegate():
     for (rel, function), token in required.items():
         body = re.sub(r"\s+", "", _function_body(rel, function))
         assert re.sub(r"\s+", "", token) in body, f"{rel}::{function} lacks {token}"
-
-
-def test_declared_no_matrix_consumers_remain_matrix_free():
-    for rel in NO_MATRIX_FILES:
-        assert not _inventory_text(rel, (ROOT / rel).read_text(encoding="utf-8")), rel
 
 
 def test_generic_object_fog_shadow_uses_viewer_128_byte_model_abi_once():

@@ -45,9 +45,20 @@ def test_staging_workflow_targets_only_the_staging_index():
 def test_staging_workflow_refuses_production_or_drift():
     with pytest.raises(ValueError, match="production"):
         _staging(index_base="https://pypi.org")
-    with pytest.raises(ValueError, match="expected 2"):
-        rr.staging_workflow(PUBLISH.read_text(encoding="utf-8").replace("packages-dir: pypi/", "packages-dir: x/", 1),
-                            upload_url="u", index_base="https://test.pypi.org", environment="t")
+
+    workflow = (
+        "      name: pypi\n      url: https://pypi.org/project/forge3d/\n"
+        "          packages-dir: pypi/\n"
+        "          packages-dir: pypi/\n"
+        '        --sha "$RELEASE_SHA" --pypi-dir pypi\n'
+        '        --sha "$RELEASE_SHA" --upload-dir upload\n'
+        '        --sha "$RELEASE_SHA" --require-complete --wait 600\n'
+    )
+    options = dict(upload_url="u", index_base="https://test.pypi.org", environment="t")
+    assert rr.staging_workflow(workflow, **options).count("repository-url: u") == 2
+    drifted = workflow.replace("packages-dir: pypi/", "packages-dir: x/", 1)
+    with pytest.raises(ValueError, match="expected 2.*packages-dir"):
+        rr.staging_workflow(drifted, **options)
 
 
 REPOSITORY = "owner/staging"

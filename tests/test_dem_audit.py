@@ -439,6 +439,46 @@ def test_local_repair_reads_only_selected_neighbourhoods(monkeypatch, operation)
     assert not sizes
 
 
+@pytest.mark.parametrize("operation", ["remove_spikes", "dequantize"])
+def test_scattered_repairs_use_original_neighbors_only(monkeypatch, operation):
+    from forge3d import _dem_repairs as repairs
+
+    z = np.random.default_rng(42).normal(size=(71, 91))
+    z[19:24, 50:54] = np.nan
+    z[21, 52] = 8.0  # Isolated valid sample with no supporting pair.
+    source = np.ma.masked_invalid(z)
+    cells = [[(r * 23) % 91, r] for r in range(71)]
+    cells += [[0, 0], [90, 0], [0, 70], [90, 70], [30, 30], [31, 30], [52, 21], [51, 21]]
+    repair = getattr(da, operation)
+    options = dict(step=0.25) if operation == "dequantize" else {}
+    whole, _ = repair(source, region={"bounds": [0, 0, 91, 71]}, **options)
+    expected = z.copy()
+    for c, r in cells:
+        expected[r, c] = whole.data[r, c]
+
+    original = repairs._sparse_surface
+    visited = []
+
+    def observe(data, valid, rows, cols):
+        visited.append(rows.size)
+        return original(data, valid, rows, cols)
+
+    # Adjacent selected cells must see each other's original heights even
+    # when each is processed in a separate block.
+    monkeypatch.setattr(repairs, "_SPARSE_BLOCK", 1)
+    monkeypatch.setattr(repairs, "_sparse_surface", observe)
+    result, record = repair(source, region={"cells": cells}, **options)
+    np.testing.assert_array_equal(result.data, expected)
+    np.testing.assert_array_equal(result.mask, source.mask)
+    np.testing.assert_array_equal(source.data, z)
+    assert result[21, 52] == 8.0
+    changed = np.isfinite(z) & (expected != z)
+    assert record["cells_changed"] == int(changed.sum())
+    assert record["changed_runs"] == da._cell_runs(changed)
+    assert max(visited) == 1
+    assert sum(visited) == len({(c, r) for c, r in cells if np.isfinite(z[r, c])})
+
+
 def test_corner_spikes_have_one_sided_support():
     _, z, _ = surfaces()
     corners = {(0, 0), (0, 95), (95, 0), (95, 95)}

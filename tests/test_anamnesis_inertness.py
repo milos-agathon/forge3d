@@ -213,106 +213,41 @@ def test_explicit_capability_backend_is_preserved_without_probing(tmp_path, monk
     assert results[2].observed_recompute == []
 
 
-def test_opaque_renderer_recipe_change_alone_cannot_serve_stale_hit(tmp_path):
-    calls: list[str] = []
+@pytest.mark.parametrize("changed", ["recipe", "fingerprint", "context"])
+def test_opaque_renderer_recipe_change_alone_cannot_serve_stale_hit(tmp_path, changed):
+    calls = []
 
-    def renderer(recipe, _frame):
-        identity = str(recipe["scene"]["identity"])
-        calls.append(identity)
-        return identity.encode("ascii")
+    def recording_renderer(value):
+        def render(recipe, _frame):
+            output = recipe["scene"]["identity"] if changed == "recipe" else value
+            calls.append(output)
+            return output.encode("ascii")
 
-    recipe_a = {"scene": {"identity": "A"}, "output": {"format": "png"}}
-    recipe_b = {"scene": {"identity": "B"}, "output": {"format": "png"}}
+        return render
+
+    renderer = recording_renderer("A")
+    initial_recipe = {"scene": {"identity": "A"}, "output": {"format": "png"}}
     first = render_sequence(
-        recipe_a,
+        initial_recipe,
         frames=[0],
         cache=tmp_path,
         render_frame=renderer,
-        render_frame_fingerprint=b"same-renderer",
-        render_frame_context=b"same-external-context",
+        render_frame_fingerprint=b"renderer-A",
+        render_frame_context=b"context-A",
     )
     second = render_sequence(
-        recipe_b,
+        {"scene": {"identity": "B"}, "output": {"format": "png"}}
+        if changed == "recipe" else initial_recipe,
         frames=[0],
         cache=tmp_path,
-        render_frame=renderer,
-        render_frame_fingerprint=b"same-renderer",
-        render_frame_context=b"same-external-context",
+        render_frame=renderer if changed == "recipe" else recording_renderer("B"),
+        render_frame_fingerprint=b"renderer-B" if changed == "fingerprint" else b"renderer-A",
+        render_frame_context=b"context-B" if changed == "context" else b"context-A",
     )
 
     assert first.frame_blobs == [b"A"]
     assert second.frame_blobs == [b"B"]
     assert calls == ["A", "B"]
-    assert (0, "frame.output") in second.observed_recompute
-
-
-def test_opaque_renderer_fingerprint_change_alone_cannot_serve_stale_hit(tmp_path):
-    calls: list[str] = []
-
-    def renderer_a(_recipe, _frame):
-        calls.append("a")
-        return b"A"
-
-    def renderer_b(_recipe, _frame):
-        calls.append("b")
-        return b"B"
-
-    recipe = {"scene": {"identity": "same"}, "output": {"format": "png"}}
-    first = render_sequence(
-        recipe,
-        frames=[0],
-        cache=tmp_path,
-        render_frame=renderer_a,
-        render_frame_fingerprint=b"renderer-A",
-        render_frame_context=b"same-external-context",
-    )
-    second = render_sequence(
-        recipe,
-        frames=[0],
-        cache=tmp_path,
-        render_frame=renderer_b,
-        render_frame_fingerprint=b"renderer-B",
-        render_frame_context=b"same-external-context",
-    )
-
-    assert first.frame_blobs == [b"A"]
-    assert second.frame_blobs == [b"B"]
-    assert calls == ["a", "b"]
-    assert (0, "frame.output") in second.observed_recompute
-
-
-def test_opaque_renderer_context_change_alone_cannot_serve_stale_hit(tmp_path):
-    calls: list[str] = []
-
-    def renderer_a(_recipe, _frame):
-        calls.append("a")
-        return b"A"
-
-    def renderer_b(_recipe, _frame):
-        calls.append("b")
-        return b"B"
-
-    recipe = {"scene": {"identity": "same"}, "output": {"format": "png"}}
-    first = render_sequence(
-        recipe,
-        frames=[0],
-        cache=tmp_path,
-        render_frame=renderer_a,
-        render_frame_fingerprint=b"same-renderer",
-        render_frame_context=b"captured-input-A",
-    )
-    second = render_sequence(
-        recipe,
-        frames=[0],
-        cache=tmp_path,
-        render_frame=renderer_b,
-        render_frame_fingerprint=b"same-renderer",
-        render_frame_context=b"captured-input-B",
-    )
-
-    assert first.frame_blobs == [b"A"]
-    assert second.frame_blobs == [b"B"]
-    assert calls == ["a", "b"]
     assert (0, "frame.output") in second.observed_recompute
 
 

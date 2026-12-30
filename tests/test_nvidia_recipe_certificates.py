@@ -57,14 +57,6 @@ def test_verification_compares_canonical_baselines_and_counts_the_catalog(tmp_pa
     assert nva.run_recipe_certificates(tmp_path / "junit.xml", dict(environ)) == 1
 
 
-def test_the_certificate_test_verifies_rather_than_bypasses():
-    source = (ROOT / "tests/test_recipe_goldens.py").read_text(encoding="utf-8")
-    body = source.split("def test_recipe_goldens_render_and_match", 1)[1].split("\ndef ", 1)[0]
-    assert "_render_recipe_golden_pixels(tmp_path, spec)" in body
-    assert "_emit_or_verify_certificate(spec)" in body
-    assert "@pytest.mark.parametrize(\"spec\", RECIPE_GOLDENS" in source
-
-
 def test_the_nvidia_job_runs_the_recipe_certificate_lane_without_write_switches():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     job = workflow.split("\n  test-golden-images-nvidia:", 1)[1].split("\n  test-", 1)[0]

@@ -345,23 +345,31 @@ def test_night_golden_matches_committed_vulkan_bytes(tmp_path):
     assert np.array_equal(f3d.png_to_numpy(first_png), f3d.png_to_numpy(GOLDEN))
 
 
-@requires_reference_hardware
 def test_golden_refresh_does_not_rewrite_the_committed_file_when_disabled(
     tmp_path, monkeypatch
 ):
-    """Negative control for the refresh flag.
-
-    Simulates a refresh run and then removes the flag; the committed golden and
-    its sidecar must be untouched. If ``_update_goldens_enabled`` were bound at
-    import, this ``delenv`` would be dead code and a corrupted frame could be
-    copied over the golden during a refresh sweep.
-    """
+    """The real golden comparison rejects changed pixels after refresh is disabled."""
     before_png = GOLDEN.read_bytes()
     before_sha = GOLDEN_SHA.read_bytes()
+    golden = tmp_path / "golden.png"
+    sidecar = tmp_path / "golden.sha256"
+    golden.write_bytes(before_png)
+    sidecar.write_bytes(before_sha)
+
+    def different_render(path, *, reference):
+        assert reference
+        pixels = before_png + b"changed"
+        path.write_bytes(pixels)
+        return hashlib.sha256(pixels).hexdigest()
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "GOLDEN", golden)
+    monkeypatch.setattr(module, "GOLDEN_SHA", sidecar)
+    monkeypatch.setattr(module, "_render_in_subprocess", different_render)
     monkeypatch.setenv(UPDATE_ENV, "1")
     assert _update_goldens_enabled() is True
     monkeypatch.delenv(UPDATE_ENV)
-    assert _update_goldens_enabled() is False
-    test_night_golden_matches_committed_vulkan_bytes(tmp_path)
-    assert GOLDEN.read_bytes() == before_png
-    assert GOLDEN_SHA.read_bytes() == before_sha
+    with pytest.raises(AssertionError, match="night golden hash mismatch"):
+        test_night_golden_matches_committed_vulkan_bytes(tmp_path)
+    assert golden.read_bytes() == before_png
+    assert sidecar.read_bytes() == before_sha

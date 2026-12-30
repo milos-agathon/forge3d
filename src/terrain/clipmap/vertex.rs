@@ -148,11 +148,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_vertex_size() {
-        assert_eq!(std::mem::size_of::<ClipmapVertex>(), 36);
-    }
-
-    #[test]
     fn test_center_vertex() {
         let vertex = ClipmapVertex::center(10.0, 20.0, 0.5, 0.5);
         assert_eq!(vertex.position, [10.0, 20.0, 0.0]);

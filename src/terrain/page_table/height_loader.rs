@@ -334,23 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_retains_capacity_until_terminal_acknowledgement() {
-        let (entered, release, loader) = blocked_loader(1);
-        let first = TileId::new(1, 0, 0);
-        let second = TileId::new(1, 1, 0);
-        assert!(loader.request(first));
-        entered.wait();
-        assert_eq!(loader.cancel(&[first]), 1);
-        assert!(!loader.request(second), "cancel is not acknowledgement");
-        release_reader(&release);
-        wait_for("terminal acknowledgement", || {
-            loader.drain_completed(1);
-            (loader.stats().0 == 0).then_some(())
-        });
-        assert!(loader.request(second));
-    }
-
-    #[test]
     fn bounded_cancellation_stress_waits_for_every_terminal_acknowledgement() {
         let (entered, release, loader) = blocked_loader(4);
         let admitted = [

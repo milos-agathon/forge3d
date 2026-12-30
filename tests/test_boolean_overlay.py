@@ -51,15 +51,19 @@ def test_seeded_python_generators_cover_pathological_polygon_families(operation)
         assert output["geometry"] is None or gis.is_valid(output["geometry"])["valid"]
 
 
-def test_shrinker_negative_control_reaches_triangles() -> None:
-    corpus = SeededPolygonCorpus()
-    pair = next(corpus.pairs(1))
-    before = tuple(len(geometry["coordinates"][0]) - 1 for geometry in pair)
-    shrunk = shrink_failure(pair, lambda _pair: True)
-    after = tuple(len(geometry["coordinates"][0]) - 1 for geometry in shrunk)
-    assert corpus.seed == 0x4555434C49444541
-    assert before == (4, 7)
-    assert after == (3, 3)
+@pytest.mark.parametrize("minimum", [(3, 3), (4, 5)])
+def test_shrinker_negative_control_reaches_triangles(minimum) -> None:
+    def vertex_counts(pair):
+        return tuple(len(geometry["coordinates"][0]) - 1 for geometry in pair)
+
+    def failure_persists(pair):
+        return all(count >= limit for count, limit in zip(vertex_counts(pair), minimum))
+
+    pair = next(SeededPolygonCorpus().pairs(1))
+    shrunk = shrink_failure(pair, failure_persists)
+
+    assert vertex_counts(pair) == (4, 7)
+    assert vertex_counts(shrunk) == minimum
 
 
 def test_validity_checker_rejects_seeded_star_self_intersections() -> None:

@@ -203,6 +203,7 @@ mod tests {
     #[test]
     fn msaa_downgrades_to_four_when_available() {
         assert_eq!(choose_effective_msaa(8, &[1, 4]), 4);
+        assert_eq!(choose_effective_msaa(8, &[1, 2, 4]), 4);
     }
 
     #[test]
@@ -214,20 +215,5 @@ mod tests {
     fn msaa_defaults_to_one_when_needed() {
         assert_eq!(choose_effective_msaa(8, &[1]), 1);
         assert_eq!(choose_effective_msaa(8, &[]), 1);
-    }
-
-    #[test]
-    fn select_effective_msaa_downgrades_8_for_rgba8unorm() {
-        let supported = vec![1, 4];
-        let effective = choose_effective_msaa(8, &supported);
-        assert_eq!(effective, 4, "MSAA 8 should downgrade to 4 for Rgba8Unorm");
-    }
-
-    #[test]
-    fn select_effective_msaa_never_returns_8_for_rgba8unorm_without_support() {
-        let supported = vec![1, 2, 4];
-        let effective = choose_effective_msaa(8, &supported);
-        assert_ne!(effective, 8);
-        assert_eq!(effective, 4);
     }
 }

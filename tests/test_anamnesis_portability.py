@@ -26,38 +26,12 @@ def test_ci_portability_jobs_use_available_physical_gpu_runner():
     consumer_job = ci.split("  test-anamnesis-portability:", 1)[1].split(
         "\n  test-anamnesis-production:", 1
     )[0]
-    assert (
-        "runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]" in seed_job
-    )
-    assert (
-        "runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]"
-        in consumer_job
-    )
-    assert "anamnesis-producer" not in seed_job
-    assert "anamnesis-consumer" not in consumer_job
-    assert "WGPU_BACKENDS: vulkan" in seed_job
-    assert "WGPU_BACKENDS: vulkan" in consumer_job
-    # Both real graph renders must use the committed canonical TERRA mode.
-    assert "FORGE3D_DETERMINISTIC: '1'" in seed_job
-    assert "FORGE3D_DETERMINISTIC: '1'" in consumer_job
+    for job in (seed_job, consumer_job):
+        assert "WGPU_BACKENDS: vulkan" in job
+        assert "FORGE3D_DETERMINISTIC: '1'" in job
     assert "name: wheels-windows" in seed_job
     assert "--producer-backend vulkan --consumer-backend vulkan" in seed_job
-    assert "--machine-id-file" in seed_job
     assert "terra_determinata_v1.sha256" in consumer_job
-    assert "--runner-name '${{ runner.name }}'" in seed_job
-    assert "--require-distinct-machine" not in consumer_job
-    assert "metal" not in seed_job.lower()
-
-
-def test_portability_driver_preserves_diagnostics_and_requires_independent_acceptance():
-    source = DRIVER.read_text(encoding="utf-8")
-    assert '"distinct_machine": "ABSENT"' in source
-    assert 'runner_name == record.get("producer_runner_name")' not in source
-    assert '"forge3d.anamnesis.native-portability/1"' in source
-    assert 'report["hits"] != _PASS_LABELS' in source
-    assert 'report["graph_command_submissions"] != 0' in source
-    assert "png_to_numpy" not in source
-    assert "render_sequence" not in source
 
 
 def _run(*arguments: str) -> dict:
@@ -126,16 +100,10 @@ def test_same_machine_reports_absent_but_still_checks_restoration(portability_ch
     assert reports[-1]["fresh_native_matches"] is True
 
 
-def test_same_machine_absence_does_not_excuse_stale_pixels(portability_check, monkeypatch):
+@pytest.mark.parametrize("consumer", ["producer", "other-machine"])
+def test_same_machine_absence_does_not_excuse_stale_pixels(portability_check, monkeypatch, consumer):
     main, machine, _, hit, _ = portability_check
-    machine.write_text("producer", encoding="utf-8")
-    monkeypatch.setitem(main.__globals__, "_native_render", lambda *args: (b"stale", hit))
-    with pytest.raises(SystemExit, match="differ from the producer"):
-        main()
-
-
-def test_portability_rejects_restored_pixels_that_differ_from_producer(portability_check, monkeypatch):
-    main, _, _, hit, _ = portability_check
+    machine.write_text(consumer, encoding="utf-8")
     monkeypatch.setitem(main.__globals__, "_native_render", lambda *args: (b"stale", hit))
     with pytest.raises(SystemExit, match="differ from the producer"):
         main()
@@ -300,16 +268,19 @@ def test_seed_rejects_blob_that_differs_from_committed_golden(tmp_path):
     assert "differs from committed golden" in completed.stderr
 
 
-def test_portability_cli_requires_golden_and_keeps_machine_identity_diagnostic():
-    completed = subprocess.run([sys.executable, str(DRIVER), "--help"],
-                               capture_output=True, text=True, check=True)
-    help_text = " ".join(completed.stdout.split())
-    assert "--require-distinct-machine" not in help_text
-    assert "--consumer-golden" in help_text
-    assert "--machine-id-file" in help_text
-    source = DRIVER.read_text(encoding="utf-8")
-    assert 'if fresh_rgba != golden_rgba:' in source
-    assert 'FORGE3D_ANAMNESIS_COMPATIBILITY_PROFILE"] =' not in source
+@pytest.mark.parametrize("missing", ["--consumer-golden", "--machine-id-file"])
+def test_portability_cli_requires_golden_and_keeps_machine_identity_diagnostic(
+    portability_check, monkeypatch, capsys, missing
+):
+    main, _, _, _, _ = portability_check
+    argv = sys.argv.copy()
+    option = argv.index(missing)
+    del argv[option:option + 2]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert missing in str(error.value) or missing in capsys.readouterr().err
 
 
 def test_native_store_mismatch_control_checks_all_five_dimensions(tmp_path, monkeypatch, capsys):

@@ -108,12 +108,9 @@ def test_slippy_tile_index_known_zoom_schema_and_sorting():
     assert result["zoom"] == 1
     assert result["crs"] == "EPSG:4326"
     assert result["antimeridian_split"] is False
-    assert [(tile["z"], tile["x"], tile["y"]) for tile in result["tiles"]] == sorted(
-        (tile["z"], tile["x"], tile["y"]) for tile in result["tiles"]
-    )
-    assert {tile["z"] for tile in result["tiles"]} == {1}
-    assert {tile["x"] for tile in result["tiles"]} <= {0, 1}
-    assert {tile["y"] for tile in result["tiles"]} <= {0, 1}
+    assert [(tile["z"], tile["x"], tile["y"]) for tile in result["tiles"]] == [
+        (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1),
+    ]
     assert all("bounds_wgs84" in tile for tile in result["tiles"])
     assert all("bounds_web_mercator" in tile for tile in result["tiles"])
 
@@ -148,42 +145,13 @@ def test_slippy_tile_index_does_not_record_normal_or_refused_bounds():
     # Antimeridian bounds are handled as an explicit split, not latitude clamp.
     split = gis.slippy_tile_index((170.0, -10.0, -170.0, 10.0), 2)
     assert split["antimeridian_split"] is True
+    assert split["tile_count"] > 0
+    assert all(0 <= tile["x"] < 4 for tile in split["tiles"])
     assert native_degradations() == []
 
     with pytest.raises(ValueError, match="antimeridian_bounds_unsupported"):
         gis.web_mercator_bounds((170.0, -10.0, -170.0, 10.0), "EPSG:4326")
     assert native_degradations() == []
-
-
-def test_clamp_visibility_assertion_rejects_a_silent_implementation():
-    """Negative control: a warning without the CENSOR record must fail red."""
-
-    def assert_visible(result, degradations):
-        assert "invalid_bounds" in _codes(result)
-        assert any(
-            item["kind"] == "input_clamped" and item["name"] == "web_mercator_latitude"
-            for item in degradations
-        ), "Web Mercator clamp warning was emitted without a CENSOR degradation record"
-
-    silent_result = {
-        "warnings": [
-            {
-                "code": "invalid_bounds",
-                "message": "latitude was clamped to the Web Mercator valid range",
-                "field": "bounds",
-            }
-        ]
-    }
-    with pytest.raises(AssertionError, match="without a CENSOR degradation record"):
-        assert_visible(silent_result, [])
-
-
-def test_slippy_tile_index_antimeridian_split():
-    result = gis.slippy_tile_index((170.0, -10.0, -170.0, 10.0), 2)
-
-    assert result["antimeridian_split"] is True
-    assert result["tile_count"] > 0
-    assert all(0 <= tile["x"] < 4 for tile in result["tiles"])
 
 
 @pytest.mark.parametrize("zoom", [-1, 25, 1.5])

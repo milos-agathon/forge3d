@@ -345,16 +345,17 @@ mod tests {
     }
 
     #[test]
-    fn box_has_expected_counts() {
-        let mesh = generate_unit_box();
-        assert_eq!(mesh.vertex_count(), 24);
-        assert_eq!(mesh.indices.len(), 36);
-    }
-
-    #[test]
-    fn torus_not_empty() {
+    fn torus_has_expected_resolution_and_seams() {
         let mesh = generate_torus(8, 6, 0.35, 0.15);
-        assert!(!mesh.is_empty());
+        assert_eq!(mesh.vertex_count(), 63);
+        assert_eq!(mesh.indices.len(), 96 * 3);
+        assert!(mesh.indices.iter().all(|&index| index < 63));
+
+        let vertex = |i| Vec3::from_array(mesh.positions[i]);
+        assert!(vertex(0).abs_diff_eq(Vec3::new(0.5, 0.0, 0.0), 1e-6));
+        assert!(vertex(3).abs_diff_eq(Vec3::new(0.2, 0.0, 0.0), 1e-6));
+        assert!(vertex(0).abs_diff_eq(vertex(6), 1e-6));
+        assert!(vertex(0).abs_diff_eq(vertex(56), 1e-6));
     }
 }
 
@@ -364,6 +365,8 @@ mod box_surface_tests {
     #[test]
     fn box_covers_six_cube_faces_and_is_closed() {
         let mesh = generate_unit_box();
+        assert_eq!(mesh.vertex_count(), 24);
+        assert_eq!(mesh.indices.len(), 36);
         let mut edges = std::collections::HashMap::new();
         for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
             assert!(p.iter().all(|v| v.abs() == 0.5));

@@ -225,9 +225,13 @@ mod tests {
 
         let sse = screen_space_error(&bounds, tile_id, camera_pos, view, proj, &config);
 
-        // Should have valid screen space error values
+        let far_pos = camera_pos * 2.0;
+        let far_view = create_view_matrix(far_pos, Vec3::ZERO, Vec3::Y);
+        let far_sse = screen_space_error(&bounds, tile_id, far_pos, far_view, proj, &config);
         assert!(sse.edge_length_pixels > 0.0);
-        assert!(sse.error_pixels >= 0.0);
+        assert!((far_sse.edge_length_pixels / sse.edge_length_pixels - 0.5).abs() < 1e-6);
+        assert_eq!(sse.error_pixels, 1.0);
+        assert!(sse.within_budget);
     }
 
     #[test]
@@ -238,7 +242,7 @@ mod tests {
         let view = create_view_matrix(camera_pos, Vec3::ZERO, Vec3::Y);
         let proj = create_projection_matrix(45.0_f32.to_radians(), 1.0, 1.0, 1000.0);
 
-        // Strict budget should force higher LOD
+        // A budget lower than the full-detail error takes the maximum-LOD fallback.
         let strict_config = LodConfig::new(0.5, 1024, 768, 45.0_f32.to_radians());
         let lod_tile = select_lod_for_tile(
             &bounds,
@@ -250,8 +254,11 @@ mod tests {
             3,
         );
 
-        // Should select some LOD level
-        assert!(lod_tile.lod <= 3);
+        assert_eq!(lod_tile.lod, 3);
+
+        let loose_config = LodConfig::new(2.0, 1024, 768, 45.0_f32.to_radians());
+        let loose_tile = select_lod_for_tile(&bounds, base_tile, camera_pos, view, proj, &loose_config, 3);
+        assert_eq!(loose_tile.lod, 0);
     }
 
     #[test]
@@ -271,25 +278,6 @@ mod tests {
         let base_triangles = 1000;
         let reduction = calculate_triangle_reduction(&full_res_tiles, &lod_tiles, base_triangles);
 
-        // Should show significant reduction
-        assert!(reduction > 0.0);
-        assert!(reduction < 1.0);
-    }
-
-    #[test]
-    fn test_triangle_reduction_meets_40_percent() {
-        // Test scenario that should meet the ≥40% reduction requirement
-        let full_res_tiles = vec![TileId::new(0, 0, 0); 10]; // 10 full-res tiles
-        let lod_tiles = vec![TileId::new(2, 0, 0); 4]; // 4 tiles at LOD 2 (1/16 triangles each)
-
-        let base_triangles = 1000;
-        let reduction = calculate_triangle_reduction(&full_res_tiles, &lod_tiles, base_triangles);
-
-        // Should achieve significant reduction due to LOD 2 usage
-        assert!(
-            reduction >= 0.4,
-            "Triangle reduction {} should be >= 40%",
-            reduction
-        );
+        assert!((reduction - 0.922).abs() <= f32::EPSILON);
     }
 }

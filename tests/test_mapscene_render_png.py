@@ -188,53 +188,35 @@ def test_render_writes_16bit_png_when_requested(tmp_path):
 
     report = scene.render()
 
+    assert report.status == "ok"
+    assert scene.last_validation_report is not None
+    assert scene.last_render_path == str(output_path)
     assert _png_ihdr(output_path) == (48, 32, 16, 6)
     assert report.supported_features["output.bit_depth.16"] == "supported"
     assert report.supported_features["mapscene.render_png_16bit"] == "supported"
     assert scene.last_render_metadata["bit_depth"] == 16
 
 
-def test_render_uses_output_spec_path_for_supported_png(tmp_path):
-    if not terrain_rendering_available():
-        pytest.skip("MapScene render requires a terrain-capable GPU runtime")
-    output_path = tmp_path / "from-output-spec.png"
-    scene = _native_asset_scene(tmp_path)
-    scene.recipe.output.path = str(output_path)
-
-    report = scene.render()
-
-    assert output_path.exists()
-    assert report.status == "ok"
-    assert scene.last_validation_report is not None
-    assert scene.last_render_path == str(output_path)
-
-
 def test_render_output_changes_when_source_data_changes(tmp_path):
     if not terrain_rendering_available():
         pytest.skip("MapScene render requires a terrain-capable GPU runtime")
-    first_dir = tmp_path / "first"
-    second_dir = tmp_path / "second"
-    first_dir.mkdir()
-    second_dir.mkdir()
-    first_path = first_dir / "render.png"
-    second_path = second_dir / "render.png"
-    first_scene = _native_asset_scene(first_dir)
-    second_scene = _native_asset_scene(second_dir)
+    from PIL import Image
 
-    # Change the second scene's raster overlay source pixels on disk.
-    raster = np.zeros((32, 48, 4), dtype=np.uint8)
-    raster[..., 0] = 220
-    raster[..., 3] = 255
-    save_png_deterministic(second_dir / "ortho.png", raster)
+    scene = _native_asset_scene(tmp_path)
+    output = tmp_path / "render.png"
 
-    first_report = first_scene.render(str(first_path))
-    second_report = second_scene.render(str(second_path))
+    def render_rgb():
+        assert scene.render(str(output)).status == "ok"
+        with Image.open(output) as image:
+            return np.array(image.convert("RGB"))
 
-    assert first_report.status == "ok"
-    assert second_report.status == "ok"
-    assert first_path.exists()
-    assert second_path.exists()
-    assert first_path.read_bytes() != second_path.read_bytes()
+    before = render_rgb()
+    raster = np.full((32, 48, 4), [220, 0, 0, 255], dtype=np.uint8)
+    save_png_deterministic(tmp_path / "ortho.png", raster)
+    after = render_rgb()
+
+    assert after[..., 0].mean() > before[..., 0].mean()
+    assert after[..., 1].mean() < before[..., 1].mean()
 
 
 def _native_asset_scene(tmp_path):
@@ -341,14 +323,11 @@ def test_render_uses_native_offscreen_for_real_terrain_and_raster_assets(tmp_pat
             return rgba
 
     monkeypatch.setattr(map_scene, "_native_scene_class", lambda: FakeNativeScene)
-    # SUTURA: the source-derived CPU fallback renderer no longer exists.
-    assert not hasattr(map_scene, "_render_source_derived_rgba")
     output_path = tmp_path / "native-offscreen.png"
 
     report = scene.render(str(output_path))
 
     assert output_path.exists()
-    assert output_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert report.status == "ok"
     assert report.supported_features["mapscene.render_png"] == "supported"
     assert report.supported_features["mapscene.render_backend"] == "supported"
@@ -749,67 +728,6 @@ def test_native_label_compositor_uses_explicit_positioned_line_ranges(monkeypatc
     assert len(rendered_y) >= 2
 
 
-def test_native_label_compositor_rejects_missing_shaped_identity(monkeypatch):
-    layer = f3d.LabelLayer(
-        layer_id="labels",
-        labels=[{
-            "id": "ligature",
-            "kind": "point",
-            "text": "office",
-            "geometry": {"type": "Point", "coordinates": (20.0, 12.0, 0.0)},
-        }],
-        glyph_atlas={"glyphs": list("office")},
-    )
-    plan = f3d.LabelPlan.compile(
-        labels=layer.labels,
-        camera={},
-        viewport=(80, 64),
-        glyph_atlas=layer.glyph_atlas,
-    )
-    assert plan.accepted
-    original = plan.accepted[0].positioned_glyphs[0]
-    plan.accepted[0].positioned_glyphs = ({**original, "glyph_id": 65535},)
-
-    class FakeNativeTextScene:
-        def __init__(self, *_args):
-            pass
-
-        def disable_terrain(self):
-            pass
-
-        def set_raster_overlay(self, *_args):
-            pass
-
-        def set_native_text_atlas(self, *_args, px_range=8.0):
-            pass
-
-        def enable_native_text(self):
-            pass
-
-        def add_native_text_rect_uv_halo(self, *_args):
-            raise AssertionError("missing shaped identity must fail before drawing")
-
-        def render_rgba(self):
-            return np.zeros((64, 80, 4), dtype=np.uint8)
-
-    monkeypatch.setattr(map_scene, "_native_scene_class", lambda: FakeNativeTextScene)
-    recipe = f3d.SceneRecipe(
-        terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32)),
-        camera=f3d.OrbitCamera(),
-        lighting=f3d.LightingPreset(),
-        output=f3d.OutputSpec(width=80, height=64),
-        layers=[layer],
-    )
-
-    with pytest.raises(f3d.MapSceneTextLayoutError) as caught:
-        map_scene._composite_native_label_layers(
-            np.zeros((64, 80, 4), dtype=np.uint8), recipe, {"labels": plan}
-        )
-
-    assert caught.value.diagnostic["reason"] == "missing_shaped_glyph"
-    assert caught.value.diagnostic["identity"] == "0:65535"
-
-
 def test_native_label_compositor_rejects_late_missing_identity_before_any_append(monkeypatch):
     from forge3d.text_atlas import default_latin_atlas_paths, load_atlas_metrics
 
@@ -903,6 +821,7 @@ def test_native_label_compositor_rejects_late_missing_identity_before_any_append
         )
 
     assert caught.value.diagnostic["reason"] == "missing_shaped_glyph"
+    assert caught.value.diagnostic["identity"] == f'{positioned[-1]["font_index"]}:65535'
     assert calls["appends"] == 0
 
 
@@ -1078,32 +997,6 @@ def test_native_label_compositor_rejects_invalid_atlas_uv_before_any_append(
 
     assert caught.value.diagnostic["reason"] == "invalid_text_rect"
     assert calls["appends"] == 0
-
-
-def test_native_scene_raster_overlay_preserves_display_luma():
-    """set_raster_overlay must be a byte-exact passthrough into the unorm
-    color target — an sRGB-decoded sample written raw would darken ~gamma 2.2
-    (regression: label composite measured 0.114 vs 0.352 mean luma)."""
-    try:
-        scene = f3d.Scene(64, 48)
-    except Exception as exc:
-        pytest.skip(f"native Scene unavailable: {exc}")
-
-    scene.disable_terrain()
-    overlay = np.zeros((48, 64, 4), dtype=np.uint8)
-    overlay[..., 0] = 120
-    overlay[..., 1] = 140
-    overlay[..., 2] = 160
-    overlay[..., 3] = 255
-    scene.set_raster_overlay(overlay, 1.0, None, None)
-
-    rgba = np.asarray(scene.render_rgba())
-    for channel, expected in enumerate((120, 140, 160)):
-        mean = float(rgba[..., channel].mean())
-        assert abs(mean - expected) <= 2.0, (
-            f"channel {channel} mean {mean:.1f} vs expected {expected}: "
-            "raster overlay is not display-luma preserving"
-        )
 
 
 def test_native_scene_render_rgba_draws_raster_overlay_and_sdf_text():

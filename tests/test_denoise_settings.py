@@ -26,19 +26,6 @@ class TestDenoiseSettings:
         assert settings.sigma_depth == 0.1
         assert settings.edge_stopping == 1.0
 
-    def test_denoise_settings_enabled(self):
-        """DenoiseSettings can be enabled with custom parameters."""
-        settings = DenoiseSettings(
-            enabled=True,
-            method="oidn",
-            iterations=5,
-            sigma_color=0.2,
-        )
-        assert settings.enabled is True
-        assert settings.method == "oidn"
-        assert settings.iterations == 5
-        assert settings.sigma_color == 0.2
-
     def test_denoise_method_validation(self):
         """DenoiseSettings validates method field."""
         # Valid methods
@@ -130,8 +117,9 @@ class TestTerrainRenderParamsWithDenoise:
         """TerrainRenderParams can have denoise enabled."""
         dn = DenoiseSettings(
             enabled=True,
-            method="atrous",
+            method="oidn",
             iterations=5,
+            sigma_color=0.2,
         )
         params = make_terrain_params_config(
             size_px=(256, 256),
@@ -146,25 +134,12 @@ class TestTerrainRenderParamsWithDenoise:
         assert params.denoise is not None
         assert params.denoise.enabled is True
         assert params.denoise.iterations == 5
+        assert params.denoise.method == "oidn"
+        assert params.denoise.sigma_color == 0.2
 
 
 class TestAtrousDenoiser:
     """Tests for the A-trous denoiser implementation."""
-
-    def test_atrous_denoise_basic(self):
-        """A-trous denoiser runs without error on valid input."""
-        # Create noisy image
-        rng = np.random.default_rng(42)
-        clean = np.ones((64, 64, 3), dtype=np.float32) * 0.5
-        noisy = clean + rng.normal(0, 0.1, clean.shape).astype(np.float32)
-        noisy = np.clip(noisy, 0, 1)
-
-        # Denoise
-        denoised = atrous_denoise(noisy, iterations=2)
-
-        # Check output shape and type
-        assert denoised.shape == noisy.shape
-        assert denoised.dtype == np.float32
 
     def test_atrous_denoise_reduces_variance(self):
         """A-trous denoiser reduces noise variance."""
@@ -176,6 +151,8 @@ class TestAtrousDenoiser:
 
         # Denoise
         denoised = atrous_denoise(noisy, iterations=3, sigma_color=0.15)
+        assert denoised.shape == noisy.shape
+        assert denoised.dtype == np.float32
 
         # Calculate variance reduction
         noisy_var = np.var(noisy)
@@ -185,27 +162,30 @@ class TestAtrousDenoiser:
         assert denoised_var < noisy_var, f"Variance not reduced: {denoised_var} >= {noisy_var}"
 
     def test_atrous_denoise_with_guidance(self):
-        """A-trous denoiser uses normal/depth guidance."""
-        # Create test data
-        rng = np.random.default_rng(42)
-        color = rng.random((32, 32, 3)).astype(np.float32)
-        normal = np.zeros((32, 32, 3), dtype=np.float32)
-        normal[..., 2] = 1.0  # All normals point up
-        depth = np.ones((32, 32), dtype=np.float32) * 10.0
+        color = np.full((16, 16, 3), 0.4, dtype=np.float32)
+        color[:, 8:] = 0.6
+        normal = np.zeros_like(color)
+        normal[:, :8, 2] = 1.0
+        normal[:, 8:, 0] = 1.0
+        depth = np.full(color.shape[:2], 10.0, dtype=np.float32)
+        depth[:, 8:] = 20.0
 
-        # Denoise with guidance
-        denoised = atrous_denoise(
-            color,
-            normal=normal,
-            depth=depth,
-            iterations=2,
-            sigma_normal=0.1,
-            sigma_depth=0.1,
-        )
+        # Keep both impulses outside the edge pixels' two-pixel filter radius.
+        color[8, 4] = 0.5
+        color[8, 11] = 0.5
+        options = dict(iterations=1, sigma_color=1.0)
+        unguided = atrous_denoise(color, **options)
+        edge = np.s_[2:-2, 7:9]
+        assert np.max(np.abs(unguided[edge] - color[edge])) > 0.05
 
-        # Check output
-        assert denoised.shape == color.shape
-        assert denoised.dtype == np.float32
+        by_normal = dict(normal=normal, sigma_normal=0.1)
+        by_depth = dict(depth=depth, sigma_depth=0.1)
+        for guide in (by_normal, by_depth, {**by_normal, **by_depth}):
+            guided = atrous_denoise(color, **options, **guide)
+            assert guided.dtype == np.float32
+            np.testing.assert_allclose(guided[edge], color[edge], atol=1e-5, rtol=0)
+            np.testing.assert_allclose(guided[8, 4], 0.4, atol=0.03)
+            np.testing.assert_allclose(guided[8, 11], 0.6, atol=0.03)
 
     def test_atrous_denoise_preserves_edges(self):
         """A-trous denoiser preserves strong edges."""

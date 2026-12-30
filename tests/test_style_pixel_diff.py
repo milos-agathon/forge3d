@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import numpy as np
-
 from forge3d.style import (
     parse_style,
     apply_style,
@@ -47,90 +45,21 @@ WATER_STYLE = {
 }
 
 
-def rgba_to_color_hash(rgba: tuple[float, float, float, float]) -> int:
-    """Convert RGBA tuple to integer hash for comparison."""
-    r, g, b, a = rgba
-    return int(r * 255) << 24 | int(g * 255) << 16 | int(b * 255) << 8 | int(a * 255)
-
-
-def test_style_produces_different_colors():
-    """Styled output produces different colors than default."""
-    spec = parse_style(WATER_STYLE)
-    water_layer = spec.layer_by_id("water-fill")
-    land_layer = spec.layer_by_id("land-fill")
-    
-    water_style = layer_to_vector_style(water_layer)
-    land_style = layer_to_vector_style(land_layer)
-    default_style = VectorStyle()
-    
-    # Assert different fill colors
-    water_hash = rgba_to_color_hash(water_style.fill_color)
-    land_hash = rgba_to_color_hash(land_style.fill_color)
-    default_hash = rgba_to_color_hash(default_style.fill_color)
-    
-    assert water_hash != default_hash, "Water style must differ from default"
-    assert land_hash != default_hash, "Land style must differ from default"
-    assert water_hash != land_hash, "Water and land must have different colors"
-
-
 def test_apply_style_changes_feature_colors():
-    """apply_style() produces different colors per source-layer."""
     spec = parse_style(WATER_STYLE)
-    
-    water_features = [
-        {"type": "Feature", "properties": {}, "geometry": {}},
+    waters = [
+        {"type": "Feature", "properties": {"name": name}, "geometry": {}}
+        for name in ("Lake", "River")
     ]
-    land_features = [
-        {"type": "Feature", "properties": {}, "geometry": {}},
-    ]
-    
-    water_result = apply_style(spec, water_features, source_layer="water")
-    land_result = apply_style(spec, land_features, source_layer="land")
-    
-    # Extract fill colors
-    assert len(water_result) == 1
-    assert len(land_result) == 1
-    
-    _, water_style = water_result[0]
-    _, land_style = land_result[0]
-    
-    # Colors should differ
-    assert water_style.fill_color != land_style.fill_color
+    land = {"type": "Feature", "properties": {}, "geometry": {}}
 
+    water_result = apply_style(spec, waters, source_layer="water")
+    assert [feature for feature, _ in water_result] == waters
+    for _, style in water_result:
+        assert style.fill_color == pytest.approx((0, 119 / 255, 190 / 255, 1))
 
-def test_style_color_values_in_expected_range():
-    """Style colors have values in [0, 1] range."""
-    spec = parse_style(WATER_STYLE)
-    water_layer = spec.layer_by_id("water-fill")
-    style = layer_to_vector_style(water_layer)
-    
-    for channel in style.fill_color:
-        assert 0.0 <= channel <= 1.0, f"Color channel {channel} out of range"
-    
-    for channel in style.stroke_color:
-        assert 0.0 <= channel <= 1.0, f"Stroke channel {channel} out of range"
-
-
-def test_pixel_diff_styled_vs_default():
-    """Simulated pixel diff: styled colors differ from default by measurable amount.
-    
-    This test simulates what a full render test would verify:
-    styled output produces pixels that differ from default output.
-    """
-    spec = parse_style(WATER_STYLE)
-    water_layer = spec.layer_by_id("water-fill")
-    styled = layer_to_vector_style(water_layer)
-    default = VectorStyle()
-    
-    # Compute "pixel difference" as Euclidean distance in RGB space
-    def rgb_distance(c1: tuple, c2: tuple) -> float:
-        return np.sqrt(sum((a - b) ** 2 for a, b in zip(c1[:3], c2[:3])))
-    
-    diff = rgb_distance(styled.fill_color, default.fill_color)
-    
-    # Water blue (#0077be) vs default gray-blue should have significant distance
-    # Threshold: 0.2 in normalized [0,1] RGB space ≈ 20% difference
-    assert diff > 0.2, f"Styled vs default diff ({diff:.3f}) must be > 0.2"
+    (_, land_style), = apply_style(spec, [land], source_layer="land")
+    assert land_style.fill_color != water_result[0][1].fill_color
 
 
 def test_multiple_layers_produce_distinct_styles():
@@ -202,4 +131,3 @@ def test_style_integration_workflow():
     
     # Water should be bluish (high B channel)
     assert water_style.fill_color[2] > 0.5, "Water should be blue"
-

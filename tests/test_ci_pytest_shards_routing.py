@@ -118,7 +118,11 @@ def test_split_evidence_needs_two_distinct_complete_measured_runs():
 
 def test_committed_allowlist_keeps_original_routing_until_proven():
     allowlist = cps.load_allowlist(ROOT / "tests" / "ci_hosted_allowlist.json")
-    assert cps.split_problems(allowlist)  # disabled: every test stays physical
+    problems = cps.split_problems(allowlist)
+    if allowlist["enabled"]:
+        assert not problems, problems
+    else:
+        assert "allowlist is not enabled" in problems
 
 
 def test_committed_allowlist_names_no_physical_gpu_test():

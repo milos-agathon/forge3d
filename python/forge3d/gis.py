@@ -885,6 +885,32 @@ def cache_geodata(
     cache_dir: os.PathLike[str] | str,
     refresh: bool = False,
 ) -> dict[str, Any]:
+    """Look up a key, or fetch a URL on a miss or explicit refresh.
+
+    A failed HTTP refresh can return an intact entry marked ``stale``.
+    If the stale entry cannot be found or read, the original HTTP error
+    is raised. Direct lookups and checksum checks still report errors.
+    For URLs without a file extension, the cache records completed format
+    switches with empty ``.<key>.<extension>.<number>.generation`` files.
+    A refresh can retain the preceding record for readers already scanning
+    the directory. Copy these records with the cache. For multiple formats it
+    needs permission to list the directory. It compares consecutive listings
+    and file metadata for the URL to detect concurrent updates. After 32
+    scans without a stable selection, the operation raises an I/O error
+    and the caller can retry. Avoid sharing the cache with older versions
+    that do not record format switches.
+    A switch publishes the body before its generation.
+    If interrupted, the previous recorded format stays active. When no
+    records exist, the newest modification time wins. Concurrent writers
+    can tie, in which case a fixed extension order selects the winner.
+    All representations remain available by name.
+
+    Writers use separate temporary files and an atomic rename. The cache
+    reserves ``.forge3d-geodata`` for staging. If file locking is supported,
+    a later write can reclaim interrupted files there after 24 hours. When
+    that directory is unavailable, writers stage beside the cache entries
+    and leave interrupted files alone.
+    """
     return _require_native().cache_geodata(key_or_url, os.fspath(cache_dir), refresh)
 
 
@@ -892,6 +918,10 @@ def fetch_vector(
     url: str,
     cache: os.PathLike[str] | str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Parse the same GeoJSON bytes used for the returned remote checksum.
+
+    The cache path can refer to a newer response after another refresh.
+    """
     return _require_native().fetch_vector(url, cache=_cache_or_none(cache))
 
 

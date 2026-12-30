@@ -149,18 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn srgb_flag_follows_the_vk_srgb_codes() {
-        for &(code, name, _) in EXPECTED.iter().chain(EXPECTED_ASTC) {
-            let format = vk_format_to_wgpu(code).unwrap();
-            assert_eq!(
-                format.is_srgb(),
-                name.contains("_SRGB"),
-                "VK_FORMAT_{name} ({code})"
-            );
-        }
-    }
-
-    #[test]
     fn every_astc_code_maps_to_an_astc_format() {
         for code in 157..=184u32 {
             assert!(

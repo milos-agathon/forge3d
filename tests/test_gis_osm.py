@@ -75,13 +75,14 @@ def test_parse_osm_features_rejects_malformed_payload(payload):
         gis.parse_osm_features(payload)
 
 
-def test_query_osm_features_uses_explicit_cache_payload():
+@pytest.mark.parametrize("encode", [False, True], ids=["dict", "json"])
+def test_query_osm_features_uses_explicit_cache_payload(encode):
     payload = _payload()
 
     result = gis.query_osm_features(
         (0.0, 0.0, 1.0, 1.0),
         {"building": True},
-        cache={"osm_json": payload},
+        cache={"osm_json": json.dumps(payload) if encode else payload},
     )
 
     assert result["osm_json"] == payload
@@ -94,18 +95,6 @@ def test_query_osm_features_uses_explicit_cache_payload():
 def test_query_osm_features_without_endpoint_does_not_use_public_network():
     with pytest.raises(RuntimeError, match="backend_unavailable|cache_miss"):
         gis.query_osm_features((0.0, 0.0, 1.0, 1.0), {"highway": True})
-
-
-def test_query_osm_features_cache_payload_accepts_json_string():
-    payload = json.dumps(_payload())
-
-    result = gis.query_osm_features(
-        (0.0, 0.0, 1.0, 1.0),
-        {"amenity": "cafe"},
-        cache={"osm_json": payload},
-    )
-
-    assert result["osm_json"]["elements"][0]["tags"]["amenity"] == "cafe"
 
 
 def test_query_osm_features_explicit_endpoint_and_cache(tmp_path: Path):

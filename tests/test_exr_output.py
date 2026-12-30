@@ -105,21 +105,10 @@ def _create_test_hdr(path: str, width: int = 8, height: int = 4) -> None:
                 f.write(bytes([128, 128, 128, 128]))
 
 
-def test_numpy_to_exr_beauty_channels(tmp_path: Path) -> None:
-    native = _require_native_exr(tmp_path)
-    path = tmp_path / "beauty.exr"
-    data = np.zeros((2, 3, 4), dtype=np.float32)
-    native.numpy_to_exr(str(path), data, channel_prefix="beauty")
-
-    channels, width, height = _read_exr_header(path)
-    assert width == 3
-    assert height == 2
-    assert set(channels) == {"beauty.R", "beauty.G", "beauty.B", "beauty.A"}
-
-
 @pytest.mark.parametrize(
     ("shape", "prefix", "expected_channels"),
     [
+        ((2, 3, 4), "beauty", {"beauty.R", "beauty.G", "beauty.B", "beauty.A"}),
         ((2, 3, 3), "albedo", {"albedo.R", "albedo.G", "albedo.B"}),
         ((2, 3, 3), "normal", {"normal.X", "normal.Y", "normal.Z"}),
         ((2, 3), "depth", {"depth.Z"}),

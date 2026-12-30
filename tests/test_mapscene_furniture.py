@@ -161,6 +161,47 @@ def _furniture_scene(
     )
 
 
+@pytest.mark.parametrize("linear,dashes,width", [
+    (True, None, 2.5), (True, [3, 2], 2.5), (False, None, 2.5), (True, None, float("inf")),
+])
+def test_graticule_preserves_pixels_and_bounds_linear_work(tmp_path, monkeypatch, linear, dashes, width):
+    from forge3d import _map_scene_render as render
+    from forge3d._rgba_composite import RgbaLayer, to_linear_premultiplied
+
+    scene = _furniture_scene(tmp_path / "grid.png", furniture=None, target_crs="EPSG:32631")
+    options = dict(bounds=[0, 0, 2, 2], line_steps=9, width_px=width, dash_array=dashes, include_labels=False)
+    initial = np.random.default_rng(42).integers(0, 256, (48, 64, 4), dtype=np.uint8)
+    if linear:
+        initial = to_linear_premultiplied(RgbaLayer(initial, "srgb", "straight")).data
+
+    def draw():
+        pixels = initial.copy()
+        layer = RgbaLayer(pixels, "linear", "premultiplied") if linear else pixels
+        render._draw_graticule(layer, scene.recipe, options)
+        return pixels
+
+    areas = []
+    blend = render._blend_region
+
+    def record(image, mask, color):
+        areas.append(mask.size)
+        blend(image, mask, color)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(render, "_blend_region", record)
+        actual = draw()
+    region = render._geometry_region
+    monkeypatch.setattr(render, "_geometry_region", lambda image, bounds, clip: region(image, bounds, False))
+    expected = draw()
+
+    assert areas and not np.array_equal(expected, initial)
+    np.testing.assert_array_equal(actual, expected)
+    if linear and np.isfinite(width):
+        assert max(areas) < initial[..., 3].size // 2
+    else:
+        assert min(areas) == initial[..., 3].size
+
+
 def test_mapscene_render_composites_map_furniture(tmp_path):
     plain_path = tmp_path / "plain.png"
     furnished_path = tmp_path / "furnished.png"
@@ -188,25 +229,21 @@ def test_mapscene_render_composites_map_furniture(tmp_path):
     assert report.supported_features["mapscene.furniture_composite"] == "supported"
 
 
-def test_map_furniture_roundtrip_preserves_graticule():
-    furniture = f3d.MapFurnitureLayer(graticule={"bounds": [0.0, 0.0, 1.0, 1.0], "interval_deg": 0.5})
-
-    payload = furniture.to_dict()
-
-    assert payload["graticule"]["interval_deg"] == 0.5
+@pytest.mark.parametrize("typed", [False, True])
+def test_map_furniture_accepts_graticule_spec_roundtrip(typed):
+    bounds = (0.0, 0.0, 1.0, 1.0)
+    if typed:
+        graticule = GraticuleSpec(bounds=bounds, interval_deg=0.25, target_crs="EPSG:3857")
+        expected_interval = 0.25
+    else:
+        graticule = {"bounds": list(bounds), "interval_deg": 0.5}
+        expected_interval = 0.5
+    payload = f3d.MapFurnitureLayer(graticule=graticule).to_dict()
+    assert payload["graticule"]["bounds"] == list(bounds)
+    assert payload["graticule"]["interval_deg"] == expected_interval
+    if typed:
+        assert payload["graticule"]["target_crs"] == "EPSG:3857"
     assert payload["scale_bar"] is None
-
-
-def test_map_furniture_accepts_graticule_spec_roundtrip():
-    furniture = f3d.MapFurnitureLayer(
-        graticule=GraticuleSpec(bounds=(0.0, 0.0, 1.0, 1.0), interval_deg=0.25, target_crs="EPSG:3857")
-    )
-
-    payload = furniture.to_dict()
-
-    assert payload["graticule"]["bounds"] == [0.0, 0.0, 1.0, 1.0]
-    assert payload["graticule"]["interval_deg"] == 0.25
-    assert payload["graticule"]["target_crs"] == "EPSG:3857"
 
 
 def test_mapscene_graticule_render_uses_scene_target_crs(monkeypatch, tmp_path):

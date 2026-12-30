@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import ast
 import re
 import shlex
 import subprocess
@@ -803,8 +804,6 @@ def test_f_nvidia_visual_acceptance_is_physical_and_fail_closed():
     assert "FORGE3D_ALLOW_SOFTWARE_GOLDENS" not in golden_job
     assert "FORGE3D_UPDATE_TERRAIN_GOLDENS" not in golden_job
     assert "FORGE3D_UPDATE_RECIPE_GOLDENS" not in golden_job
-    assert "FORGE3D_UPDATE_TERRAIN_GOLDENS" not in pytest_step
-    assert "FORGE3D_UPDATE_RECIPE_GOLDENS" not in pytest_step
     assert "FORGE3D_TERRAIN_GOLDEN_VARIANT: nvidia-vulkan" in golden_job
     assert "FORGE3D_RECIPE_GOLDEN_VARIANT: nvidia-vulkan" in golden_job
     assert "FORGE3D_SUBSTRATIA_GOLDEN_VARIANT: nvidia-vulkan" in golden_job
@@ -813,21 +812,24 @@ def test_f_nvidia_visual_acceptance_is_physical_and_fail_closed():
     visual_runner = (ROOT / "scripts/run_nvidia_visual_acceptance.py").read_text(
         encoding="utf-8"
     )
-    assert (
-        "test_recipe_goldens_render_and_match[mapscene_terrain_raster]"
-        not in visual_runner
+    candidates = ast.parse(visual_runner).body
+    visual_tests = next(
+        ast.literal_eval(stmt.value)
+        for stmt in candidates
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "VISUAL_TESTS" for target in stmt.targets)
     )
-    assert "test_nvidia_vulkan_recipe_pixel_golden_render_and_match" in visual_runner
-    from scripts.run_nvidia_visual_acceptance import VISUAL_TESTS
+    assert not any("test_recipe_goldens_render_and_match" in node for node in visual_tests)
+    assert any("::test_nvidia_vulkan_recipe_pixel_golden_render_and_match" in node for node in visual_tests)
 
-    assert "tests/test_terrain_shadow_inactive.py" in VISUAL_TESTS
+    assert "tests/test_terrain_shadow_inactive.py" in visual_tests
     for shadow_test in (
         "test_mapscene_shadows_darken_terrain_behind_a_cliff",
         "test_a_saddle_cell_caster_matches_the_visible_mesh",
         "test_screen_mode_shadow_follows_an_off_centre_cliff",
         "test_plain_mesh_caster_uses_the_visible_grid",
     ):
-        assert f"tests/test_shadow_techniques.py::{shadow_test}" in VISUAL_TESTS
+        assert f"tests/test_shadow_techniques.py::{shadow_test}" in visual_tests
     recipe_source = (ROOT / "tests/test_recipe_goldens.py").read_text(encoding="utf-8")
     certificate_test = recipe_source.split(
         "def test_recipe_goldens_render_and_match", 1

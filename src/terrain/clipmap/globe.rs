@@ -268,6 +268,9 @@ mod tests {
         assert_non_panicking_error(GlobeFrameError::CameraAnchorOutOfRange, || {
             GlobeFrame::flat(DVec3::splat(f64::MAX))
         });
+        assert_non_panicking_error(GlobeFrameError::NonFiniteCameraAnchor, || {
+            GlobeFrame::globe(1.0, DVec3::new(f64::NAN, 0.0, 0.0))
+        });
         assert_non_panicking_error(GlobeFrameError::ZeroCameraAnchor, || {
             GlobeFrame::globe(1.0, DVec3::ZERO)
         });
@@ -420,23 +423,5 @@ mod tests {
         assert_eq!(frame.mode(), GlobeMode::Flat);
         assert!((relative.position.as_dvec3() - (point - camera)).length() < 1.0e-6);
         assert_eq!(relative.up, glam::Vec3::Z);
-    }
-
-    #[test]
-    fn invalid_world_inputs_are_rejected() {
-        assert!(GlobeFrame::globe(0.0, DVec3::X).is_err());
-        assert!(GlobeFrame::globe(f64::NAN, DVec3::X).is_err());
-        assert!(GlobeFrame::globe(1.0, DVec3::ZERO).is_err());
-        assert!(GlobeFrame::globe(1.0, DVec3::new(f64::NAN, 0.0, 0.0)).is_err());
-        assert!(GlobeFrame::globe(1.0, DVec3::splat(f64::MAX)).is_err());
-
-        let frame = GlobeFrame::globe(
-            GlobeFrame::WGS84_MEAN_RADIUS_M,
-            DVec3::new(6_371_000.0, 0.0, 0.0),
-        )
-        .unwrap();
-        assert!(frame.lonlat_alt_to_ecef(f64::NAN, 0.0, 0.0).is_err());
-        assert!(frame.lonlat_alt_to_ecef(0.0, 91.0, 0.0).is_err());
-        assert!(frame.ecef_to_lonlat_alt(DVec3::ZERO).is_err());
     }
 }

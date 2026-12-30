@@ -394,21 +394,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_point_in_polygon() {
-        // Simple square
-        let polygon = vec![
-            Point2D::new(0.0, 0.0),
-            Point2D::new(10.0, 0.0),
-            Point2D::new(10.0, 10.0),
-            Point2D::new(0.0, 10.0),
-        ];
-
-        assert!(point_in_polygon(Point2D::new(5.0, 5.0), &polygon));
-        assert!(!point_in_polygon(Point2D::new(15.0, 5.0), &polygon));
-        assert!(!point_in_polygon(Point2D::new(-5.0, 5.0), &polygon));
-    }
-
-    #[test]
     fn test_lasso_workflow() {
         let mut lasso = LassoSelection::new();
 
@@ -428,6 +413,7 @@ mod tests {
         // Test containment
         assert!(lasso.contains_point(5.0, 5.0));
         assert!(!lasso.contains_point(15.0, 5.0));
+        assert!(!lasso.contains_point(-5.0, 5.0));
     }
 
     #[test]

@@ -123,19 +123,29 @@ def _unfilter_rows(
     bit_depth: int,
     color_type: int,
 ) -> Iterator[bytes]:
+    from ._native import get_native_symbol
+
+    unfilter = get_native_symbol("_png_unfilter_row")
     row_size = _row_byte_count(width, bit_depth, color_type)
     bpp = _filter_bpp(bit_depth, color_type)
     pos = 0
-    prev = bytearray(row_size)
+    prev = bytes(row_size)
 
     for _ in range(height):
         _reject_if(pos >= len(raw), "PNG scanline data is truncated")
         filter_type = raw[pos]
         pos += 1
-        row = bytearray(raw[pos : pos + row_size])
+        filtered = raw[pos : pos + row_size]
         pos += row_size
-        _reject_if(len(row) != row_size, "PNG scanline data is truncated")
+        _reject_if(len(filtered) != row_size, "PNG scanline data is truncated")
 
+        if filter_type in (3, 4) and unfilter is not None:
+            # Average and Paeth depend on already decoded bytes to the left.
+            prev = unfilter(bytes(filtered), prev, bpp, filter_type)
+            yield prev
+            continue
+
+        row = bytearray(filtered)
         if filter_type == 1:
             # Sub is a separate modulo-256 prefix sum for each byte in a
             # pixel (including the high and low bytes of 16-bit samples).
@@ -157,8 +167,8 @@ def _unfilter_rows(
         elif filter_type != 0:
             raise ValueError(f"Unsupported PNG filter type: {filter_type}")
 
-        yield bytes(row)
-        prev = row
+        prev = bytes(row)
+        yield prev
 
     _reject_if(pos != len(raw), "PNG scanline data has trailing bytes")
 
@@ -169,19 +179,13 @@ def _unpack_samples(row: bytes, width: int, bit_depth: int) -> np.ndarray:
     if bit_depth == 16:
         return np.frombuffer(row, dtype=">u2", count=width).astype(np.uint16)
 
-    mask = (1 << bit_depth) - 1
-    shift_reset = 8 - bit_depth
-    shift = shift_reset
-    byte_index = 0
-    values = np.empty(width, dtype=np.uint8)
-    for i in range(width):
-        values[i] = (row[byte_index] >> shift) & mask
-        if shift == 0:
-            byte_index += 1
-            shift = shift_reset
-        else:
-            shift -= bit_depth
-    return values
+    data = np.frombuffer(row, dtype=np.uint8)
+    if bit_depth == 1:
+        return np.unpackbits(data, count=width)
+    if bit_depth not in (2, 4):
+        raise ValueError(f"Unsupported PNG sample depth: {bit_depth}")
+    shifts = np.arange(0, 8, bit_depth, dtype=np.uint8)[::-1]
+    return ((data[:, None] >> shifts) & ((1 << bit_depth) - 1)).ravel()[:width]
 
 
 def _scale_to_u8(values: np.ndarray, bit_depth: int) -> np.ndarray:
@@ -340,6 +344,17 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
     output = np.empty((height, width, 4), dtype=np.uint16 if keep_16bit else np.uint8)
     passes = ((0, 0, 1, 1),) if interlace == 0 else _ADAM7_PASSES
 
+    # Decode each possible packed byte once, including transparency. A short
+    # palette must validate only the indices actually used, excluding padding.
+    packed_rgba = None
+    if bit_depth in (1, 2, 4) and (
+        color_type == 0
+        or (color_type == 3 and palette_rgba is not None and len(palette_rgba) >= 1 << bit_depth)
+    ):
+        packed_rgba = _decode_row_to_rgba(
+            bytes(range(256)), 256 * (8 // bit_depth), bit_depth, color_type, palette_rgba, trns,
+        ).reshape(256, -1, 4)
+
     offset = 0
     for x0, y0, dx, dy in passes:
         pass_width = 0 if width <= x0 else (width - x0 + dx - 1) // dx
@@ -363,6 +378,11 @@ def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: 
 
         decoded = output[y0:height:dy, x0:width:dx]
         for row_index, row in enumerate(rows):
+            if packed_rgba is not None:
+                indices = np.frombuffer(row, dtype=np.uint8)
+                pixels = np.take(packed_rgba, indices, axis=0)
+                decoded[row_index] = pixels.reshape(-1, 4)[:pass_width]
+                continue
             if keep_16bit:
                 decoded[row_index] = _decode_row_rgba16(row, pass_width, color_type, trns)
                 continue

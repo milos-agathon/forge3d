@@ -173,7 +173,6 @@ def test_valid_epsg_to_epsg_reprojection(tmp_path: Path):
     assert info["bounds"][0] < 0.0 < info["bounds"][2]
     assert info["bounds"][1] < 0.0 < info["bounds"][3]
     assert info["nodata_per_band"] == [-9999.0]
-    assert result["resampling"] == "nearest"
 
 
 def test_calculate_default_transform_returns_grid_and_crs_metadata(tmp_path: Path):
@@ -246,16 +245,11 @@ def test_reprojection_failures_are_stable(tmp_path: Path):
 
 def test_crs_transformer_creation_and_use():
     transform = gis.CrsTransform.from_crs("EPSG:4326", "EPSG:3857")
-    x, y = transform.transform_point(0.0, 0.0)
-    bounds = transform.transform_bounds((-1.0, -1.0, 1.0, 1.0))
+    bounds = transform.transform_bounds((-1.0, -2.0, 3.0, 4.0))
 
-    assert transform.src_crs == "EPSG:4326"
-    assert transform.dst_crs == "EPSG:3857"
-    assert transform.axis_order_policy == "always_xy"
-    assert x == pytest.approx(0.0, abs=1e-9)
-    assert y == pytest.approx(0.0, abs=1e-9)
-    assert bounds[0] < 0.0 < bounds[2]
-    assert bounds[1] < 0.0 < bounds[3]
+    assert bounds == pytest.approx(
+        (-111319.491, -222684.209, 333958.472, 445640.110), abs=0.001
+    )
 
 
 def test_crs_transformer_rejects_invalid_or_unavailable():

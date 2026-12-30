@@ -20,21 +20,6 @@ from forge3d.terrain_params import (
 )
 
 
-TERRAIN_SHADER = Path(__file__).resolve().parents[1] / "src" / "shaders" / "terrain_pbr_pom.wgsl"
-
-
-def test_terrain_shader_declares_tv10_subsurface_support() -> None:
-    source = TERRAIN_SHADER.read_text(encoding="utf-8")
-    for token in (
-        "snow_sss_tint:",
-        "rock_sss_tint:",
-        "wetness_sss_tint:",
-        "resolve_terrain_subsurface(",
-        "evaluate_terrain_subsurface(",
-    ):
-        assert token in source, f"{token} missing from terrain TV10 shader path"
-
-
 GPU_AVAILABLE = terrain_rendering_available()
 
 

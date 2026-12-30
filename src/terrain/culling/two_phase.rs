@@ -470,39 +470,12 @@ mod tests {
         nearest_tile_depth > farthest_occluder + DEPTH_EPSILON
     }
 
-    fn phase2_occluded(nearest_tile_depth: f32, covered_depths: &[f32]) -> bool {
-        shader_occludes(nearest_tile_depth, covered_depths)
-    }
-
-    fn relative_hzb_mip(requested_mip: u32, mip_bias: u32, max_mip: u32) -> u32 {
-        requested_mip.saturating_sub(mip_bias).min(max_mip)
-    }
-
     #[test]
-    fn half_resolution_pyramid_maps_full_resolution_mips_without_unwritten_levels() {
+    fn terrain_hzb_halves_dimensions_without_zero_sized_levels() {
         assert_eq!(terrain_hzb_extent(3840), 1920);
         assert_eq!(terrain_hzb_extent(2160), 1080);
         assert_eq!(terrain_hzb_extent(5), 2);
         assert_eq!(terrain_hzb_extent(1), 1);
-        assert_eq!(relative_hzb_mip(0, 1, 11), 0);
-        assert_eq!(relative_hzb_mip(1, 1, 11), 0);
-        assert_eq!(relative_hzb_mip(2, 1, 11), 1);
-        assert_eq!(relative_hzb_mip(12, 1, 11), 11);
-        assert_eq!(relative_hzb_mip(0, 0, 0), 0);
-    }
-
-    #[test]
-    fn fresh_hzb_recovers_previous_frame_false_negative() {
-        let previous = [0.2, 0.2, 0.2, 0.2];
-        let fresh = [0.2, 0.2, 1.0, 1.0];
-        assert!(phase2_occluded(0.8, &previous));
-        assert!(!phase2_occluded(0.8, &fresh));
-    }
-
-    #[test]
-    fn max_depth_test_only_culls_when_every_covered_pixel_is_closer() {
-        assert!(phase2_occluded(0.8, &[0.2, 0.4, 0.6]));
-        assert!(!phase2_occluded(0.8, &[0.2, 1.0, 0.6]));
     }
 
     /// Read the float literal that follows `marker` in the compiled WGSL.

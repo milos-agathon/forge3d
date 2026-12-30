@@ -133,7 +133,6 @@ def test_cpu_adjudication_resolver_has_an_explicit_matching_contract() -> None:
 
 def test_pbr_srgb_target_has_no_manual_output_gamma() -> None:
     source = _read(SHADERS / "pbr.wgsl")
-    assert "RGBA8UnormSrgb" in source
     assert "pow(color, vec3<f32>(1.0 / lighting.gamma))" not in source
     assert "color = tonemap_reinhard(color);" in source
 

@@ -1272,7 +1272,6 @@ pub fn calculate_texture_descriptor_size(desc: &TextureDescriptor<'_>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::memory_tracker::ResourceRegistry;
 
     fn test_host_buffer(
         ledger: &AllocationLedger,
@@ -1354,44 +1353,6 @@ mod tests {
         assert_eq!(report.by_label["orbis.capture.host"], 64);
         assert_eq!(report.by_label["orbis.capture.device"], 128);
         ledger().remove(device);
-    }
-
-    #[test]
-    fn test_resource_handle_cleanup() {
-        // Test with isolated registry (can't easily test global one)
-        let registry = ResourceRegistry::new();
-
-        // Test buffer handle
-        {
-            global_tracker()
-                .track_buffer_allocation(1024, true)
-                .expect("test allocation fits budget");
-            global_tracker().track_ledger_allocation(1024, true);
-            let handle = ResourceHandle::Buffer {
-                size: 1024,
-                is_host_visible: true,
-                ledger_id: ledger().insert(
-                    "test-resource-handle".to_string(),
-                    1024,
-                    true,
-                    LedgerCategory::Buffer,
-                    "test".to_string(),
-                ),
-            };
-
-            // Manually track allocation to simulate what register_buffer does
-            registry
-                .track_buffer_allocation(1024, true)
-                .expect("test allocation fits budget");
-
-            let metrics = registry.get_metrics();
-            assert_eq!(metrics.buffer_count, 1);
-            assert_eq!(metrics.buffer_bytes, 1024);
-            assert_eq!(metrics.host_visible_bytes, 1024);
-
-            // Now drop the handle (but it will call global_tracker, not our local registry)
-            drop(handle);
-        }
     }
 
     #[test]
@@ -1492,66 +1453,11 @@ mod tests {
 
     #[test]
     fn test_drop_removes_ledger_entry_and_decrements_counters() {
-        let device = match crate::core::gpu::create_device_for_test() {
-            Some(d) => d,
-            None => {
-                eprintln!("skipping: no GPU adapter");
-                return;
-            }
+        let Some(device) = crate::core::gpu::create_device_for_test() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
         };
-
-        let before = ledger_snapshot();
-        let size = 4096u64;
-        {
-            let _buf = tracked_create_buffer(
-                &device,
-                &BufferDescriptor {
-                    label: Some("drop-test-buffer"),
-                    size,
-                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
-            )
-            .expect("small host-visible allocation must succeed");
-
-            let during = ledger_snapshot();
-            assert_eq!(
-                during.current_host_visible_bytes,
-                before.current_host_visible_bytes + size,
-                "ledger host-visible counter increments while the buffer is live"
-            );
-            assert_eq!(
-                during.by_label.get("drop-test-buffer").copied(),
-                Some(size),
-                "ledger records the labeled entry"
-            );
-        }
-
-        let after = ledger_snapshot();
-        assert_eq!(
-            after.current_host_visible_bytes, before.current_host_visible_bytes,
-            "dropping the TrackedBuffer decrements the ledger counter"
-        );
-        assert!(
-            !after.by_label.contains_key("drop-test-buffer"),
-            "dropping the TrackedBuffer removes the ledger entry"
-        );
-
-        device.poll(wgpu::Maintain::Wait);
-        std::mem::forget(device);
-    }
-
-    #[test]
-    fn test_invariant_holds_after_interleaved_alloc_free() {
-        let device = match crate::core::gpu::create_device_for_test() {
-            Some(d) => d,
-            None => {
-                eprintln!("skipping: no GPU adapter");
-                return;
-            }
-        };
-
-        let mk = |label: &'static str, size: u64| {
+        let allocate = |label, size| {
             tracked_create_buffer(
                 &device,
                 &BufferDescriptor {
@@ -1561,29 +1467,35 @@ mod tests {
                     mapped_at_creation: false,
                 },
             )
-            .expect("allocation must succeed")
+            .expect("small host-visible allocation must succeed")
         };
 
-        let before = ledger_snapshot();
-        let a = mk("inv-a", 1024);
-        let b = mk("inv-b", 2048);
-        // snapshot() debug-asserts the sum==counter invariant internally.
-        let mid = ledger_snapshot();
-        assert_eq!(
-            mid.current_host_visible_bytes,
-            before.current_host_visible_bytes + 1024 + 2048
-        );
-        drop(a);
-        let c = mk("inv-c", 512);
-        let _ = ledger_snapshot();
-        drop(b);
-        drop(c);
+        let before = ledger_snapshot().current_host_visible_bytes;
+        let a = allocate("drop-test-buffer", 4096);
+        let b = allocate("inv-b", 2048);
+        let both = ledger_snapshot();
+        assert_eq!(both.current_host_visible_bytes, before + 4096 + 2048);
+        assert_eq!(both.by_label.get("drop-test-buffer"), Some(&4096));
+        assert_eq!(both.by_label.get("inv-b"), Some(&2048));
 
+        drop(a);
+        let c = allocate("inv-c", 512);
+        let after_a = ledger_snapshot();
+        assert_eq!(after_a.current_host_visible_bytes, before + 2048 + 512);
+        assert!(!after_a.by_label.contains_key("drop-test-buffer"));
+        assert_eq!(after_a.by_label.get("inv-b"), Some(&2048));
+        assert_eq!(after_a.by_label.get("inv-c"), Some(&512));
+
+        drop(b);
+        let after_b = ledger_snapshot();
+        assert_eq!(after_b.current_host_visible_bytes, before + 512);
+        assert!(!after_b.by_label.contains_key("inv-b"));
+        assert_eq!(after_b.by_label.get("inv-c"), Some(&512));
+
+        drop(c);
         let after = ledger_snapshot();
-        assert_eq!(
-            after.current_host_visible_bytes, before.current_host_visible_bytes,
-            "counters return to baseline after all frees"
-        );
+        assert_eq!(after.current_host_visible_bytes, before);
+        assert!(!after.by_label.contains_key("inv-c"));
 
         device.poll(wgpu::Maintain::Wait);
         std::mem::forget(device);
@@ -1782,6 +1694,11 @@ mod tests {
         assert_eq!(report.current_host_visible_bytes, 0);
         assert_eq!(report.peak_host_visible_bytes, 8192);
         assert_eq!(report.by_label.get("temporary-readback"), Some(&8192));
+
+        ledger.begin_capture(&[]);
+        let small = test_host_buffer(&ledger, "small-readback", 1024, "test:small");
+        ledger.remove(small);
+        assert_eq!(ledger.finish_capture().peak_host_visible_bytes, 1024);
     }
 
     #[test]
@@ -1803,24 +1720,6 @@ mod tests {
 
         ledger.remove(ambient);
         ledger.remove(mid_render);
-    }
-
-    #[test]
-    fn capture_peak_changes_with_larger_transient_host_allocation() {
-        let ledger = AllocationLedger::new();
-        ledger.begin_capture(&[]);
-        let small = test_host_buffer(&ledger, "acceptance-readback-small", 1024, "test:small");
-        ledger.remove(small);
-        let small_report = ledger.finish_capture();
-
-        ledger.begin_capture(&[]);
-        let large = test_host_buffer(&ledger, "acceptance-readback-large", 4096, "test:large");
-        ledger.remove(large);
-        let large_report = ledger.finish_capture();
-
-        assert_eq!(small_report.peak_host_visible_bytes, 1024);
-        assert_eq!(large_report.peak_host_visible_bytes, 4096);
-        assert!(large_report.peak_host_visible_bytes > small_report.peak_host_visible_bytes);
     }
 
     #[test]

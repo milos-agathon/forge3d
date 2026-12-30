@@ -1,65 +1,11 @@
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PYTHON_OFFLINE = ROOT / "python" / "forge3d" / "offline.py"
-TV12_DOC = ROOT / "docs" / "terrain" / "offline-render-quality.md"
 RUST_OFFLINE = ROOT / "src" / "terrain" / "renderer" / "offline.rs"
 HDR_FRAME_RS = ROOT / "src" / "py_types" / "hdr_frame.rs"
-SHADER_DIR = ROOT / "src" / "shaders"
-
-
-def _module_definitions(path: Path) -> set[str]:
-    module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    names: set[str] = set()
-    for node in module.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-    return names
-
-
-def test_required_offline_compute_shaders_exist() -> None:
-    required = [
-        "offline_accumulate.wgsl",
-        "offline_depth_extract.wgsl",
-        "offline_depth_expand.wgsl",
-        "offline_resolve.wgsl",
-        "offline_luminance.wgsl",
-        "tonemap_terrain_offline.wgsl",
-    ]
-
-    for shader_name in required:
-        shader_path = SHADER_DIR / shader_name
-        assert shader_path.exists(), f"Missing required offline shader: {shader_path}"
-
-
-def test_python_offline_controller_exports_tv12_entrypoints() -> None:
-    definitions = _module_definitions(PYTHON_OFFLINE)
-    assert {"OfflineProgress", "OfflineResult", "render_offline"} <= definitions
-
-
-def test_tv12_docs_reference_public_batch_primitives() -> None:
-    source = TV12_DOC.read_text(encoding="utf-8")
-    for api_name in (
-        "begin_offline_accumulation",
-        "accumulate_batch",
-        "read_accumulation_metrics",
-        "resolve_offline_hdr",
-        "tonemap_offline_hdr",
-        "end_offline_accumulation",
-    ):
-        assert api_name in source, f"TV12 docs do not mention public API {api_name}"
-
-
-def test_tv12_docs_lock_linear_hdr_and_aov_output_contract() -> None:
-    source = TV12_DOC.read_text(encoding="utf-8")
-    assert "OfflineResult.hdr_frame" in source
-    assert "resolved linear HDR beauty buffer" in source
-    assert "aligned albedo, normal, and depth outputs" in source
-    assert "Rgba8UnormSrgb" not in source
 
 
 def test_offline_renderer_bypasses_taa_reprojection_by_construction() -> None:

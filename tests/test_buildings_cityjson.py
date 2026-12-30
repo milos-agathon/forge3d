@@ -14,12 +14,6 @@ import pytest
 pytestmark = pytest.mark.usefixtures("pro_license")
 
 
-def test_add_buildings_cityjson_import():
-    """Test that CityJSON loader can be imported."""
-    from forge3d.buildings import add_buildings_cityjson
-    assert callable(add_buildings_cityjson)
-
-
 def test_cityjson_simple_cube():
     """Test parsing a simple CityJSON cube building."""
     from forge3d.buildings import add_buildings_cityjson
@@ -127,6 +121,7 @@ def test_public_cityjson_helper_keeps_earth_scale_submillimetre_vertices_f64(tmp
     xs = np.unique(positions[:, 0])
     assert np.any(xs == 6_378_137.0)
     assert np.any(xs == 6_378_137.000_25)
+    assert layer.bounds() == (6_378_137.0, 0.0, 0.0, 6_378_137.000_25, 1.0, 1.0)
 
 
 def test_cityjson_with_crs():
@@ -162,9 +157,7 @@ def test_cityjson_with_crs():
 
     try:
         layer = add_buildings_cityjson(cityjson_path)
-        # CRS should be extracted (if native parser is available)
-        # Fallback parser also extracts EPSG
-        assert layer.crs_epsg == 28992 or layer.crs_epsg is None
+        assert layer.crs_epsg == 28992
     finally:
         cityjson_path.unlink()
 
@@ -206,37 +199,33 @@ def test_cityjson_multiple_buildings():
         cityjson_path.unlink()
 
 
-def test_cityjson_lod_selection():
-    """Test that highest available LOD is selected."""
+def test_cityjson_lod_selection(tmp_path):
+    """The public parser selects the geometry of the highest available LOD."""
     from forge3d.buildings import add_buildings_cityjson
 
     cityjson = {
         "type": "CityJSON",
         "version": "1.1",
-        "transform": {"scale": [1, 1, 1], "translate": [0, 0, 0]},
-        "vertices": [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]],
+        "vertices": [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0],
+                     [0, 0, 5], [10, 0, 5], [10, 10, 5], [0, 10, 5]],
         "CityObjects": {
             "building_lod": {
                 "type": "Building",
                 "geometry": [
                     {"type": "MultiSurface", "lod": "1", "boundaries": [[[0, 1, 2, 3]]]},
-                    {"type": "MultiSurface", "lod": "2", "boundaries": [[[0, 1, 2, 3]]]},
-                ]
-            }
-        }
+                    {"type": "MultiSurface", "lod": "2", "boundaries": [[[4, 5, 6, 7]]]},
+                ],
+            },
+        },
     }
+    path = tmp_path / "building-lod.city.json"
+    path.write_text(json.dumps(cityjson), encoding="utf-8")
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-        json.dump(cityjson, f)
-        cityjson_path = Path(f.name)
-
-    try:
-        layer = add_buildings_cityjson(cityjson_path)
-        # Should select LOD 2 (highest)
-        if layer.buildings and hasattr(layer.buildings[0], 'lod'):
-            assert layer.buildings[0].lod >= 1
-    finally:
-        cityjson_path.unlink()
+    layer = add_buildings_cityjson(path)
+    building, = layer.buildings
+    assert building.lod == 2
+    assert building.triangle_count > 0
+    assert building.bounds() == pytest.approx((0.0, 0.0, 5.0, 10.0, 10.0, 5.0))
 
 
 def test_cityjson_building_part():
@@ -267,8 +256,7 @@ def test_cityjson_building_part():
 
     try:
         layer = add_buildings_cityjson(cityjson_path)
-        # Both Building and BuildingPart should be parsed
-        assert layer.building_count >= 1
+        assert {building.id for building in layer.buildings} == {"building_main", "building_part_1"}
     finally:
         cityjson_path.unlink()
 
@@ -297,48 +285,6 @@ def test_cityjson_invalid_format():
             add_buildings_cityjson(path)
     finally:
         path.unlink()
-
-
-def test_cityjson_transform_application():
-    """Test that transform is correctly applied to vertices."""
-    from forge3d.buildings import add_buildings_cityjson
-
-    # Use integer vertices with scale/translate
-    cityjson = {
-        "type": "CityJSON",
-        "version": "1.1",
-        "transform": {
-            "scale": [0.01, 0.01, 0.01],  # mm to m
-            "translate": [100.0, 200.0, 0.0]
-        },
-        "vertices": [
-            [0, 0, 0],        # -> [100, 200, 0]
-            [1000, 0, 0],     # -> [110, 200, 0]
-            [1000, 1000, 0],  # -> [110, 210, 0]
-            [0, 1000, 0],     # -> [100, 210, 0]
-        ],
-        "CityObjects": {
-            "building_transform": {
-                "type": "Building",
-                "geometry": [{"type": "MultiSurface", "lod": "1", "boundaries": [[[0, 1, 2, 3]]]}]
-            }
-        }
-    }
-
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-        json.dump(cityjson, f)
-        cityjson_path = Path(f.name)
-
-    try:
-        layer = add_buildings_cityjson(cityjson_path)
-        if layer.buildings and layer.buildings[0].positions.size > 0:
-            bounds = layer.bounds()
-            if bounds:
-                # X should be around 100-110
-                assert bounds[0] >= 99.0  # min_x
-                assert bounds[3] <= 111.0  # max_x
-    finally:
-        cityjson_path.unlink()
 
 
 def test_sample_cityjson_dataset_contains_renderable_geometry():

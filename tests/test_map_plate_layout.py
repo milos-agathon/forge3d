@@ -97,11 +97,6 @@ class TestBBox:
         assert bbox.height == pytest.approx(1.0)
         assert bbox.center_lat == pytest.approx(46.5)
 
-    def test_bbox_immutable(self):
-        bbox = BBox(west=0, south=0, east=1, north=1)
-        with pytest.raises(Exception):
-            bbox.west = 10
-
 
 class TestPlateRegion:
     def test_region_dimensions(self):
@@ -119,70 +114,32 @@ class TestMapPlateConfig:
         assert cfg.margin == (60, 200, 80, 40)
         assert cfg.background == (255, 255, 255, 255)
 
-    def test_custom_config(self):
-        cfg = MapPlateConfig(width=800, height=600, margin=(10, 10, 10, 10))
-        assert cfg.width == 800
-        assert cfg.height == 600
-
 
 class TestMapPlateLayout:
-    def test_plate_dimensions(self):
-        plate = MapPlate(MapPlateConfig(width=800, height=600))
+    @pytest.mark.parametrize("background", [None, (128, 64, 32, 255)])
+    def test_custom_background(self, background):
+        overrides = {} if background is None else {"background": background}
+        plate = MapPlate(MapPlateConfig(width=100, height=100, **overrides))
+        expected = (255, 255, 255, 255) if background is None else background
+        np.testing.assert_array_equal(plate.compose()[50, 50], expected)
+
+    @pytest.mark.parametrize(
+        ("image", "expected"),
+        [
+            (np.full((8, 8), 100, dtype=np.uint8), (100, 100, 100, 255)),
+            (np.full((8, 8, 3), (0, 128, 0), dtype=np.uint8), (0, 128, 0, 255)),
+            (np.full((8, 8, 4), (200, 0, 0, 255), dtype=np.uint8), (200, 0, 0, 255)),
+        ],
+    )
+    def test_map_region_blitted(self, image, expected):
+        plate = MapPlate(MapPlateConfig(width=140, height=260, margin=(20, 20, 40, 10)))
+        plate.set_map_region(image, BBox(0, 0, 1, 1))
         composed = plate.compose()
-        assert composed.shape == (600, 800, 4)
-        assert composed.dtype == np.uint8
-
-    def test_default_background_white(self):
-        plate = MapPlate(MapPlateConfig(width=100, height=100))
-        composed = plate.compose()
-        assert np.all(composed[50, 50] == [255, 255, 255, 255])
-
-    def test_custom_background(self):
-        plate = MapPlate(MapPlateConfig(
-            width=100, height=100,
-            background=(128, 64, 32, 255)
-        ))
-        composed = plate.compose()
-        assert composed[50, 50, 0] == 128
-        assert composed[50, 50, 1] == 64
-        assert composed[50, 50, 2] == 32
-
-    def test_map_region_blitted(self):
-        plate = MapPlate(MapPlateConfig(
-            width=200, height=200,
-            margin=(20, 20, 20, 20),
-            background=(255, 255, 255, 255)
-        ))
-        map_img = np.zeros((100, 100, 4), dtype=np.uint8)
-        map_img[..., 0] = 200
-        map_img[..., 3] = 255
-        plate.set_map_region(map_img, BBox(0, 0, 1, 1))
-        composed = plate.compose()
-        center = composed[100, 100]
-        assert center[0] == 200
-
-    def test_rgb_image_converted_to_rgba(self):
-        plate = MapPlate(MapPlateConfig(width=100, height=100, margin=(10, 10, 10, 10)))
-        rgb_img = np.zeros((50, 50, 3), dtype=np.uint8)
-        rgb_img[..., 1] = 128
-        plate.set_map_region(rgb_img, BBox(0, 0, 1, 1))
-        assert plate._map_image.shape[2] == 4
-
-    def test_grayscale_image_converted_to_rgba(self):
-        plate = MapPlate(MapPlateConfig(width=100, height=100, margin=(10, 10, 10, 10)))
-        gray_img = np.full((50, 50), 100, dtype=np.uint8)
-        plate.set_map_region(gray_img, BBox(0, 0, 1, 1))
-        assert plate._map_image.shape[2] == 4
+        np.testing.assert_array_equal(composed[100, 50], expected)
+        np.testing.assert_array_equal(composed[0, 0], (255, 255, 255, 255))
 
 
 class TestMapPlateTitle:
-    def test_add_title(self):
-        plate = MapPlate(MapPlateConfig(width=400, height=300))
-        plate.add_title("Test Title", font_size=20)
-        assert plate._title is not None
-        assert plate._title.text == "Test Title"
-        assert plate._title.font_size == 20
-
     def test_title_allocation_uses_native_outline_bounds(self):
         narrow = MapPlate(MapPlateConfig(width=400, height=300))
         wide = MapPlate(MapPlateConfig(width=400, height=300))
@@ -198,18 +155,17 @@ class TestMapPlateTitle:
 
 
 class TestMapPlateExport:
-    def test_export_png(self, tmp_path):
-        plate = MapPlate(MapPlateConfig(width=200, height=150))
-        output_path = tmp_path / "test_plate.png"
-        plate.export_png(output_path)
-        assert output_path.exists()
-        assert decode_png(output_path.read_bytes()).shape == (150, 200, 4)
-
     def test_export_jpeg(self, tmp_path):
+        from PIL import Image
+
         plate = MapPlate(MapPlateConfig(width=200, height=150))
-        output_path = tmp_path / "test_plate.jpg"
-        plate.export_jpeg(output_path)
-        assert output_path.exists()
+        output = tmp_path / "test_plate.jpg"
+        plate.export_jpeg(output)
+
+        with Image.open(output) as image:
+            assert image.format == "JPEG"
+            assert image.size == (200, 150)
+            image.load()
 
     def test_png_and_resize_work_without_pillow(self, tmp_path, monkeypatch):
         import builtins
@@ -264,11 +220,6 @@ class TestLegendConfig:
         assert cfg.tick_count == 5
         assert cfg.bar_height == 250
 
-    def test_custom_config(self):
-        cfg = LegendConfig(orientation="horizontal", tick_count=10, bar_height=100)
-        assert cfg.orientation == "horizontal"
-        assert cfg.tick_count == 10
-
 
 class TestLegendGeneration:
     @pytest.fixture
@@ -281,14 +232,10 @@ class TestLegendGeneration:
         rgba[:, 3] = 1.0
         return rgba
 
-    def test_legend_ticks_count(self, sample_colormap):
-        legend = Legend(sample_colormap, domain=(0, 1000), config=LegendConfig(tick_count=5))
-        ticks = legend.get_ticks()
-        assert len(ticks) == 5
-
     def test_legend_ticks_values(self, sample_colormap):
         legend = Legend(sample_colormap, domain=(0, 4000), config=LegendConfig(tick_count=5))
         ticks = legend.get_ticks()
+        assert len(ticks) == 5
         values = [t[0] for t in ticks]
         assert values[0] == pytest.approx(0)
         assert values[-1] == pytest.approx(4000)
@@ -304,34 +251,17 @@ class TestLegendGeneration:
         assert ticks[1][1] == "500.0 m"
         assert ticks[2][1] == "1000.0 m"
 
-    def test_legend_render_shape(self, sample_colormap):
+    @pytest.mark.parametrize(("orientation", "axis"), [("vertical", 0), ("horizontal", 1)])
+    def test_legend_render_vertical(self, sample_colormap, orientation, axis):
         legend = Legend(
             sample_colormap,
-            domain=(0, 1000),
-            config=LegendConfig(bar_height=200, bar_width=20)
+            domain=(0, 100),
+            config=LegendConfig(orientation=orientation, bar_height=100, bar_width=15),
         )
         img = legend.render()
-        assert img.ndim == 3
-        assert img.shape[2] == 4
+        assert img.ndim == 3 and img.shape[2] == 4
         assert img.dtype == np.uint8
-
-    def test_legend_render_vertical(self, sample_colormap):
-        legend = Legend(
-            sample_colormap,
-            domain=(0, 100),
-            config=LegendConfig(orientation="vertical", bar_height=100, bar_width=15)
-        )
-        img = legend.render()
-        assert img.shape[0] >= 100
-
-    def test_legend_render_horizontal(self, sample_colormap):
-        legend = Legend(
-            sample_colormap,
-            domain=(0, 100),
-            config=LegendConfig(orientation="horizontal", bar_height=100, bar_width=15)
-        )
-        img = legend.render()
-        assert img.shape[1] >= 100
+        assert img.shape[axis] >= 100
 
     def test_legend_allocation_uses_native_outline_bounds(self, sample_colormap):
         narrow = Legend(
@@ -368,26 +298,13 @@ class TestScaleBarConfig:
         assert cfg.style == "alternating"
         assert cfg.divisions == 4
 
-    def test_custom_units(self):
-        cfg = ScaleBarConfig(units="mi")
-        assert cfg.units == "mi"
-
 
 class TestScaleBarGeodetic:
-    def test_meters_per_pixel_equator(self):
-        bbox = BBox(west=0, south=0, east=1, north=1)
+    @pytest.mark.parametrize(("south", "minimum", "maximum"), [(0, 100, 120), (45, 70, 90), (70, 30, 50)])
+    def test_meters_per_pixel_equator(self, south, minimum, maximum):
+        bbox = BBox(west=0, south=south, east=1, north=south + 1)
         mpp = ScaleBar.compute_meters_per_pixel(bbox, 1000)
-        assert 100 < mpp < 120
-
-    def test_meters_per_pixel_mid_latitude(self):
-        bbox = BBox(west=0, south=45, east=1, north=46)
-        mpp = ScaleBar.compute_meters_per_pixel(bbox, 1000)
-        assert 70 < mpp < 90
-
-    def test_meters_per_pixel_high_latitude(self):
-        bbox = BBox(west=0, south=70, east=1, north=71)
-        mpp = ScaleBar.compute_meters_per_pixel(bbox, 1000)
-        assert 30 < mpp < 50
+        assert minimum < mpp < maximum
 
     def test_meters_per_pixel_scales_with_width(self):
         bbox = BBox(west=0, south=0, east=1, north=1)
@@ -403,18 +320,19 @@ class TestScaleBarRender:
         assert img.ndim == 3
         assert img.shape[2] == 4
         assert img.dtype == np.uint8
+        simple = ScaleBar(meters_per_pixel=100, config=ScaleBarConfig(style="simple")).render()
+        # A 10 km bar spans 100 px, with a white second stripe in alternating mode.
+        np.testing.assert_array_equal(img[12, 45], (255, 255, 255, 255))
+        np.testing.assert_array_equal(simple[12, 45], (0, 0, 0, 255))
 
-    def test_scale_bar_simple_style(self):
-        sb = ScaleBar(meters_per_pixel=100, config=ScaleBarConfig(style="simple"))
-        img = sb.render()
-        assert img.shape[0] > 0
-        assert img.shape[1] > 0
-
-    def test_scale_bar_different_units(self):
-        for units in ["m", "km", "mi", "ft"]:
-            sb = ScaleBar(meters_per_pixel=100, config=ScaleBarConfig(units=units))
-            img = sb.render()
-            assert img.shape[0] > 0
+    @pytest.mark.parametrize(("units", "label"), [
+        ("m", "10000 m"), ("km", "10 km"), ("mi", "10 mi"), ("ft", "10000 ft"),
+    ])
+    def test_scale_bar_different_units(self, units, label):
+        sb = ScaleBar(meters_per_pixel=100, config=ScaleBarConfig(units=units))
+        image, rendered_label, _ = sb.render_geometry()
+        assert rendered_label == label
+        assert np.any(image[12, :, 3] == 255)
 
     def test_scale_bar_allocation_uses_native_outline_bounds(self, monkeypatch):
         from forge3d import scale_bar as scale_bar_module
@@ -463,6 +381,7 @@ class TestMapPlateIntegration:
         plate.add_scale_bar(sb.render())
         composed = plate.compose()
         assert composed.shape == (600, 800, 4)
+        assert composed.dtype == np.uint8
         output_path = tmp_path / "integration_test.png"
         plate.export_png(output_path)
         assert output_path.exists()

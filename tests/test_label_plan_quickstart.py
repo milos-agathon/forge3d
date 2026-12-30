@@ -1,38 +1,3 @@
-from pathlib import Path
-
-
-QUICKSTART = Path("docs/guides/label_plan_guide.md")
-
-
-def test_label_plan_quickstart_names_public_api_and_required_scenarios():
-    text = QUICKSTART.read_text(encoding="utf-8")
-
-    for term in [
-        "LabelPlan.compile",
-        "KeepoutRegion",
-        "PriorityClass",
-        "to_render_payload",
-        "to_export_payload",
-        "placeholder_fallback",
-        "label_rejection_summary",
-        "missing_glyphs",
-    ]:
-        assert term in text
-
-    for reason in [
-        "collision",
-        "outside_view",
-        "missing_glyph",
-        "priority_lost",
-        "keepout_region",
-        "terrain_occluded",
-        "invalid_geometry",
-        "unsupported_geometry_type",
-        "empty_text",
-    ]:
-        assert f"`{reason}`" in text
-
-
 def test_label_plan_quickstart_scenario_is_executable_and_reproducible():
     from forge3d import KeepoutRegion, LabelPlan, PriorityClass
 

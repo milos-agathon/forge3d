@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, is_dataclass
 from functools import wraps
 import argparse
@@ -50,7 +50,7 @@ __all__ = [
 _DOMAIN = b"forge3d.anamnesis/1"
 _LEAF_DOMAIN = b"forge3d.anamnesis/1/leaf"
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024 * 1024
-_COLD_WRITE_BATCH_SIZE = 128
+_WRITE_BATCH_SIZE = 128
 # Like native GC, open for maintenance with the full u64 range. An implicit
 # render budget would evict records before inspection or GC accounting.
 _MAINTENANCE_MAX_BYTES = (1 << 64) - 1
@@ -248,15 +248,37 @@ class SequenceResult:
         return set(self.predicted_recompute) == set(self.observed_recompute)
 
 
+class _CallbackUniforms:
+    """Share the constant part of an opaque callback's output across frames."""
+
+    _prefix = b'{"frame":'
+
+    def __init__(self, state: dict[str, Any], context: str) -> None:
+        template = canonical_json_bytes({**state, "frame": None}, error_context=context)
+        start = self._prefix + b"null"
+        if not template.startswith(start + b","):
+            raise RuntimeError("ANAMNESIS callback uniforms lost their canonical frame field")
+        self._suffix = template[len(start):]
+
+    def encode(self, frame: int) -> bytes:
+        return self._prefix + str(frame).encode("ascii") + self._suffix
+
+
 class _PlannedPass(NamedTuple):
     instance: str
     label: str
     frame: int
     pipeline: bytes
-    uniforms: bytes
+    uniform_source: bytes | _CallbackUniforms
     inputs: tuple[tuple[str, str], ...]
     key: str
     state_value: Any
+
+    @property
+    def uniforms(self) -> bytes:
+        if isinstance(self.uniform_source, _CallbackUniforms):
+            return self.uniform_source.encode(self.frame)
+        return self.uniform_source
 
 
 _SIGNATURE_EXECUTOR = None
@@ -290,9 +312,12 @@ class _PackedSignature(NamedTuple):
     index: _FileSignature
 
 
-def _file_signature(path):
-    stat = path.stat()
+def _stat_signature(stat):
     return _FileSignature(stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+
+
+def _file_signature(path):
+    return _stat_signature(path.stat())
 
 
 def _packed_signature(root):
@@ -533,6 +558,50 @@ def _serialized(operation):
         with self._transaction():
             return operation(self, *args, **kwargs)
     return run
+
+
+class _ReferenceFiles:
+    """Keep handles only within one short, exclusive store transaction."""
+
+    def __init__(self, store, window):
+        self.store, self.window = store, window
+        self.files = {}
+        window.callback(self.finish)
+
+    @contextmanager
+    def open(self, name, mode):
+        if name not in self.files:
+            path = self.store.root / name
+            self.files[name] = self.window.enter_context(path.open(mode))
+        stream = self.files[name]
+        yield stream
+        stream.flush()
+
+    def signature(self):
+        if not self.files:
+            return self.store._packed_signature()
+        return _PackedSignature(*(
+            _stat_signature(os.fstat(self.files[name].fileno()))
+            for name in (self.store.DATA, self.store.INDEX)
+        ))
+
+    def finish(self):
+        # Check the directory entries after closing the handles, before
+        # releasing the lock. On Windows fstat and stat can report different
+        # ctime fields for the same file. Resume using path signatures.
+        expected = self.store._signature
+        if not self.files or expected is None:
+            return
+        live = self.store._packed_signature()
+        if live is None or any(
+            (a.size, a.modified, a.device, a.inode) != (b.size, b.modified, b.device, b.inode)
+            for a, b in zip(expected, live)
+        ):
+            self.store._signature = None
+            self.store._memory_entries.clear()
+            self.store._invalidate_manifest()
+            raise RuntimeError("ANAMNESIS packed store changed during reference append")
+        self.store._signature = live
 
 
 class _Store:
@@ -973,7 +1042,7 @@ class _Store:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=measured_wall_ms)
                 return
             pending.append((key, blob, material, frame, measured_wall_ms))
-            if cold and len(pending) == _COLD_WRITE_BATCH_SIZE:
+            if cold and len(pending) == _WRITE_BATCH_SIZE:
                 # Detach before publication so a failed append is never retried.
                 batch, pending = pending, []
                 self.put_pass_batch(batch)
@@ -988,8 +1057,32 @@ class _Store:
             if pending and (cold or completed):
                 self.put_pass_batch(pending)
 
+    @contextmanager
+    def reference_updates(self):
+        """Reuse the locked file pair, publishing each incremental digest immediately."""
+        with ExitStack() as window:
+            files = None
+            count = 0
+
+            def write(key, blob, material, *, frame, measured_wall_ms):
+                nonlocal count, files
+                if not count:
+                    window.enter_context(self._transaction())
+                    files = _ReferenceFiles(self, window)
+                item = (key, blob, material, frame, measured_wall_ms)
+                appended = self.put_pass_batch([item], files=files)
+                count += 1
+                if not appended or count == _WRITE_BATCH_SIZE:
+                    window.close()
+                    count = 0
+                if not appended:
+                    # Release both handles before possible repairs or eviction.
+                    self.put_pass(key, blob, material, frame=frame, measured_wall_ms=measured_wall_ms)
+
+            yield write
+
     @_serialized
-    def put_pass_batch(self, writes):
+    def put_pass_batch(self, writes, *, files=None):
         """Append a verified pass write set with one file pair open.
 
         Pressure, existing keys and non-appendable indexes retain the ordinary
@@ -1032,31 +1125,37 @@ class _Store:
             data_growth = offset - len(self._data)
             growth = data_growth + index_growth
             appendable = self._current_bytes + growth <= self.max_bytes
+        signature_now = files.signature if files is not None else self._packed_signature
         if appendable:
             # A change inside the lock implies an uncoordinated writer.
-            if self._packed_signature() != self._signature:
+            if signature_now() != self._signature:
                 raise RuntimeError("ANAMNESIS packed store changed during batched append")
             before_reservation = self._signature
             self._reserve_growth(growth)
             # Admission/GC may relocate offsets. Replan against the new snapshot.
             appendable = self._signature == before_reservation
         if not appendable:
+            if files is not None:
+                return False
             for key, blob, material, frame, elapsed in writes:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=elapsed)
             return
         old_index_size = self._signature.index.size
         try:
-            with (self.root / self.DATA).open("ab") as stream:
+            def open_file(name, mode):
+                return files.open(name, mode) if files else (self.root / name).open(mode)
+
+            with open_file(self.DATA, "ab") as stream:
                 stream.writelines(blob for _, blob, _ in prepared)
             self._current_bytes += data_growth
-            with (self.root / self.INDEX).open("r+b") as stream:
+            with open_file(self.INDEX, "r+b") as stream:
                 stream.seek(old_index_size - 2)
                 for index, fragment in enumerate(fragments):
                     if self._records or index:
                         stream.write(b",")
                     stream.write(fragment)
                 stream.write(b"}}")
-            signature = self._packed_signature()
+            signature = signature_now()
             if (signature is None or signature.data.size != offset
                     or signature.index.size != old_index_size + index_growth):
                 raise OSError("ANAMNESIS packed batch was not fully published")
@@ -1075,6 +1174,7 @@ class _Store:
         for key, blob, meta in prepared:
             self._memory_entries[key] = (blob, meta, signature)
         self._check_footprint(self._current_bytes)
+        return True
 
     @_serialized
     def _put(self, key, blob, *, pass_label, input_keys, derivation, frame, measured_wall_ms):
@@ -1553,23 +1653,26 @@ def _label_payload(recipe: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return labels
 
 
-def _labels_visible(labels: Sequence[Mapping[str, Any]], frame: int) -> bool:
-    if not labels:
-        return False
+def _frames_without_labels(labels: Sequence[Mapping[str, Any]], frames: Sequence[int]) -> set[int]:
+    """Resolve each visibility list once and retain only requested frames."""
+    hidden = set(frames)
     for label in labels:
+        # A later rule was never consulted if every frame already had a label.
+        if not hidden:
+            break
         visibility = label.get("visible_frames")
         if visibility is None and isinstance(label.get("metadata"), Mapping):
             visibility = label["metadata"].get("visible_frames")
         if visibility is None:
-            return True
+            return set()
         if isinstance(visibility, Mapping):
-            start = int(visibility.get("start", frame))
-            stop = int(visibility.get("stop", frame + 1))
-            if start <= frame < stop:
-                return True
-        elif frame in {int(item) for item in visibility}:
-            return True
-    return False
+            start = int(visibility["start"]) if "start" in visibility else None
+            stop = int(visibility["stop"]) if "stop" in visibility else None
+            hidden = {frame for frame in hidden
+                      if (start is not None and frame < start) or (stop is not None and frame >= stop)}
+        else:
+            hidden.difference_update(int(item) for item in visibility)
+    return hidden
 
 
 def _pass_descriptor(label: str, frame: int | None, state: Mapping[str, Any]) -> bytes:
@@ -1895,6 +1998,7 @@ def render_sequence(
     plans: list[_PlannedPass] = []
     plans_by_instance: dict[str, _PlannedPass] = {}
     descriptor_templates: dict[str, bytes] = {}
+    callback_uniforms: _CallbackUniforms | None = None
     scene_adapter = getattr(recipe, "_anamnesis_scene_adapter", None)
     scene_encoder = (scene_adapter.encode_uniforms if scene_adapter is not None
                      and scene_adapter.cache_requested and scene_adapter.cache_eligible else None)
@@ -1918,6 +2022,7 @@ def render_sequence(
         leaf: Any,
         inputs: Sequence[tuple[str, str]],
     ) -> str:
+        nonlocal callback_uniforms
         template = descriptor_templates.get(label)
         if template is None:
             template = _pass_descriptor(label, None, state)
@@ -1941,8 +2046,19 @@ def render_sequence(
             for binding, input_instance in inputs
         ]
         context = f"ANAMNESIS {label} uniforms"
-        uniforms = (scene_encoder(label, uniform_state, error_context=context) if scene_encoder is not None else
-                    canonical_json_bytes(uniform_state, error_context=context))
+        shared = None
+        if scene_encoder is not None:
+            uniforms = scene_encoder(label, uniform_state, error_context=context)
+        elif scene_adapter is None and label == "frame.output" and render_frame is not None:
+            # The mapping scheduler declares the same output state and complete
+            # pixel recipe for every frame. Keep a single immutable snapshot,
+            # expanding it for the key and again only on a cache write.
+            if callback_uniforms is None:
+                callback_uniforms = _CallbackUniforms(uniform_state, context)
+            shared = callback_uniforms
+            uniforms = shared.encode(frame)
+        else:
+            uniforms = canonical_json_bytes(uniform_state, error_context=context)
         instance = _instance_name(frame, label)
         memo_inputs = ((key_context, label, pipeline, uniforms, tuple(input_keys))
                        if key_memo_enabled else None)
@@ -1964,7 +2080,7 @@ def render_sequence(
             label=label,
             frame=frame,
             pipeline=pipeline,
-            uniforms=uniforms,
+            uniform_source=shared if shared is not None else uniforms,
             inputs=tuple(inputs),
             key=key,
             state_value=leaf,
@@ -1980,8 +2096,10 @@ def render_sequence(
     terrain_instance = declare("terrain.geometry", -1, terrain, ()) if scene_adapter is None else None
     atmosphere_instance = declare("atmosphere.lut", -1, atmosphere, ()) if scene_adapter is None else None
     label_instance: str | None = None
+    frames_without_labels: set[int] = set()
     if labels and scene_adapter is None:
         label_instance = declare("label.compile", -1, labels, ())
+        frames_without_labels = _frames_without_labels(labels, frame_numbers)
 
     for frame in frame_numbers if scene_adapter is None else ():
         frame_camera = {"camera": camera, "frame": frame}
@@ -2008,7 +2126,7 @@ def render_sequence(
             (("terrain.shade@0", shade_instance),),
         )
         final_instance = accumulation_instance
-        if label_instance is not None and _labels_visible(labels, frame):
+        if label_instance is not None and frame not in frames_without_labels:
             final_instance = declare(
                 "label.composite",
                 frame,
@@ -2074,12 +2192,18 @@ def render_sequence(
         # Only owned passes consume inputs without observing intermediate
         # store writes. Keep external callbacks on the synchronous path.
         cold_store = store._signature is None
-        owned = cold_store and reference_only and render_frame is None and not executors
+        reference = scene_adapter is None and reference_only and render_frame is None and not executors
+        owned = reference and cold_store
         if scene_adapter is not None:
             from ._anamnesis_scene import _SceneExecution
             owned = type(scene_adapter) is _SceneExecution and scene_adapter.fast_uniforms
         if owned and (cold_store or store._appendable_index):
             writer = store.batched_pass_writes(cold=cold_store)
+        elif (reference and store._appendable_index
+              and type(reference_work_factor) is int and reference_work_factor == 0):
+            # Hold the directory lock across a bounded run of built-in digests
+            # only. User code and expensive calculations must run unlocked.
+            writer = store.reference_updates()
     with (prepare_executors(predicted_plans) if store is not None and not dry_run and prepare_executors is not None else nullcontext(),
           store.protect_reads(protected_keys, frozen=True) if store is not None and not dry_run else nullcontext(),
           store.prefetch_reads(restore_keys, subset=sparse_reads) if store is not None and not dry_run else nullcontext(),

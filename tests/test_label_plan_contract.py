@@ -1,6 +1,5 @@
 from pathlib import Path
 
-from forge3d.diagnostics import Diagnostic
 import pytest
 
 
@@ -65,8 +64,6 @@ def test_label_plan_public_contract_and_roundtrip():
     assert export_payload["kind"] == "label_plan_export_payload"
     assert render_payload["accepted"] == payload["accepted"]
     assert export_payload["accepted"] == payload["accepted"]
-
-    assert isinstance(Diagnostic.from_dict, object)
 
 
 def test_label_plan_payload_version_migration_and_rejection():

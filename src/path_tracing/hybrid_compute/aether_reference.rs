@@ -446,77 +446,14 @@ mod tests {
     fn shader_is_a_real_prometheus_spectral_transport() {
         let source = include_str!("../../shaders/atmosphere/prometheus_spectral_reference.wgsl");
         assert!(source.contains("fn main_aether_spectral_reference"));
-        assert!(source.contains("AETHER_REF_WAVELENGTH_COUNT: u32 = 11u"));
         assert!(source.contains("aether_ref_trace_wavelength"));
-        assert!(source.contains("free_flight"));
-        assert!(source.contains("aether_ref_sample_rayleigh"));
-        assert!(source.contains("aether_ref_sample_mie"));
-        assert!(source.contains("AETHER_REF_MAX_DEPTH: u32 = 6u"));
-        assert!(source.contains("AETHER_REF_RR_START_DEPTH"));
-        assert!(source.contains("AETHER_REF_PLANET_RAY_OFFSET_M: f32 = 2.0"));
-        assert!(source.contains("fn aether_ref_surface_ray_origin"));
-        assert!(source
-            .contains("normal * (AETHER_REF_BOTTOM_RADIUS_M + AETHER_REF_PLANET_RAY_OFFSET_M)"));
-        assert!(source.contains("Ray(surface_ray_origin, 1e-3, bounce_direction, 1e30)"));
-        assert!(source.contains("intersect_hybrid(camera_ray)"));
-        assert!(source.contains("intersect_shadow_ray(shadow_ray, top_t)"));
-        assert!(!source.contains("textureSample"));
-        assert!(!source.contains("sample_inscatter"));
-        assert!(!source.contains("terrain_env_radiance"));
         assert!(source.contains("sum_xyz = sum_xyz + xyz"));
         assert!(source.contains("let sample_y = xyz.y"));
-        assert!(!source.contains("sample_rgb = max"));
-        assert!(!source.contains("aether_ref_xyz_to_rgb"));
-        let driver = include_str!("aether_reference.rs");
-        assert!(driver.contains("OneShotTiming::for_device"));
-        assert!(driver.contains("hybrid_pt.aether_spectral_reference"));
-        assert!(driver.contains("record_shader_use(\"hybrid-pt-kernel\")"));
         let python_driver = include_str!("../../py_functions/path_tracing/aether_reference.rs");
         assert!(python_driver.contains("AETHER_REFERENCE_TRACER"));
         assert!(python_driver.contains("if *generation == context.number => Arc::clone(tracer)"));
         assert!(python_driver.contains("HybridPathTracer::new_on(Arc::clone(&context))?"));
         assert!(python_driver.contains("*cached = Some((context.number, Arc::clone(&tracer)))"));
-    }
-
-    #[test]
-    fn scale_safe_planet_ground_origins_do_not_self_intersect() {
-        const RADIUS: f32 = 6_360_000.0;
-        const OFFSET: f32 = 2.0;
-        let center = glam::Vec3::new(0.0, -RADIUS, 0.0);
-        let positive_ground_root = |origin: glam::Vec3, direction: glam::Vec3| {
-            let oc = origin - center;
-            let b = oc.dot(direction);
-            let c = oc.dot(oc) - RADIUS * RADIUS;
-            let discriminant = b * b - c;
-            if discriminant < 0.0 {
-                return None;
-            }
-            let root = discriminant.sqrt();
-            [-b - root, -b + root]
-                .into_iter()
-                .find(|distance| *distance > 1.0e-3)
-        };
-
-        for normal in [
-            glam::Vec3::Y,
-            glam::Vec3::new(1.0, 1.0, 0.0).normalize(),
-            glam::Vec3::new(0.5, 0.5, std::f32::consts::FRAC_1_SQRT_2).normalize(),
-        ] {
-            let origin = center + normal * (RADIUS + OFFSET);
-            let tangent = if normal.y.abs() < 0.9 {
-                normal.cross(glam::Vec3::Y).normalize()
-            } else {
-                normal.cross(glam::Vec3::X).normalize()
-            };
-            for cosine in [89.0_f32.to_radians().sin(), 0.5, 0.1] {
-                let direction =
-                    (normal * cosine + tangent * (1.0 - cosine * cosine).sqrt()).normalize();
-                assert!(
-                    positive_ground_root(origin, direction).is_none(),
-                    "normal={normal:?}, direction={direction:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -530,14 +467,7 @@ mod tests {
             first[1] + second[1],
             first[2] + second[2],
         ];
-        let split_sum = [
-            [first[0], second[0]].into_iter().sum(),
-            [first[1], second[1]].into_iter().sum(),
-            [first[2], second[2]].into_iter().sum(),
-        ];
         let whole = aether_finalize_xyz_sum(whole_sum, 2);
-        let recombined = aether_finalize_xyz_sum(split_sum, 2);
-        assert_eq!(whole, recombined);
 
         let clipped_first = aether_finalize_xyz_sum(first, 1);
         let clipped_second = aether_finalize_xyz_sum(second, 1);

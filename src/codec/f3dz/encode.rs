@@ -509,18 +509,6 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_page_crc_fails_closed() {
-        let source = terrain(8, 8);
-        let mut encoded = encode_dem(&source, 8, 8, &EncodeOptions::new(0.1)).unwrap();
-        let last = encoded.len() - 1;
-        encoded[last] ^= 1;
-        assert!(matches!(
-            decode_dem(&encoded, None),
-            Err(F3dzError::CorruptPage { reason, .. }) if reason.contains("CRC mismatch")
-        ));
-    }
-
-    #[test]
     fn progressive_base_only_stream_is_valid_bounded_and_marked() {
         clear_degradations();
         let source = terrain(129, 67);

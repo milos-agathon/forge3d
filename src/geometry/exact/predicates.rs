@@ -368,18 +368,13 @@ mod tests {
 
     #[test]
     fn error_free_primitives_reconstruct_textbook_identities() {
-        let samples = [
-            (1.0, f64::EPSILON),
-            (1.0e100, 1.0),
-            (-1.0e-100, 3.0e-116),
-            (std::f64::consts::PI, std::f64::consts::E),
-        ];
-        for (a, b) in samples {
-            let (sum, error) = two_sum(a, b);
-            assert_eq!(sum + error, a + b);
-            let (product, product_error) = two_product(a, b);
-            assert_eq!(product + product_error, a * b);
-        }
+        let half_ulp = 2.0_f64.powi(-53);
+        assert_eq!(two_sum(1.0, half_ulp), (1.0, half_ulp));
+        let offset = 2.0_f64.powi(-27);
+        assert_eq!(
+            two_product(1.0 + offset, 1.0 - offset),
+            (1.0, -2.0_f64.powi(-54))
+        );
         let expansion = expansion_sum(&[f64::EPSILON, 1.0], &[-1.0]);
         assert_eq!(expansion_value_with_exact_sign(&expansion).signum(), 1.0);
     }

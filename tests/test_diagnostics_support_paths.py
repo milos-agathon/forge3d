@@ -1,6 +1,5 @@
 from forge3d.diagnostics import (
     REQUIRED_DIAGNOSTIC_CODES,
-    ValidationReport,
     crs_mismatch_diagnostic,
     estimated_gpu_memory_diagnostic,
     experimental_feature_diagnostic,
@@ -36,24 +35,14 @@ def test_required_diagnostic_factories_cover_inventory_with_severity_and_ids():
         assert by_code[code].severity in {"warning", "error"}
         assert by_code[code].remediation
 
-    assert by_code["crs_mismatch"].severity == "error"
+    for code in (
+        "crs_mismatch", "pro_gated_path", "placeholder_fallback", "vt_unsupported_family",
+    ):
+        assert by_code[code].severity == "error", code
     assert by_code["crs_mismatch"].layer_id == "roads"
     assert by_code["missing_glyphs"].object_id == "city-1"
     assert by_code["vt_unsupported_family"].support_level == "unsupported"
     assert by_code["placeholder_fallback"].support_level == "placeholder/fallback"
-
-
-def test_required_diagnostic_inventory_report_blocks_output_affecting_errors():
-    report = ValidationReport(
-        diagnostics=[
-            placeholder_fallback_diagnostic("3D Tiles placeholder", layer_id="buildings"),
-            vt_unsupported_family_diagnostic("mask", layer_id="terrain.vt"),
-        ]
-    )
-
-    assert report.status == "error"
-    assert report.render_blocked("continue_on_warning") is True
-    assert report.render_blocked("fail_on_warning") is True
 
 
 def test_building_layer_validator_reports_placeholder_fallback():

@@ -251,7 +251,9 @@ use crate::core::resource_tracker::tracked_create_buffer;
 mod tests {
     #[test]
     fn adjudication_driver_uses_wavefront_active_count_loop_not_zero_stub() {
-        let driver = include_str!("adjudication.rs");
+        let (driver, _) = include_str!("adjudication.rs")
+            .split_once("#[cfg(test)]")
+            .expect("test code must follow the production driver");
         let render = include_str!("wavefront/render.rs");
         let queues = include_str!("wavefront/queues/types.rs");
 

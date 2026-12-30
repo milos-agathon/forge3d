@@ -77,49 +77,32 @@ def rasterio_available():
 
 class TestCogApi:
     """Test COG Python API."""
+
     
     @pytest.mark.skipif(
         not cog_available() and not rasterio_available(),
         reason="Neither native COG nor rasterio available"
     )
-    def test_open_cog(self, local_dem_url):
-        """Test opening a COG dataset."""
-        from forge3d.cog import open_cog
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        assert ds is not None
-        assert ds.url == local_dem_url
-    
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_bounds(self, local_dem_url):
-        """Test bounds property."""
-        from forge3d.cog import open_cog
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        bounds = ds.bounds
-        
-        assert isinstance(bounds, tuple)
-        assert len(bounds) == 4
-        minx, miny, maxx, maxy = bounds
-        assert maxx > minx or maxx == minx == 0
-        assert maxy > miny or maxy == miny == 0
-    
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_overview_count(self, local_dem_url):
-        """Test overview count."""
-        from forge3d.cog import open_cog
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        count = ds.overview_count
-        
-        assert isinstance(count, int)
-        assert count >= 1
+    def test_bounds(self, tmp_path):
+        from _cog_http_fixtures import _write_tiled_tiff
+        from forge3d.cog import IfdInfo, open_cog
+
+        path = tmp_path / "geometry.tif"
+        data = np.arange(512 * 768, dtype=np.float32).reshape(512, 768)
+        _write_tiled_tiff(path, data, transform=(0.01, 0, 10, 0, -0.01, 50), tile=256)
+
+        ds = open_cog(f"file://{path}", cache_size_mb=4)
+        assert ds.bounds == pytest.approx((10.0, 44.88, 17.68, 50.0))
+        assert ds.overview_count == 1
+        info = ds.ifd_info(0)
+        assert isinstance(info, IfdInfo)
+        assert (info.width, info.height) == (768, 512)
+        assert (info.tile_width, info.tile_height) == (256, 256)
+        assert (info.tiles_across, info.tiles_down) == (3, 2)
+        for x, y in ((0, 0), (1, 0), (0, 1), (2, 1)):
+            tile = ds.read_tile(x, y, lod=0)
+            assert tile.dtype == np.float32
+            np.testing.assert_array_equal(tile, data[y * 256:(y + 1) * 256, x * 256:(x + 1) * 256])
 
 
 class TestCogRangeRead:
@@ -134,6 +117,7 @@ class TestCogRangeRead:
         from forge3d.cog import open_cog
         
         ds = open_cog(local_dem_url, cache_size_mb=64)
+        assert ds.url == local_dem_url
         
         tile = ds.read_tile(0, 0, lod=0)
         
@@ -143,46 +127,7 @@ class TestCogRangeRead:
         assert tile.shape[0] > 0
         assert tile.shape[1] > 0
     
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_read_tile_deterministic(self, local_dem_url):
-        """Test that reading the same tile twice returns identical data."""
-        from forge3d.cog import open_cog
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        
-        tile1 = ds.read_tile(0, 0, lod=0)
-        tile2 = ds.read_tile(0, 0, lod=0)
-        
-        np.testing.assert_array_equal(tile1, tile2)
     
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_read_multiple_tiles(self, local_dem_url):
-        """Test reading multiple tiles."""
-        from forge3d.cog import open_cog
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        info = ds.ifd_info(0)
-        
-        tiles_to_read = min(4, info.tiles_across * info.tiles_down)
-        tiles = []
-        
-        for i in range(tiles_to_read):
-            x = i % max(1, info.tiles_across)
-            y = i // max(1, info.tiles_across)
-            if x < info.tiles_across and y < info.tiles_down:
-                tile = ds.read_tile(x, y, lod=0)
-                tiles.append(tile)
-        
-        assert len(tiles) > 0
-        for tile in tiles:
-            assert tile.dtype == np.float32
-
     def test_native_reads_deflate_predictor_tiled_tiff(self, tmp_path):
         """Test native COG path decodes horizontal-predictor tiled TIFF data."""
         if not cog_available():
@@ -224,109 +169,72 @@ class TestCogRangeRead:
 class TestCogOverviews:
     """P3.2: Test COG overview detection and selection."""
     
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_ifd_info(self, local_dem_url):
-        """Test IFD info retrieval."""
-        from forge3d.cog import open_cog, IfdInfo
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        info = ds.ifd_info(0)
-        
-        assert isinstance(info, IfdInfo)
-        assert info.width > 0
-        assert info.height > 0
-        assert info.tile_width > 0
-        assert info.tile_height > 0
     
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_overview_dimensions_decrease(self, local_dem_url):
-        """Test that overview dimensions decrease with level."""
+    @pytest.mark.skipif(not rasterio_available(), reason="rasterio is needed to write internal overviews")
+    def test_overview_dimensions_decrease(self, tmp_path):
+        import rasterio
+        from rasterio.enums import Resampling
+        from rasterio.transform import from_origin
         from forge3d.cog import open_cog
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        
-        if ds.overview_count < 2:
-            pytest.skip("COG has no overviews")
-        
-        info0 = ds.ifd_info(0)
-        info1 = ds.ifd_info(1)
-        
-        assert info1.width <= info0.width
-        assert info1.height <= info0.height
+
+        path = tmp_path / "pyramid.tif"
+        with rasterio.open(
+            path, "w", driver="GTiff", width=128, height=64, count=1,
+            dtype="uint16", tiled=True, blockxsize=32, blockysize=32,
+            crs="EPSG:4326", transform=from_origin(10, 50, 0.01, 0.01),
+        ) as dst:
+            dst.write(np.arange(128 * 64, dtype=np.uint16).reshape(64, 128), 1)
+            dst.build_overviews([2, 4], Resampling.nearest)
+
+        ds = open_cog(f"file://{path}", cache_size_mb=4)
+        assert ds.overview_count == 3
+        levels = [ds.ifd_info(level) for level in range(ds.overview_count)]
+        assert [(level.width, level.height) for level in levels] == [(128, 64), (64, 32), (32, 16)]
 
 
 class TestCogCache:
     """P3.3: Test COG cache functionality."""
     
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_cache_stats(self, local_dem_url):
-        """Test cache statistics."""
-        from forge3d.cog import open_cog, CogStats
-        
-        ds = open_cog(local_dem_url, cache_size_mb=64)
-        
-        _ = ds.read_tile(0, 0, lod=0)
-        
-        stats = ds.stats()
-        
-        assert isinstance(stats, CogStats)
-        assert stats.cache_misses >= 1
-        assert stats.memory_budget_bytes == 64 * 1024 * 1024
     
     @pytest.mark.skipif(
         not cog_available() and not rasterio_available(),
         reason="Neither native COG nor rasterio available"
     )
     def test_cache_hit(self, local_dem_url):
-        """Test that repeated reads hit cache."""
-        from forge3d.cog import open_cog
-        
+        from forge3d.cog import CogStats, open_cog
+
         ds = open_cog(local_dem_url, cache_size_mb=64)
-        
-        _ = ds.read_tile(0, 0, lod=0)
+        first = ds.read_tile(0, 0, lod=0)
         stats_after_first = ds.stats()
-        
-        _ = ds.read_tile(0, 0, lod=0)
+        second = ds.read_tile(0, 0, lod=0)
         stats_after_second = ds.stats()
-        
+
+        assert isinstance(stats_after_first, CogStats)
+        assert stats_after_first.cache_misses >= 1
+        assert stats_after_first.memory_budget_bytes == 64 * 1024 * 1024
         assert stats_after_second.cache_hits > stats_after_first.cache_hits
+        np.testing.assert_array_equal(first, second)
     
-    @pytest.mark.skipif(
-        not cog_available() and not rasterio_available(),
-        reason="Neither native COG nor rasterio available"
-    )
-    def test_cache_memory_budget(self, local_dem_url):
-        """Test that cache respects memory budget."""
-        from forge3d.cog import open_cog
-        
-        budget_mb = 8
-        ds = open_cog(local_dem_url, cache_size_mb=budget_mb)
-        
-        info = ds.ifd_info(0)
-        
-        tiles_to_read = min(100, info.tiles_across * info.tiles_down)
-        for i in range(tiles_to_read):
-            x = i % max(1, info.tiles_across)
-            y = i // max(1, info.tiles_across)
-            if x < info.tiles_across and y < info.tiles_down:
-                try:
-                    _ = ds.read_tile(x, y, lod=0)
-                except Exception:
-                    pass
-        
+    @pytest.mark.skipif(not cog_available(), reason="Native COG unavailable")
+    def test_cache_memory_budget(self, tmp_path):
+        from _cog_http_fixtures import _write_tiled_tiff
+        from forge3d.cog import CogDataset
+
+        path = tmp_path / "cache.tif"
+        tile_size = 256
+        data = np.arange(6 * tile_size ** 2, dtype=np.float32).reshape(512, 768)
+        _write_tiled_tiff(path, data, transform=(0.01, 0, 10, 0, -0.01, 50), tile=tile_size)
+        ds = CogDataset(f"file://{path}", cache_size_mb=1)
+        for y in range(2):
+            for x in range(3):
+                actual = ds.read_tile(x, y, lod=0)
+                expected = data[y * tile_size:(y + 1) * tile_size, x * tile_size:(x + 1) * tile_size]
+                np.testing.assert_array_equal(actual, expected)
+
         stats = ds.stats()
-        
-        tolerance = 1.2
-        assert stats.memory_used_bytes <= budget_mb * 1024 * 1024 * tolerance
+        assert stats.cache_misses >= 6
+        assert stats.cache_evictions >= 2
+        assert 0 < stats.memory_used_bytes <= stats.memory_budget_bytes == 1024 * 1024
 
 
 class TestCogDataclasses:
@@ -411,22 +319,14 @@ class TestCogDataclasses:
 class TestCogAvailability:
     """Test COG availability checking."""
     
-    def test_is_cog_available(self):
-        """Test is_cog_available function."""
-        from forge3d.cog import is_cog_available
-        
-        result = is_cog_available()
-        assert isinstance(result, bool)
     
-    def test_cog_dataset_unavailable_error(self):
-        """Test error when COG not available and no fallback."""
-        from forge3d.cog import is_cog_available, CogDataset
-        
-        if is_cog_available():
-            pytest.skip("COG is available")
-        
+    def test_cog_dataset_unavailable_error(self, monkeypatch):
+        from forge3d import cog
+
+        monkeypatch.setattr(cog, "get_native_symbol", lambda name: None)
+        assert cog.is_cog_available() is False
         with pytest.raises(RuntimeError, match="COG streaming is not available"):
-            CogDataset("file:///nonexistent.tif")
+            cog.CogDataset("file:///nonexistent.tif")
 
 
 @pytest.mark.skipif(
@@ -437,65 +337,25 @@ class TestCogAvailability:
 class TestRemoteCog:
     """Remote COG integration tests. Set FORGE3D_SKIP_NETWORK_TESTS=1 to opt out."""
 
-    def test_remote_cog_open(self):
-        """Test opening a remote COG via HTTP."""
+    def test_remote_cog_cache_stats(self):
+        """Check metadata and cold and cached tile reads on one HTTP dataset."""
         from forge3d.cog import open_cog
-        
-        url = PUBLIC_COG_URLS[0]
-        ds = open_cog(url, cache_size_mb=32)
-        
-        assert ds is not None
+
+        ds = open_cog(PUBLIC_COG_URLS[0], cache_size_mb=32)
         assert ds.overview_count >= 1
-    
-    def test_remote_cog_bounds(self):
-        """Test bounds from remote COG."""
-        from forge3d.cog import open_cog
-        
-        url = PUBLIC_COG_URLS[0]
-        ds = open_cog(url, cache_size_mb=32)
         bounds = ds.bounds
-        
         assert isinstance(bounds, tuple)
         assert len(bounds) == 4
-    
-    def test_remote_cog_tile_read(self):
-        """Test reading a tile from remote COG."""
-        from forge3d.cog import open_cog
-        
-        url = PUBLIC_COG_URLS[0]
-        ds = open_cog(url, cache_size_mb=32)
-        
-        tile = ds.read_tile(0, 0, lod=0)
-        
-        assert isinstance(tile, np.ndarray)
-        assert tile.ndim == 2
-        assert tile.shape[0] > 0
-        assert tile.shape[1] > 0
-    
-    def test_remote_cog_deterministic(self):
-        """Test that remote tile reads are deterministic."""
-        from forge3d.cog import open_cog
-        
-        url = PUBLIC_COG_URLS[0]
-        ds = open_cog(url, cache_size_mb=32)
-        
+
         tile1 = ds.read_tile(0, 0, lod=0)
-        tile2 = ds.read_tile(0, 0, lod=0)
-        
-        np.testing.assert_array_equal(tile1, tile2)
-    
-    def test_remote_cog_cache_stats(self):
-        """Test cache stats with remote COG."""
-        from forge3d.cog import open_cog
-        
-        url = PUBLIC_COG_URLS[0]
-        ds = open_cog(url, cache_size_mb=32)
-        
-        _ = ds.read_tile(0, 0, lod=0)
         stats1 = ds.stats()
-        
-        _ = ds.read_tile(0, 0, lod=0)
+        assert isinstance(tile1, np.ndarray)
+        assert tile1.ndim == 2
+        assert tile1.shape[0] > 0
+        assert tile1.shape[1] > 0
+
+        tile2 = ds.read_tile(0, 0, lod=0)
         stats2 = ds.stats()
-        
+        np.testing.assert_array_equal(tile1, tile2)
         assert stats1.cache_misses >= 1
         assert stats2.cache_hits > stats1.cache_hits

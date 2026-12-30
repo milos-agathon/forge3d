@@ -379,9 +379,12 @@ mod tests {
         let mut worst = 0.0f64;
         let mut worst_at = String::new();
         let mut failures = Vec::new();
-        for (lat, lon, n_ref, src) in load_reference() {
+        let reference = load_reference();
+        assert!(!reference.is_empty(), "EGM96 reference corpus is empty");
+        for (lat, lon, n_ref, src) in reference {
             let n = undulation_deg(lat, lon);
             let err = (n - n_ref).abs();
+            assert!(err.is_finite(), "nonfinite residual at ({lat}, {lon}) [{src}]");
             println!("EGM96 ({lat:>11.5}, {lon:>11.5}) [{src:7}]: got {n:8.3}, want {n_ref:8.3}, |Δ| = {err:.3} m");
             if err > worst {
                 worst = err;
@@ -413,7 +416,11 @@ mod tests {
         assert!(points.len() >= 20);
         let worst = points
             .into_iter()
-            .map(|(lat, lon, expected)| (areoid_undulation_deg(lat, lon) - expected).abs())
+            .map(|(lat, lon, expected)| {
+                let residual = (areoid_undulation_deg(lat, lon) - expected).abs();
+                assert!(residual.is_finite(), "nonfinite Mars residual at ({lat}, {lon})");
+                residual
+            })
             .fold(0.0, f64::max);
         assert!(worst < 0.5, "worst Mars areoid residual: {worst} m");
     }

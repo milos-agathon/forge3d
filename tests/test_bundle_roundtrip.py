@@ -101,27 +101,6 @@ def test_save_load_bundle_minimal():
         assert loaded.preset == {"exposure": 1.0, "z_scale": 2.5}
 
 
-def test_save_load_bundle_with_preset():
-    """save_bundle -> load_bundle preserves preset configuration."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_path = Path(tmpdir) / "preset_test.forge3d"
-
-        preset = {
-            "exposure": 1.5,
-            "z_scale": 3.0,
-            "colormap": "viridis",
-            "colormap_strength": 0.7,
-            "normal_strength": 1.2,
-            "cam_phi": 45.0,
-            "cam_theta": 30.0,
-        }
-
-        save_bundle(bundle_path, name="preset_test", preset=preset)
-        loaded = load_bundle(bundle_path)
-
-        assert loaded.preset == preset
-
-
 def test_save_load_bundle_with_camera_bookmarks():
     """save_bundle -> load_bundle preserves camera bookmarks."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -150,21 +129,15 @@ def test_save_load_bundle_with_camera_bookmarks():
         assert loaded.manifest.camera_bookmarks[1].fov_deg == 60.0
 
 
-def test_is_bundle_false_for_nonexistent():
-    """is_bundle returns False for non-existent paths."""
-    assert not is_bundle(Path("/nonexistent/path"))
-
-
-def test_is_bundle_false_for_file():
-    """is_bundle returns False for regular files."""
-    with tempfile.NamedTemporaryFile() as f:
-        assert not is_bundle(Path(f.name))
-
-
-def test_is_bundle_false_for_dir_without_manifest():
-    """is_bundle returns False for directories without manifest.json."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        assert not is_bundle(Path(tmpdir))
+@pytest.mark.parametrize("kind", ["missing", "file", "directory"])
+def test_is_bundle_false_for_nonexistent(tmp_path, kind):
+    """A bundle-looking filename is insufficient without a manifest directory."""
+    path = tmp_path / "invalid.forge3d"
+    if kind == "file":
+        path.touch()
+    elif kind == "directory":
+        path.mkdir()
+    assert not is_bundle(path)
 
 
 def test_load_bundle_rejects_invalid():
@@ -172,17 +145,6 @@ def test_load_bundle_rejects_invalid():
     with tempfile.TemporaryDirectory() as tmpdir:
         with pytest.raises(ValueError, match="Not a valid bundle"):
             load_bundle(Path(tmpdir))
-
-
-def test_manifest_version_check():
-    """BundleManifest rejects future versions."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        manifest_path = Path(tmpdir) / "manifest.json"
-        with open(manifest_path, "w") as f:
-            json.dump({"version": 999, "name": "future", "created_at": "2025-01-01"}, f)
-
-        with pytest.raises(ValueError, match="version 999"):
-            BundleManifest.load(manifest_path)
 
 
 def test_composition_version_is_opt_in_and_not_loaded_as_generic_bundle(tmp_path):

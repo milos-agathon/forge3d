@@ -176,58 +176,18 @@ class TestWindNoOp:
         renderer, ms, ibl, params, hm = gpu
         source = _make_scatter_source()
         transforms = _place_instances(source)
-
-        batch_static = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-        )
-        batch_disabled = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-            wind=ts.ScatterWindSettings(enabled=False, amplitude=5.0),
-        )
-
+        levels = [ts.TerrainScatterLevel(mesh=_scatter_mesh())]
+        batch_static = ts.TerrainScatterBatch(levels=levels, transforms=transforms)
         frame_static = _render_frame(renderer, ms, ibl, params, hm, [batch_static])
-        frame_disabled = _render_frame(renderer, ms, ibl, params, hm, [batch_disabled])
-        np.testing.assert_array_equal(frame_static, frame_disabled)
 
-    def test_zero_amplitude_matches_static(self, gpu) -> None:
-        renderer, ms, ibl, params, hm = gpu
-        source = _make_scatter_source()
-        transforms = _place_instances(source)
-
-        batch_static = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-        )
-        batch_zero = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-            wind=ts.ScatterWindSettings(enabled=True, amplitude=0.0),
-        )
-
-        frame_static = _render_frame(renderer, ms, ibl, params, hm, [batch_static])
-        frame_zero = _render_frame(renderer, ms, ibl, params, hm, [batch_zero])
-        np.testing.assert_array_equal(frame_static, frame_zero)
-
-    def test_rigidity_one_matches_static(self, gpu) -> None:
-        renderer, ms, ibl, params, hm = gpu
-        source = _make_scatter_source()
-        transforms = _place_instances(source)
-
-        batch_static = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-        )
-        batch_rigid = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-            wind=ts.ScatterWindSettings(enabled=True, amplitude=3.0, rigidity=1.0),
-        )
-
-        frame_static = _render_frame(renderer, ms, ibl, params, hm, [batch_static])
-        frame_rigid = _render_frame(renderer, ms, ibl, params, hm, [batch_rigid])
-        np.testing.assert_array_equal(frame_static, frame_rigid)
+        for wind in (
+            ts.ScatterWindSettings(enabled=False, amplitude=5.0),
+            ts.ScatterWindSettings(enabled=True, amplitude=0.0),
+            ts.ScatterWindSettings(enabled=True, amplitude=3.0, rigidity=1.0),
+        ):
+            batch = ts.TerrainScatterBatch(levels=levels, transforms=transforms, wind=wind)
+            frame = _render_frame(renderer, ms, ibl, params, hm, [batch])
+            np.testing.assert_array_equal(frame_static, frame, err_msg=repr(wind))
 
 
 # ---------------------------------------------------------------------------
@@ -258,21 +218,8 @@ class TestWindAnimation:
         # Avoid t=1.0 with speed=1.0: temporal_phase wraps to exactly 2π → sin(2π+x)==sin(x)
         f1 = _render_frame(renderer, ms, ibl, params, hm, [batch], time_seconds=0.37)
         assert not np.array_equal(f0, f1), "wind at different times should differ"
-
-    def test_same_time_is_deterministic(self, gpu) -> None:
-        renderer, ms, ibl, params, hm = gpu
-        source = _make_scatter_source()
-        transforms = _place_instances(source)
-        wind = ts.ScatterWindSettings(enabled=True, amplitude=2.0, speed=1.0)
-        batch = ts.TerrainScatterBatch(
-            levels=[ts.TerrainScatterLevel(mesh=_scatter_mesh())],
-            transforms=transforms,
-            wind=wind,
-        )
-
-        f1 = _render_frame(renderer, ms, ibl, params, hm, [batch], time_seconds=0.5)
-        f2 = _render_frame(renderer, ms, ibl, params, hm, [batch], time_seconds=0.5)
-        np.testing.assert_array_equal(f1, f2)
+        repeated = _render_frame(renderer, ms, ibl, params, hm, [batch], time_seconds=0.37)
+        np.testing.assert_array_equal(f1, repeated)
 
     def test_bend_start_affects_output(self, gpu) -> None:
         renderer, ms, ibl, params, hm = gpu

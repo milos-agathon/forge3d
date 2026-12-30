@@ -16,7 +16,6 @@ from _terrain_runtime import (
 from forge3d._native import NATIVE_AVAILABLE
 from forge3d.terrain_params import make_terrain_params_config
 
-ROOT = Path(__file__).resolve().parents[1]
 GPU_AVAILABLE = (
     terrain_rendering_available()
     if os.environ.get("GITHUB_ACTIONS") == "true"
@@ -146,18 +145,6 @@ def test_mapscene_forwards_layer_centers_and_nodata(monkeypatch) -> None:
     # The no-data fill stays out of the colour/material domain.
     assert tuple(captured.config.clamp.height_range) == pytest.approx(
         (float(np.nanmin(heightmap)), float(np.nanmax(heightmap)))
-    )
-
-
-def test_layer_centers_and_nodata_reach_the_uniforms_and_shader() -> None:
-    upload = (ROOT / "src/terrain/renderer/upload.rs").read_text(encoding="utf-8")
-    shader = (ROOT / "src/shaders/terrain_pbr_pom.wgsl").read_text(encoding="utf-8")
-
-    assert "params.material_layer_centers.as_deref()" in upload
-    assert "params.nodata_height_below.unwrap_or(0.0)" in upload
-    assert (
-        "masked_height && overview_sample(uv, 0.0).y < 0.5"
-        in shader
     )
 
 

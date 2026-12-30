@@ -25,7 +25,6 @@ _requires_gpu = pytest.mark.skipif(
 
 
 
-QUICKSTART = Path("docs/guides/offline_3d_map_rendering.md")
 START_QUICKSTART = Path("docs/start/quickstart.md")
 VECTOR_EXAMPLE = Path("examples/mapscene_vector_labels.py")
 BUILDING_EXAMPLE = Path("examples/mapscene_buildings_labels.py")
@@ -47,16 +46,6 @@ def _load_example(path: Path):
     return module
 
 
-def test_mapscene_quickstart_points_to_canonical_examples():
-    text = QUICKSTART.read_text(encoding="utf-8")
-
-    assert "examples/mapscene_terrain_raster.py" in text
-    assert "examples/mapscene_vector_labels.py" in text
-    assert "examples/mapscene_buildings_labels.py" in text
-    assert "viewer_ipc" not in text
-    assert "raw IPC" not in text
-
-
 @_requires_gpu
 def test_quickstart_vector_labels_scenario_is_executable(tmp_path):
     module = _load_example(VECTOR_EXAMPLE)
@@ -66,7 +55,7 @@ def test_quickstart_vector_labels_scenario_is_executable(tmp_path):
 
     assert first["validation_status"] == "warning"
     assert first["render_status"] == "warning"
-    assert first["render_backend"] in {"gpu_terrain", "placeholder"}
+    assert first["render_backend"] == second["render_backend"] == "gpu_terrain"
     assert first["accepted_label_ids"] == second["accepted_label_ids"]
     assert first["rejected_label_reasons"] == second["rejected_label_reasons"]
     assert Path(first["png_path"]).exists()

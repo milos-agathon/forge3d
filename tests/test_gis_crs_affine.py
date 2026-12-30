@@ -48,75 +48,21 @@ def test_python_gis_module_has_no_backend_gis_libraries():
     import ast
     import inspect
 
-    source = inspect.getsource(gis)
-    tree = ast.parse(source)
+    tree = ast.parse(inspect.getsource(gis))
     imports = {
-        node.names[0].name.split(".")[0]
+        alias.name.split(".")[0]
         for node in ast.walk(tree)
         if isinstance(node, ast.Import)
+        for alias in node.names
     }
     imports.update(
         node.module.split(".")[0]
         for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
     )
 
-    for banned in ("rasterio", "geopandas", "shapely", "rioxarray", "xarray", "terra"):
-        assert banned not in imports
-    assert "_looks_like_dataset_path" not in source
-
-
-def test_gis_stub_exposes_runtime_api():
-    stub = Path(gis.__file__).with_suffix(".pyi").read_text(encoding="utf-8")
-
-    for name in (
-        "AffineTransform",
-        "CrsTransform",
-        "parse_crs",
-        "inspect_crs",
-        "raster_crs",
-        "create_crs_transformer",
-        "transform_bounds",
-        "web_mercator_bounds",
-        "raster_transform",
-        "transform_from_origin",
-        "transform_from_bounds",
-        "array_bounds",
-        "raster_bounds",
-        "raster_resolution",
-        "validate_transform",
-        "pixel_convention",
-        "rowcol",
-        "xy",
-        "index",
-        "bounds",
-        "assign_crs",
-        "window_from_bounds",
-        "resample_raster",
-        "assert_grid_compatible",
-        "align_raster_grid",
-        "align_raster_to",
-        "reproject_vector",
-        "validate_geometry",
-        "repair_geometry",
-        "geometry_measure",
-        "geometry_centroid",
-        "representative_point",
-        "interpolate_line",
-        "union_geometries",
-        "dissolve_vector",
-        "buffer_geometry",
-        "clip_vector",
-        "intersect_vectors",
-        "simplify_geometry",
-        "load_boundary",
-        "reproject_raster",
-        "calculate_default_transform",
-        "read_raster_window",
-        "window_transform",
-    ):
-        assert hasattr(gis, name)
-        assert name in stub
+    banned = {"rasterio", "geopandas", "shapely", "rioxarray", "xarray", "terra"}
+    assert imports.isdisjoint(banned), f"Forbidden GIS backend imports: {sorted(imports & banned)}"
 
 
 def test_parse_crs_accepts_epsg_int_string_wkt_and_dict():
@@ -152,17 +98,11 @@ def test_inspect_missing_crs(tmp_path: Path):
     assert "missing_crs" in _codes(from_string["warnings"])
 
 
-def test_inspect_missing_path_reports_not_found(tmp_path: Path):
-    with pytest.raises(FileNotFoundError, match="path not found"):
-        gis.inspect_crs(tmp_path / "does-not-exist.tif")
-
-
 def test_inspect_missing_string_path_reports_not_found(tmp_path: Path):
-    with pytest.raises(FileNotFoundError, match="path not found"):
-        gis.inspect_crs(str(tmp_path / "does-not-exist.tif"))
-
-    with pytest.raises(FileNotFoundError, match="path not found"):
-        gis.inspect_crs("missing.tif")
+    missing = tmp_path / "does-not-exist.tif"
+    for path in (missing, str(missing), "missing.tif"):
+        with pytest.raises(FileNotFoundError, match="path not found"):
+            gis.inspect_crs(path)
 
 
 def test_inspect_invalid_crs_string_and_dict():

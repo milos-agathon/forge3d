@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn scene_invariants() {
         let d = adjudication_scene();
-        assert_eq!(d.spheres.len(), 4);
+        assert!(d.spheres[..3].iter().all(|sphere| sphere.radius > 0.0));
         assert_eq!(d.spheres[3].radius, 0.0, "slot 3 is the plane material");
         assert_eq!(std::mem::size_of::<ReferenceEnvironmentRaw>(), 64);
         let (_, f, r, u) = d.camera_basis();
@@ -284,22 +284,17 @@ mod tests {
 
     #[test]
     fn metadata_includes_constant_ambient_and_sky() {
-        let fields = adjudication_scene().metadata_fields(8, 4, 2);
-        for key in [
-            "ambient_r",
-            "ambient_g",
-            "ambient_b",
-            "sky_r",
-            "sky_g",
-            "sky_b",
+        let scene = adjudication_scene();
+        let fields = scene.metadata_fields(8, 4, 2);
+        for (key, value) in [
+            ("ambient_r", scene.ambient_color[0]),
+            ("ambient_g", scene.ambient_color[1]),
+            ("ambient_b", scene.ambient_color[2]),
+            ("sky_r", scene.sky_color[0]),
+            ("sky_g", scene.sky_color[1]),
+            ("sky_b", scene.sky_color[2]),
         ] {
-            assert!(fields.iter().any(|(name, _)| *name == key), "{key}");
-        }
-        for key in ["env_ground_r", "env_sky_b", "miss_ground_g", "miss_sky_b"] {
-            assert!(
-                !fields.iter().any(|(name, _)| *name == key),
-                "gradient key {key} must be gone: the scene contract is constant ambient/sky"
-            );
+            assert!(fields.contains(&(key, f64::from(value))), "{key}");
         }
     }
 
@@ -343,10 +338,13 @@ mod tests {
         }
         assert!(pt.contains("cam_exposure: desc.exposure"));
         // The capture API resolves BOTH HDR buffers with desc.exposure.
-        assert!(
-            capture.matches("desc.exposure").count() >= 2,
-            "both tonemap resolves must use ReferenceSceneDesc::exposure"
-        );
+        for buffer in ["pt_hdr", "raster_hdr"] {
+            let resolve = format!("resolve_reference_hdr_to_rgba8(&{buffer}, desc.exposure)");
+            assert!(
+                capture.contains(&resolve),
+                "{buffer} must use shared exposure"
+            );
+        }
     }
 
     #[test]

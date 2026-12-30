@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn test_compile_canonical_deterministic() {
-        let scene_a = json!({
+        let scene = json!({
             "labels": [{"layer_id": "a", "label_id": "x", "visible": true,
                         "appearance_frame": null, "disappearance_frame": null,
                         "payload": {"z": 1, "a": 2}}],
@@ -715,12 +715,11 @@ mod tests {
             "virtual_texture": null,
             "scene": {"b": 1, "a": 2},
         });
-        let scene_b: Value =
-            serde_json::from_str(&serde_json::to_string(&scene_a).unwrap()).unwrap();
-        let frame_a = FrameCompiler::compile_values(3, 11, 4, &camera(), &scene_a).unwrap();
-        let frame_b = FrameCompiler::compile_values(3, 11, 4, &camera(), &scene_b).unwrap();
-        assert_eq!(frame_a.canonical_json(), frame_b.canonical_json());
-        assert!(frame_a.canonical_json().contains("\"a\":2"));
+
+        let a = FrameCompiler::compile_values(3, 11, 4, &camera(), &scene).unwrap();
+        let b = FrameCompiler::compile_values(3, 11, 4, &camera(), &scene).unwrap();
+        assert_eq!(a.canonical_json(), b.canonical_json());
+        assert!(a.canonical_json().contains(r#""scene":{"a":2,"b":1}"#));
     }
 
     #[test]
@@ -978,7 +977,12 @@ mod tests {
     fn test_clipmap_range_contract() {
         let compiled = compile_fixture(&clipmap_scene(12, 0.25, 1024.0, 100.0)).unwrap();
         assert_eq!(compiled.payload()["lod"].as_array().unwrap().len(), 12);
-        assert!(compile_fixture(&clipmap_scene(0, 0.25, 1024.0, 100.0)).is_err());
+        for count in [0, 32] {
+            let Err(error) = compile_fixture(&clipmap_scene(count, 0.25, 1024.0, 100.0)) else {
+                panic!("ring_count {count} must be rejected");
+            };
+            assert!(error.contains("ring_count"), "{error}");
+        }
         assert!(compile_fixture(&clipmap_scene(2, 0.25, 0.0, 100.0)).is_err());
         assert!(compile_fixture(&clipmap_scene(2, 0.25, -5.0, 100.0)).is_err());
         assert!(compile_fixture(&clipmap_scene(2, 0.25, 1024.0, -1.0)).is_err());
@@ -988,7 +992,10 @@ mod tests {
     fn test_clipmap_zero_morph_range_hard_snap() {
         let scene = clipmap_scene(3, 0.0, 1024.0, 5000.0);
         let compiled = compile_fixture(&scene).unwrap();
-        for record in compiled.payload()["lod"].as_array().unwrap() {
+        let records = compiled.payload()["lod"].as_array().unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(compiled.state().ring_morphs.len(), 3);
+        for record in records {
             assert_eq!(record["morph"].as_f64(), Some(0.0));
         }
         assert!(compiled
@@ -1001,13 +1008,6 @@ mod tests {
             panic!("morph_range 4.0 must be rejected");
         };
         assert!(error.contains("morph_range"), "{error}");
-        for ring_count in [0u64, 32] {
-            let rings = clipmap_scene(ring_count, 0.5, 1024.0, 512.0);
-            let Err(error) = compile_fixture(&rings) else {
-                panic!("ring_count {ring_count} must be rejected");
-            };
-            assert!(error.contains("ring_count"), "{error}");
-        }
     }
 
     #[test]

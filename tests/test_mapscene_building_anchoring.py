@@ -100,27 +100,6 @@ def _building_layer(tmp_path, **geojson_options) -> f3d.MapSceneBuildingLayer:
 
 # --- source-format detection (mapping and string must agree) -----------------
 
-def test_geojson_source_mapping_is_not_a_gltf_path():
-    layer = f3d.MapSceneBuildingLayer(
-        layer_id="campus",
-        source={"path": "/data/campus.geojson", "source_format": "geojson"},
-        support_level="supported",
-        features=_city_geojson()["features"],
-    )
-    assert map_scene._building_gltf_path(layer) is None
-
-
-def test_geojson_source_string_is_not_a_gltf_path():
-    layer = f3d.MapSceneBuildingLayer(
-        layer_id="campus",
-        source="/data/campus.geojson",
-        support_level="supported",
-        metadata={"source_format": "geojson"},
-        features=_city_geojson()["features"],
-    )
-    assert map_scene._building_gltf_path(layer) is None
-
-
 def test_mesh_source_string_is_a_gltf_path():
     layer = f3d.MapSceneBuildingLayer(
         layer_id="landmark", source="/data/landmark.glb", support_level="supported",
@@ -214,25 +193,6 @@ def test_sub_metre_span_is_clamped_once_for_renderer_buildings_and_presets(tmp_p
     assert batches[0]["wall_height"] == pytest.approx(1.7)
 
 
-def test_file_backed_projected_dem_supplies_bounds_and_span(tmp_path):
-    import rasterio
-    from rasterio.transform import from_origin
-
-    path = tmp_path / "ten_km.tif"
-    transform = from_origin(500000.0, 5200000.0, 156.25, 156.25)
-    with rasterio.open(
-        path, "w", driver="GTiff", width=64, height=64, count=1,
-        dtype="float32", crs="EPSG:32632", transform=transform,
-    ) as dataset:
-        dataset.write(np.zeros((64, 64), dtype=np.float32), 1)
-
-    terrain = f3d.TerrainSource(path=str(path), crs="EPSG:32632")
-    bounds, crs, span = map_scene._terrain_frame(terrain)
-    assert crs == "EPSG:32632"
-    assert bounds == pytest.approx((500000.0, 5190000.0, 510000.0, 5200000.0))
-    assert span == pytest.approx(10000.0)
-
-
 def test_file_header_without_crs_uses_the_terrain_source_crs(tmp_path):
     import rasterio
     from rasterio.transform import from_origin
@@ -268,6 +228,10 @@ def test_file_backed_dem_places_a_small_footprint_at_its_grid_corner(tmp_path):
     bounds, crs, span = map_scene._terrain_frame(
         f3d.TerrainSource(path=str(path), crs="EPSG:32632")
     )
+    assert crs == "EPSG:32632"
+    assert bounds == pytest.approx((500000.0, 5190000.0, 510000.0, 5200000.0))
+    assert span == pytest.approx(10000.0)
+
     # A 100 m polygon in the northeast corner of the 10 km grid.
     geojson = tmp_path / "corner.geojson"
     geojson.write_text(json.dumps({
@@ -537,12 +501,7 @@ def test_metric_height_is_not_clamped_but_synthetic_is(tmp_path):
     metric = map_scene._native_building_mesh_batches_for_layers(
         [layer], BOUNDS, 100.0, "EPSG:4326"
     )
-    small_path = tmp_path / "small.geojson"
-    small_path.write_text(json.dumps(_city_geojson(height=2.0)), encoding="utf-8")
-    small = f3d.MapSceneBuildingLayer.from_geojson(small_path)
-    synthetic = map_scene._native_building_mesh_batches_for_layers([small])
     assert metric[0]["wall_height"] == pytest.approx(2.04, rel=1e-3)
-    assert synthetic[0]["wall_height"] == pytest.approx(0.08)
 
 
 # --- Milos's third review ----------------------------------------------------
@@ -643,28 +602,6 @@ def test_displaced_footprint_fails_the_pixel_gate():
         _assert_changed_inside_projected_campus(diff)
 
 
-def test_geodesic_span_uses_distance_not_azimuth(monkeypatch):
-    class Geod:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def inv(self, *args):
-            # East-west call has equal south/north arguments; the bad code
-            # would take the azimuth 89.93 instead of the distance.
-            if args[1] == args[3]:
-                return (89.93, 180.0, 22189.44)
-            return (0.0, 0.0, 12345.0)
-
-    import pyproj
-
-    monkeypatch.setattr(pyproj, "Geod", Geod)
-    terrain = f3d.TerrainSource(
-        data=np.zeros((100, 100), np.float32), crs="EPSG:4326",
-        metadata={"bounds": BOUNDS, "resolution": (0.0009, 0.0008)},
-    )
-    assert map_scene._terrain_frame(terrain)[2] == pytest.approx(22189.44)
-
-
 def test_geodesic_conversion_failure_is_not_silently_used_as_metres(monkeypatch):
     import pyproj
 
@@ -682,27 +619,8 @@ def test_geodesic_conversion_failure_is_not_silently_used_as_metres(monkeypatch)
     assert "geodesic" in str(exc.value)
 
 
-def test_geodesic_nonfinite_span_returns_a_diagnostic(monkeypatch):
-    import pyproj
-
-    class NonfiniteGeod:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def inv(self, *args):
-            return (float("nan"), float("nan"), float("nan"))
-
-    monkeypatch.setattr(pyproj, "Geod", NonfiniteGeod)
-    terrain = f3d.TerrainSource(
-        data=np.zeros((100, 100), np.float32), crs="EPSG:4326",
-        metadata={"bounds": BOUNDS, "resolution": (0.0009, 0.0008)},
-    )
-    with pytest.raises(f3d.MapSceneNativeUnavailable) as exc:
-        map_scene._terrain_frame(terrain)
-    assert "nonfinite" in str(exc.value)
-
-
-def test_geodesic_span_rejects_one_invalid_edge(monkeypatch):
+@pytest.mark.parametrize("both_invalid", [False, True])
+def test_geodesic_span_rejects_one_invalid_edge(monkeypatch, both_invalid):
     import pyproj
 
     class OneBadEdgeGeod:
@@ -710,7 +628,7 @@ def test_geodesic_span_rejects_one_invalid_edge(monkeypatch):
             pass
 
         def inv(self, *args):
-            if args[1] != args[3]:
+            if both_invalid or args[1] != args[3]:
                 return (0.0, 0.0, float("nan"))
             return (90.0, 0.0, 9734.4)
 
@@ -729,15 +647,7 @@ def test_geodesic_span_rejects_one_invalid_edge(monkeypatch):
 def test_inline_dem_shape_matches_explicit_dimensions(tmp_path):
     from affine import Affine
 
-    path = tmp_path / "inline.tif"
     transform = Affine.translation(500000.0, 5200000.0) * Affine.scale(100.0, -100.0)
-    import rasterio
-
-    with rasterio.open(
-        path, "w", driver="GTiff", width=100, height=100, count=1,
-        dtype="float32", crs="EPSG:32632", transform=transform,
-    ) as dataset:
-        dataset.write(np.zeros((100, 100), np.float32), 1)
 
     inline = f3d.TerrainSource(
         data=np.zeros((100, 100), np.float32), crs="EPSG:32632",

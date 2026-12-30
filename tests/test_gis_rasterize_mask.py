@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 from pathlib import Path
 
@@ -314,34 +313,6 @@ def test_rasterize_vectors_empty_unsupported_and_dtype_errors():
 
     with pytest.raises(TypeError, match="unsupported_dtype"):
         gis.rasterize_vectors(_fc([_feature(_square())]), _target_info(), dtype="bool")
-
-
-def test_no_runtime_python_gis_backend_imports_or_rust_backend_mentions():
-    repo = Path(__file__).resolve().parents[1]
-    files = [repo / "python/forge3d/gis.py", repo / "src/gis/rasterize.rs"]
-    banned = ("rasterio", "geopandas", "shapely", "rioxarray", "xarray", "terra")
-
-    for path in files:
-        if not path.exists():
-            continue
-        source = path.read_text(encoding="utf-8")
-        if path.suffix == ".py":
-            tree = ast.parse(source)
-            imports = {
-                node.names[0].name.split(".")[0]
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Import)
-            }
-            imports.update(
-                node.module.split(".")[0]
-                for node in ast.walk(tree)
-                if isinstance(node, ast.ImportFrom) and node.module
-            )
-            for name in banned:
-                assert name not in imports
-        else:
-            for name in banned:
-                assert name not in source
 
 
 def test_optional_rasterio_reference_rasterize_matches_small_polygon():

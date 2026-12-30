@@ -7,13 +7,9 @@ use lyon_path::{
 };
 use lyon_tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers};
 use ndarray::Array2;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 type Position = [f64; 2];
-
-fn clip(polygon: &[Position], axis: usize, boundary: f64, greater: bool) -> Vec<Position> {
-    clip_impl(polygon, axis, boundary, greater, false)
-}
 
 fn clip_impl(
     polygon: &[Position],
@@ -48,12 +44,42 @@ fn clip_impl(
     output
 }
 
-fn pixel_area(triangle: &[Position; 3], x: usize, y: usize) -> f64 {
-    let polygon = clip(triangle, 0, x as f64, true);
-    let polygon = clip(&polygon, 0, x as f64 + 1.0, false);
-    let polygon = clip(&polygon, 1, y as f64, true);
-    let polygon = clip(&polygon, 1, y as f64 + 1.0, false);
-    polygon_area(&polygon)
+fn clip_strip(polygon: &[Position], axis: usize, pixel: usize, stable: bool) -> Vec<Position> {
+    let start = pixel as f64;
+    let lower = clip_impl(polygon, axis, start, true, stable);
+    clip_impl(&lower, axis, start + 1.0, false, stable)
+}
+
+fn pixel_span(polygon: &[Position], axis: usize, extent: usize) -> Range<usize> {
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for point in polygon {
+        low = low.min(point[axis]);
+        high = high.max(point[axis]);
+    }
+    // Float-to-usize casts saturate at zero for negative coordinates.
+    (low.floor() as usize).min(extent)..(high.ceil() as usize).min(extent)
+}
+
+fn clipped_columns(
+    triangle: &[Position; 3],
+    width: usize,
+    height: usize,
+    stable: bool,
+) -> impl Iterator<Item = (usize, Vec<Position>, Range<usize>)> + '_ {
+    let rows = pixel_span(triangle, 1, height);
+    let columns = if rows.is_empty() {
+        0..0
+    } else {
+        pixel_span(triangle, 0, width)
+    };
+    columns.map(move |x| {
+        // The first two clips of every pixel in a column are identical.
+        // Bound its rows using those exact vertices, retaining x-then-y
+        // arithmetic and the original triangle bounds even at the viewport.
+        let column = clip_strip(triangle, 0, x, stable);
+        let span = pixel_span(&column, 1, rows.end);
+        (x, column, rows.start.max(span.start)..span.end)
+    })
 }
 
 fn polygon_area(polygon: &[Position]) -> f64 {
@@ -204,42 +230,17 @@ pub fn rasterize_with_halo(
                 let point = mesh.vertices[indices[i] as usize];
                 [f64::from(point.x), f64::from(point.y)]
             });
-            let x0 = triangle
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::INFINITY, f64::min)
-                .floor()
-                .max(0.0) as usize;
-            let y0 = triangle
-                .iter()
-                .map(|p| p[1])
-                .fold(f64::INFINITY, f64::min)
-                .floor()
-                .max(0.0) as usize;
-            let x1 = triangle
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::NEG_INFINITY, f64::max)
-                .ceil()
-                .min(width as f64)
-                .max(0.0) as usize;
-            let y1 = triangle
-                .iter()
-                .map(|p| p[1])
-                .fold(f64::NEG_INFINITY, f64::max)
-                .ceil()
-                .min(height as f64)
-                .max(0.0) as usize;
-            for (y, x) in crate::util::grid_indices(y0..y1, x0..x1) {
-                if halo_width == 0.0 {
-                    output[(y, x)] += pixel_area(&triangle, x, y);
-                } else if output[(y, x)] < 1.0 {
-                    let polygon = clip_impl(&triangle, 0, x as f64, true, true);
-                    let polygon = clip_impl(&polygon, 0, x as f64 + 1.0, false, true);
-                    let polygon = clip_impl(&polygon, 1, y as f64, true, true);
-                    let mut polygon = clip_impl(&polygon, 1, y as f64 + 1.0, false, true);
+            let halo = halo_width > 0.0;
+            for (x, column, rows) in clipped_columns(&triangle, width, height, halo) {
+                for y in rows {
+                    if halo && output[(y, x)] >= 1.0 {
+                        continue;
+                    }
+                    let mut polygon = clip_strip(&column, 1, y, halo);
                     let area = polygon_area(&polygon);
-                    if area >= 1.0 {
+                    if !halo {
+                        output[(y, x)] += area;
+                    } else if area >= 1.0 {
                         output[(y, x)] = 1.0;
                         partial.remove(&(y * width + x));
                     } else if area > 0.0 {
@@ -269,9 +270,47 @@ pub fn rasterize_with_halo(
 
 #[cfg(test)]
 mod tests {
-    use super::{rasterize_with_halo, union_area};
+    use super::{
+        clip_impl, clip_strip, clipped_columns, polygon_area, rasterize_with_halo, union_area,
+    };
     use crate::labels::positioned::PositionedOutline;
     use lyon_path::{math::point, Path};
+
+    #[test]
+    fn columns_preserve_clipped_area_without_scanning_the_bounding_box() {
+        let diagonal = [[-7.25, -8.25], [71.5, 70.5], [71.5, 71.25]];
+        for triangle in [
+            diagonal,
+            [[0.0, 0.0], [32.0, 32.0], [0.0, 32.0]],
+            [[0.125, 31.0], [63.0, 31.000001], [63.0, 30.875]],
+            [[65.0, 8.0], [65.5, 8.0], [65.0, 80.0]],
+            [[1.0, -3.0], [63.0, -1.0], [32.5, 0.0]],
+        ] {
+            for stable in [false, true] {
+                let mut actual = vec![0.0; 64 * 64];
+                let mut visited = 0;
+                for (x, column, rows) in clipped_columns(&triangle, 64, 64, stable) {
+                    for y in rows {
+                        visited += 1;
+                        actual[y * 64 + x] = polygon_area(&clip_strip(&column, 1, y, stable));
+                    }
+                }
+                if triangle == diagonal {
+                    assert!((64..=192).contains(&visited), "{visited} pixel visits");
+                }
+                // Independent of the bounds, repeat all four original clips
+                // at every pixel, including those skipped by the column walk.
+                for (y, x) in crate::util::grid_indices(0..64, 0..64) {
+                    let p = clip_impl(&triangle, 0, x as f64, true, stable);
+                    let p = clip_impl(&p, 0, x as f64 + 1.0, false, stable);
+                    let p = clip_impl(&p, 1, y as f64, true, stable);
+                    let p = clip_impl(&p, 1, y as f64 + 1.0, false, stable);
+                    assert_eq!(actual[y * 64 + x], polygon_area(&p), "pixel {x},{y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn clipped_triangle_union_integrates_overlap_once() {
         let a = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];

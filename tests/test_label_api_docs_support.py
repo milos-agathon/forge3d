@@ -82,23 +82,10 @@ def test_label_docs_do_not_overclaim_experimental_paths():
     assert "experimental_feature" in docs
     assert "placeholder_fallback" in docs
     assert "missing_glyphs" in docs
-    assert "typography controls" in docs
-    assert "layout metrics" in docs
-    assert "decluttering controls" in docs
-    assert "placement policy" in docs
 
 
 def test_public_docs_prefer_viewerhandle_label_workflow_over_raw_ipc():
-    api_reference = _read("docs/api/api_reference.rst")
     feature_map = _read("docs/guides/feature_map.md")
-
-    assert "ViewerHandle.add_label" in api_reference
-    assert "ViewerHandle.add_labels" in api_reference
-    assert "ViewerHandle.add_line_label" in api_reference
-    assert "ViewerHandle.add_callout" in api_reference
-    assert "ViewerHandle.load_label_atlas" in api_reference
-    assert "ViewerHandle.set_label_typography" in api_reference
-    assert "ViewerHandle.set_declutter_algorithm" in api_reference
 
     vector_label_row = next(
         line for line in feature_map.splitlines() if line.startswith("| Vector overlays and labels |")
@@ -119,8 +106,7 @@ def test_label_contract_matches_current_viewerhandle_signatures():
         "ViewerHandle.add_labels",
         "ViewerHandle.set_label_typography",
         "ViewerHandle.set_declutter_algorithm",
-        "layout metrics",
-        "placement policy",
+        "ViewerHandle.add_callout",
     ]
     for fragment in expected_fragments:
         assert fragment in contract
@@ -132,16 +118,3 @@ def test_label_contract_matches_current_viewerhandle_signatures():
     ]
     for fragment in stale_fragments:
         assert fragment not in contract
-
-
-def test_label_api_truth_artifacts_live_in_public_docs_not_speckit_state():
-    for public_path in [
-        "examples/label_api_truth_basic.py",
-        "docs/guides/label_support_matrix.md",
-        "docs/guides/label_plan_guide.md",
-        "docs/api/api_reference.rst",
-    ]:
-        assert Path(public_path).exists()
-
-    assert not Path(".specify/feature.json").exists()
-    assert not Path("specs/002-label-api-truth").exists()

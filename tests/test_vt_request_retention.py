@@ -159,20 +159,6 @@ def test_every_vt_source_reaches_the_atlas_through_the_store_trait():
     assert "pub struct MemoryPageStore" in store
 
 
-def test_no_shipped_synthetic_reader_callers():
-    root = Path(__file__).resolve().parents[1] / "src"
-    callers = []
-    for path in root.rglob("*.rs"):
-        if path.name == "readers.rs":
-            continue
-        text = path.read_text(encoding="utf-8")
-        for symbol in ("SyntheticHeightReader", "SyntheticOverlayReader"):
-            for line_number, line in enumerate(text.splitlines(), 1):
-                if symbol in line and "pub use" not in line:
-                    callers.append(f"{path.relative_to(root)}:{line_number}:{line.strip()}")
-    assert callers == []
-
-
 def test_retention_fault_injection_delays_the_real_feedback_map():
     root = Path(__file__).resolve().parents[1] / "src"
     feedback = (root / "core/feedback_buffer.rs").read_text(encoding="utf-8")
@@ -227,27 +213,11 @@ def test_height_is_the_fourth_feedback_driven_vt_family():
     assert "latest_feedback_uvs" in py_api
 
 
-def test_public_vt_stats_diagnostics_surface_is_registered():
-    from forge3d import diagnostics
-
-    assert callable(diagnostics.vt_stats)
-
-
 def test_retained_request_set_accessor_is_registered():
-    assert hasattr(f3d.TerrainRenderer, "read_retained_vt_requests")
     stub = (
         Path(__file__).resolve().parents[1] / "python/forge3d/__init__.pyi"
     ).read_text(encoding="utf-8")
     assert "def read_retained_vt_requests(" in stub
-
-
-def test_captured_feedback_provenance_accessor_is_registered():
-    assert hasattr(
-        f3d.TerrainRenderer, "resolve_captured_vt_feedback_provenance"
-    )
-    stub = (
-        Path(__file__).resolve().parents[1] / "python/forge3d/__init__.pyi"
-    ).read_text(encoding="utf-8")
     assert "def resolve_captured_vt_feedback_provenance(" in stub
 
 

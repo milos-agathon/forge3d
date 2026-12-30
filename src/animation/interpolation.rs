@@ -60,22 +60,21 @@ mod tests {
 
     #[test]
     fn test_cubic_hermite_midpoint() {
-        // For linear sequence, midpoint should be ~1.5
-        let result = cubic_hermite(0.0, 1.0, 2.0, 3.0, 0.5);
-        assert!((result - 1.5).abs() < 0.1);
+        let result = cubic_hermite(0.0, 1.0, 2.0, 7.0, 0.5);
+        assert!((result - 1.25).abs() < 1e-6);
     }
 
     #[test]
     fn test_lerp() {
         assert!((lerp(0.0, 10.0, 0.0) - 0.0).abs() < 1e-6);
         assert!((lerp(0.0, 10.0, 1.0) - 10.0).abs() < 1e-6);
-        assert!((lerp(0.0, 10.0, 0.5) - 5.0).abs() < 1e-6);
+        assert!((lerp(0.0, 10.0, 0.25) - 2.5).abs() < 1e-6);
     }
 
     #[test]
     fn test_smoothstep() {
         assert!((smoothstep(0.0) - 0.0).abs() < 1e-6);
         assert!((smoothstep(1.0) - 1.0).abs() < 1e-6);
-        assert!((smoothstep(0.5) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(0.25) - 0.15625).abs() < 1e-6);
     }
 }

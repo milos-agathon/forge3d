@@ -63,21 +63,24 @@ def _fixture():
 
 def test_legends_keep_binding_specific_meaning():
     grid, scene, recipe, features = _fixture()
-    anchors = [[500000, 4600000]]
-    vector = recipe.bind_vector(f3d.VectorOverlay("v", features=features, crs=grid.crs), anchors, units="m", classes=[1])
-    buildings = recipe.bind_buildings(f3d.MapSceneBuildingLayer("b", features=features, metadata={"crs": grid.crs}),
-                                     anchors, units="m", classes=[1])
     classes = np.ones((4, 4), np.int16)
     physical = replace(recipe, presentation="physical")
-    a = recipe.attach(physical.bind(scene, grid, classes=classes), vector)
-    b = recipe.attach(recipe.bind(scene, grid, classes=classes), buildings)
-    c = physical.bind_raster(scene, np.ones((4, 4)), grid, units="kg", classes=classes)
-    for bound in (a, b):
-        entries = bound.map_furniture.legend["entries"]
-        # Same class/swatch needs two entries when the bindings interpret it differently.
-        assert {e["interpretation"] for e in entries} == {"Exact display swatch", "Surface albedo; lit pixels differ"}
-        assert len(entries) == 2
-    assert c.map_furniture.legend["entries"][0]["interpretation"] == "Surface albedo; lit pixels differ"
+    vector = recipe.bind_vector(
+        f3d.VectorOverlay("v", features=features, crs=grid.crs),
+        [[500000, 4600000]], units="m", classes=[1],
+    )
+    mixed = recipe.attach(physical.bind(scene, grid, classes=classes), vector)
+    assert len(mixed.map_furniture.legend["entries"]) == 2
+    assert {
+        entry["binding"]: entry["interpretation"]
+        for entry in mixed.map_furniture.legend["entries"]
+    } == {
+        "terrain": "Surface albedo; lit pixels differ",
+        "v": "Exact display swatch",
+    }
+
+    raster = physical.bind_raster(scene, np.ones((4, 4)), grid, units="kg", classes=classes)
+    assert raster.map_furniture.legend["entries"][0]["interpretation"] == "Surface albedo; lit pixels differ"
 
 
 def test_opengl_export_and_native_normal_frames_are_explicit(tmp_path):

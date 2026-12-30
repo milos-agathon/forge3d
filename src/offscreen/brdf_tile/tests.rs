@@ -75,31 +75,6 @@ fn render_test_tile(
 }
 
 #[test]
-fn test_brdf_tile_scaffold_returns_tight_buffer() {
-    // Skip if no GPU
-    let instance = brdf_test_instance();
-    let Some((_adapter, device, queue)) = brdf_test_device(&instance) else {
-        return;
-    };
-
-    // Test GGX at roughness 0.5
-    let result = render_test_tile(&device, &queue, 4, 256, 256, 0.5);
-
-    assert!(
-        result.is_ok(),
-        "render_brdf_tile_offscreen failed: {:?}",
-        result.err()
-    );
-    let buffer = result.unwrap();
-
-    // Verify tight buffer shape: (H, W, 4)
-    assert_eq!(buffer.len(), 256 * 256 * 4, "buffer size mismatch");
-
-    // Scaffold encodes model/roughness in clear color; verify it's non-zero
-    assert!(buffer.iter().any(|&b| b > 0), "buffer is all zeros");
-}
-
-#[test]
 fn test_brdf_tile_validates_inputs() {
     let instance = brdf_test_instance();
     let Some((_adapter, device, queue)) = crate::core::gpu::default_test_device(

@@ -68,5 +68,9 @@ mod tests {
 
         let aabb = AABB::new(glam::Vec2::new(-0.5, -0.5), glam::Vec2::new(0.5, 0.5));
         assert!(frustum.test_aabb(&aabb));
+        let outside = AABB::new(glam::Vec2::new(1.5, -0.5), glam::Vec2::new(2.0, 0.5));
+        assert!(!frustum.test_aabb(&outside));
+        let crossing = AABB::new(glam::Vec2::new(0.5, -0.5), glam::Vec2::new(1.5, 0.5));
+        assert!(frustum.test_aabb(&crossing));
     }
 }

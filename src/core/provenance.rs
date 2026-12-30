@@ -207,18 +207,23 @@ mod tests {
     fn leaf_encodings_have_fixed_sizes_and_tags() {
         let t = tile(0, 1, 3, 4, 2);
         let leaf = encode_tile_leaf(&t);
-        assert_eq!(leaf.len(), 56);
         assert_eq!(&leaf[0..4], b"VTLF");
         assert_eq!(&leaf[4..8], &0u32.to_le_bytes());
         assert_eq!(&leaf[8..12], &2u32.to_le_bytes());
+        assert_eq!(&leaf[12..16], &3u32.to_le_bytes());
+        assert_eq!(&leaf[16..20], &4u32.to_le_bytes());
+        assert_eq!(&leaf[20..24], &2u32.to_le_bytes());
+        assert_eq!(&leaf[24..], &t.content_hash);
 
         let sm = encode_source_map_leaf(640, 480, &sha256(b"map"));
-        assert_eq!(sm.len(), 44);
         assert_eq!(&sm[0..4], b"VTSM");
+        assert_eq!(&sm[4..8], &640u32.to_le_bytes());
+        assert_eq!(&sm[8..12], &480u32.to_le_bytes());
+        assert_eq!(&sm[12..], &sha256(b"map"));
 
         let image = encode_image_leaf(&sha256(b"image"));
-        assert_eq!(image.len(), 36);
         assert_eq!(&image[0..4], b"VTIM");
+        assert_eq!(&image[4..], &sha256(b"image"));
     }
 
     #[test]
@@ -352,15 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn hex_round_trip() {
-        let bytes = sha256(b"hex");
-        let text = to_hex(&bytes);
-        assert_eq!(from_hex(&text).unwrap(), bytes.to_vec());
-        assert!(from_hex("zz").is_err());
-        assert!(from_hex("abc").is_err());
-    }
-
-    #[test]
     fn hex_encoding_preserves_the_complete_lowercase_wire_alphabet() {
         let bytes: Vec<u8> = (0..=255).collect();
         let formatted: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -368,5 +364,7 @@ mod tests {
         assert_eq!(from_hex(&formatted).unwrap(), bytes);
         assert_eq!(to_hex(&[]), "");
         assert_eq!(to_hex(&[0, 15, 16, 255]), "000f10ff");
+        assert!(from_hex("zz").is_err());
+        assert!(from_hex("abc").is_err());
     }
 }

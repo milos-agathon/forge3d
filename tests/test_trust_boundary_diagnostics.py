@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -26,13 +27,10 @@ NATIVE_AVAILABLE = native_mod.NATIVE_AVAILABLE
 # ---------------------------------------------------------------------------
 
 
-def test_native_import_error_none_when_native_loaded():
-    if not NATIVE_AVAILABLE:
-        pytest.skip("native extension not available in this environment")
+def test_native_import_error_returns_captured_exception(monkeypatch):
+    monkeypatch.setattr(native_mod, "NATIVE_IMPORT_ERROR", None)
     assert f3d.native_import_error() is None
 
-
-def test_native_import_error_returns_captured_exception(monkeypatch):
     boom = ImportError("DLL load failed while importing _forge3d: boom")
     monkeypatch.setattr(native_mod, "NATIVE_IMPORT_ERROR", boom)
     assert f3d.native_import_error() is boom
@@ -79,8 +77,10 @@ def test_missing_native_symbol_without_cause_mentions_not_built(monkeypatch):
     monkeypatch.setattr(native_mod, "NATIVE_MODULE", None)
     monkeypatch.setattr(native_mod, "NATIVE_IMPORT_ERROR", None)
 
+    monkeypatch.delitem(f3d.__dict__, "TerrainRenderer", raising=False)
     with pytest.raises(AttributeError, match="is not built"):
         f3d.__getattr__("TerrainRenderer")
+    assert hasattr(f3d, "TerrainRenderer") is False
 
 
 def test_feature_gated_symbol_message_mentions_cargo_feature(monkeypatch):
@@ -102,14 +102,6 @@ def test_unknown_attribute_still_plain_attribute_error():
         f3d.__getattr__("definitely_not_a_forge3d_symbol")
 
 
-def test_hasattr_probe_stays_false_not_raising(monkeypatch):
-    """hasattr() probes across the repo must keep returning False, not raise."""
-    monkeypatch.setattr(native_mod, "NATIVE_MODULE", None)
-    monkeypatch.setattr(native_mod, "NATIVE_IMPORT_ERROR", None)
-    monkeypatch.delitem(f3d.__dict__, "Scene", raising=False)
-    assert hasattr(f3d, "Scene") is False
-
-
 # ---------------------------------------------------------------------------
 # device_probe() status taxonomy
 # ---------------------------------------------------------------------------
@@ -121,13 +113,6 @@ def _assert_diagnostic_fields(probe: dict, expected_status: str) -> None:
     assert isinstance(probe.get("remediation"), str) and probe["remediation"]
 
 
-def test_device_probe_native_missing(monkeypatch):
-    monkeypatch.setattr(native_mod, "NATIVE_MODULE", None)
-    probe = gpu_mod.device_probe()
-    _assert_diagnostic_fields(probe, "native_missing")
-    assert "maturin develop" in probe["remediation"]
-
-
 def test_device_probe_native_missing_preserves_import_error(monkeypatch):
     boom = ImportError("simulated missing DLL")
     monkeypatch.setattr(native_mod, "NATIVE_MODULE", None)
@@ -135,6 +120,7 @@ def test_device_probe_native_missing_preserves_import_error(monkeypatch):
     probe = gpu_mod.device_probe()
     _assert_diagnostic_fields(probe, "native_missing")
     assert repr(boom) in probe["reason"]
+    assert "maturin develop" in probe["remediation"]
 
 
 def test_device_probe_probe_error(monkeypatch):
@@ -192,8 +178,9 @@ def _run_engine_info_subprocess(extra_env: dict) -> subprocess.CompletedProcess:
         )
     env.update(extra_env)
     code = (
+        "import json\n"
         "from forge3d import _forge3d\n"
-        "_forge3d.engine_info()\n"
+        "print('FORGE3D_ENGINE_INFO=' + json.dumps(_forge3d.engine_info()))\n"
     )
     return subprocess.run(
         [sys.executable, "-c", code],
@@ -231,9 +218,20 @@ def test_engine_info_reports_fallback_honesty():
     """On hosts with any adapter (hardware or WARP/lavapipe), engine_info must
     succeed and disclose whether a software fallback adapter is in use."""
     result = _run_engine_info_subprocess({})
-    if result.returncode != 0:
-        pytest.skip(f"no adapter at all on this host: {result.stderr.strip()[:200]}")
-    info = native_mod.get_native_module().engine_info()
+    errors = result.stderr.splitlines()
+    if (
+        result.returncode != 0
+        and errors
+        and errors[-1].startswith("RuntimeError: [Device] Device error: No suitable GPU adapter found")
+    ):
+        pytest.skip(result.stderr.strip())
+    assert result.returncode == 0, result.stderr
+    prefix = "FORGE3D_ENGINE_INFO="
+    (payload,) = [
+        line.removeprefix(prefix) for line in result.stdout.splitlines()
+        if line.startswith(prefix)
+    ]
+    info = json.loads(payload)
     assert "software_fallback" in info
     assert isinstance(info["software_fallback"], bool)
     assert "device_type" in info
@@ -253,39 +251,8 @@ def test_public_package_exposes_no_fabricated_device():
     assert not hasattr(gpu_mod, "MockVirtualTexture")
 
 
-@pytest.mark.skipif(not NATIVE_AVAILABLE, reason="native extension not available")
-def test_native_module_never_had_a_get_device_symbol():
-    """The retired probe targeted a symbol that does not exist; lock that fact."""
-    assert not hasattr(native_mod.get_native_module(), "get_device")
-
-
 def test_gpu_surface_still_reports_real_probes():
     probe = f3d.device_probe()
     assert isinstance(probe, dict) and "status" in probe
     assert isinstance(f3d.enumerate_adapters(), list)
     assert isinstance(f3d.has_gpu(), bool)
-
-
-# ---------------------------------------------------------------------------
-# DEMData keeps no dangling GPU promise
-# ---------------------------------------------------------------------------
-
-
-def test_io_dem_surface_has_no_broken_gpu_upload():
-    from dataclasses import fields
-
-    from forge3d import io as io_mod
-
-    assert not hasattr(io_mod, "upload_dem_to_gpu")
-    assert "texture_view" not in {field.name for field in fields(io_mod.DEMData)}
-
-
-def test_load_dem_from_array_still_loads():
-    import numpy as np
-
-    from forge3d import io as io_mod
-
-    dem = io_mod.load_dem_from_array(np.arange(16, dtype=np.float32).reshape(4, 4))
-    assert dem.data.shape == (4, 4)
-    assert dem.domain[1] > dem.domain[0]
-

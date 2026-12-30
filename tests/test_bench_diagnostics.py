@@ -1,5 +1,29 @@
+import pytest
+
 from forge3d.bench import run_benchmark, run_vt_frame_time_comparison
 from forge3d.diagnostics import memory_budget_validation_report, memory_tracking_completeness_report
+
+
+def test_cpu_patterns_preserve_integer_edges_and_gradient_truncation():
+    import numpy as np
+    import forge3d as f3d
+    from forge3d import path_tracing
+
+    for width, height in ((0, 3), (3, 0), (1, 1), (7, 9), (24, 16), (19, 27), (255, 17), (510, 5)):
+        triangle = np.empty((height, width, 4), dtype=np.uint8)
+        gradient = np.empty_like(triangle)
+        cx, cy = width // 2, height // 2
+        size = min(width, height) // 4
+        for y in range(height):
+            for x in range(width):
+                inside = abs(x - cx) + abs(y - cy) < size and y > cy - size // 2
+                triangle[y, x] = (128, 64, 32, 255) if inside else (16, 16, 24, 255)
+                gradient[y, x] = (int(x / width * 255), int(y / height * 255), 128, 255)
+
+        actual = f3d.Renderer(width, height).render_triangle_rgba()
+        np.testing.assert_array_equal(actual, triangle)
+        np.testing.assert_array_equal(path_tracing.render_rgba(width, height), gradient)
+        np.testing.assert_array_equal(path_tracing.render_rgba(width=width, height=height), gradient)
 
 
 def test_benchmark_result_includes_memory_and_timing_sections():
@@ -136,31 +160,19 @@ def test_memory_budget_validation_report_contains_policy_details():
     assert data["diagnostics"][0]["details"]["budget_policy"] == "warn"
 
 
-def test_memory_tracking_completeness_report_marks_coverage():
+@pytest.mark.parametrize(
+    ("tracked", "level", "status"),
+    [(980, "supported", "ok"), (500, "underdeveloped", "warning")],
+)
+def test_memory_tracking_completeness_report_marks_coverage(tracked, level, status):
     report = memory_tracking_completeness_report(
-        1000,
-        {"host_visible_bytes": 980},
-        min_coverage=0.95,
-    )
-
-    data = report.to_dict()
-    assert data["status"] == "ok"
-    assert data["supported_features"]["memory.tracking_completeness"] == "supported"
-    details = data["diagnostics"][0]["details"]
-    assert details["coverage_ratio"] == 0.98
-
-
-def test_memory_tracking_completeness_report_warns_when_undertracked():
-    report = memory_tracking_completeness_report(
-        1000,
-        {"host_visible_bytes": 500},
-        min_coverage=0.95,
-    )
-
-    data = report.to_dict()
-    assert data["status"] == "warning"
-    assert data["supported_features"]["memory.tracking_completeness"] == "underdeveloped"
-    assert data["diagnostics"][0]["code"] == "memory_tracking_completeness"
+        1000, {"host_visible_bytes": tracked}, min_coverage=0.95
+    ).to_dict()
+    assert report["status"] == status
+    assert report["supported_features"]["memory.tracking_completeness"] == level
+    diagnostic, = report["diagnostics"]
+    assert diagnostic["code"] == "memory_tracking_completeness"
+    assert diagnostic["details"]["coverage_ratio"] == tracked / 1000
 
 
 def test_benchmark_memory_tracking_uses_peak_total_bytes():

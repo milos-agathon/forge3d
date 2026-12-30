@@ -14,14 +14,6 @@ import pytest
 pytestmark = pytest.mark.usefixtures("pro_license")
 
 
-def test_import_buildings_module():
-    """Test that the buildings module can be imported."""
-    from forge3d import buildings
-    assert hasattr(buildings, "add_buildings")
-    assert hasattr(buildings, "Building")
-    assert hasattr(buildings, "BuildingLayer")
-
-
 def test_building_dataclass():
     """Test Building dataclass properties."""
     from forge3d.buildings import Building
@@ -40,11 +32,8 @@ def test_building_dataclass():
         roof_type="gabled",
     )
 
-    assert building.id == "test_building"
     assert building.vertex_count == 8
     assert building.triangle_count == 2
-    assert building.height == 10.0
-    assert building.roof_type == "gabled"
 
 
 def test_building_bounds():
@@ -160,8 +149,14 @@ def test_add_buildings_with_height_key():
         geojson_path = Path(f.name)
 
     try:
+        from forge3d._native import get_native_symbol
+
         layer = add_buildings(geojson_path, height_key="bldg_height")
-        assert layer.building_count >= 1
+        building, = layer.buildings
+        if get_native_symbol("import_osm_buildings_from_geojson_py") is None:
+            assert building.height == 25.0
+        else:
+            assert building.bounds() == pytest.approx((0.0, 0.0, 0.0, 5.0, 25.0, 5.0))
     finally:
         geojson_path.unlink()
 
@@ -200,43 +195,14 @@ def test_add_buildings_multipolygon():
         geojson_path = Path(f.name)
 
     try:
+        from forge3d._native import get_native_symbol
+
         layer = add_buildings(geojson_path)
-        assert layer.building_count >= 1
-    finally:
-        geojson_path.unlink()
-
-
-@pytest.mark.skipif(True, reason="Native module required for vertex count test")
-def test_extrusion_vertex_count():
-    """Test that extruded building has expected vertex count."""
-    from forge3d.buildings import add_buildings
-
-    # Simple square building
-    geojson = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "properties": {"height": 10.0},
-                "geometry": {
-                    "type": "Polygon",
-                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]
-                }
-            }
-        ]
-    }
-
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".geojson", delete=False) as f:
-        json.dump(geojson, f)
-        geojson_path = Path(f.name)
-
-    try:
-        layer = add_buildings(geojson_path)
-        # Extruded square should have:
-        # - 4 vertices * 2 (top + bottom) = 8 for caps
-        # - 4 sides * 4 vertices each = 16 for walls
-        # Total depends on implementation
-        assert layer.total_vertices > 0
+        building, = layer.buildings
+        if get_native_symbol("import_osm_buildings_from_geojson_py") is None:
+            assert building.height == 10.0
+        else:
+            assert building.bounds() == pytest.approx((0.0, 0.0, 0.0, 15.0, 10.0, 15.0))
     finally:
         geojson_path.unlink()
 

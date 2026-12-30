@@ -155,42 +155,19 @@ mod tests {
     use crate::core::gpu::staging_test_device as create_test_device;
 
     #[tokio::test]
-    async fn test_fence_tracker_creation() {
-        let Some((device, queue)) = create_test_device().await else {
-            return;
-        };
-        let tracker = FenceTracker::new(device, queue);
-
-        assert_eq!(tracker.pending_count(), 0);
-        assert!(tracker.is_buffer_available(0));
-    }
-
-    #[tokio::test]
     async fn test_fence_submission() {
         let Some((device, queue)) = create_test_device().await else {
             return;
         };
         let mut tracker = FenceTracker::new(device, queue);
 
-        let fence_value = tracker.submit_fence_auto(0);
-        assert_eq!(fence_value, 1);
-        assert_eq!(tracker.pending_count(), 1);
-    }
+        assert_eq!(tracker.pending_count(), 0);
+        assert_eq!(tracker.submit_fence_auto(0), 1);
+        assert_eq!(tracker.submit_fence_auto(1), 2);
+        assert_eq!(tracker.pending_count(), 2);
 
-    #[tokio::test]
-    async fn test_buffer_availability() {
-        let Some((device, queue)) = create_test_device().await else {
-            return;
-        };
-        let mut tracker = FenceTracker::new(device, queue);
-
-        // Initially available
-        assert!(tracker.is_buffer_available(0));
-
-        // Submit fence
-        tracker.submit_fence_auto(0);
-
-        // Should still be available after polling (simplified implementation)
-        assert!(tracker.is_buffer_available(0));
+        tracker.wait_for_all();
+        tracker.clear_all();
+        assert_eq!(tracker.pending_count(), 0);
     }
 }

@@ -201,18 +201,19 @@ def test_composition_bundle_retains_unpersisted_terrain_descriptor(tmp_path, mon
             assert original.read_bytes() == (tmp_path / "again.forge3d" / relative).read_bytes()
 
 
-def test_no_pass_serialization_and_render_delegate_unchanged(tmp_path, monkeypatch):
+def test_no_pass_serialization_and_render_delegate_unchanged():
     scene = _scene()
     assert "render_passes" not in scene.recipe.to_dict()
     compiled = scene.compile_plan()
     assert compiled.render_passes_json is None
     assert "compiled_render_passes" not in json.loads(manifest_to_json(compiled.manifest))
-    marker = object()
-    monkeypatch.setattr(scene, "render", lambda path=None: marker)
-    assert scene.render_passes(path=str(tmp_path / "native.png")) is marker
+    summary = f3d.recipe_manifest(scene)
+    assert "render_passes" not in summary
+    assert summary == f3d.recipe_manifest(scene.recipe.to_dict())
+    assert summary["recipe_hash"] == compiled.recipe_hash
 
 
-@pytest.mark.parametrize("options", [{"certificate": True}, {"cache": "native-cache"}])
+@pytest.mark.parametrize("options", [{}, {"certificate": True}, {"cache": "native-cache"}])
 def test_no_pass_forwards_native_controls(tmp_path, monkeypatch, options):
     scene = _scene()
     marker = object()
@@ -474,11 +475,3 @@ def test_summary_hash_matches_compiled_and_lists_passes_without_inline_pixels(mo
     updated = f3d.recipe_manifest(scene)
     assert updated['recipe_hash'] != summary['recipe_hash']
     assert updated['recipe_hash'] == scene.compile_plan().recipe_hash
-
-
-def test_no_pass_summary_keeps_existing_hash_and_fields():
-    scene = _scene()
-    summary = f3d.recipe_manifest(scene)
-    assert 'render_passes' not in summary
-    assert summary == f3d.recipe_manifest(scene.recipe.to_dict())
-    assert summary['recipe_hash'] == scene.compile_plan().recipe_hash

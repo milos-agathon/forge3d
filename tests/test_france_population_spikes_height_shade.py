@@ -1,46 +1,8 @@
 from pathlib import Path
-import ast
 
 
 REPO = Path(__file__).resolve().parents[1]
 EXAMPLE_PATH = REPO / "examples" / "population_spike_worldpop" / "france_population_spikes_height_shade.py"
-
-
-def test_france_roma_population_spike_example_contract() -> None:
-    assert EXAMPLE_PATH.exists()
-
-    source = EXAMPLE_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(EXAMPLE_PATH))
-    constants = {
-        node.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    }
-
-    assert "fra_pd_2020_1km_UNadj.tif" in constants
-    assert "france_population_spikes_roma_4k.png" in constants
-    assert "France  \u00b7  2020  \u00b7  1 km grid" in constants
-    assert "Population density" in constants
-    assert "roma" in source.lower()
-
-
-def test_france_roma_lut_maps_low_cold_high_warm() -> None:
-    import importlib.util
-    import sys
-
-    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-
-    lut = module.build_roma_lut_srgb()
-
-    low = lut[0].astype(int)
-    high = lut[-1].astype(int)
-    assert low[2] > low[0], "low Roma values should read as cold blue"
-    assert high[0] > high[2], "high Roma values should read as warm red"
 
 
 def test_missing_france_raster_exits_with_download_guidance(tmp_path, capsys) -> None:
@@ -83,6 +45,8 @@ def test_cleanup_preserves_roma_hue_order() -> None:
     spec.loader.exec_module(module)
 
     lut = module.build_roma_lut_srgb()
+    assert lut[0, 2] > lut[0, 0]
+    assert lut[-1, 0] > lut[-1, 2]
     raw = np.zeros((3, 3, 3), dtype=np.uint8)
     raw[:, :] = lut[128]
     raw[1, 0] = lut[0]
@@ -155,23 +119,7 @@ def test_france_camera_overrides_shared_poland_fit() -> None:
 
     assert module.height_shade.CAMERA_RADIUS == module.FRANCE_CAMERA_RADIUS
     assert module.height_shade.CAMERA_FOV == module.FRANCE_CAMERA_FOV
-    assert module.FRANCE_CAMERA_RADIUS > 2400.0
 
-
-def test_france_city_labels_are_removed() -> None:
-    import importlib.util
-    import sys
-
-    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-
-    assert not hasattr(module, "FRANCE_CITY_LABELS")
-    assert not hasattr(module, "draw_city_labels")
-    assert not hasattr(module, "project_city_to_plate")
 
 
 def test_plate_fit_preserves_render_aspect_ratio() -> None:
@@ -186,24 +134,9 @@ def test_plate_fit_preserves_render_aspect_ratio() -> None:
     spec.loader.exec_module(module)
 
     rect = module.fit_map_rect((2654, 1688))
-    _, _, width, height = rect
+    x, _, width, height = rect
 
     assert abs((width / height) - (2654 / 1688)) < 0.01
-
-
-def test_plate_fit_uses_wide_map_area() -> None:
-    import importlib.util
-    import sys
-
-    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-
-    x, _, width, _ = module.fit_map_rect((2654, 1688))
-
     assert x <= 140
     assert width >= 4500
 
@@ -253,57 +186,7 @@ def test_france_height_dem_uses_refined_spike_scale() -> None:
     assert np.allclose(france_height, base_height * 5.75)
 
 
-def test_france_layout_has_corsica_inset_area() -> None:
-    import importlib.util
-    import sys
-
-    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-
-    assert module.INSET_AREA_X > module.MAP_AREA_X
-    assert module.INSET_AREA_Y > module.MAP_AREA_Y
-    assert module.INSET_AREA_W >= 480
-    assert hasattr(module, "split_mainland_and_corsica")
-
-
-def test_legend_is_moved_south() -> None:
-    import importlib.util
-    import sys
-
-    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-
-    assert module.LEGEND_Y >= 69
-    assert module.LEGEND_Y < 180
-
-
-def test_france_plate_is_shorter_and_map_area_is_tighter() -> None:
-    import importlib.util
-    import sys
-
-    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-
-    assert module.SNAP_SIZE == 6144
-    assert module.FINAL_PLATE_W == 4800
-    assert module.FINAL_PLATE_H == 3200
-    assert module.MAP_AREA_X <= 70
-    assert module.MAP_AREA_W >= 4600
-
-
-def test_legend_labels_top_tick_as_capped() -> None:
+def test_france_layout_has_corsica_inset_area(monkeypatch) -> None:
     import importlib.util
     import sys
 
@@ -313,11 +196,50 @@ def test_legend_labels_top_tick_as_capped() -> None:
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    sys.modules[spec.name] = module
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
 
-    legend = module.make_roma_legend(bar_w=16, bar_h=80, clip_max=1763.0)
-    arr = np.array(legend.convert("RGBA"))
+    mainland, corsica = (40, 100, 210), (165, 40, 101)
+    render = np.full((300, 400, 3), module.PLATE_BG_RGB, dtype=np.uint8)
+    render[25:145, 30:170] = mainland
+    render[215:255, 325:360] = corsica
+    main, inset = module.split_mainland_and_corsica(module.Image.fromarray(render))
+    assert inset is not None
+    assert (120 * 140, mainland) in main.getcolors()
+    assert (40 * 35, corsica) in inset.getcolors()
+    assert all(color != corsica for _, color in main.getcolors())
+    assert module.INSET_AREA_X > module.MAP_AREA_X
+    assert module.INSET_AREA_Y > module.MAP_AREA_Y
+    assert module.INSET_AREA_W >= 480
+    assert (module.FINAL_PLATE_W, module.FINAL_PLATE_H) == (4800, 3200)
+    assert module.SNAP_SIZE == 6144
+    assert module.MAP_AREA_X <= 70
+    assert module.MAP_AREA_W >= 4600
 
-    assert arr.shape[0] > 120
-    assert arr.shape[1] > 80
+
+def test_legend_labels_top_tick_as_capped(monkeypatch) -> None:
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("france_population_spikes_height_shade", EXAMPLE_PATH)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    labels = []
+    draw_text = module.ImageDraw.ImageDraw.text
+
+    def record_text(draw, xy, text, *args, **kwargs):
+        labels.append((xy, text))
+        return draw_text(draw, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(module.ImageDraw.ImageDraw, "text", record_text)
+    legend = module.make_roma_legend(bar_w=16, bar_h=80, clip_max=1763.0)
+
+    ticks = [(xy[1], text) for xy, text in labels if xy[0] > 0]
+    assert len(ticks) == 6
+    assert min(ticks)[1] == "≥ 1,763"
+    assert max(ticks)[1] == "0"
+    assert legend.height > 120 and legend.width > 80

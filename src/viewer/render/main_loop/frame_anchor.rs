@@ -165,12 +165,24 @@ mod tests {
 
     #[test]
     fn stationary_terrain_target_focus_does_not_rebase_during_orbit() {
-        let mut anchor = Anchor::new();
-        let target = DVec3::new(6_378_137.0, 40.0, 500_000.0);
-        let focus = DVec3::new(target.x, 0.0, target.z);
-        assert!(anchor.rebase_if_needed(focus));
-        for _ in 0..360 {
-            assert!(!anchor.rebase_if_needed(focus));
-        }
+        let mut frame = FrameCamera {
+            kind: ActiveCameraKind::Terrain,
+            anchor: Anchor::new(),
+            eye_world: DVec3::new(6_380_137.0, 100.0, 500_000.0),
+            target_world: DVec3::new(6_378_137.0, 40.0, 500_000.0),
+            up: glam::Vec3::Y,
+            fov_deg: 45.0,
+            near: 0.1,
+            far: 10_000.0,
+            orthographic_half_extents: None,
+        };
+        let first = Viewer::focus_for_frame(frame);
+        assert_eq!(first, DVec3::new(6_378_137.0, 0.0, 500_000.0));
+        assert!(frame.anchor.rebase_if_needed(first));
+
+        frame.eye_world = DVec3::new(6_376_137.0, 100.0, 500_000.0);
+        let next = Viewer::focus_for_frame(frame);
+        assert_eq!(next, first);
+        assert!(!frame.anchor.rebase_if_needed(next));
     }
 }

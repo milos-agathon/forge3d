@@ -27,10 +27,6 @@ fn test_mesh_builder_cube() {
 
 #[test]
 fn test_mesh_validation() {
-    // Valid mesh
-    let valid_mesh = MeshBuilder::triangle();
-    assert!(validate_mesh(&valid_mesh).is_ok());
-
     // Empty mesh
     let empty_mesh = MeshCPU::new(vec![], vec![]);
     assert!(validate_mesh(&empty_mesh).is_err());

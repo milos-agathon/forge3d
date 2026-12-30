@@ -158,22 +158,6 @@ def test_different_scenes_share_cache_root_without_thrashing(fake_renderer, tmp_
     assert len([path for path in cache.iterdir() if path.is_dir()]) == 2
 
 
-def test_context_ignores_destination_but_changes_with_camera(
-    monkeypatch, fake_renderer, tmp_path
-):
-    scenes = [
-        _scene(tmp_path / "first.png"),
-        _scene(tmp_path / "second.png"),
-        _scene(tmp_path / "third.png", azimuth_deg=73.0),
-    ]
-    captured = [_capture_context(monkeypatch, scene, tmp_path / "out.png") for scene in scenes]
-    assert captured[0] == captured[1]
-    assert captured[0] != captured[2]
-    for context in captured:
-        assert all(name not in context["recipe"]["output"] for name in ("path", "directory", "filename"))
-    assert fake_renderer == []
-
-
 def test_camera_change_after_hit_misses_and_replaces_pixels(fake_renderer, tmp_path):
     output = tmp_path / "frame.png"
     scene = _scene(output)

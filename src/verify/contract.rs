@@ -1679,6 +1679,7 @@ expiry = "2027-01-17"
     #[test]
     fn every_committed_contract_uses_the_strict_schema() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut parsed = 0;
         for file in std::fs::read_dir(root.join("shaders/contracts")).unwrap() {
             let file = file.unwrap().path();
             if file
@@ -1687,8 +1688,10 @@ expiry = "2027-01-17"
             {
                 parse_contract(&std::fs::read_to_string(&file).unwrap())
                     .unwrap_or_else(|error| panic!("{}: {error:#}", file.display()));
+                parsed += 1;
             }
         }
+        assert!(parsed > 0, "the shader contract inventory is empty");
     }
 
     #[test]
@@ -2014,22 +2017,22 @@ fn consume(input: Input) -> f32 { return input.used; }
         .unwrap();
         let entry = &contract.entries[0];
         assert_eq!(entry.outputs[0].max, 65_504.0);
-        let budget = entry
-            .invariants
-            .iter()
-            .find_map(|invariant| match invariant {
-                InvariantContract::AdditiveTextureBudget { maximum, .. } => Some(*maximum),
-                _ => None,
-            });
-        assert_eq!(budget, Some(65_504.0));
 
-        let within_budget = |diffuse: f32, ssgi: f32, specular: f32, reflection: f32| {
-            diffuse + ssgi + specular.max(reflection) <= budget.unwrap()
-        };
-        assert!(within_budget(65_504.0, 0.0, 0.0, 0.0));
-        assert!(within_budget(0.0, 65_504.0, 0.0, 0.0));
-        assert!(within_budget(32_752.0, 16_376.0, 16_376.0, 10_000.0));
-        assert!(within_budget(0.0, 0.0, 65_504.0, 65_504.0));
-        assert!(!within_budget(65_504.0, 65_504.0, 65_504.0, 65_504.0));
+        assert!(entry.invariants.iter().any(|invariant| matches!(
+            invariant,
+            InvariantContract::AdditiveTextureBudget {
+                output,
+                diffuse,
+                indirect,
+                specular,
+                reflection,
+                maximum,
+            } if output == "output_lighting"
+                && diffuse == "diffuse_base_texture"
+                && indirect == "ssgi_texture"
+                && specular == "spec_base_texture"
+                && reflection == "ssr_texture"
+                && *maximum == 65_504.0
+        )));
     }
 }

@@ -37,33 +37,6 @@ def _unsupported_platform_tag():
     return "forge3d_test_platform"
 
 
-def test_wheel_score_rejects_unsupported_platform():
-    module = _load_script_module()
-    tags = list(itertools.islice(sys_tags(), 8))
-    assert tags
-
-    supported_path = Path(_wheel_name(tags[0]))
-    unsupported_path = Path(
-        f"forge3d-{_package_version()}-{tags[0].interpreter}-{tags[0].abi}-{_unsupported_platform_tag()}.whl"
-    )
-
-    ranks = module._supported_tag_ranks()
-    assert module._wheel_score(supported_path, ranks) is not None
-    assert module._wheel_score(unsupported_path, ranks) is None
-
-
-def test_wheel_score_prefers_more_specific_supported_tag():
-    module = _load_script_module()
-    tags = list(itertools.islice(sys_tags(), 8))
-    assert len(tags) >= 2
-
-    ranks = module._supported_tag_ranks()
-    best = Path(_wheel_name(tags[0]))
-    fallback = Path(_wheel_name(tags[-1]))
-
-    assert module._wheel_score(best, ranks) < module._wheel_score(fallback, ranks)
-
-
 def test_main_installs_best_matching_wheel(tmp_path, monkeypatch):
     module = _load_script_module()
     tags = list(itertools.islice(sys_tags(), 8))
@@ -85,6 +58,8 @@ def test_main_installs_best_matching_wheel(tmp_path, monkeypatch):
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.setattr(module.sys, "argv", ["install_compatible_wheel.py", str(tmp_path)])
 
+    ranks = module._supported_tag_ranks()
+    assert module._wheel_score(wrong_platform, ranks) is None
     assert module.main() == 0
     assert calls == [
         ([module.sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(best)], True)

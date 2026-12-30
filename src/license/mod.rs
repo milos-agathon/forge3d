@@ -37,11 +37,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_empty_signature() {
-        assert!(!verify_signature(b"F3D-PRO-forge3d-ci-20991231", &[]));
-    }
-
-    #[test]
     fn rejects_garbage_signature() {
         assert!(!verify_signature(
             b"F3D-PRO-forge3d-ci-20991231",

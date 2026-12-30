@@ -85,20 +85,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_probe_placement_invariant() {
-        let grid = ProbeGridDesc {
-            origin: [0.0, 0.0],
-            spacing: [10.0, 10.0],
-            dims: [4, 4],
-            height_offset: 5.0,
-            influence_radius: 0.0,
-        };
-        let positions: Vec<[f32; 3]> = (0..16).map(|i| [i as f32, 0.0, 0.0]).collect();
-        let placement = ProbePlacement::new(grid, positions);
-        assert_eq!(placement.positions_ws.len(), 16);
-    }
-
-    #[test]
     #[should_panic(expected = "positions_ws.len() must equal dims[0] * dims[1]")]
     fn test_probe_placement_invariant_fails_on_mismatch() {
         let grid = ProbeGridDesc {
