@@ -12,9 +12,11 @@ import numpy as np
 import pytest
 
 from _engine_contract_scenes import record_evidence
-from _terrain_runtime import terrain_rendering_available
+import forge3d as f3d
+from _terrain_runtime import _write_test_hdr, terrain_rendering_available
 from forge3d import geometry
 from forge3d.geometry import instance_mesh_gpu_render, primitive_mesh
+from forge3d.terrain_params import AovSettings, make_terrain_params_config
 
 gpu = pytest.mark.skipif(
     not terrain_rendering_available(), reason="GPU mesh instancing requires a hardware-backed runtime"
@@ -242,3 +244,64 @@ def test_fuji_scale_mesh_changes_pixels_and_removing_it_restores_the_baseline():
                     [("fuji-scale fov=40", changed, bool(np.array_equal(removed, baseline)))])
     assert changed > 20, changed
     np.testing.assert_array_equal(removed, baseline)
+
+
+# ---------------------------------------------------------------- depth
+
+
+@gpu
+def test_returned_depth_is_linear_over_the_clip_range_and_leaves_rgba_unchanged():
+    mesh, transform = primitive_mesh("sphere"), _transform((0.0, 0.0, 0.0), 0.5)
+    camera = {"eye": (0.0, 0.0, 5.0), "near": 1.0, "far": 11.0}
+    plain = instance_mesh_gpu_render(mesh, transform, 97, 65, camera=camera)
+    rgba, depth = instance_mesh_gpu_render(mesh, transform, 97, 65, camera=camera, return_depth=True)
+    np.testing.assert_array_equal(rgba, plain)
+    assert depth.shape == (65, 97) and depth.dtype == np.float32
+    np.testing.assert_array_equal(depth > 0, rgba[..., :3].any(axis=2))
+    # The sphere's nearest point is its radius in front of the target.
+    radius = 0.5 * float(np.linalg.norm(np.asarray(mesh.positions), axis=1).max())
+    assert depth[32, 48] == pytest.approx((5.0 - radius - 1.0) / 10.0, abs=2e-3)
+
+    # The original fixed camera carries its own clip range (0.1..100).
+    _, legacy = instance_mesh_gpu_render(mesh, transform, 97, 65, return_depth=True)
+    assert legacy[32, 48] == pytest.approx((math.sqrt(22.0) - radius - 0.1) / 99.9, abs=2e-4)
+
+
+@gpu
+def test_terrain_depth_hides_a_mesh_behind_a_ridge_but_not_one_in_front(tmp_path):
+    width, height, near, far = 192, 128, 0.1, 100.0
+    polar, radius = math.radians(70.0), 6.0
+    heights = np.zeros((257, 257), dtype=np.float32)
+    heights[:, 120:137] = 1.0  # a wall along x = 0; the camera looks from +X
+    _write_test_hdr(tmp_path / "environment.hdr")
+    params = f3d.TerrainRenderParams(make_terrain_params_config(
+        size_px=(width, height), render_scale=1.0, terrain_span=4.0, z_scale=1.0, exposure=1.0,
+        domain=(0.0, 1.0), camera_mode="mesh:zup", msaa_samples=1, cam_radius=radius,
+        cam_phi_deg=0.0, cam_theta_deg=70.0, fov_y_deg=45.0, clip=(near, far),
+        aov=AovSettings(enabled=True, depth=True),
+    ))
+    frame, aov = f3d.TerrainRenderer(f3d.Session(window=False)).render_with_aov(
+        f3d.MaterialSet.terrain_default(),
+        f3d.IBL.from_hdr(str(tmp_path / "environment.hdr"), intensity=1.0), params, heights,
+    )
+    still, terrain = frame.to_numpy()[..., :3], aov.depth()
+    camera = {"eye": (radius * math.sin(polar), 0.0, radius * math.cos(polar)), "up": (0.0, 0.0, 1.0),
+              "fov_deg": 45.0, "near": near, "far": far}
+
+    def changed_pixels(x):
+        rgba, depth = instance_mesh_gpu_render(
+            primitive_mesh("sphere"), _transform((x, 0.0, -0.3), 0.3), width, height,
+            camera=camera, return_depth=True,
+        )
+
+        def changed(mask):
+            composite = still.copy()
+            composite[mask] = rgba[..., :3][mask]
+            return int((composite != still).any(axis=2).sum())
+
+        return changed(depth > 0), changed((depth > 0) & ((terrain == 0) | (depth <= terrain)))
+
+    drawn, visible = changed_pixels(-0.6)
+    assert drawn > 20 and visible == 0, (drawn, visible)
+    drawn, visible = changed_pixels(0.8)
+    assert drawn > 20 and visible == drawn, (drawn, visible)

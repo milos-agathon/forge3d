@@ -801,6 +801,8 @@ pub use shadows::{
 pub const NATIVE_CONTRACTS: &[&str] = &[
     // geometry.instance_mesh_gpu_render(..., camera=)
     "mesh-gpu-camera/1",
+    // geometry.instance_mesh_gpu_render(..., return_depth=)
+    "mesh-gpu-depth/1",
     // SkySettings(model="hdri") lowered to sky model 4
     "sky-hdri/1",
     // IBL.from_hdr / IBL.intensity refuse negative and non-finite values
