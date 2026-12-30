@@ -1257,6 +1257,45 @@ def test_full_python_requires_every_shard_and_keeps_the_time_limit(tmp_path, mon
         assert ".github/workflows/test-python-wheel.yml" in release_jobs[name]["uses"]
 
 
+def test_metal_subprocesses_keep_quarter_coverage_and_propagate_failures(tmp_path, monkeypatch):
+    import json
+    import sys
+    from xml.etree import ElementTree
+
+    from scripts import ci_pytest_lane as lane
+    from scripts.ci_pytest_shards import JUNIT, RECEIPT, verify_coverage
+
+    job = _workflow_data("test-python-wheel.yml")["jobs"]["test"]
+    step = next(s for s in job["steps"] if s.get("name") == "Run full default Python lane")
+    assert "matrix.macos-part != 0 && '--isolate-metal'" in step["run"]
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    sample = tmp_path / "test_sample.py"
+    sample.write_text(
+        "import pytest\n@pytest.mark.parametrize('i', range(35))\n"
+        "def test_value(i): assert i != 0\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(lane, "full_lane_files", lambda: [str(sample)])
+    for index in range(1, 5):
+        work = tmp_path / str(index)
+        work.mkdir()
+        monkeypatch.setattr(lane, "ROOT", work)
+        code = lane.main([
+            "--profile", "full", "--isolate-metal", "-p", "scripts.ci_pytest_shards",
+            f"--forge3d-hosted-shard={index}-of-4", f"--junitxml={JUNIT}",
+            "--rootdir", str(tmp_path), "-p", "no:cacheprovider", "-q",
+        ])
+        assert code == (1 if index == 1 else 0)
+        assert len(ElementTree.parse(work / JUNIT).findall("testsuite")) == 4
+        receipt = json.loads((work / RECEIPT).read_text())
+        assert (receipt["index"], receipt["count"]) == (index, 4)
+        collection = tmp_path / f"{index}-collection"
+        collection.mkdir()
+        (work / RECEIPT).rename(collection / RECEIPT)
+    verify_coverage(tmp_path, [f"{sys.version_info.major}.{sys.version_info.minor}"])
+
+
 def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Path) -> None:
     import json
     import subprocess

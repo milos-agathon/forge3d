@@ -810,7 +810,9 @@ def test_deterministic_dx12_shadow_reactivation(tmp_path):
         env=env,
         capture_output=True,
         text=True,
-        timeout=360,
+        # A passing run of this three-variant DX12 probe took 351 s on the
+        # physical runner. Leave headroom for cold shader compilation.
+        timeout=600,
     )
     if child.returncode == 77 and not required:
         pytest.skip(f"physical DX12 adapter unavailable: {child.stdout}")
