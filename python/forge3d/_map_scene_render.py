@@ -11,7 +11,14 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ._map_scene_common import _stable_hash
-from ._rgba_composite import RgbaLayer, over, resize, to_linear_premultiplied, to_srgb8
+from ._rgba_composite import (
+    RgbaLayer,
+    legacy_blend_byte_coverage,
+    over,
+    resize,
+    to_linear_premultiplied,
+    to_srgb8,
+)
 from .style import evaluate_color_expr, evaluate_number_expr
 
 
@@ -146,21 +153,7 @@ def _blend_region_legacy(
         coverage = np.clip(coverage, 0.0, 1.0)
         if not np.any(coverage > 0.0):
             return
-    _blend_byte_coverage(image, coverage, color, text_mask=text_mask)
-
-
-def _blend_byte_coverage(image, coverage, color, *, text_mask=False):
-    # Text masks retain their coverage and round the output bytes.
-    minimum_alpha, rounding = (0.0, 0.5) if text_mask else (1.0e-6, 0.0)
-    source_alpha = coverage[..., None] * (float(color[3]) / 255.0)
-    destination = np.asarray(image, dtype=np.float32) / 255.0
-    destination_alpha = destination[..., 3:4]
-    output_alpha = source_alpha + destination_alpha * (1.0 - source_alpha)
-    source_rgb = np.asarray(color[:3], dtype=np.float32).reshape(1, 1, 3) / 255.0
-    numerator = source_rgb * source_alpha + destination[..., :3] * destination_alpha * (1.0 - source_alpha)
-    output_rgb = np.divide(numerator, output_alpha, out=np.zeros_like(numerator), where=output_alpha > minimum_alpha)
-    image[..., :3] = np.clip(output_rgb * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
-    image[..., 3] = np.clip(output_alpha[..., 0] * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
+    legacy_blend_byte_coverage(image, coverage, color, text_mask=text_mask)
 
 
 @_lru_cache(maxsize=1)
@@ -724,7 +717,7 @@ def _draw_polygon_fill(
         if isinstance(image, RgbaLayer):
             _blend_linear_coverage(image.region(band, slice(None)), coverage[band].astype(np.float64), color)
         else:
-            _blend_byte_coverage(image[band], coverage[band], color)
+            legacy_blend_byte_coverage(image[band], coverage[band], color)
 
 
 def _geometry_points(geometry: Mapping[str, Any]) -> list[Sequence[Any]]:
