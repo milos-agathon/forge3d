@@ -63,16 +63,23 @@ def vector_batches(recipe, projected):
                 continue
             if projected is not recipe and terrain_depth is None:
                 terrain_depth = projector.depth_image(include_buildings=False)
+            # Polygon parts were split above. Fills inherit the terrain's depth
+            # at every sample, so only strokes need segment depths and a bias.
+            fill = (feature['geometry']['type'] in ('Polygon', 'MultiPolygon')
+                    and feature.get('_terrain_fill_only') and not feature.get('_terrain_stroke_only'))
+            if (terrain_dx is None and projected is not recipe
+                    and feature.get('_terrain_draped') and not fill):
+                dx = np.abs(np.diff(terrain_depth, axis=1))
+                dy = np.abs(np.diff(terrain_depth, axis=0))
+                terrain_dx = np.maximum(np.pad(dx, ((0,0),(0,1))), np.pad(dx, ((0,0),(1,0))))
+                terrain_dy = np.maximum(np.pad(dy, ((0,1),(0,0))), np.pad(dy, ((1,0),(0,0))))
             depth = (terrain_depth.copy() if projected is not recipe
                      else np.ones((height, width), dtype=np.float32))
-            if projected is not recipe:
+            yy, xx = np.nonzero(rgba[..., 3])
+            if len(xx) and projected is not recipe:
                 geometry = feature['geometry']
                 kind, coords = geometry['type'], geometry['coordinates']
-                polygon = kind in ('Polygon', 'MultiPolygon')
-                # Polygon parts were split above. Fills inherit the terrain's
-                # depth at every sample, so only strokes need segment depths
-                # and the associated drape bias.
-                if polygon and feature.get('_terrain_fill_only'):
+                if fill:
                     if flat_terrain is None:
                         flat_terrain = np.ptp(projector.heightmap) == 0.0
                     # On a plane the homography already preserves the fill
@@ -81,31 +88,28 @@ def vector_batches(recipe, projected):
                         if surface_uv is None:
                             surface_uv = projector.params.unproject_terrain_depth(
                                 terrain_depth, shared_frame=projector.shared_frame)
-                        yy, xx = np.nonzero(rgba[..., 3])
                         inside = _projected_polygon_mask(feature, kind, surface_uv[yy, xx])
                         rgba[yy[~inside], xx[~inside]] = 0
                 else:
-                    yy, xx = np.nonzero(rgba[..., 3])
-                    if polygon:
+                    if kind in ('Polygon', 'MultiPolygon'):
                         paths = [ring for rings in ms._render_geometry_polygon_rings(geometry)
                                  for ring in rings]
                     else:
                         paths = [[coords]] if kind == 'Point' else [coords]
-                    offsets = (np.zeros(len(xx)), np.zeros(len(xx))) if feature.get('_terrain_draped') else None
+                    offsets = None
+                    if feature.get('_terrain_draped'):
+                        offset_x, offset_y = np.zeros(len(xx)), np.zeros(len(xx))
+                        offsets = (offset_x, offset_y)
                     _, stroke_depth = _nearest_stroke_depth(paths, xx, yy, offsets)
                     depth[yy, xx] = stroke_depth
-                    if offsets is not None:
-                        # Building silhouettes must never enlarge the terrain
-                        # bias. Live GPU surface identity handles walls.
-                        if terrain_dx is None:
-                            dx = np.abs(np.diff(terrain_depth, axis=1))
-                            dy = np.abs(np.diff(terrain_depth, axis=0))
-                            terrain_dx = np.maximum(np.pad(dx, ((0,0),(0,1))), np.pad(dx, ((0,0),(1,0))))
-                            terrain_dy = np.maximum(np.pad(dy, ((0,1),(0,0))), np.pad(dy, ((1,0),(0,0))))
-                        bias = (terrain_dx[yy, xx]*np.abs(offsets[0])
-                                + terrain_dy[yy, xx]*np.abs(offsets[1]) + 4*np.finfo(np.float32).eps)
-                        hidden = depth[yy, xx] > terrain_depth[yy, xx] + bias
-                        rgba[yy[hidden], xx[hidden]] = 0
+                if feature.get('_terrain_draped') and not fill:
+                    # The footprint bias comes only from terrain. A building
+                    # silhouette cannot enlarge it and expose a drape through
+                    # the building. Live GPU surface identity handles walls.
+                    bias = (terrain_dx[yy, xx]*np.abs(offset_x)
+                            + terrain_dy[yy, xx]*np.abs(offset_y) + 4*np.finfo(np.float32).eps)
+                    hidden = depth[yy, xx] > terrain_depth[yy, xx] + bias
+                    rgba[yy[hidden], xx[hidden]] = 0
             batches.append({'rgba': np.ascontiguousarray(rgba, dtype=np.float32 if linear_light else np.uint8),
                             'depth': np.ascontiguousarray(depth), 'linear_light': linear_light,
                             'depth_test': projected is not recipe, 'layer': str(layer.layer_id),
