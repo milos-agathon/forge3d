@@ -518,15 +518,32 @@ def composite_protected_material(base, recipe, visibility, *, paint_mask=None):
 
 
 def _projected_polygon_mask(feature, kind, uv):
-    from ._map_scene_render import _ring_contains
-
     polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
                 else [feature['_terrain_rings_uv']])
-    visible = np.zeros(len(uv), dtype=bool)
+    if (len(uv) < 4096 or uv.dtype not in (np.float32, np.float64)
+            or sum(len(ring) for rings in polygons for ring in rings) < 32):
+        return _polygon_membership(polygons, uv[:, 0], uv[:, 1])
+
+    # Sort by terrain V, not screen row. A ridge can make adjacent screen
+    # pixels far apart in UV space. Bound the scratch space for large frames.
+    visible = np.empty(len(uv), dtype=bool)
+    batch = 262144
+    for start in range(0, len(uv), batch):
+        points = uv[start:start + batch]
+        order = np.argsort(points[:, 1])
+        visible[start + order] = _polygon_membership(
+            polygons, points[order, 0], points[order, 1], sorted_y=True)
+    return visible
+
+
+def _polygon_membership(polygons, x, y, *, sorted_y=False):
+    from ._map_scene_render import _ring_contains
+
+    visible = np.zeros(len(x), dtype=bool)
     for rings in polygons:
-        inside = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
+        inside = _ring_contains(rings[0], x, y, sorted_y=sorted_y)
         for ring in rings[1:]:
-            inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
+            inside &= ~_ring_contains(ring, x, y, sorted_y=sorted_y)
         visible |= inside
     return visible
 

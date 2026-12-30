@@ -499,18 +499,30 @@ def _polygon_rings(points_or_rings: Sequence[Any]) -> list[list[tuple[float, flo
     return [ring for ring in normalized if len(ring) >= 3]
 
 
-def _ring_contains(ring: Sequence[tuple[float, float]], sample_x: Any, sample_y: Any) -> Any:
+def _ring_contains(
+    ring: Sequence[tuple[float, float]], sample_x: Any, sample_y: Any, *, sorted_y: bool = False,
+) -> Any:
     import numpy as np
 
     inside = np.zeros_like(sample_x, dtype=bool)
+    if sorted_y:
+        # Include ties at BOTH ends after rounding to the sample precision.
+        # Only the original strict comparisons below decide boundary ownership.
+        ordinates = np.asarray([point[1] for point in ring], dtype=sample_y.dtype)
+        first = np.searchsorted(sample_y, ordinates)
+        last = np.searchsorted(sample_y, ordinates, side="right")
     j = len(ring) - 1
     for i in range(len(ring)):
         xi, yi = ring[i]
         xj, yj = ring[j]
-        intersects = ((yi > sample_y) != (yj > sample_y)) & (
-            sample_x < (xj - xi) * (sample_y - yi) / (yj - yi + 1.0e-9) + xi
+        x, y, mask = sample_x, sample_y, inside
+        if sorted_y:
+            span = slice(min(first[i], first[j]), max(last[i], last[j]))
+            x, y, mask = x[span], y[span], mask[span]
+        intersects = ((yi > y) != (yj > y)) & (
+            x < (xj - xi) * (y - yi) / (yj - yi + 1.0e-9) + xi
         )
-        inside ^= intersects
+        mask ^= intersects
         j = i
     return inside
 
