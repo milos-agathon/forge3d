@@ -31,12 +31,14 @@ def test_sub_and_up_wrap_each_byte_independently(color_type, channels, depth):
     np.testing.assert_array_equal(actual, expected)
 
 
-def _image(width, height, raw, color_type=6, depth=8, *, interlace=0):
+def _image(width, height, raw, color_type=6, depth=8, *, interlace=0, palette=None, trns=None):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
     header = struct.pack(">IIBBBBB", width, height, depth, color_type, 0, 0, interlace)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + (chunk(b"PLTE", palette) if palette is not None else b"")
+            + (chunk(b"tRNS", trns) if trns is not None else b"")
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
@@ -98,3 +100,39 @@ def test_unfiltered_rgba_passes_skip_only_filter_bytes(interlace):
         png.decode_png(_image(w, h, raw + b"\0", interlace=interlace))
     with pytest.raises(ValueError, match="Unsupported PNG filter type"):
         png.decode_png(_image(w, h, b"\x05" + raw[1:], interlace=interlace))
+
+
+@pytest.mark.parametrize("depth", [1, 2, 4])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("interlace", [0, 1])
+def test_packed_samples_are_msb_first_and_skip_each_rows_padding(depth, indexed, interlace):
+    width, height = 37, 13
+    levels = 1 << depth
+    rng = np.random.default_rng(42)
+    samples = rng.integers(0, levels, (height, width), dtype=np.uint8)
+    palette = rng.integers(0, 256, (levels, 3), dtype=np.uint8) if indexed else None
+    passes = png._ADAM7_PASSES if interlace else ((0, 0, 1, 1),)
+    raw = bytearray()
+    for x, y, dx, dy in passes:
+        for row in samples[y::dy, x::dx]:
+            bits = "".join(f"{sample:0{depth}b}" for sample in row)
+            bits += "1" * (-len(bits) % 8)
+            raw.append(0)
+            raw.extend(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+    data = _image(width, height, raw, 3 if indexed else 0, depth, interlace=interlace,
+                  palette=palette.tobytes() if indexed else None,
+                  trns=b"\xff\x00" if indexed else b"\x00\x01")
+    expected = np.full((height, width, 4), 255, dtype=np.uint8)
+    expected[..., :3] = palette[samples] if indexed else samples[..., None] * (255 // (levels - 1))
+    expected[samples == 1, 3] = 0
+    np.testing.assert_array_equal(png.decode_png(data), expected)
+
+
+def test_short_palette_rejects_bad_indices_only_in_used_samples():
+    palette = b"\xff\x00\x00\x00\x00\xff"
+    # 00 01 00 11. The last index is padding at width 3.
+    raw = b"\x00\x13"
+    image = png.decode_png(_image(3, 1, raw, 3, 2, palette=palette))
+    assert image[0, :, 0].tolist() == [255, 0, 255]
+    with pytest.raises(ValueError, match="palette index"):
+        png.decode_png(_image(4, 1, raw, 3, 2, palette=palette))
