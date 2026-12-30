@@ -1568,6 +1568,7 @@ class TestSsgiSsrSettingsWiring:
 
         assert forge3d.TerrainRenderParams is _native.TerrainRenderParams
         assert callable(_native.TerrainRenderParams.project_terrain_points)
+        assert callable(_native.TerrainRenderParams._project_terrain_point_array)
         assert callable(_native.TerrainRenderParams.project_terrain_depth)
         assert callable(_native.TerrainRenderParams.unproject_terrain_depth)
         stub = Path(forge3d.__file__).with_name("__init__.pyi")
@@ -1576,6 +1577,7 @@ class TestSsgiSsrSettingsWiring:
                       if isinstance(node, ast.ClassDef) and node.name == "TerrainRenderParams")
         methods={node.name for node in params.body if isinstance(node,ast.FunctionDef)}
         assert {"project_terrain_points","project_terrain_depth","unproject_terrain_depth"}<=methods
+        assert "_project_terrain_point_array" in methods
 
 
 

@@ -166,6 +166,61 @@ def building_world_triangles(projector):
     return result
 
 
+def _cloud_vertices(projector, positions, colors, base, size):
+    """Project dense XYZ blocks without materializing a Python list per vertex."""
+    project = getattr(projector.params, '_project_terrain_point_array', None)
+    if (len(positions) < 64 or not callable(project) or projector.nodata_height_below is not None
+            or (not projector._three_dimensional and projector._pixel_area_grid)):
+        # Retain the scalar support-weight and registered screen rules.
+        return None
+
+    heights = projector.heightmap
+    rows, cols = heights.shape
+    width, height = projector.recipe.output.width, projector.recipe.output.height
+    sx, sy = width / projector.params.size_px[0], height / projector.params.size_px[1]
+    output = np.empty((len(positions), 8), dtype=np.float32)
+    outside_height = None
+    count = 0
+    # Bound temporary camera, DEM and color arrays independently of cloud size.
+    for start in range(0, len(positions), 8192):
+        block = positions[start:start + 8192]
+        with np.errstate(over='ignore', invalid='ignore'):
+            u, v = projector._world_uv(block[:, 0], block[:, 1])
+        if not (np.isfinite(u).all() and np.isfinite(v).all()):
+            raise ValueError('world overlay coordinates must be finite')
+        outside = (u < 0) | (u > 1) | (v < 0) | (v > 1)
+        x, y = projector._sample_xy((np.clip(u, 0, 1), np.clip(v, 0, 1)))
+        x0, y0 = x.astype(np.intp), y.astype(np.intp)
+        x1, y1 = np.minimum(x0 + 1, cols - 1), np.minimum(y0 + 1, rows - 1)
+        tx, ty = x - x0, y - y0
+        # Match TerrainProjector.height's operation order and f64 weights.
+        top = heights[y0, x0] * (1.0 - tx) + heights[y0, x1] * tx
+        bottom = heights[y1, x0] * (1.0 - tx) + heights[y1, x1] * tx
+        z = top * (1.0 - ty) + bottom * ty
+        if outside.any():
+            if outside_height is None:
+                outside_height = float(np.min(heights))
+            z[outside] = outside_height
+        offset = block[:, 2] - z
+        if not np.isfinite(offset).all():
+            raise ValueError('world overlay elevation must be finite')
+        pixels = project(np.column_stack((u, v, z, offset)), shared_frame=projector.shared_frame)
+        # A behind-camera row has NaN depth. Apply the same inclusive clip
+        # limits as the scalar path and keep color indices aligned.
+        visible = (pixels[:, 2] >= 0.0) & (pixels[:, 2] <= 1.0)
+        pixels = pixels[visible]
+        dst = output[count:count + len(pixels)]
+        dst[:, 0] = 2.0 * (pixels[:, 0] * sx) / width - 1.0
+        dst[:, 1] = 1.0 - 2.0 * (pixels[:, 1] * sy) / height
+        dst[:, 2] = size
+        dst[:, 3:7] = base
+        if colors is not None:
+            dst[:, 3:6] = colors[start:start + len(block)][visible].astype(np.float64) / 255.0
+        dst[:, 7] = pixels[:, 2]
+        count += len(pixels)
+    return output[:count]
+
+
 def point_batches(recipe):
     """Project authored 3-D points once through the shared camera; keep depth."""
     from . import map_scene as ms
@@ -203,16 +258,18 @@ def point_batches(recipe):
         size=float(metadata.get('point_size',4.0))
         if not np.isfinite(size) or size<=0:
             raise ValueError('point_size must be positive and finite')
-        values=[]
-        for index,point in enumerate(positions):
-            try:
-                pixel=projector.project(point,allow_outside=True)
-            except ValueError as error:
-                if 'behind' in str(error) or 'clip planes' in str(error):
-                    continue
-                raise
-            color=base if colors is None else (*tuple(float(v)/255.0 for v in colors[index]),base[3])
-            values.append([2.0*pixel[0]/width-1.0,1.0-2.0*pixel[1]/height,size,*color,pixel[2]])
+        values = _cloud_vertices(projector, positions, colors, base, size)
+        if values is None:
+            values = []
+            for index,point in enumerate(positions):
+                try:
+                    pixel=projector.project(point,allow_outside=True)
+                except ValueError as error:
+                    if 'behind' in str(error) or 'clip planes' in str(error):
+                        continue
+                    raise
+                color=base if colors is None else (*tuple(float(v)/255.0 for v in colors[index]),base[3])
+                values.append([2.0*pixel[0]/width-1.0,1.0-2.0*pixel[1]/height,size,*color,pixel[2]])
         edl,strength,radius=ms._edl_settings(metadata)
         batches.append({'points':np.ascontiguousarray(values,dtype=np.float32).reshape(-1,8),
                         'edl':edl,'edl_strength':strength,'edl_radius_px':radius})
