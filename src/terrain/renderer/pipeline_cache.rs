@@ -801,6 +801,8 @@ impl TerrainScene {
 /// modules. The release drift check compares their hashes with the committed
 /// certificates before any physical acceptance starts.
 pub(crate) fn certificate_shader_sources() -> Result<Vec<(&'static str, Vec<String>)>> {
+    use crate::core::taa::{TaaRenderer, SHARED_SHADER_LABEL};
+
     let variants = |include_aov_depth: bool| -> Vec<String> {
         [true, false]
             .into_iter()
@@ -826,6 +828,7 @@ pub(crate) fn certificate_shader_sources() -> Result<Vec<(&'static str, Vec<Stri
                 .map(super::interactive::shaders::terrain_source)
                 .collect::<Result<Vec<_>>>()?,
         ),
+        (SHARED_SHADER_LABEL, vec![TaaRenderer::shared_geometry_source()?]),
         ("concordia.atmosphere.shader", vec![super::interactive::shaders::atmosphere_source()?]),
         (
             "concordia.compose.shader",

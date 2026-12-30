@@ -15,7 +15,6 @@ struct TaaSettings {
 @group(0) @binding(0) var current_color: texture_2d<f32>;
 @group(0) @binding(1) var history_color: texture_2d<f32>;
 @group(0) @binding(2) var velocity_tex: texture_2d<f32>;
-@group(0) @binding(3) var depth_tex: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var<uniform> settings: TaaSettings;
 @group(0) @binding(6) var output_tex: texture_storage_2d<rgba16float, write>;
@@ -42,26 +41,6 @@ fn ycocg_to_rgb(ycocg: vec3<f32>) -> vec3<f32> {
 struct NeighborhoodBounds {
     min_color: vec3<f32>,
     max_color: vec3<f32>,
-}
-
-// Sample 3x3 neighborhood and compute min/max in YCoCg space
-fn compute_neighborhood_aabb(uv: vec2<f32>, texel_size: vec2<f32>) -> NeighborhoodBounds {
-    var min_color = vec3<f32>(1e10);
-    var max_color = vec3<f32>(-1e10);
-    
-    // Sample 3x3 neighborhood
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
-            let sample_uv = uv + offset;
-            let rgb = textureSampleLevel(current_color, linear_sampler, sample_uv, 0.0).rgb;
-            let ycocg = rgb_to_ycocg(rgb);
-            min_color = min(min_color, ycocg);
-            max_color = max(max_color, ycocg);
-        }
-    }
-    
-    return NeighborhoodBounds(min_color, max_color);
 }
 
 // Variance-based neighborhood clamp (more robust than simple min/max)
@@ -174,10 +153,6 @@ fn taa_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Reduce history weight with motion
         blend_weight *= motion_factor;
     }
-    
-    // Depth-based rejection: if depth changed significantly, reduce history weight
-    let current_depth = textureLoad(depth_tex, pixel, 0).r;
-    // Note: more sophisticated depth rejection would require storing previous depth
     
     // Blend current and clamped history
     let result_rgb = mix(current.rgb, clamped_history, blend_weight);
