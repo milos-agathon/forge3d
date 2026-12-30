@@ -279,12 +279,12 @@ def _load_raw_heightmap(terrain: "TerrainSource") -> Any | None:
     from . import io
 
     nodata_policy = str(terrain.nodata_policy).lower()
-    dem = io.load_dem(
+    data, nodata, _ = io._read_dem_band(
         str(path),
         fill_nodata_values=nodata_policy != "preserve",
         dtype=dtype,
     )
-    return _as_native_heightmap(dem.data, dtype=dtype, source_label="GeoTIFF", nodata=dem.nodata_value)
+    return _as_native_heightmap(data, dtype=dtype, source_label="GeoTIFF", nodata=nodata)
 
 
 def _is_geotiff_path(path: Path) -> bool:

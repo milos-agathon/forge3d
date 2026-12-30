@@ -22,14 +22,38 @@ Optional extras:
 
 ## Running Tests
 
+For a focused Rust change, batch related library tests in one Cargo invocation.
+This example runs two exact tests with up to two compile jobs and one test thread.
+
 ```bash
-# Python tests
+cargo forge3d-test-lib --jobs 2 -- --test-threads=1 --exact \
+  geo::projections::merc::tests::mercator_forward_inverse_roundtrip_is_exact \
+  geo::projections::merc::tests::epsg_g7_2_web_mercator_worked_example_within_1mm
+```
+
+`forge3d-test-lib` uses the lockfile and omits debug symbols. Assertions and
+overflow checks stay enabled. Use ordinary `cargo test --lib` for debugging.
+Switching symbol settings can require a second build. Keep the same symbol
+settings and feature flags across related checks to reuse the compiled library.
+For feature-gated code, pass the required features before `--`, for example
+`--features extension-module`. Check the output for every expected test name.
+Cargo can succeed with zero matches. Run integration tests and doctests separately
+when the change affects them. For doctests, `cargo test --doc -- --test-threads=2`
+also limits how many examples can launch a compiler at once.
+
+On a shared machine, queue heavy builds and let other agents inspect code or
+run Python checks against a matching build. Use a separate `CARGO_TARGET_DIR`
+per concurrently building checkout, and reuse it for that checkout's next run.
+This avoids target locks. Cargo can still contend for its shared package cache.
+
+```bash
+# Broader Python tests
 python -m pytest tests/ -v --tb=short
 
 # Rust lint gate used by CI and pre-commit
 cargo forge3d-clippy
 
-# Rust tests
+# Full Rust feature set (requires all system dependencies, including PROJ)
 cargo test --workspace --all-features
 
 # Run the Unicode bidi algorithm against the complete vendored corpus
@@ -65,6 +89,12 @@ Exit 3 means a job failed while CI continues. An optional job can fail
 even if the workflow succeeds. Check the final result before merging
 or releasing. Exit 0 means the workflow succeeded, 1 means it finished
 with another conclusion, and 2 means the command could not check it.
+
+After an unsuccessful attempt, the watcher checks up to three cancelled
+jobs with empty step lists. If GitHub confirms that a job never received
+a hosted runner, the watcher prints a command to retry that job and any
+jobs that depend on it. Check the attempt before using the command.
+The watcher never starts a rerun.
 
 ## Code Style
 

@@ -3,11 +3,11 @@ from __future__ import annotations
 import os
 import re
 import textwrap
-from copy import deepcopy
-from functools import lru_cache
 from pathlib import Path
 
 import yaml
+
+from tests._workflow_yaml import _parse_workflow, load_workflow
 
 
 ROOT = Path(
@@ -87,15 +87,8 @@ def _workflow(name: str) -> str:
     return (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
 
 
-@lru_cache(maxsize=32)
-def _parse_workflow(text: str):
-    return yaml.load(text, Loader=yaml.BaseLoader)
-
-
 def _workflow_data(name: str) -> dict:
-    # Read the judged tree on every call. Only identical YAML can reuse a parse,
-    # and no caller gets to mutate another test's jobs or steps.
-    data = deepcopy(_parse_workflow(_workflow(name)))
+    data = load_workflow(_workflow(name))
     assert isinstance(data, dict), f"{name} is not a workflow mapping"
     assert isinstance(data.get("jobs"), dict), f"{name} has no jobs mapping"
     return data
@@ -198,7 +191,7 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     assert "types: [opened, synchronize, reopened, ready_for_review]" in trigger
     assert "labeled" not in trigger
     assert "unlabeled" not in trigger
-    scopes = ["core", "full", "determinism", "m06", "f3dz", "anamnesis", "helios"]
+    scopes = ["core", "full", "determinism", "m06", "f3dz", "anamnesis", "helios", "metal"]
     if tessella_enabled:
         scopes.append("tessella")
     for scope in scopes:
@@ -329,8 +322,20 @@ def test_ci_cost_controls_are_scoped_and_retained() -> None:
     for job, artifact in physical_artifacts:
         assert "retention-days: 90" in _artifact_step(_job(workflow, job), artifact)
 
+    assert "inputs.scope != 'metal'" in jobs["build-wheel-windows"]["if"]
+    metal_enabled = """contains(fromJSON('["1", "true"]'), vars.FORGE3D_RUN_METAL_DIAGNOSTIC)"""
+    macos_wheel = " ".join(jobs["build-wheel-macos"]["if"].split())
+    assert f"(inputs.scope == 'metal' && {metal_enabled})" in macos_wheel
+    for diagnostic in ("test-golden-images", "test-substratia-gpu"):
+        metal = jobs[diagnostic]
+        assert metal["runs-on"] == "macos-15"
+        assert metal["continue-on-error"] == "true"
+        assert "inputs.scope == 'metal'" in metal["if"]
+        assert metal_enabled in metal["if"]
+        assert diagnostic not in jobs["pr-core-success"]["needs"]
+        assert diagnostic not in jobs["full-acceptance-summary"]["needs"]
+
     substratia = _job(workflow, "test-substratia-gpu")
-    assert "runs-on: macos-14" in substratia
     assert "inputs.scope == 'full'" in substratia
     assert "FORGE3D_ALLOW_SOFTWARE_GOLDENS" not in substratia
     assert "substratia_evidence_report.py" in substratia
@@ -465,6 +470,15 @@ def test_only_the_small_core_jobs_can_run_on_pr_or_push_events() -> None:
         ), f"{name} is not routed through schedule or explicit dispatch"
 
 
+def test_slow_python_prefetches_locked_crates_only_for_the_runner() -> None:
+    steps = _workflow_data("ci.yml")["jobs"]["test-python-slow"]["steps"]
+    [fetch] = [step for step in steps if "cargo fetch" in step.get("run", "")]
+    slow = next(step for step in steps if "--slow-lane" in step.get("run", ""))
+    assert steps.index(fetch) < steps.index(slow)
+    assert fetch["run"].split() == ["cargo", "fetch", "--locked", "--target", "host-tuple"]
+    assert "continue-on-error" not in fetch
+
+
 def test_aether_closure_lane_is_explicit_and_optional_on_metal() -> None:
     workflow = _workflow("ci.yml")
     golden = _job(workflow, "test-golden-images")
@@ -515,7 +529,14 @@ def test_rust_optimization_keeps_workspace_coverage_and_serial_execution() -> No
     for cmd in (portable, bake):
         assert "--config profile.test.package.forge3d.opt-level=1" in cmd
         assert "-- --test-threads=1" in cmd
-    assert "cargo test --doc --workspace" in steps["Run doctests (proves the MENSURA compile_fail contracts)"]["run"]
+    docs = steps["Run doctests (proves the MENSURA compile_fail contracts)"]["run"]
+    assert "cargo test --doc --workspace" in docs
+    # Default cargo test includes doctests. Select test targets explicitly,
+    # then reuse their library build for the separate compile-fail checks.
+    assert "--tests" in portable.split(" -- ", 1)[0].split()
+    assert "--config profile.test.package.forge3d.opt-level=1" in docs
+    assert docs.split("--features ")[1].split()[0] == portable.split("--features ")[1].split()[0]
+    assert docs.endswith("-- --test-threads=2")
 
 
 def test_aether_offline_bake_feature_is_explicit_in_acceptance_and_wheel() -> None:

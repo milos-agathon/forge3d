@@ -171,16 +171,6 @@ def test_target_outside_source_coverage_is_diagnostic():
 
 @pytest.mark.offscreen
 @_HOSTED_WINDOWS_GLOBE_SKIP
-def test_snapshot_and_metrics_fail_closed_before_descent():
-    scene = f3d.GlobeScene(str(RAINIER), RAINIER_LON, RAINIER_LAT, "Mount Rainier")
-    with pytest.raises(RuntimeError, match="snapshot.*render"):
-        scene.snapshot()
-    with pytest.raises(RuntimeError, match="metrics.*complete"):
-        scene.metrics()
-
-
-@pytest.mark.offscreen
-@_HOSTED_WINDOWS_GLOBE_SKIP
 def test_constructor_accepts_declared_pathlike_source():
     scene = f3d.GlobeScene(RAINIER, RAINIER_LON, RAINIER_LAT, "Mount Rainier")
     assert scene.source == str(RAINIER)
@@ -216,22 +206,46 @@ def test_failed_later_overview_seed_leaves_scene_state_unchanged():
         scene.metrics()
 
 
+# These validation errors must all occur before the first render. Keep the
+# physical ORBIS acceptance run isolated even for those negative cases.
+@pytest.fixture(scope="function" if ORBIS_SELECTED else "module")
+def _validation_globe():
+    return f3d.GlobeScene(str(RAINIER), RAINIER_LON, RAINIER_LAT, "Mount Rainier")
+
+
+@pytest.fixture
+def unrendered_globe(_validation_globe):
+    assert _validation_globe.current_position is None
+    assert _validation_globe.rendered_waypoint_count == 0
+    yield _validation_globe
+    assert _validation_globe.current_position is None
+    assert _validation_globe.rendered_waypoint_count == 0
+
+
+@pytest.mark.offscreen
+@_HOSTED_WINDOWS_GLOBE_SKIP
+def test_snapshot_and_metrics_fail_closed_before_descent(unrendered_globe):
+    with pytest.raises(RuntimeError, match="snapshot.*render"):
+        unrendered_globe.snapshot()
+    with pytest.raises(RuntimeError, match="metrics.*complete"):
+        unrendered_globe.metrics()
+
+
 @pytest.mark.parametrize(
     "waypoints",
     [[], [(RAINIER_LON, RAINIER_LAT, float("nan"))], [(181.0, 0.0, 1.0)]],
 )
 @pytest.mark.offscreen
 @_HOSTED_WINDOWS_GLOBE_SKIP
-def test_custom_waypoints_are_validated_before_render(waypoints):
-    scene = f3d.GlobeScene(str(RAINIER), RAINIER_LON, RAINIER_LAT, "Mount Rainier")
+def test_custom_waypoints_are_validated_before_render(waypoints, unrendered_globe):
     with pytest.raises(ValueError):
-        scene.scripted_descent(waypoints)
+        unrendered_globe.scripted_descent(waypoints)
 
 
 @pytest.mark.offscreen
 @_HOSTED_WINDOWS_GLOBE_SKIP
-def test_entire_custom_path_is_validated_before_any_render():
-    scene = f3d.GlobeScene(str(RAINIER), RAINIER_LON, RAINIER_LAT, "Mount Rainier")
+def test_entire_custom_path_is_validated_before_any_render(unrendered_globe):
+    scene = unrendered_globe
     with pytest.raises(ValueError, match="coverage"):
         scene.scripted_descent(
             [
@@ -245,8 +259,8 @@ def test_entire_custom_path_is_validated_before_any_render():
 
 @pytest.mark.offscreen
 @_HOSTED_WINDOWS_GLOBE_SKIP
-def test_extreme_altitude_rejects_without_mutating_scene():
-    scene = f3d.GlobeScene(str(RAINIER), RAINIER_LON, RAINIER_LAT, "Mount Rainier")
+def test_extreme_altitude_rejects_without_mutating_scene(unrendered_globe):
+    scene = unrendered_globe
     with pytest.raises(ValueError, match="altitude.*9000000") as caught:
         scene.fly_to(RAINIER_LON, RAINIER_LAT, 1.0e300)
     message = str(caught.value)
@@ -278,8 +292,8 @@ def test_earth_texture_is_validated_before_gpu(texture, error, message):
 
 @pytest.mark.offscreen
 @_HOSTED_WINDOWS_GLOBE_SKIP
-def test_oblique_camera_distance_is_bounded_before_render():
-    scene = f3d.GlobeScene(str(RAINIER), RAINIER_LON, RAINIER_LAT, "Mount Rainier")
+def test_oblique_camera_distance_is_bounded_before_render(unrendered_globe):
+    scene = unrendered_globe
     with pytest.raises(ValueError, match="from its target.*maximum"):
         scene.fly_to(RAINIER_LON, RAINIER_LAT, 8_000_000.0, 0.0, 60.0)
     assert scene.current_position is None

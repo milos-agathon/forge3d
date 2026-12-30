@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from forge3d import certificate
+from forge3d._canonical_json import canonical_json_bytes, canonical_json_value
 
 FIXTURE = {
     "schema": "forge3d.render_certificate/1",
@@ -105,6 +106,38 @@ def test_payload_normalizes_negative_zero():
     fixture = copy.deepcopy(FIXTURE)
     fixture["value"] = -0.0
     assert b'"value":0.0' in certificate.canonical_payload_bytes(fixture)
+
+
+def test_payload_normalizes_nested_float_sequences_without_coercing_other_values():
+    class Reading(float):
+        pass
+
+    reading = Reading(1.25)
+    samples = [(1.0, -0.0, reading), [0.5, True, 1, None, "-0.0", {2: -0.0}]]
+    assert certificate.canonical_payload_bytes({"samples": samples}) == (
+        b'{"samples":[[1.0,0.0,1.25],[0.5,true,1,null,"-0.0",{"2":0.0}]]}'
+    )
+    normalized = canonical_json_value(samples, error_context="samples")
+    assert normalized[0][2] is reading
+    assert normalized[1] is not samples[1]
+
+
+def test_sequence_subclass_keeps_its_iteration_protocol():
+    class Samples(list):
+        def __getitem__(self, index):
+            raise AssertionError("normalization indexed a custom sequence")
+
+    assert canonical_json_bytes(Samples([-0.0, 3.5]), error_context="samples") == b"[0.0,3.5]"
+
+
+@pytest.mark.parametrize("invalid", [float("inf"), float("-inf"), float("nan")])
+def test_sequence_rejects_non_finite_float_before_visiting_later_items(invalid):
+    class Later(dict):
+        def items(self):
+            raise AssertionError("normalization continued past the invalid sample")
+
+    with pytest.raises(ValueError, match="samples does not permit NaN or infinite floats"):
+        canonical_json_bytes([(1.0, invalid, Later())], error_context="samples")
 
 
 def test_payload_rejects_non_finite_float():

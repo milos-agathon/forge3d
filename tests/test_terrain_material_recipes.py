@@ -51,6 +51,81 @@ def test_adjacent_extents_keep_texture_phase_and_ground_scale(tmp_path):
     np.testing.assert_array_equal(whole[:, :4], whole[:, 4:8])
 
 
+@pytest.mark.parametrize("footprint", [(0.75, 1.25), (7.5, 5.25)])
+def test_texture_filter_integrates_partial_and_repeated_texels(tmp_path, footprint):
+    path = tmp_path / "roughness.png"
+    pixels = np.array([[10, 40, 230], [90, 130, 180]], np.uint8)
+    Image.fromarray(pixels).save(path)
+    texture = MaterialTexture(str(path), (3, 2), "linear", "roughness", variation_seed=None)
+    x = np.array([.25, 1.5, 2.875, 3.75, -.25])
+    y = np.array([-.25, -1.25, .375])
+    values, alpha = texture.sample_points(x, y[:, None], footprint_m=footprint)
+
+    # Each texel spans one metre. All footprint edges land on eighths of
+    # a metre, so averaging one midpoint per eighth gives the exact integral.
+    width, height = footprint
+    dx = (np.arange(int(width * 8)) + .5) / 8 - width / 2
+    dy = (np.arange(int(height * 8)) + .5) / 8 - height / 2
+    cols = np.floor(x[:, None] + dx).astype(int) % 3
+    rows = np.floor(-y[:, None] + dy).astype(int) % 2
+    expected = pixels[rows[:, None, :, None], cols[None, :, None, :]].mean(axis=(2, 3)) / 255
+    np.testing.assert_allclose(values[..., 0], expected, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(alpha, 1, rtol=0, atol=1e-14)
+
+
+def test_texture_blocks_match_independent_crops_of_strided_coordinates(tmp_path):
+    path = tmp_path / "albedo.png"
+    pixels = np.random.default_rng(42).integers(0, 256, (5, 7, 4), dtype=np.uint8)
+    Image.fromarray(pixels).save(path)
+    texture = MaterialTexture(str(path), (7, 5), "srgb", "albedo")
+    x = (np.arange(257) * .375)[::-1]
+    y = np.arange(129)[:, None] * -.125
+    whole = texture.sample_points(x, y)
+    top = texture.sample_points(x, y[:64])
+    bottom = texture.sample_points(x, y[64:])
+    for channel, first, last in zip(whole, top, bottom):
+        assert channel.dtype == np.float64
+        np.testing.assert_array_equal(channel, np.concatenate((first, last)))
+
+
+def test_texture_blocks_preserve_footprint_precision(tmp_path):
+    path = tmp_path / "roughness.png"
+    Image.fromarray(np.array([[0, 42], [123, 238]], np.uint8)).save(path)
+    texture = MaterialTexture(str(path), (3, 2), "linear", "roughness", variation_seed=None)
+    footprint = (np.longdouble("0.4737"), np.longdouble("0.875"))
+    x = np.arange(32_769) * .125
+    whole = texture.sample_points(x, .125, footprint_m=footprint)
+    left = texture.sample_points(x[:-1], .125, footprint_m=footprint)
+    right = texture.sample_points(x[-1:], .125, footprint_m=footprint)
+    for channel, first, last in zip(whole, left, right):
+        # Some platforms use the same storage size for longdouble and float64.
+        assert channel.dtype.type is first.dtype.type is last.dtype.type
+        np.testing.assert_array_equal(channel, np.concatenate((first, last)))
+
+
+def test_texture_coordinates_validate_only_the_broadcast_domain(tmp_path):
+    path = tmp_path / "roughness.png"
+    Image.fromarray(np.array([[50, 180]], np.uint8)).save(path)
+    texture = MaterialTexture(str(path), (2, 1), "linear", "roughness")
+    x = np.array([0., np.inf])
+    with pytest.raises(ValueError, match="coordinates must be finite"):
+        texture.sample_points(x, np.arange(3)[:, None])
+    values, alpha = texture.sample_points(x, np.empty((0, 1)))
+    assert values.shape == (0, 2, 1)
+    assert alpha.shape == (0, 2)
+
+
+def test_invalid_normal_in_last_texture_block_is_rejected(tmp_path):
+    path = tmp_path / "normals.png"
+    Image.fromarray(np.array([[[127, 127, 255], [128, 128, 0]]], np.uint8)).save(path)
+    texture = MaterialTexture(str(path), (2, 1), "linear", "normal",
+                              normal_convention="opengl", variation_seed=None)
+    x = np.full(32_769, .5)
+    x[-1] = 1.5
+    with pytest.raises(ValueError, match="nonzero outward tangent direction"):
+        texture.sample_points(x, -.5)
+
+
 @pytest.mark.parametrize("mode", ["single", "multidirectional"])
 def test_true_neighbours_preserve_relief_and_slope_across_tile_seam(mode):
     yy, xx = np.mgrid[:8, :12]

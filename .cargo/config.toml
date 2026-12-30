@@ -1,4 +1,8 @@
 [alias]
+# Opt in for repeated library checks. Keep the test profile's assertions and
+# overflow checks, and omit debug symbols as in the portable Rust CI jobs.
+forge3d-test-lib = "test --locked --lib --config profile.test.debug=0"
+
 # Canonical routine Rust lint gate used by local hooks and pull-request CI.
 # Keep this to the extension/default architectural surface; exhaustive feature
 # linting is an explicit acceptance concern below.

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
+
+_NO_HOSTED_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
 def _view(repository: str, run_id: int, attempt: int | None = None) -> dict:
@@ -22,6 +25,39 @@ def _view(repository: str, run_id: int, attempt: int | None = None) -> dict:
     # gh handles pagination, including full runs with more than 100 jobs.
     output = subprocess.check_output([*command, "--json", fields], timeout=90)
     return json.loads(output)
+
+
+def _report_unassigned_jobs(repository: str, run_id: int, jobs: list[dict]) -> None:
+    # Only use a plain OWNER/REPO in both the API path and the suggested command.
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[\w.-]*[\w-]", repository, re.ASCII):
+        return
+    reads = 0
+    for job in jobs:
+        job_id = job.get("databaseId")
+        if (
+            job.get("status") != "completed" or job.get("conclusion") != "cancelled"
+            or job.get("steps") != [] or type(job_id) is not int or job_id <= 0
+        ):
+            continue
+        # A cancelled matrix can have many empty jobs. Bound even failed reads.
+        if reads >= 3:
+            break
+        reads += 1
+        try:
+            annotations = json.loads(subprocess.check_output(
+                ["gh", "api", f"repos/{repository}/check-runs/{job_id}/annotations"],
+                timeout=5, stderr=subprocess.DEVNULL,
+            ))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+        if isinstance(annotations, list) and any(
+            isinstance(note, dict) and note.get("annotation_level") == "failure"
+            and note.get("message") == _NO_HOSTED_RUNNER
+            for note in annotations
+        ):
+            print(f"No hosted runner was assigned to job {job.get('name', 'unnamed')!a} ({job_id}).")
+            print("To retry it and its dependent jobs, use")
+            print(f"  gh run rerun {run_id} --job {job_id} --repo {repository}")
 
 
 def watch(repository: str, run_id: int, interval: int) -> int:
@@ -37,8 +73,9 @@ def watch(repository: str, run_id: int, interval: int) -> int:
         if run["attempt"] != attempt:
             raise ValueError("GitHub returned a different run attempt")
 
+        jobs = run["jobs"] or []
         failed = min(
-            (job for job in (run["jobs"] or []) if job["status"] == "completed"
+            (job for job in jobs if job["status"] == "completed"
              and job["conclusion"] in {"failure", "timed_out"}),
             key=lambda job: job["completedAt"],
             default=None,
@@ -46,8 +83,11 @@ def watch(repository: str, run_id: int, interval: int) -> int:
         if failed:
             print(f"Job {failed['name']!a} ended with {failed['conclusion']} {failed['url']}")
         if run["status"] == "completed":
-            print(f"Workflow finished with {run['conclusion']} {run['url']}")
-            return 0 if run["conclusion"] == "success" else 1
+            print(f"Workflow finished with {run['conclusion']} {run['url']}", flush=True)
+            if run["conclusion"] == "success":
+                return 0
+            _report_unassigned_jobs(repository, run_id, jobs)
+            return 1
         if failed:
             print("CI is still running. Check the final workflow result separately.")
             return 3

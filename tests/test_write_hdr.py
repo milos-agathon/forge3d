@@ -85,6 +85,50 @@ def test_integer_radiance_is_accepted(tmp_path):
     np.testing.assert_array_equal(_independent_read(path.read_bytes()), np.ones((1, 1, 3)))
 
 
+def test_strided_input_keeps_row_order_across_strips(tmp_path):
+    # The first channel fixes the shared exponent at zero. Vary the other
+    # channels along each axis to catch any reordering at strip boundaries.
+    quads = np.empty((257, 259, 4), dtype=np.uint8)
+    quads[..., 0] = 192
+    quads[..., 1] = np.arange(257)[:, None] % 256
+    quads[..., 2] = np.arange(259) % 256
+    quads[..., 3] = 128
+    image = quads[..., :3].astype(np.float32) / 256
+    path = tmp_path / "strided.hdr"
+    write_hdr(path, image[::-1, ::-1])
+    assert path.read_bytes() == RADIANCE_HEADER + b"-Y 257 +X 259\n" + quads[::-1, ::-1].tobytes()
+
+
+def test_invalid_final_strip_is_checked_before_opening_a_file(tmp_path):
+    image = np.zeros((257, 256, 3), dtype=np.float32)
+    image[0, 0, 0] = -1
+    image[-1, -1, -1] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        write_hdr(tmp_path / "missing" / "bad.hdr", image)
+
+
+def test_late_encoding_failure_cleans_up_partial_file(tmp_path, monkeypatch):
+    from forge3d import io
+
+    destination = tmp_path / "keep.hdr"
+    destination.write_bytes(b"sentinel")
+    encode = io._encode_rgbe
+    calls = 0
+
+    def fail_second(strip):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("interrupted")
+        return encode(strip)
+
+    monkeypatch.setattr(io, "_encode_rgbe", fail_second)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        write_hdr(destination, np.zeros((257, 256, 3), dtype=np.float32))
+    assert destination.read_bytes() == b"sentinel"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
 @pytest.mark.parametrize(
     "bad, message",
     [

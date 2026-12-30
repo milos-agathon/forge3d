@@ -9,7 +9,7 @@ the active Anchor inside the producing function.
 import collections
 import hashlib
 import re
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 from tests._rust_blocks import function_spans as _function_spans, mask_test_modules
@@ -1049,12 +1049,23 @@ def test_dd_encode_has_exactly_the_two_reviewed_split_casts():
     assert actual == SANCTIONED_DD_SPLITS
 
 
-def _ledger_data():
+@lru_cache(maxsize=1)
+def _parse_ledger(raw: bytes):
     import json
 
-    ledger = json.loads(LEDGER_PATH.read_text(encoding="utf-8"))
+    return json.loads(raw.decode("utf-8"))
+
+
+def _ledger_data():
+    # Validate the current file, reusing only an identical parse within this test.
+    ledger = _parse_ledger(LEDGER_PATH.read_bytes())
     assert ledger["schema"] == "forge3d.world_coord_f32_ledger/1"
     return ledger
+
+
+def teardown_function():
+    # The decoded ledger contains mutable lists and dicts. Never share them between tests.
+    _parse_ledger.cache_clear()
 
 
 def _ledger():

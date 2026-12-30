@@ -14,12 +14,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 from tests._release_contract_migration import ACCEPT_LEGACY_RELEASE_WORKFLOW
 
@@ -548,6 +550,8 @@ def test_e_validation_profiles_are_exhaustive_and_honest():
         "tests/test_world_coord_f32_gate.py",
         "tests/test_m06_anchoring_boundary.py",
     }
+    if hasattr(os, "fork"):
+        expected_fast.add("tests/test_anamnesis_fork.py")
     assert fast_lane == expected_fast, (
         "fast profile changed without updating the architectural-contract lock: "
         f"missing={sorted(expected_fast - fast_lane)}, extra={sorted(fast_lane - expected_fast)}"
@@ -558,6 +562,16 @@ def test_e_validation_profiles_are_exhaustive_and_honest():
     conftest = (ROOT / "conftest.py").read_text(encoding="utf-8")
     assert "pytest_ignore_collect" not in conftest, "root conftest silently bypasses test collection"
     assert explicit <= universe
+
+
+@pytest.mark.parametrize("supports_fork", [False, True])
+def test_e_fast_lane_selects_fork_coverage_only_where_supported(monkeypatch, supports_fork):
+    platform = SimpleNamespace(fork=None) if supports_fork else SimpleNamespace()
+    monkeypatch.setattr(ci_pytest_lane, "os", platform)
+
+    selected = ci_pytest_lane.fast_lane_files()
+    assert "tests/test_anamnesis_concurrency.py" in selected
+    assert ("tests/test_anamnesis_fork.py" in selected) == supports_fork
 
 
 def test_e_slow_lane_is_marker_selected_and_accounted():
