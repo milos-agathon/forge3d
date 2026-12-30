@@ -61,6 +61,28 @@ def test_argus_python_surface():
     assert "from . import film_audit as film_audit" in stub
 
 
+def test_coordinate_batch_is_a_checked_private_transform_method():
+    import numpy as np
+
+    transform = _native.CrsTransform.from_crs("EPSG:4326", "EPSG:3857")
+    assert not hasattr(_native, "_transform_xy_inplace")
+    assert not hasattr(f3d, "_transform_xy_inplace")
+    batch = transform._transform_xy_inplace
+    valid = np.array([[10., 20.], [30., 40.]])
+    expected = [transform.transform_point(*xy) for xy in valid]
+    assert batch(valid) is None
+    np.testing.assert_array_equal(valid, expected)
+    batch(np.empty((0, 2)))
+    readonly = np.ones((2, 2))
+    readonly.flags.writeable = False
+    unaligned = np.ndarray((2, 2), dtype=np.float64, buffer=bytearray(33), offset=1)
+    for bad in [np.ones((2, 3)), np.ones((8, 2))[::2], readonly, unaligned]:
+        with pytest.raises(ValueError):
+            batch(bad)
+    with pytest.raises(TypeError):
+        batch(np.ones((2, 2), dtype=np.float32))
+
+
 def test_d02_native_raster_overlay_constructor_registered():
     native = get_native_module()
     assert callable(native.OverlayLayer.from_raster_rgba)

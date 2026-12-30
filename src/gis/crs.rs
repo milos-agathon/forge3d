@@ -557,14 +557,14 @@ impl PlanarCrs {
             .or_else(|| (code == Some(4326)).then_some(Self::Geographic))
     }
 
-    fn inverse(self, x: f64, y: f64) -> ProjResult<(f64, f64)> {
+    fn inverse(&self, x: f64, y: f64) -> ProjResult<(f64, f64)> {
         match self {
             Self::Projected(projection) => projection.inverse(x, y),
             Self::Geographic => Ok((x, y)),
         }
     }
 
-    fn forward(self, lon: f64, lat: f64) -> ProjResult<(f64, f64)> {
+    fn forward(&self, lon: f64, lat: f64) -> ProjResult<(f64, f64)> {
         match self {
             Self::Projected(projection) => projection.forward(lon, lat),
             Self::Geographic => Ok((lon, lat)),
@@ -657,11 +657,23 @@ pub fn transform_point3(
 /// and 5042), or an explicit `CrsSpec.projection`. Anything else is an explicit
 /// `BackendUnavailable` â€” the engine never silently passes coordinates through.
 pub fn transform_point(x: f64, y: f64, src: &CrsSpec, dst: &CrsSpec) -> GisResult<(f64, f64)> {
-    reject_if!(!x.is_finite() || !y.is_finite() =>
-        GisError::TransformFailed("coordinate values must be finite".to_string()));
+    finite_xy(x, y)?;
     transform_pair_supported(src, dst)?;
     return_if!(crs_equal(src, dst) => Ok((x, y)));
-    let (source, target) = match (
+    project_xy(x, y, &planar_endpoints(src, dst)?, src, dst)
+}
+
+fn finite_xy(x: f64, y: f64) -> GisResult<()> {
+    reject_if!(!x.is_finite() || !y.is_finite() =>
+        GisError::TransformFailed("coordinate values must be finite".to_string()));
+    Ok(())
+}
+
+fn planar_endpoints(
+    src: &CrsSpec,
+    dst: &CrsSpec,
+) -> GisResult<(Option<PlanarCrs>, Option<PlanarCrs>)> {
+    let endpoints = match (
         iau_code(src),
         iau_code(dst),
         explicit_planetocentric_projection(src),
@@ -697,6 +709,16 @@ pub fn transform_point(x: f64, y: f64, src: &CrsSpec, dst: &CrsSpec) -> GisResul
         }
         _ => (PlanarCrs::from_spec(src), PlanarCrs::from_spec(dst)),
     };
+    Ok(endpoints)
+}
+
+fn project_xy(
+    x: f64,
+    y: f64,
+    (source, target): &(Option<PlanarCrs>, Option<PlanarCrs>),
+    src: &CrsSpec,
+    dst: &CrsSpec,
+) -> GisResult<(f64, f64)> {
     let map_err = |err| match err {
         ProjError::Domain(msg) => GisError::InvalidBounds(msg),
         other => GisError::TransformFailed(other.to_string()),
@@ -766,9 +788,12 @@ impl CrsTransform {
             axis_order_policy: if always_xy { "always_xy" } else { "native" }.to_string(),
         })
     }
+    fn swap_axes(&self, spec: &CrsSpec) -> GisResult<bool> {
+        Ok(self.axis_order_policy == "native" && native_crs_metadata(spec)?.1 == "yx")
+    }
+
     fn ordered_xy(&self, spec: &CrsSpec, x: f64, y: f64) -> GisResult<(f64, f64)> {
-        select_value!(self.axis_order_policy == "native" && native_crs_metadata(spec)?.1 == "yx" =>
-            Ok((y, x)); otherwise Ok((x, y)))
+        select_value!(self.swap_axes(spec)? => Ok((y, x)); otherwise Ok((x, y)))
     }
 
     pub(crate) fn apply_point(&self, x: f64, y: f64) -> GisResult<(f64, f64)> {
@@ -865,6 +890,46 @@ impl CrsTransform {
 
     fn transform_point(&self, x: f64, y: f64) -> PyResult<(f64, f64)> {
         self.apply_point(x, y).map_err(Into::into)
+    }
+
+    /// Transform a private, contiguous copy made by crs.transform_coords.
+    fn _transform_xy_inplace(&self, coords: &Bound<'_, numpy::PyArray2<f64>>) -> PyResult<()> {
+        use numpy::{PyArrayMethods, PyUntypedArrayMethods};
+        use pyo3::exceptions::PyValueError;
+
+        if coords.shape()[1] != 2 || !coords.is_contiguous() || !coords.data().is_aligned() {
+            return Err(PyValueError::new_err(
+                "expected an aligned, contiguous (N, 2) array",
+            ));
+        }
+        let mut output = coords
+            .try_readwrite()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut points = output.as_array_mut();
+        if points.nrows() == 0 {
+            return Ok(());
+        }
+        // Construction validated the pair. Keep the scalar error order even
+        // for a 3D-only pair with a non-finite first coordinate.
+        finite_xy(points[[0, 0]], points[[0, 1]])?;
+        let swap_in = usize::from(self.swap_axes(&self.src)?);
+        let swap_out = usize::from(self.swap_axes(&self.dst)?);
+        let endpoints = if crs_equal(&self.src, &self.dst) {
+            None
+        } else {
+            Some(planar_endpoints(&self.src, &self.dst)?)
+        };
+        for mut row in points.rows_mut() {
+            let (x, y) = (row[swap_in], row[1 - swap_in]);
+            finite_xy(x, y)?;
+            let (x, y) = match &endpoints {
+                Some(pair) => project_xy(x, y, pair, &self.src, &self.dst)?,
+                None => (x, y),
+            };
+            row[swap_out] = x;
+            row[1 - swap_out] = y;
+        }
+        Ok(())
     }
 
     fn transform_point3(&self, x: f64, y: f64, z: f64) -> PyResult<(f64, f64, f64)> {
