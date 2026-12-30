@@ -121,6 +121,55 @@ def test_explain_reconstructs_recursive_pass_derivation(tmp_path, capsys):
     assert all(item["binding"] and item["derivation"] for item in tree["inputs"])
 
 
+def test_label_schedule_preserves_order_metadata_and_open_intervals(tmp_path):
+    recipe = _recipe("Summit")
+    recipe["layers"] = [
+        {"kind": "label", "visible_frames": {"stop": 2}},
+        {"kind": "label", "metadata": {"visible_frames": [3, "5", 3]}},
+        {"kind": "label", "visible_frames": {"start": 7, "stop": 9}},
+        {"kind": "label", "visible_frames": {"start": 11}},
+        {"kind": "label", "visible_frames": [], "metadata": {"visible_frames": [10]}},
+    ]
+    original = copy.deepcopy(recipe)
+    frames = [12, 4, 1, 5, 3, 10, 7, 9, 8, 2, 11]
+    result = render_sequence(recipe, frames, cache=tmp_path, dry_run=True, reference_only=True)
+    assert [frame for frame in frames if f"{frame}:label.composite" in result.pass_keys] == [
+        12, 1, 5, 3, 7, 8, 11,
+    ]
+    assert recipe == original
+
+
+def test_label_frame_list_is_converted_once_per_sequence():
+    converted = []
+
+    class Frame(str):
+        def __int__(self):
+            converted.append(str(self))
+            return int(str(self))
+
+    recipe = _recipe("Summit")
+    recipe["layers"][0]["visible_frames"] = [Frame("3"), Frame("5"), Frame("3")]
+    result = render_sequence(recipe, range(10), cache=None, dry_run=True, reference_only=True)
+    assert converted == ["3", "5", "3"]
+    assert "3:label.composite" in result.pass_keys
+    assert "4:label.composite" not in result.pass_keys
+
+
+def test_label_schedule_only_validates_reachable_rules(tmp_path):
+    recipe = _recipe("Summit")
+    recipe["layers"].append({"kind": "label", "visible_frames": ["invalid"]})
+
+    def plan(frames):
+        return render_sequence(recipe, frames, cache=tmp_path, dry_run=True, reference_only=True)
+
+    plan([])
+    plan([250, 259])
+    with pytest.raises(ValueError, match="invalid"):
+        plan([250, 260])
+    recipe["layers"][0].pop("visible_frames")
+    assert "260:label.composite" in plan([260]).pass_keys
+
+
 def test_structured_scheduler_executes_only_changed_passes(tmp_path):
     original = _recipe("Old summit")
     original["layers"][0]["visible_frames"] = [250]
