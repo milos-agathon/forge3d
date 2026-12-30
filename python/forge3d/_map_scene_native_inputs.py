@@ -13,6 +13,7 @@ from ._rgba_composite import RgbaLayer
 
 def vector_batches(recipe, projected):
     from . import map_scene as ms
+    from ._map_scene_drapes import DrapeCanvas
     from ._map_scene_projection import TerrainProjector, _nearest_stroke_depth, _projected_polygon_mask
 
     width, height = recipe.output.width, recipe.output.height
@@ -47,6 +48,13 @@ def vector_batches(recipe, projected):
                               dict(feature, _terrain_stroke_only=True)))
             else:
                 parts.append(feature)
+        # A terrain drape is depth-tested per feature here, then against the
+        # same live terrain ownership on the GPU. Keep original batches for
+        # elevated geometry, unprojected layers and rescaled tiny viewports.
+        scratch = None
+        if (len(parts) >= 8 and projected is not recipe and min(width, height) >= 64
+                and all(part.get('_terrain_draped') for part in parts)):
+            scratch = DrapeCanvas(canvas)
         for feature in parts:
             one_layer = copy.copy(layer)
             one_layer.features = (feature,)
@@ -55,12 +63,19 @@ def vector_batches(recipe, projected):
             raster, drawn = ms._composite_python_precise_vector_layers(
                 canvas, one_recipe, [one_layer],
                 clip_to_geometry=True, fallback_rgb=fallback_rgb,
-                linear_light=linear_light)
+                linear_light=linear_light, drape_canvas=scratch)
             if not drawn:
                 raise ValueError(f'vector {layer.layer_id} has no authored coverage')
-            rgba = raster.data if linear_light else raster
-            if not rgba[..., 3].any():
-                continue
+            if scratch is not None:
+                rgba = scratch.pixels
+                yy, xx = scratch.coverage()
+                if not len(xx):
+                    scratch.clear()
+                    continue
+            else:
+                rgba = raster.data if linear_light else raster
+                if not rgba[..., 3].any():
+                    continue
             if projected is not recipe and terrain_depth is None:
                 terrain_depth = projector.depth_image(include_buildings=False)
             # Polygon parts were split above. Fills inherit the terrain's depth
@@ -73,9 +88,12 @@ def vector_batches(recipe, projected):
                 dy = np.abs(np.diff(terrain_depth, axis=0))
                 terrain_dx = np.maximum(np.pad(dx, ((0,0),(0,1))), np.pad(dx, ((0,0),(1,0))))
                 terrain_dy = np.maximum(np.pad(dy, ((0,1),(0,0))), np.pad(dy, ((1,0),(0,0))))
-            depth = (terrain_depth.copy() if projected is not recipe
-                     else np.ones((height, width), dtype=np.float32))
-            yy, xx = np.nonzero(rgba[..., 3])
+            if scratch is not None:
+                depth = scratch.prepare(batches, layer.layer_id, terrain_depth)
+            else:
+                depth = (terrain_depth.copy() if projected is not recipe
+                         else np.ones((height, width), dtype=np.float32))
+                yy, xx = np.nonzero(rgba[..., 3])
             if len(xx) and projected is not recipe:
                 geometry = feature['geometry']
                 kind, coords = geometry['type'], geometry['coordinates']
@@ -110,6 +128,9 @@ def vector_batches(recipe, projected):
                             + terrain_dy[yy, xx]*np.abs(offset_y) + 4*np.finfo(np.float32).eps)
                     hidden = depth[yy, xx] > terrain_depth[yy, xx] + bias
                     rgba[yy[hidden], xx[hidden]] = 0
+            if scratch is not None:
+                scratch.publish()
+                continue
             batches.append({'rgba': np.ascontiguousarray(rgba, dtype=np.float32 if linear_light else np.uint8),
                             'depth': np.ascontiguousarray(depth), 'linear_light': linear_light,
                             'depth_test': projected is not recipe, 'layer': str(layer.layer_id),
