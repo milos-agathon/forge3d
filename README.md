@@ -95,14 +95,18 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 
 <p align="center">
   <a href="https://milosgis.com/work/turkiye-earthquakes-1600.mp4">
-    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes.webp" width="800" alt="Earthquakes light up along fault lines in Türkiye before the map rises into spikes of seismic energy">
+    <picture>
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes.avif">
+      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes.webp" width="800" alt="Earthquakes light up along fault lines in Türkiye before the map rises into spikes of seismic energy">
+    </picture>
   </a>
 </p>
 
 <p align="center">
   <strong>Türkiye’s earthquakes, 1976–2026</strong><br>
   Each light marks an earthquake of magnitude 4 or above. The final spikes show where the most energy was released.<br>
-  <sub>Energy is grouped into 24 km cells on a logarithmic scale · ISC, USGS, GEM, Marine Regions and AWS Terrain Tiles</sub>
+  <sub>Energy is grouped into 24 km cells on a logarithmic scale · ISC, USGS, GEM, Marine Regions and AWS Terrain Tiles</sub><br>
+  <a href="https://milosgis.com/work/turkiye-earthquakes-1600.mp4">Play original video · 1600 × 900 ↗</a>
 </p>
 
 <p align="center">
@@ -118,41 +122,53 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 
 <p align="center">
   <a href="https://milosgis.com/work/france-ageing.mp4">
-    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing.webp" width="560" alt="Stepped relief shows the changing share of people aged 65 and over across France">
+    <picture>
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing.avif">
+      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing.webp" width="560" alt="Stepped relief shows the changing share of people aged 65 and over across France">
+    </picture>
   </a>
 </p>
 
 <p align="center">
   <strong>France ages, 1968–2022</strong><br>
   Each step represents 2.5 percentage points in the local share of people aged 65 or older. Blue marks lower shares and brown marks higher ones.<br>
-  <sub>Values are interpolated between censuses · INSEE and IGN</sub>
+  <sub>Values are interpolated between censuses · INSEE and IGN</sub><br>
+  <a href="https://milosgis.com/work/france-ageing.mp4">Play original video · 640 × 800 ↗</a>
 </p>
 
 ### Transport networks
 
 <p align="center">
   <a href="https://milosgis.com/work/china-expressways-1600.mp4">
-    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways.webp" width="800" alt="New expressways appear in white and turn amber as China’s road network expands">
+    <picture>
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways.avif">
+      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways.webp" width="800" alt="New expressways appear in white and turn amber as China’s road network expands">
+    </picture>
   </a>
 </p>
 
 <p align="center">
   <strong>China’s expressways, 1988–2024</strong><br>
   New road sections appear in white, then turn amber as the network spreads.<br>
-  <sub>Routes from Ma and Tang (2024) · The counter interpolates between year-end totals from the National Bureau of Statistics and Ministry of Transport · Terrain from NOAA ETOPO 2022</sub>
+  <sub>Routes from Ma and Tang (2024) · The counter interpolates between year-end totals from the National Bureau of Statistics and Ministry of Transport · Terrain from NOAA ETOPO 2022</sub><br>
+  <a href="https://milosgis.com/work/china-expressways-1600.mp4">Play original video · 1600 × 900 ↗</a>
 </p>
 
 <p align="center">
   <a href="https://youtu.be/oYMQehC517w?t=42">
-    <img src="https://i.ytimg.com/vi/oYMQehC517w/maxresdefault.jpg" width="800" alt="Watch Why Swiss Trains Meet Every Half Hour on YouTube">
+    <picture>
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/swiss-railways.avif">
+      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/swiss-railways.webp" width="800" alt="Coloured dots follow scheduled passenger trains across Switzerland during the afternoon and evening rush">
+    </picture>
   </a>
 </p>
 
 <p align="center">
   <strong>A day on the Swiss railways</strong><br>
-  Follow 16,004 scheduled journeys on 332 lines as the network fills up in the morning and quiets down at night.<br>
+  Watch trains converge on Zürich, Basel and Bern as the evening rush begins. The full day covers 16,004 scheduled journeys on 332 lines.<br>
   <a href="https://youtu.be/oYMQehC517w?t=42"><strong>Watch the day unfold in 48 seconds ↗</strong></a><br>
-  <sub>Timetable for 6 October 2026 · Positions between stops are modelled · opentransportdata.swiss and swisstopo</sub>
+  <sub>6 October 2026 · Modelled positions between stops · <a href="https://opentransportdata.swiss/">opentransportdata.swiss</a> · Railways © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> (ODbL) · Boundary © swisstopo</sub><br>
+  <sub>Lakes from Natural Earth · <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md">Mapzen Terrain Tiles</a> · Adapted EU-DEM, produced with Copernicus data and information funded by the European Union · GMTED2010 and SRTM from USGS</sub>
 </p>
 
 <p align="center">
