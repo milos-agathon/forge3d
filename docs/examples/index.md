@@ -30,6 +30,7 @@ exposes CLI flags.
 | `southeast_europe_population_pt_native.py` | Tiled path-traced terrain poster with population-derived per-pixel albedo and an orthographic camera. | `render_terrain_poster()`, `albedo_map`, orthographic camera |
 | `swiss_landcover_pt_oblique.py` | 4K, 4x4 tiled path-traced terrain poster with per-pixel Swiss land-cover albedo and an off-axis camera. | `render_terrain_poster()`, `albedo_map`, off-axis camera |
 | `uk_ireland_lighthouse_map.py` | British Isles terrain poster rendered through `TerrainRenderer`, with OSM lighthouses driving night-time glow and spotlight placement. | `Session`, `TerrainRenderer`, Overpass, Terrarium DEM tiles |
+| `afghanistan_rainfall_map.py` | Authentic Afghanistan ADM1 province boundaries with clearly labeled synthetic rainfall estimates, EPSG:32642 projection, and legend. | `forge3d.rainfall`, PyProj, Pillow |
 
 ## Overlays, Labels, Styles, And Picking
 

@@ -1,7 +1,43 @@
 import numpy as np
 import pytest
+import json
+from pathlib import Path
 
 from forge3d import thematic
+from forge3d.rainfall import aggregate_rainfall, classify_rainfall
+
+
+def test_afghanistan_demo_boundary_asset_has_34_adm1_features():
+    path = Path(__file__).parents[1] / "examples" / "afghanistan_adm1_demo.geojson"
+    collection = json.loads(path.read_text(encoding="utf8"))
+    features = collection["features"]
+    assert collection["crs"]["properties"]["name"] == "urn:ogc:def:crs:OGC:1.3:CRS84"
+    assert len(features) == 34
+    assert {feature["geometry"]["type"] for feature in features} == {"Polygon"}
+
+
+def test_rainfall_aggregation_sums_named_province_records():
+    totals = aggregate_rainfall([
+        {"province": "Kabul", "rainfall_mm": 12.5},
+        {"province": "Herat", "rainfall_mm": 8.0},
+        {"province": "Kabul", "rainfall_mm": 7.5},
+    ])
+    assert totals == {"Kabul": 20.0, "Herat": 8.0}
+
+
+def test_rainfall_aggregation_rejects_nonfinite_values():
+    with pytest.raises(ValueError, match="finite"):
+        aggregate_rainfall([{"province": "Kabul", "rainfall_mm": float("nan")}])
+
+
+def test_rainfall_classification_preserves_names_and_class_counts():
+    result = classify_rainfall(
+        ["Herat", "Kabul", "Kandahar", "Nuristan"],
+        [20.0, 40.0, 60.0, 100.0],
+        k=4,
+    )
+    assert result["names"] == ["Herat", "Kabul", "Kandahar", "Nuristan"]
+    assert [row["count"] for row in result["class_table"]] == [1, 1, 1, 1]
 
 
 def test_equal_interval_classify_returns_bins_and_classes():

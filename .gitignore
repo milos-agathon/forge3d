@@ -380,6 +380,8 @@ examples/.cache/
 examples/out/
 examples/output/
 examples/**/*.py
+!examples/afghanistan_rainfall_map.py
+!examples/afghanistan_adm1_demo.geojson
 !examples/dixie_observation_map.py
 !examples/dixie_observation_qgis.py
 !examples/c06_population_publication.py
