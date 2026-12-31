@@ -91,14 +91,13 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 
 ## Made with forge3d
 
+These short loops show accelerated excerpts. Select a map to play the full video at its original speed.
+
 ### Earth in motion
 
 <p align="center">
   <a href="https://milosgis.com/work/turkiye-earthquakes-1600.mp4">
-    <picture>
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes.avif">
-      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes.webp" width="800" alt="Earthquakes light up along fault lines in Türkiye before the map rises into spikes of seismic energy">
-    </picture>
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes-loop.webp" width="800" alt="Earthquakes light up along fault lines in Türkiye before the map rises into spikes of seismic energy">
   </a>
 </p>
 
@@ -110,22 +109,23 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/california-smoke.webp" width="440" alt="Wildfire smoke plumes drift across California during the summer of 2025">
+  <a href="https://milosgis.com/forge3d/california-wildfire-loop.mp4">
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/california-smoke-loop.webp" width="480" alt="Wildfire smoke drifts across California in August 2025">
+  </a>
 </p>
 
 <p align="center">
   <strong>California’s wildfire smoke</strong><br>
-  Wind carries smoke across the terrain through the summer of 2025. HRRR forecast fields drive the movement of the plumes.
+  Watch the wind carry smoke from California’s wildfires across the state in summer 2025.<br>
+  <sub>NOAA HRRR-Smoke · NASA FIRMS · Boundary © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · Terrarium elevation data</sub><br>
+  <a href="https://milosgis.com/forge3d/california-wildfire-loop.mp4">Play original video · 720 × 860 ↗</a>
 </p>
 
 ### Statistics in 3D
 
 <p align="center">
   <a href="https://milosgis.com/work/france-ageing.mp4">
-    <picture>
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing.avif">
-      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing.webp" width="560" alt="Stepped relief shows the changing share of people aged 65 and over across France">
-    </picture>
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing-loop.webp" width="560" alt="Stepped relief shows the changing share of people aged 65 and over across France">
   </a>
 </p>
 
@@ -140,10 +140,7 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 
 <p align="center">
   <a href="https://milosgis.com/work/china-expressways-1600.mp4">
-    <picture>
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways.avif">
-      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways.webp" width="800" alt="New expressways appear in white and turn amber as China’s road network expands">
-    </picture>
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways-loop.webp" width="800" alt="New expressways appear in white and turn amber as China’s road network expands">
   </a>
 </p>
 
@@ -156,10 +153,7 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 
 <p align="center">
   <a href="https://youtu.be/oYMQehC517w?t=42">
-    <picture>
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/swiss-railways.avif">
-      <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/swiss-railways.webp" width="800" alt="Coloured dots follow scheduled passenger trains across Switzerland during the afternoon and evening rush">
-    </picture>
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/swiss-railways-loop.webp" width="800" alt="Coloured dots follow scheduled passenger trains across Switzerland during the afternoon and evening rush">
   </a>
 </p>
 
