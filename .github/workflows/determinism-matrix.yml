@@ -273,6 +273,9 @@ jobs:
           exit $LASTEXITCODE
       - name: Build the AUTOCHIRON reference viewer
         shell: pwsh
+        env:
+          # A cold build exhausted the Windows runner's commit limit.
+          CARGO_BUILD_JOBS: '1'
         run: |
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP "forge3d-autochiron-viewer-${{ github.run_id }}-${{ github.run_attempt }}"
           cargo build --release --bin interactive_viewer --features async_readback,enable-gpu-instancing *>&1 | Tee-Object hash-out/autochiron-viewer-build.log

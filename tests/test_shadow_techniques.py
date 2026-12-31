@@ -795,26 +795,30 @@ def test_deterministic_dx12_shadow_reactivation(tmp_path):
         FORGE3D_DETERMINISTIC="1",
         FORGE3D_NO_BOOTSTRAP="1",
     )
-    child = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; from pathlib import Path; "
-            "from _terrain_runtime import check_dx12_shadow_reactivation; "
-            "check_dx12_shadow_reactivation(Path(sys.argv[1]))",
-            str(tmp_path),
-        ],
-        cwd=Path(__file__).parent,
-        env=env,
-        capture_output=True,
-        text=True,
-        # A passing run of this three-variant DX12 probe took 351 s on the
-        # physical runner. Leave headroom for cold shader compilation.
-        timeout=600,
-    )
+    # Cold DX12 shader compilation on the acceptance runner can take several minutes.
+    try:
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from pathlib import Path; "
+                "from _terrain_runtime import check_dx12_shadow_reactivation; "
+                "check_dx12_shadow_reactivation(Path(sys.argv[1]))",
+                str(tmp_path),
+            ],
+            cwd=Path(__file__).parent,
+            env=env,
+            capture_output=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = (error.stdout or b"").decode(errors="replace")
+        stderr = (error.stderr or b"").decode(errors="replace")
+        pytest.fail(f"DX12 shadow reactivation exceeded {error.timeout}s\n{stdout}{stderr}")
+    stdout = child.stdout.decode(errors="replace")
     if child.returncode == 77 and not required:
-        pytest.skip(f"physical DX12 adapter unavailable: {child.stdout}")
-    assert child.returncode == 0, child.stdout + child.stderr
+        pytest.skip(f"physical DX12 adapter unavailable: {stdout}")
+    assert child.returncode == 0, stdout + child.stderr.decode(errors="replace")
 
 
 def _native_pyramid_heightmap(size: int = 128) -> np.ndarray:
