@@ -266,12 +266,14 @@ def check_dx12_shadow_reactivation(tmp_path: Path):
         raise SystemExit(77)
     assert probe["backend"].lower() == "dx12"
 
+    print("Initialize the DX12 shadow scene", flush=True)
     config, renderer, material, ibl = shadow_transition_scene(tmp_path, "stylized")
     dem = np.zeros((64, 64), dtype=np.float32)
     dem[:, ::8] = 11.0
     dem[::8, :] = 11.0
 
     def draw(technique, enabled=True):
+        print(f"Render {technique} with shadows enabled={enabled}", flush=True)
         config.shadows = replace(
             config.shadows,
             enabled=enabled,

@@ -250,7 +250,10 @@ def test_read_cog_remote_range_fallback_cache_miss_diagnostics(tmp_path: Path):
     assert "range_fallback" in codes
     assert "cache_miss" in codes
     assert sentinel.read_bytes() == b"keep"
-    assert any(p != sentinel and p.read_bytes() == body for p in cache.iterdir())
+    assert any(
+        candidate != sentinel and candidate.is_file() and candidate.read_bytes() == body
+        for candidate in cache.glob("*.tif")
+    )
     assert "range_not_supported" in _warning_message(remote, "range_fallback")
 
 
