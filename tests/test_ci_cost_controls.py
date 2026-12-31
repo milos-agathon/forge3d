@@ -1261,37 +1261,61 @@ def test_metal_subprocesses_keep_quarter_coverage_and_propagate_failures(tmp_pat
     from xml.etree import ElementTree
 
     from scripts import ci_pytest_lane as lane
-    from scripts.ci_pytest_shards import JUNIT, RECEIPT, verify_coverage
+    from scripts import ci_pytest_shards as shards
 
     job = _workflow_data("test-python-wheel.yml")["jobs"]["test"]
     step = next(s for s in job["steps"] if s.get("name") == "Run full default Python lane")
     assert "matrix.macos-part != 0 && '--isolate-metal'" in step["run"]
-    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    sample = tmp_path / "test_sample.py"
-    sample.write_text(
-        "import pytest\n@pytest.mark.parametrize('i', range(35))\n"
-        "def test_value(i): assert i != 0\n", encoding="utf-8"
-    )
-    monkeypatch.setattr(lane, "full_lane_files", lambda: [str(sample)])
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    nodes = sorted(f"test_sample.py::test_value[{i}]" for i in range(35))
+    child_shards = []
+
+    # The workflow supplies real pytest receipts. Model the children here
+    # so the contract test does not launch 16 interpreters on every platform.
+    def run_child(profile, cmd):
+        assert profile == "full" and "--isolate-metal" not in cmd
+        flag, = [arg for arg in cmd if arg.startswith("--forge3d-hosted-shard=")]
+        index, count = map(int, flag.split("=", 1)[1].split("-of-"))
+        child_shards.append(index)
+        assert count == 16
+        selected = shards.partition(nodes, count)[index - 1]
+        receipt = dict(
+            python=version, index=index, count=count, partition=shards.ROUND_ROBIN,
+            eligible_count=len(nodes), eligible_sha256=shards._digest(nodes),
+            selected=selected,
+        )
+        (lane.ROOT / shards.RECEIPT).write_text(json.dumps(receipt), encoding="utf-8")
+        document = ElementTree.Element("testsuites")
+        suite = ElementTree.SubElement(document, "testsuite")
+        for node in selected:
+            module, name = shards._junit_address(node)
+            case = ElementTree.SubElement(suite, "testcase", classname=module, name=name)
+            if name == "test_value[0]":
+                ElementTree.SubElement(case, "failure", message="intentional failure")
+        ElementTree.ElementTree(document).write(lane.ROOT / shards.JUNIT, encoding="utf-8")
+        return int(index == 1)
+
+    monkeypatch.setattr(lane, "_run", run_child)
+    monkeypatch.setattr(lane, "full_lane_files", lambda: ["test_sample.py"])
     for index in range(1, 5):
         work = tmp_path / str(index)
         work.mkdir()
         monkeypatch.setattr(lane, "ROOT", work)
         code = lane.main([
             "--profile", "full", "--isolate-metal", "-p", "scripts.ci_pytest_shards",
-            f"--forge3d-hosted-shard={index}-of-4", f"--junitxml={JUNIT}",
-            "--rootdir", str(tmp_path), "-p", "no:cacheprovider", "-q",
+            f"--forge3d-hosted-shard={index}-of-4", f"--junitxml={shards.JUNIT}",
         ])
         assert code == (1 if index == 1 else 0)
-        assert len(ElementTree.parse(work / JUNIT).findall("testsuite")) == 4
-        receipt = json.loads((work / RECEIPT).read_text())
+        report = ElementTree.parse(work / shards.JUNIT)
+        assert len(report.findall("testsuite")) == 4
+        assert len(report.findall(".//failure")) == (1 if index == 1 else 0)
+        receipt = json.loads((work / shards.RECEIPT).read_text(encoding="utf-8"))
         assert (receipt["index"], receipt["count"]) == (index, 4)
         collection = tmp_path / f"{index}-collection"
         collection.mkdir()
-        (work / RECEIPT).rename(collection / RECEIPT)
-    verify_coverage(tmp_path, [f"{sys.version_info.major}.{sys.version_info.minor}"])
+        (work / shards.RECEIPT).rename(collection / shards.RECEIPT)
+    assert child_shards == [i + offset for i in range(1, 5) for offset in (0, 4, 8, 12)]
+    shards.verify_coverage(tmp_path, [version])
 
 
 def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Path) -> None:
