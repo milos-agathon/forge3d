@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/hot-steel-dark.gif">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/hot-steel-light.gif">
-    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/hot-steel-light.gif" width="720" alt="Forge3D">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/forge3d-fire-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/forge3d-fire-light.webp">
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/forge3d-fire-light.webp" width="720" alt="forge3d">
   </picture>
 </p>
 
