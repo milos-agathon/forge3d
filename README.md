@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/forge3d_dark.svg" alt="forge3d" width="300">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/hot-steel-dark.gif">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/hot-steel-light.gif">
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/logo/hot-steel-light.gif" width="720" alt="Forge3D">
+  </picture>
 </p>
 
 <p align="center">
@@ -15,14 +19,16 @@
 </p>
 
 <p align="center">
-  <a href="https://milosgis.com/">
-    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/shasta-hero.webp" alt="Mount Shasta rendered by forge3d, snow and glaciers picked out by low-angle sun against a dark sky" width="860">
+  <a href="https://milosgis.com/forge3d/la-palma/">
+    <img src="https://milosgis.com/forge3d/la-palma/poster.webp" alt="Lava flows across the western slopes of La Palma towards the Atlantic" width="860">
   </a>
 </p>
 
 <p align="center">
-  <sub><b>Mount Shasta</b>, path-traced with global illumination and terrain shadows.<br>
-  <a href="https://milosgis.com/"><b>Drag to orbit it live &rsaquo;</b></a> &nbsp;·&nbsp; USGS 3DEP elevation &nbsp;·&nbsp; 23 cloud-free Sentinel-2 composites</sub>
+  <strong>La Palma · 85 days of lava</strong><br>
+  Follow the 2021 eruption from the vent to the sea on pre-eruption aerial imagery.<br>
+  <a href="https://milosgis.com/forge3d/la-palma/"><strong>Play the interactive map ↗</strong></a> · forge3d-web · WebGPU<br>
+  <sub>Terrain and imagery from IGN and GRAFCAN · Lava outlines from Cabildo de La Palma, IGME and Copernicus EMSR546</sub>
 </p>
 
 ---
@@ -85,68 +91,73 @@ and the [runnable public-API example](https://github.com/milos-agathon/forge3d/b
 
 ## Made with forge3d
 
-Every map below is rendered end to end by forge3d — titles, legends and scale bars
-included. Nothing here was hand-edited or composited in another tool.
-
-<table>
-<tr>
-<td align="center" width="33%">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/lyon.webp" alt="Circular plan view of Lyon with every building extruded, the Rhone and Saone running through it" width="270"><br>
-  <sub><b>Lyon, LOD2 buildings</b><br>CityGML extrusion over RGE ALTI terrain</sub>
-</td>
-<td align="center" width="33%">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/egypt.webp" alt="Egypt in cold blue relief with the Nile and its delta glowing orange" width="270"><br>
-  <sub><b>Egypt, population</b><br>GHSL R2023A density over shaded relief</sub>
-</td>
-<td align="center" width="33%">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france.webp" alt="France coloured by a two-variable temperature and precipitation scheme" width="270"><br>
-  <sub><b>France, climate</b><br>TerraClimate temperature × precipitation</sub>
-</td>
-</tr>
-</table>
-
-<table>
-<tr>
-<td align="center" width="50%">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/iberia.webp" alt="Iberian peninsula land cover, forest greens along the north and mountain ranges, crop yellows across the meseta" width="415"><br>
-  <sub><b>Iberia, land cover 2024</b> — Sentinel-2 at 10 m classified over terrain, legend composed in-engine</sub>
-</td>
-<td align="center" width="50%">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/germany.webp" alt="Germany in hypsometric relief with the Rhine, Elbe and Danube drainage networks traced in blue" width="415"><br>
-  <sub><b>Germany, hydrology</b> — HydroSHEDS rivers and lakes over a hypsometric DEM</sub>
-</td>
-</tr>
-</table>
+### Earth in motion
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye.webp" alt="Turkiye seen at a low angle with population density extruded as thousands of spikes, Istanbul the tallest" width="850">
+  <a href="https://milosgis.com/work/turkiye-earthquakes-1600.mp4">
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/turkiye-earthquakes.webp" width="800" alt="Earthquakes light up along fault lines in Türkiye before the map rises into spikes of seismic energy">
+  </a>
 </p>
 
 <p align="center">
-  <sub><b>Türkiye, population density</b> — a million WorldPop 2020 cells extruded on a log scale, labelled and lit in a single pass</sub>
+  <strong>Türkiye’s earthquakes, 1976–2026</strong><br>
+  Each light marks an earthquake of magnitude 4 or above. The final spikes show where the most energy was released.<br>
+  <sub>Energy is grouped into 24 km cells on a logarithmic scale · ISC, USGS, GEM, Marine Regions and AWS Terrain Tiles</sub>
 </p>
 
-<table>
-<tr>
-<td width="34%">
-  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/california-smoke.webp" alt="Animated loop of wildfire smoke plumes drifting across California through summer 2025" width="280">
-</td>
-<td width="66%">
+<p align="center">
+  <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/california-smoke.webp" width="440" alt="Wildfire smoke plumes drift across California during the summer of 2025">
+</p>
 
-**And it moves.**
+<p align="center">
+  <strong>California’s wildfire smoke</strong><br>
+  Wind carries smoke across the terrain through the summer of 2025. HRRR forecast fields drive the movement of the plumes.
+</p>
 
-Volumetric smoke driven by HRRR forecast fields, advected across California
-through the summer 2025 fire season and rendered frame by frame — same
-scene graph as the stills, one camera, no compositing.
+### Statistics in 3D
 
-Scenes are driven from Python end to end, so a time axis is just another loop:
-fetch the fields, step the clock, call `snapshot`, hand the frames to ffmpeg.
+<p align="center">
+  <a href="https://milosgis.com/work/france-ageing.mp4">
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/france-ageing.webp" width="560" alt="Stepped relief shows the changing share of people aged 65 and over across France">
+  </a>
+</p>
 
-</td>
-</tr>
-</table>
+<p align="center">
+  <strong>France ages, 1968–2022</strong><br>
+  Each step represents 2.5 percentage points in the local share of people aged 65 or older. Blue marks lower shares and brown marks higher ones.<br>
+  <sub>Values are interpolated between censuses · INSEE and IGN</sub>
+</p>
 
-<sub>The renders above are downsampled for this page. Full-resolution masters — up to 7200×7200 — are on the <a href="https://milos-agathon.github.io/forge3d/gallery/index.html">gallery</a>.</sub>
+### Transport networks
+
+<p align="center">
+  <a href="https://milosgis.com/work/china-expressways-1600.mp4">
+    <img src="https://raw.githubusercontent.com/milos-agathon/forge3d/main/docs/assets/readme/china-expressways.webp" width="800" alt="New expressways appear in white and turn amber as China’s road network expands">
+  </a>
+</p>
+
+<p align="center">
+  <strong>China’s expressways, 1988–2024</strong><br>
+  New road sections appear in white, then turn amber as the network spreads.<br>
+  <sub>Routes from Ma and Tang (2024) · The counter interpolates between year-end totals from the National Bureau of Statistics and Ministry of Transport · Terrain from NOAA ETOPO 2022</sub>
+</p>
+
+<p align="center">
+  <a href="https://youtu.be/oYMQehC517w?t=42">
+    <img src="https://i.ytimg.com/vi/oYMQehC517w/maxresdefault.jpg" width="800" alt="Watch Why Swiss Trains Meet Every Half Hour on YouTube">
+  </a>
+</p>
+
+<p align="center">
+  <strong>A day on the Swiss railways</strong><br>
+  Follow 16,004 scheduled journeys on 332 lines as the network fills up in the morning and quiets down at night.<br>
+  <a href="https://youtu.be/oYMQehC517w?t=42"><strong>Watch the day unfold in 48 seconds ↗</strong></a><br>
+  <sub>Timetable for 6 October 2026 · Positions between stops are modelled · opentransportdata.swiss and swisstopo</sub>
+</p>
+
+<p align="center">
+  <a href="https://milosgis.com/">Explore more films and maps ↗</a>
+</p>
 
 ---
 
