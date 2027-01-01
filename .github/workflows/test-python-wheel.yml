@@ -54,6 +54,9 @@ jobs:
       PYTHONNOUSERSITE: '1'
     strategy:
       fail-fast: false
+      # Limit simultaneous macOS requests so queued legs do not exhaust
+      # runner capacity while other platform wheels are being built.
+      max-parallel: ${{ startsWith(inputs.runner, 'macos-') && 4 || 32 }}
       matrix:
         python-version: ${{ fromJSON(inputs.python_versions) }}
         # The unsharded runs reached 14% on hosted Linux, 56% on hosted macOS,
@@ -296,6 +299,7 @@ jobs:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: >-
           python scripts/ci_pytest_lane.py --profile full -v --tb=short
+          ${{ matrix.macos-part != 0 && '--isolate-metal' || '' }}
           --durations=30 -rs --junitxml=python-full-junit.xml
           ${{ steps.physical-test-routing.outputs.args }}
           ${{ steps.approved-nvidia-routing.outputs.args }}

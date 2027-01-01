@@ -935,6 +935,35 @@ def test_full_python_matrix_uses_the_required_exact_head_vtpack_fixture() -> Non
     assert "prebuilt_vtpack" not in jobs["test-python-core"]["with"]
 
 
+def test_physical_vtpack_consumers_can_reuse_only_the_current_windows_fixture() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    producer = jobs["build-vtpack-fixture"]
+    action = "./.github/actions/use-vtpack"
+    for job, case in (
+        ("test-anamnesis-hermeticity", "test_native_production_10000_mutations"),
+        ("test-tessella-gpu", "tests/test_vt_out_of_core.py"),
+    ):
+        # Targeted dispatches have no matrix producer. They must still run.
+        assert "build-vtpack-fixture" not in jobs[job]["needs"]
+        steps = jobs[job]["steps"]
+        [reuse] = [step for step in steps if step.get("uses") == action]
+        assert reuse["if"] == producer["if"]
+        assert "continue-on-error" not in reuse
+        acceptance = next(step for step in steps if case in step.get("run", ""))
+        assert steps.index(reuse) < steps.index(acceptance)
+
+    spec = yaml.load((ROOT / action / "action.yml").read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    prepare, download, select = spec["runs"]["steps"]
+    assert "mkdtemp" in prepare["run"]
+    assert download["uses"] == "actions/download-artifact@v4"
+    assert download["with"] == {
+        "pattern": "vtpack-fixture-${{ runner.os }}-${{ github.sha }}",
+        "path": "${{ steps.scratch.outputs.directory }}",
+    }
+    assert "FORGE3D_TEST_VTPACK" in select["run"]
+    assert all("continue-on-error" not in step for step in spec["runs"]["steps"])
+
+
 def test_full_windows_python_requires_physical_adapter_without_reducing_coverage() -> None:
     jobs = _workflow_data("ci.yml")["jobs"]
     windows = jobs["test-python-full-windows"]
@@ -1224,6 +1253,69 @@ def test_full_python_requires_every_shard_and_keeps_the_time_limit(tmp_path, mon
     for name in ("test-python-full-linux", "test-python-full-macos", "test-python-full-windows"):
         assert name in summary["needs"]
         assert ".github/workflows/test-python-wheel.yml" in release_jobs[name]["uses"]
+
+
+def test_metal_subprocesses_keep_quarter_coverage_and_propagate_failures(tmp_path, monkeypatch):
+    import json
+    import sys
+    from xml.etree import ElementTree
+
+    from scripts import ci_pytest_lane as lane
+    from scripts import ci_pytest_shards as shards
+
+    job = _workflow_data("test-python-wheel.yml")["jobs"]["test"]
+    step = next(s for s in job["steps"] if s.get("name") == "Run full default Python lane")
+    assert "matrix.macos-part != 0 && '--isolate-metal'" in step["run"]
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    nodes = sorted(f"test_sample.py::test_value[{i}]" for i in range(35))
+    child_shards = []
+
+    # The workflow supplies real pytest receipts. Model the children here
+    # so the contract test does not launch 16 interpreters on every platform.
+    def run_child(profile, cmd):
+        assert profile == "full" and "--isolate-metal" not in cmd
+        flag, = [arg for arg in cmd if arg.startswith("--forge3d-hosted-shard=")]
+        index, count = map(int, flag.split("=", 1)[1].split("-of-"))
+        child_shards.append(index)
+        assert count == 16
+        selected = shards.partition(nodes, count)[index - 1]
+        receipt = dict(
+            python=version, index=index, count=count, partition=shards.ROUND_ROBIN,
+            eligible_count=len(nodes), eligible_sha256=shards._digest(nodes),
+            selected=selected,
+        )
+        (lane.ROOT / shards.RECEIPT).write_text(json.dumps(receipt), encoding="utf-8")
+        document = ElementTree.Element("testsuites")
+        suite = ElementTree.SubElement(document, "testsuite")
+        for node in selected:
+            module, name = shards._junit_address(node)
+            case = ElementTree.SubElement(suite, "testcase", classname=module, name=name)
+            if name == "test_value[0]":
+                ElementTree.SubElement(case, "failure", message="intentional failure")
+        ElementTree.ElementTree(document).write(lane.ROOT / shards.JUNIT, encoding="utf-8")
+        return int(index == 1)
+
+    monkeypatch.setattr(lane, "_run", run_child)
+    monkeypatch.setattr(lane, "full_lane_files", lambda: ["test_sample.py"])
+    for index in range(1, 5):
+        work = tmp_path / str(index)
+        work.mkdir()
+        monkeypatch.setattr(lane, "ROOT", work)
+        code = lane.main([
+            "--profile", "full", "--isolate-metal", "-p", "scripts.ci_pytest_shards",
+            f"--forge3d-hosted-shard={index}-of-4", f"--junitxml={shards.JUNIT}",
+        ])
+        assert code == (1 if index == 1 else 0)
+        report = ElementTree.parse(work / shards.JUNIT)
+        assert len(report.findall("testsuite")) == 4
+        assert len(report.findall(".//failure")) == (1 if index == 1 else 0)
+        receipt = json.loads((work / shards.RECEIPT).read_text(encoding="utf-8"))
+        assert (receipt["index"], receipt["count"]) == (index, 4)
+        collection = tmp_path / f"{index}-collection"
+        collection.mkdir()
+        (work / shards.RECEIPT).rename(collection / shards.RECEIPT)
+    assert child_shards == [i + offset for i in range(1, 5) for offset in (0, 4, 8, 12)]
+    shards.verify_coverage(tmp_path, [version])
 
 
 def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Path) -> None:

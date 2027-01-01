@@ -1,0 +1,39 @@
+name: Reuse the Windows VT fixture tool
+description: Use the fixture from this run if the Windows build has already finished.
+runs:
+  using: composite
+  steps:
+    - id: scratch
+      shell: python
+      run: |
+        import os
+        import tempfile
+
+        directory = tempfile.mkdtemp(prefix="vtpack-", dir=os.environ["RUNNER_TEMP"])
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"directory={directory}", file=output)
+
+    # A literal pattern selects only this run's matching build. Zero matches
+    # leave the directory empty. A failed transfer still fails the step.
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: vtpack-fixture-${{ runner.os }}-${{ github.sha }}
+        path: ${{ steps.scratch.outputs.directory }}
+
+    - shell: python
+      env:
+        FIXTURE_DIR: ${{ steps.scratch.outputs.directory }}
+      run: |
+        import os
+        from pathlib import Path
+
+        directory = Path(os.environ["FIXTURE_DIR"])
+        if not any(directory.iterdir()):
+            print("No matching VT fixture uploaded yet. Keeping the existing fixture selection.")
+        else:
+            tool = directory / ("vtpack-fixture-Windows-" + os.environ["GITHUB_SHA"]) / "forge3d-vtpack.exe"
+            if not tool.is_file() or not tool.stat().st_size:
+                raise SystemExit(f"Expected a VT fixture executable at {tool}")
+            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                print(f"FORGE3D_TEST_VTPACK={tool}", file=env)
+            print("Using the Windows VT fixture from this workflow run.")

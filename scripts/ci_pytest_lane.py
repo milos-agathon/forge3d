@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 from collections import deque
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -165,14 +167,7 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, list[str]]:
     return known.profile, known.slow_lane, passthrough
 
 
-def main(argv: list[str]) -> int:
-    profile, slow, passthrough = _parse_args(argv)
-    cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        *build_pytest_args(profile, passthrough, slow=slow),
-    ]
+def _run(profile: str, cmd: list[str]) -> int:
     tail: deque[str] = deque(maxlen=180)
     proc = subprocess.Popen(
         cmd,
@@ -195,6 +190,61 @@ def main(argv: list[str]) -> int:
             flush=True,
         )
     return code
+
+
+def _run_metal(cmd: list[str]) -> int:
+    """Split each round-robin quarter across four fresh Metal processes.
+
+    The sixteenths interleave to form the original quarter. Keep the four
+    job identities and let the existing verifier reconcile every JUnit case.
+    """
+    prefix = "--forge3d-hosted-shard="
+    (shard,) = [arg for arg in cmd if arg.startswith(prefix)]
+    index, count = map(int, shard.removeprefix(prefix).split("-of-"))
+    if count != 4 or not 1 <= index <= count or "--junitxml=python-full-junit.xml" not in cmd:
+        raise ValueError("Metal isolation requires a quarter of the full suite")
+    receipt = ROOT / "python-full-shard.json"
+    junit = ROOT / "python-full-junit.xml"
+    suites = ElementTree.Element("testsuites")
+    metadata = None
+    selected = set()
+    result = 0
+    child_count = count * 4
+    for subindex in range(index, child_count + 1, count):
+        receipt.unlink(missing_ok=True)
+        junit.unlink(missing_ok=True)
+        child = f"{prefix}{subindex}-of-{child_count}"
+        args = [child if arg == shard else arg for arg in cmd]
+        code = _run("full", args)
+        result = result or code
+        if not receipt.exists() or not junit.exists():
+            return result or 1
+        part = json.loads(receipt.read_text(encoding="utf-8"))
+        if (part.pop("index"), part.pop("count"), part["partition"]) != (subindex, child_count, "round-robin"):
+            raise ValueError("Unexpected Metal shard partition")
+        nodes = part.pop("selected")
+        if metadata is not None and metadata != part:
+            raise ValueError("Metal processes disagree on collection")
+        if not nodes or len(set(nodes)) != len(nodes) or selected.intersection(nodes):
+            raise ValueError("Empty or overlapping Metal subshard")
+        metadata = part
+        selected.update(nodes)
+        suites.extend(ElementTree.parse(junit).getroot().findall("testsuite"))
+    combined = dict(metadata, index=index, count=count, selected=sorted(selected))
+    receipt.write_text(json.dumps(combined) + "\n", encoding="utf-8")
+    ElementTree.ElementTree(suites).write(junit, encoding="utf-8", xml_declaration=True)
+    return result
+
+
+def main(argv: list[str]) -> int:
+    profile, slow, passthrough = _parse_args(argv)
+    isolate = "--isolate-metal" in passthrough
+    if isolate:
+        if profile != "full" or slow:
+            raise ValueError("Metal isolation only applies to the full default lane")
+        passthrough.remove("--isolate-metal")
+    cmd = [sys.executable, "-m", "pytest", *build_pytest_args(profile, passthrough, slow=slow)]
+    return _run_metal(cmd) if isolate else _run(profile, cmd)
 
 
 if __name__ == "__main__":
