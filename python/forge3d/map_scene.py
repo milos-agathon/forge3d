@@ -1227,6 +1227,8 @@ def _mapscene_cloud_settings(recipe: "SceneRecipe") -> Any | None:
         quality=str(data.get("quality", "medium")),
         shadow_offset_x=float(data.get("shadow_offset_x", data.get("wind_offset_x", 0.0))),
         shadow_offset_y=float(data.get("shadow_offset_y", data.get("wind_offset_y", 0.0))),
+        base_height=data.get("base_height"),
+        thickness=data.get("thickness"),
     )
 
 
@@ -2365,6 +2367,8 @@ def _mapscene_native_effects(recipe: "SceneRecipe") -> tuple[str, ...]:
     clouds = _mapscene_cloud_settings(recipe)
     if clouds is not None and clouds.enabled and clouds.shadows_enabled:
         effects.append("cloud_shadows")
+    if clouds is not None and clouds.enabled and clouds.thickness is not None:
+        effects.append("clouds")
     extras = _mapscene_lighting_extras(_metadata_dict(recipe.lighting.settings))
     if extras.get("volumetrics") is not None and extras["volumetrics"].enabled:
         effects.append("volumetrics")
@@ -2686,7 +2690,7 @@ def _render_terrain_renderer_result_impl(
             labels = {item["label"] for item in execution.get("passes", ())}
             required_pass = {"ssao": "concordia.ao", "ssgi": "concordia.ssgi",
                              "ssr": "concordia.ssr", "taa": "concordia.temporal",
-                             "cloud_shadows": "concordia.cloud_shadows", "height_ao": "concordia.ao",
+                             "cloud_shadows": "concordia.cloud_shadows", "clouds": "concordia.clouds", "height_ao": "concordia.ao",
                              "atmosphere": "concordia.atmosphere", "volumetrics": "concordia.froxels"}
             missing = [effect for effect in requested_effects if required_pass[effect] not in labels]
             if missing:

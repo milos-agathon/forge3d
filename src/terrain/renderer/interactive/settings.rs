@@ -56,12 +56,26 @@ impl ConcordiaFrame {
         settings: Option<&Bound<'_, PyAny>>,
         time_seconds: f32,
     ) -> Result<bool> {
+        self.cloud_slab = None;
         let Some(settings) = settings.filter(|settings| !settings.is_none()) else {
             return Ok(false);
         };
-        let enabled = settings.getattr("enabled")?.extract::<bool>()?
-            && settings.getattr("shadows_enabled")?.extract::<bool>()?;
-        return_if!(!enabled => Ok(false));
+        return_if!(!settings.getattr("enabled")?.extract::<bool>()? => Ok(false));
+        let shadows = settings.getattr("shadows_enabled")?.extract::<bool>()?;
+        let elevation = |name: &str| -> Result<Option<f32>> {
+            return_if!(!settings.hasattr(name)? => Ok(None));
+            let value = settings.getattr(name)?.extract::<Option<f32>>()?;
+            reject_if!(value.is_some_and(|value| !value.is_finite()) =>
+                anyhow!("clouds.{name} must be finite"));
+            Ok(value)
+        };
+        self.cloud_slab = match (elevation("base_height")?, elevation("thickness")?) {
+            (Some(base_height), Some(thickness)) if thickness > 0.0 =>
+                Some(super::clouds::CloudSlab { base_height, thickness }),
+            (None, None) => None,
+            _ => return Err(anyhow!("clouds need both base_height and a positive thickness")),
+        };
+        return_if!(!shadows && self.cloud_slab.is_none() => Ok(false));
         let value = |name: &str| -> Result<f32> {
             let value = settings.getattr(name)?.extract::<f32>()?;
             reject_if!(!value.is_finite() || !(0.0..=1.0).contains(&value) =>
@@ -97,7 +111,7 @@ impl ConcordiaFrame {
         self.cloud.uniforms._padding = [offset("shadow_offset_x")?, offset("shadow_offset_y")?];
         self.cloud.uniforms.time = time_seconds;
         self.cloud.upload_uniforms(queue);
-        Ok(true)
+        Ok(shadows)
     }
 }
 

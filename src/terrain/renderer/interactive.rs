@@ -20,6 +20,7 @@ pub(super) enum ComposePass {
 
 mod cartographic_depth;
 mod cartography;
+mod clouds;
 mod execution;
 mod fog;
 mod labels;
@@ -75,6 +76,9 @@ pub(super) struct ConcordiaFrame {
     pub(super) frame_bind_group: wgpu::BindGroup,
     frame_uniform: TrackedBuffer,
     pub(super) cloud: crate::core::cloud_shadows::CloudShadowRenderer,
+    /// Set for a frame that draws clouds; the passes are built on first use.
+    cloud_slab: Option<clouds::CloudSlab>,
+    cloud_layer: Option<clouds::CloudLayer>,
     taa: crate::core::taa::TaaRenderer,
     atmosphere_pipeline: wgpu::ComputePipeline,
     atmosphere_empty_group: wgpu::BindGroup,
@@ -319,6 +323,8 @@ impl ConcordiaFrame {
             frame_bind_group,
             frame_uniform,
             cloud,
+            cloud_slab: None,
+            cloud_layer: None,
             taa,
             atmosphere_pipeline,
             atmosphere_empty_group,

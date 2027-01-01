@@ -18,11 +18,12 @@ The fixed order is:
    depth samples, and buildings use GTAO alone.
 5. Existing SSGI and SSR. Misses retain the real surface IBL/probe contribution.
 6. The existing terrain atmosphere evaluator and viewer froxel build/apply in HDR.
-7. Existing equal-resolution TAA.
-8. Tone mapping and output transform.
-9. Depth-aware unlit point OIT/EDL and cartographic vectors at output resolution,
+7. The cloud layer, when `clouds` sets `base_height` and `thickness`.
+8. Existing equal-resolution TAA.
+9. Tone mapping and output transform.
+10. Depth-aware unlit point OIT/EDL and cartographic vectors at output resolution,
    preserving authored display colors.
-10. Frozen compiled labels and map furniture at output resolution.
+11. Frozen compiled labels and map furniture at output resolution.
 
 Shared depth is positive linear view distance; zero denotes background. Terrain
 and scalar-PBR building/scatter instances write compatible encoded view normals,
@@ -60,6 +61,35 @@ settings are supported. Cloud `shadow_offset_x/y` (and existing
 `wind_offset_x/y` aliases) move the shared GPU field. All participating clouds share one weighted-OIT
 accumulator and EDL configuration. Build with the `weighted-oit` feature; missing
 features or a source without an XYZ/depth command stream produce diagnostics.
+
+### Cloud layer
+
+`clouds` on its own is a flat shadow pattern: it draws no cloud and ignores the
+sun. Give it an elevation and a thickness, in the units of the DEM heights, and
+the clouds become a lit volume:
+
+```python
+"clouds": {
+    "enabled": True,          # draw the layer
+    "shadows_enabled": True,  # and cast its shadow
+    "coverage": 0.5,          # 0 clear, 1 overcast
+    "density": 0.5,
+    "shadow_strength": 0.7,
+    "quality": "high",        # march steps and shadow resolution
+    "base_height": 1900.0,
+    "thickness": 700.0,
+}
+```
+
+The shadow is marched from each terrain sample toward the sun through the same
+volume, so it moves with the sun and ground above the layer stays lit. Buildings
+and fog read the shadow of the ground below them. The layer covers the terrain
+and fades out at its edges, stands behind nearer terrain, and never covers
+vectors, labels or furniture. Vertical exaggeration raises it with the terrain.
+`time_seconds` drifts it at the speed of the flat pattern.
+It needs a z-up camera and takes no part in fog, reflections or offline
+accumulation. Its brightness is an approximation of multiple scattering, not a
+measurement.
 
 The lower-level `TerrainRenderer.render_interactive(material_set, env_maps,
 params, heightmap, water_mask=None, time_seconds=0.0, clouds=None,

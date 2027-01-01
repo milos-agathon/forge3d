@@ -169,6 +169,11 @@ mod composition_tests {
                 include_str!("../../../shaders/concordia_label_fade.wgsl"),
                 1,
             ),
+            (
+                "cloud layer",
+                include_str!("../../../shaders/concordia_clouds.wgsl"),
+                3,
+            ),
         ] {
             let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
