@@ -1267,17 +1267,17 @@ def test_metal_subprocesses_keep_quarter_coverage_and_propagate_failures(tmp_pat
     step = next(s for s in job["steps"] if s.get("name") == "Run full default Python lane")
     assert "matrix.macos-part != 0 && '--isolate-metal'" in step["run"]
     version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    nodes = sorted(f"test_sample.py::test_value[{i}]" for i in range(35))
+    nodes = sorted(f"test_sample.py::test_value[{i}]" for i in range(67))
     child_shards = []
 
     # The workflow supplies real pytest receipts. Model the children here
-    # so the contract test does not launch 16 interpreters on every platform.
+    # so the contract test does not launch 32 interpreters on every platform.
     def run_child(profile, cmd):
         assert profile == "full" and "--isolate-metal" not in cmd
         flag, = [arg for arg in cmd if arg.startswith("--forge3d-hosted-shard=")]
         index, count = map(int, flag.split("=", 1)[1].split("-of-"))
         child_shards.append(index)
-        assert count == 16
+        assert count == 32
         selected = shards.partition(nodes, count)[index - 1]
         receipt = dict(
             python=version, index=index, count=count, partition=shards.ROUND_ROBIN,
@@ -1307,14 +1307,14 @@ def test_metal_subprocesses_keep_quarter_coverage_and_propagate_failures(tmp_pat
         ])
         assert code == (1 if index == 1 else 0)
         report = ElementTree.parse(work / shards.JUNIT)
-        assert len(report.findall("testsuite")) == 4
+        assert len(report.findall("testsuite")) == 8
         assert len(report.findall(".//failure")) == (1 if index == 1 else 0)
         receipt = json.loads((work / shards.RECEIPT).read_text(encoding="utf-8"))
         assert (receipt["index"], receipt["count"]) == (index, 4)
         collection = tmp_path / f"{index}-collection"
         collection.mkdir()
         (work / shards.RECEIPT).rename(collection / shards.RECEIPT)
-    assert child_shards == [i + offset for i in range(1, 5) for offset in (0, 4, 8, 12)]
+    assert child_shards == [i + offset for i in range(1, 5) for offset in range(0, 32, 4)]
     shards.verify_coverage(tmp_path, [version])
 
 

@@ -193,10 +193,10 @@ def _run(profile: str, cmd: list[str]) -> int:
 
 
 def _run_metal(cmd: list[str]) -> int:
-    """Split each round-robin quarter across four fresh Metal processes.
+    """Split each round-robin quarter across eight fresh Metal processes.
 
-    The sixteenths interleave to form the original quarter. Keep the four
-    job identities and let the existing verifier reconcile every JUnit case.
+    Interleave the subshards to preserve the original quarter. Keep the
+    four job identities and the existing JUnit coverage verifier.
     """
     prefix = "--forge3d-hosted-shard="
     (shard,) = [arg for arg in cmd if arg.startswith(prefix)]
@@ -209,7 +209,7 @@ def _run_metal(cmd: list[str]) -> int:
     metadata = None
     selected = set()
     result = 0
-    child_count = count * 4
+    child_count = count * 8
     for subindex in range(index, child_count + 1, count):
         receipt.unlink(missing_ok=True)
         junit.unlink(missing_ok=True)
