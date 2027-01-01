@@ -160,6 +160,8 @@ jobs:
     - name: Verify baseline receipt, executed cases and failure propagation
       if: always()
       shell: python
+      env:
+        PYTHONPATH: ${{ github.workspace }}
       run: "from collections import Counter\nimport json\nfrom pathlib import Path\nfrom xml.etree import\
         \ ElementTree\n\nfrom scripts import ci_pytest_shards as shards\n\nreceipt_file = Path(shards.RECEIPT)\n\
         actual = json.loads(receipt_file.read_text())\nbaseline = json.loads((Path(\"baseline-receipt\"\
